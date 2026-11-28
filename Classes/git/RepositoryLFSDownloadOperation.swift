@@ -42,6 +42,8 @@ final class RepositoryLFSDownloadOperation: NSObject {
 
     /// Builds the commands, so tests can substitute a fake git-lfs.
     typealias TaskFactory = @MainActor ([String]) -> PBTask
+    /// Makes the operation a repository window's download runs, so tests can substitute one with a fake git-lfs.
+    typealias Factory = @MainActor (PBGitRepository, LFSDownloadPlan, @escaping (Phase) -> Void) -> RepositoryLFSDownloadOperation
 
     let plan: LFSDownloadPlan
     private let makeTask: TaskFactory

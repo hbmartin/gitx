@@ -156,7 +156,7 @@ final class RepositoryLFSDownloadSheet: NSObject {
             progress.isIndeterminate = true
             progress.startAnimation(nil)
             cancelButton.isEnabled = false
-            AccessibilityNotifier.announce(titleLabel.stringValue, from: panel)
+            AccessibilityAnnouncer.announce(titleLabel.stringValue, from: panel)
         case .finished, .failed, .cancelled:
             progress.stopAnimation(nil)
             close()
@@ -216,17 +216,5 @@ final class RepositoryLFSDownloadSheet: NSObject {
             buttons.widthAnchor.constraint(equalTo: progress.widthAnchor),
         ])
         panel.contentView = contentView
-    }
-}
-
-/// VoiceOver announcements for the LFS sheets.
-@MainActor
-enum AccessibilityNotifier {
-    static func announce(_ message: String, from element: Any) {
-        NSAccessibility.post(
-            element: element,
-            notification: .announcementRequested,
-            userInfo: [.announcement: message, .priority: NSAccessibilityPriorityLevel.high.rawValue]
-        )
     }
 }

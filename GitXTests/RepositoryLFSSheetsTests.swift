@@ -143,4 +143,219 @@ final class RepositoryLFSSheetsTests: XCTestCase {
         controller.downloadLFSContent(item)
         XCTAssertNil(controller.window?.attachedSheet, "Without a repository nothing is downloaded")
     }
+
+    func testFlowNamesContentThatIsNotDownloaded() {
+        XCTAssertEqual(
+            GitX.HistoryFlowRevisionProviderError.lfsObjectNotDownloaded("Generated.swift").description,
+            "Generated.swift: \(LFSPresentation.flowSkipReason)."
+        )
+    }
+
+    // MARK: Window downloads
+
+    /// A repository window whose downloads run a fake git-lfs; `fetch` waits until `release()` unless told otherwise.
+    @MainActor
+    private struct RepositoryWindow {
+        let document: GitX.PBGitRepositoryDocument
+        let controller: GitX.PBGitWindowController
+        let window: NSWindow
+        let directory: URL
+
+        var invocations: [String] {
+            let log = (try? String(contentsOf: directory.appendingPathComponent("invocations"), encoding: .utf8)) ?? ""
+            return log.split(separator: "\n").map(String.init)
+        }
+
+        func release() throws {
+            try Data().write(to: directory.appendingPathComponent("release"))
+        }
+
+        func close() {
+            controller.close()
+            document.repository.revisionList?.cleanup()
+            document.close()
+            try? FileManager.default.removeItem(at: directory)
+        }
+    }
+
+    private func repositoryWindow(
+        fetch: String = "while [ ! -f release ]; do sleep 0.05; done",
+        checkout: String = "exit 0",
+        mutations: GitX.RepositoryLocalMutationRegistry = .shared
+    ) throws -> RepositoryWindow {
+        let ready = expectation(description: "Git is available")
+        PBGitBinary.whenAvailable { _, _ in ready.fulfill() }
+        wait(for: [ready], timeout: 10)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("GitXLFSWindow-\(UUID().uuidString)")
+        let checkoutURL = directory.appendingPathComponent("checkout", isDirectory: true)
+        try FileManager.default.createDirectory(at: checkoutURL, withIntermediateDirectories: true)
+        try GitXTestGitFixture.run(["init", "-q", "-b", "main"], in: checkoutURL)
+        try GitXTestGitFixture.run(["commit", "-q", "--allow-empty", "-m", "fixture"], in: checkoutURL)
+        let executable = directory.appendingPathComponent("git")
+        try """
+        #!/bin/sh
+        echo "$2" >> invocations
+        case "$2" in
+        fetch) \(fetch) ;;
+        checkout) \(checkout) ;;
+        esac
+        """.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+
+        let document = try GitX.PBGitRepositoryDocument(contentsOf: checkoutURL, ofType: PBGitRepositoryDocumentType)
+        let host = window()
+        let controller = GitX.PBGitWindowController(window: host)
+        document.addWindowController(controller)
+        XCTAssertNotNil(controller.repository)
+        controller.makeLFSDownloadOperation = { _, plan, update in
+            GitX.RepositoryLFSDownloadOperation(plan: plan, writer: nil, mutations: mutations, makeTask: { arguments in
+                PBTask(launchPath: executable.path, arguments: arguments, inDirectory: directory.path)
+            }, update: update)
+        }
+        return RepositoryWindow(document: document, controller: controller, window: host, directory: directory)
+    }
+
+    private func spin(until description: String, in window: NSWindow? = nil, _ condition: () -> Bool) {
+        let deadline = Date(timeIntervalSinceNow: 10)
+        while !condition(), Date() < deadline {
+            RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+        }
+        let sheet = window?.attachedSheet
+        XCTAssertTrue(
+            condition(),
+            "Timed out waiting for \(description); sheet \(String(describing: sheet?.accessibilityIdentifier())) has \(texts(in: sheet)) and \(buttons(in: sheet))"
+        )
+    }
+
+    /// True when `sheet` is the download confirmation; AppKit reorders an alert's buttons once it lays them out.
+    private func isConfirmation(_ sheet: NSWindow?) -> Bool {
+        descendants(of: sheet?.contentView, as: NSButton.self).contains { $0.accessibilityIdentifier() == "GitX.LFS.Confirm.Download" }
+    }
+
+    private func descendants<T: NSView>(of view: NSView?, as type: T.Type) -> [T] {
+        guard let view else { return [] }
+        return view.subviews.flatMap { subview -> [T] in
+            ((subview as? T).map { [$0] } ?? []) + descendants(of: subview, as: type)
+        }
+    }
+
+    private func texts(in sheet: NSWindow?) -> [String] {
+        descendants(of: sheet?.contentView, as: NSTextField.self).map(\.stringValue)
+    }
+
+    private func buttons(in sheet: NSWindow?) -> [String] {
+        descendants(of: sheet?.contentView, as: NSButton.self).map(\.title).filter { !$0.isEmpty }
+    }
+
+    func testARefusedSelectionExplainsWhyAndCanDownloadEverythingInstead() throws {
+        let repository = try repositoryWindow()
+        defer { repository.close() }
+
+        repository.controller.downloadLFS(.paths(["a, b.bin"]))
+        let refusal = try XCTUnwrap(repository.window.attachedSheet)
+        XCTAssertTrue(texts(in: refusal).contains("The Git LFS content cannot be downloaded"))
+        XCTAssertTrue(texts(in: refusal).contains(LFSDownloadPlanIssue.inexpressiblePath("a, b.bin").message))
+        XCTAssertEqual(Set(buttons(in: refusal)), ["Download All…", "Cancel"])
+        XCTAssertEqual(
+            descendants(of: refusal.contentView, as: NSButton.self).first { $0.title == "Download All…" }?.accessibilityIdentifier(),
+            "GitX.LFS.Refused.DownloadAll"
+        )
+        try attachScreenshot(of: XCTUnwrap(refusal.contentView), named: "Git LFS - Download refused")
+
+        repository.window.endSheet(refusal, returnCode: .alertFirstButtonReturn)
+        spin(until: "the Download All confirmation", in: repository.window) { isConfirmation(repository.window.attachedSheet) }
+        let confirmation = try XCTUnwrap(repository.window.attachedSheet)
+        repository.window.endSheet(confirmation, returnCode: .alertSecondButtonReturn)
+        RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
+        XCTAssertNil(repository.window.attachedSheet, "Cancel downloads nothing")
+        XCTAssertNil(repository.controller.activeLFSDownload)
+        XCTAssertEqual(repository.invocations, [])
+    }
+
+    func testASelectionWithNothingToDownloadOnlyExplains() throws {
+        let repository = try repositoryWindow()
+        defer { repository.close() }
+
+        repository.controller.downloadLFSContent(forSelectedPaths: ["a.bin"])
+        let refusal = try XCTUnwrap(repository.window.attachedSheet, "Nothing in the selection is not downloaded")
+        XCTAssertTrue(texts(in: refusal).contains(LFSDownloadPlanIssue.noPaths.message))
+        XCTAssertEqual(buttons(in: refusal), ["OK"])
+        repository.window.endSheet(refusal, returnCode: .alertFirstButtonReturn)
+        RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
+        XCTAssertNil(repository.window.attachedSheet, "OK offers nothing more")
+    }
+
+    func testDownloadAllFromDetailsConfirmsShowsProgressAndRefreshesTheWindow() throws {
+        let repository = try repositoryWindow()
+        defer { repository.close() }
+        var announcements: [String] = []
+        let post = GitX.AccessibilityAnnouncer.post
+        GitX.AccessibilityAnnouncer.post = { message, _ in announcements.append(message) }
+        defer { GitX.AccessibilityAnnouncer.post = post }
+
+        repository.controller.showLFSDetails(Snapshot(tool: available, summary: summary(["a.bin", "b.bin"])))
+        let details = try XCTUnwrap(repository.window.attachedSheet)
+        repository.window.endSheet(details, returnCode: .alertFirstButtonReturn)
+        spin(until: "the confirmation", in: repository.window) { isConfirmation(repository.window.attachedSheet) }
+        let confirmation = try XCTUnwrap(repository.window.attachedSheet)
+        repository.window.endSheet(confirmation, returnCode: .alertFirstButtonReturn)
+
+        spin(until: "the fetch") { repository.invocations == ["fetch"] }
+        let progress = try XCTUnwrap(repository.window.attachedSheet)
+        XCTAssertEqual(progress.accessibilityIdentifier(), "GitX.LFS.Download")
+        let active = try XCTUnwrap(repository.controller.activeLFSDownload)
+        repository.controller.downloadLFS(.all)
+        XCTAssertTrue(repository.window.attachedSheet === progress, "A second request waits for the running download")
+        XCTAssertTrue(repository.controller.activeLFSDownload === active)
+
+        try repository.release()
+        spin(until: "the download to finish") { repository.controller.activeLFSDownload == nil && repository.window.attachedSheet == nil }
+        XCTAssertEqual(repository.invocations, ["fetch", "checkout"])
+        XCTAssertEqual(active.phase, .finished(.checkedOut))
+        XCTAssertTrue(announcements.contains("Git LFS content downloaded"))
+    }
+
+    func testAFailedFetchExplainsTheFailure() throws {
+        let repository = try repositoryWindow(fetch: "echo 'batch request: missing protocol' >&2; exit 2")
+        defer { repository.close() }
+
+        repository.controller.downloadLFS(.all)
+        try XCTUnwrap(repository.window.attachedSheet).endSheetIn(repository.window, returnCode: .alertFirstButtonReturn)
+        spin(until: "the failure") { texts(in: repository.window.attachedSheet).contains("The Git LFS download failed") }
+        XCTAssertEqual(repository.invocations, ["fetch"], "A failed fetch never checks out")
+        XCTAssertNil(repository.controller.activeLFSDownload)
+        let failure = try XCTUnwrap(repository.window.attachedSheet)
+        XCTAssertEqual(buttons(in: failure), ["OK"])
+        try attachScreenshot(of: XCTUnwrap(failure.contentView), named: "Git LFS - Download failed")
+        repository.window.endSheet(failure, returnCode: .alertFirstButtonReturn)
+    }
+
+    func testACheckoutDeferredByQuittingSaysHowToFinish() throws {
+        let mutations = GitX.RepositoryLocalMutationRegistry()
+        mutations.sealAdmission()
+        let repository = try repositoryWindow(fetch: "exit 0", mutations: mutations)
+        defer { repository.close() }
+
+        repository.controller.downloadLFS(.all)
+        try XCTUnwrap(repository.window.attachedSheet).endSheetIn(repository.window, returnCode: .alertFirstButtonReturn)
+        spin(until: "the deferral") { texts(in: repository.window.attachedSheet).contains("Downloaded; checkout deferred") }
+        XCTAssertEqual(repository.invocations, ["fetch"], "A sealed checkout never runs")
+        try repository.window.endSheet(XCTUnwrap(repository.window.attachedSheet), returnCode: .alertFirstButtonReturn)
+    }
+
+    func testAClosedWindowSkipsTheRefreshAfterADownload() throws {
+        let repository = try repositoryWindow()
+        defer { repository.close() }
+
+        repository.controller.close()
+        repository.controller.refreshAfterLFSDownload()
+        XCTAssertNil(repository.controller.activeLFSDownload, "A closed window holds no download")
+    }
+}
+
+private extension NSWindow {
+    /// Ends this sheet on `parent`, as clicking the button with `returnCode` does.
+    func endSheetIn(_ parent: NSWindow, returnCode: NSApplication.ModalResponse) {
+        parent.endSheet(self, returnCode: returnCode)
+    }
 }

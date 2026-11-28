@@ -82,8 +82,8 @@ extension PBGitWindowController {
     }
 
     private func runLFSDownload(_ plan: LFSDownloadPlan, repository: PBGitRepository) {
-        RepositoryLFSDownloadSheet().run(for: window, operation: { [weak self] update in
-            let operation = RepositoryLFSDownloadOperation(repository: repository, plan: plan, update: update)
+        RepositoryLFSDownloadSheet().run(for: window, operation: { [weak self, makeOperation = makeLFSDownloadOperation] update in
+            let operation = makeOperation(repository, plan, update)
             self?.activeLFSDownload = operation
             return operation
         }) { [weak self] phase in
@@ -92,9 +92,9 @@ extension PBGitWindowController {
             refreshAfterLFSDownload()
             switch phase {
             case .finished(.checkedOut):
-                AccessibilityNotifier.announce(
+                AccessibilityAnnouncer.announce(
                     NSLocalizedString("Git LFS content downloaded", comment: "Git LFS download: success announcement"),
-                    from: window as Any
+                    from: window
                 )
             case .finished(.checkoutDeferred):
                 presentLFSAlert(

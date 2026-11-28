@@ -319,6 +319,11 @@ open class PBGitWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         set { lifetime?.lfsDownload = newValue }
     }
 
+    /// Makes the operation each Git LFS download runs.
+    final var makeLFSDownloadOperation: RepositoryLFSDownloadOperation.Factory = { repository, plan, update in
+        RepositoryLFSDownloadOperation(repository: repository, plan: plan, update: update)
+    }
+
     /// A download changed the working tree and index; reload them and every status that reads them.
     final func refreshAfterLFSDownload() {
         guard !ownership.closed else {
