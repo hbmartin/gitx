@@ -1606,14 +1606,20 @@
                 repositoryObject: repositoryObject,
                 services: services
             )
+            // Nothing is watched in this store yet, so a manual refresh reads, publishes and reports no failure.
+            await session.refreshNow()
+            let refreshSucceeded = session.lastRefreshError == nil && session.lastRefreshErrorDescription == nil
             await services.refreshCoordinator?.invalidate()
             await database.close()
             session.start()
             await session.waitForCurrentPollingCycleForProductProof()
             let failureWasActionable = session.lastRefreshErrorDescription
                 == ForgeSQLiteError.closed.localizedDescription
+            // With the store closed, the manual refresh can neither read nor publish, and it keeps the failure.
+            await session.refreshNow()
+            let refreshFailureWasKept = session.lastRefreshError != nil && session.lastRefreshErrorDescription != nil
             session.stop()
-            return failureWasActionable
+            return refreshSucceeded && failureWasActionable && refreshFailureWasKept
         }
 
         private static func exerciseUnboundCollaboration(

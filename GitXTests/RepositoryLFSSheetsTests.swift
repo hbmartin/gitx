@@ -351,6 +351,50 @@ final class RepositoryLFSSheetsTests: XCTestCase {
         repository.controller.refreshAfterLFSDownload()
         XCTAssertNil(repository.controller.activeLFSDownload, "A closed window holds no download")
     }
+
+    func testTheStatusBarShowsTheCheckoutsLFSStatusAndItsDetailsOpenTheSheet() throws {
+        let ready = expectation(description: "Git is available")
+        PBGitBinary.whenAvailable { _, _ in ready.fulfill() }
+        wait(for: [ready], timeout: 10)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("GitXLFSStatusBar-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try GitXTestGitFixture.run(["init", "-q", "-b", "main"], in: directory)
+        try "*.bin filter=lfs\n".write(to: directory.appendingPathComponent(".gitattributes"), atomically: true, encoding: .utf8)
+        let oid = String(repeating: "a", count: 64)
+        try "version https://git-lfs.github.com/spec/v1\noid sha256:\(oid)\nsize 4000\n"
+            .write(to: directory.appendingPathComponent("model.bin"), atomically: true, encoding: .utf8)
+        try GitXTestGitFixture.run(["add", "-A"], in: directory)
+        try GitXTestGitFixture.run(["commit", "-q", "-m", "LFS"], in: directory)
+        let previousVisibility = GitX.ApplicationSettings.repositoryStatusBarVisible
+        GitX.ApplicationSettings.repositoryStatusBarVisible = true
+        defer { GitX.ApplicationSettings.repositoryStatusBarVisible = previousVisibility }
+
+        let document = try GitX.PBGitRepositoryDocument(contentsOf: directory, ofType: PBGitRepositoryDocumentType)
+        document.makeWindowControllers()
+        let controller = try XCTUnwrap(document.windowControllers.first as? GitX.PBGitWindowController)
+        let host = try XCTUnwrap(controller.window)
+        defer {
+            if let sheet = host.attachedSheet {
+                host.endSheet(sheet)
+            }
+            controller.close()
+            document.repository.revisionList?.cleanup()
+            document.close()
+        }
+        func statusBar(in view: NSView?) -> GitX.RepositoryStatusBarView? {
+            guard let view else { return nil }
+            return (view as? GitX.RepositoryStatusBarView) ?? view.subviews.lazy.compactMap { statusBar(in: $0) }.first
+        }
+        let bar = try XCTUnwrap(statusBar(in: host.contentView), "The repository window installs its status bar")
+
+        // The window's own scan finds the pointer that isn't downloaded, so the status bar offers Details.
+        spin(until: "the Git LFS status") { !bar.lfsDetailsButton.isHidden }
+        XCTAssertFalse(bar.lfsLabel.isHidden)
+        bar.lfsDetailsButton.performClick(nil)
+        let details = try XCTUnwrap(host.attachedSheet, "Details opens the window's Git LFS sheet")
+        XCTAssertEqual(details.accessibilityIdentifier(), "GitX.LFS.Details")
+    }
 }
 
 private extension NSWindow {
