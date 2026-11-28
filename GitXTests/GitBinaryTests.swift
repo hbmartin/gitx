@@ -4334,9 +4334,19 @@ final class RepositoryDocumentScriptingCharacterizationTests: XCTestCase {
         let ready = expectation(description: "The isolated selection becomes available")
         discovery.whenAvailable { _, error in XCTAssertNil(error); ready.fulfill() }
         release.signal()
+        if activationBeforeNotification {
+            // Any window event that runs after discovery publishes installs the loaders, and an activation after
+            // that rightly takes a second snapshot. Hold the main thread, without running it, until the selection
+            // is published, so this activation is the one that installs them.
+            let deadline = Date().addingTimeInterval(3)
+            while discovery.currentSelection == nil, Date() < deadline {
+                usleep(1000)
+            }
+            XCTAssertNotNil(discovery.currentSelection, "Discovery never published the isolated selection")
+            actual.applicationDidBecomeActive(Notification(name: NSApplication.didBecomeActiveNotification))
+        }
         wait(for: [ready], timeout: 3)
         if activationBeforeNotification {
-            actual.applicationDidBecomeActive(Notification(name: NSApplication.didBecomeActiveNotification))
             notifications.post(name: .PBGitBinaryDidChange, object: nil)
         }
         let installed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in actual.gitLoaderSelection?.path == executable.path }, object: nil)

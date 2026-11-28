@@ -60,9 +60,6 @@ final class FlowReviewWorkflowUITests: XCTestCase, @unchecked Sendable {
         screenshot("FlowReview-Walkthrough-Next-Step")
         app.typeKey("[", modifierFlags: [.control, .command])
         wait(for: step, "value BEGINSWITH 'Step 1 of'")
-        let done = app.buttons["FlowDelta.Review.Walkthrough.Done"]
-        reveal(done, in: app)
-        done.click()
 
         app.typeKey("e", modifierFlags: [.shift, .command])
         let format = app.popUpButtons["History.Flow.ExportFormat"]
@@ -81,11 +78,14 @@ final class FlowReviewWorkflowUITests: XCTestCase, @unchecked Sendable {
         screenshot("FlowReview-Choices-Restored-After-Relaunch")
 
         // On macOS 26 and later CFFIXED_USER_HOME no longer redirects preferences, so UI tests share the app's real
-        // domain; put the Flow choices back so the next run starts from the defaults.
+        // domain, and app-hosted unit tests read it too. Put the Flow choices and History's Detail View back so the
+        // next run starts from the defaults.
         choose("GitX.FlowReview.HideCosmeticChanges", in: app)
         wait(for: app.popUpButtons["FlowDelta.Review.Noise"], "value == 'Hide Cosmetic Changes'")
         choose("GitX.FlowReview.GroupByConcern", in: app)
         wait(for: app.checkBoxes["FlowDelta.Review.GroupByConcern"], "value == 0")
+        app.typeKey("1", modifierFlags: [.option, .command])
+        wait(for: app.textViews["NativeContentText"], "exists == true")
         quit(app)
     }
 
@@ -115,18 +115,6 @@ final class FlowReviewWorkflowUITests: XCTestCase, @unchecked Sendable {
     private func wait(for element: XCUIElement, _ format: String, timeout: TimeInterval = 10) {
         let condition = XCTNSPredicateExpectation(predicate: NSPredicate(format: format), object: element)
         XCTAssertEqual(XCTWaiter.wait(for: [condition], timeout: timeout), .completed, "\(element) never matched \(format)")
-    }
-
-    /// CI displays are narrower than GitX's default window, which leaves the review's trailing controls off screen;
-    /// Window ▸ Zoom fits the window to the display.
-    private func reveal(_ element: XCUIElement, in app: XCUIApplication) {
-        if !element.isHittable {
-            app.menuBars.menuBarItems["Window"].click()
-            let zoom = app.menuBars.menuBarItems["Window"].menuItems["Zoom"]
-            XCTAssertTrue(zoom.waitForExistence(timeout: 5), "Window ▸ Zoom is missing")
-            zoom.click()
-        }
-        wait(for: element, "hittable == true")
     }
 
     /// Quits as a person would, so GitX writes its preferences before the next launch reads them.

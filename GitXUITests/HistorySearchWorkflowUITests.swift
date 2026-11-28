@@ -70,8 +70,21 @@ final class HistorySearchWorkflowUITests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(table.waitForExistence(timeout: 5))
         XCTAssertTrue(table.staticTexts["File path"].exists || table.textFields["File path"].exists)
         screenshot("History-Search-Saved-Searches-Sheet")
+
+        // On macOS 26 and later CFFIXED_USER_HOME no longer redirects preferences, so UI tests share the app's real
+        // domain. Remove the saved search, clear the recents and restore the default mode, so the next run's Save
+        // doesn't stop at a replace confirmation.
+        table.tableRows.firstMatch.click()
+        app.sheets.buttons["GitX.SavedSearches.Remove"].click()
+        let emptied = XCTNSPredicateExpectation(predicate: NSPredicate(format: "count == 0"), object: table.tableRows)
+        XCTAssertEqual(XCTWaiter.wait(for: [emptied], timeout: 5), .completed, "The saved search was not removed")
         app.sheets.buttons["GitX.SavedSearches.Done"].click()
         XCTAssertTrue(app.sheets.firstMatch.waitForNonExistence(timeout: 5))
+        openSearchMenu(of: field, in: app)
+        app.menuItems["GitX.History.Search.ClearRecents"].click()
+        mode.click()
+        app.menuItems["Subject, Author, SHA"].click()
+        waitForValue(of: mode, toBe: "Subject, Author, SHA")
     }
 
     // MARK: Fixture
