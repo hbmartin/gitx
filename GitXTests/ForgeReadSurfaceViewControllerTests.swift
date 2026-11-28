@@ -1707,6 +1707,70 @@ final class ForgeReadSurfaceViewControllerTests: XCTestCase {
         try attachScreenshot(of: window, named: "GitHub Attention compact minimum-width controls")
     }
 
+    func testAttentionOffersFailedJobsOnlyForAFailedCheckAndShowsThemInASheet() async throws {
+        let session = try FakeAttentionSession()
+        _ = try session.appendFailedCheckEntry()
+        let controller = try ForgeAttentionViewController(
+            session: session,
+            markdownRenderer: RecordingMarkdownRenderer(),
+            avatarRenderer: RecordingAvatarRenderer(),
+            destinationRouter: RecordingDestinationRouter(),
+            defaultRevision: .branch(ForgeRefName("main"))
+        )
+        controller.workflowInspection = ForgeWorkflowInspectionService(reader: UnavailableWorkflowReader(repository: session.repositoryIdentity))
+        let window = makeWindow(controller)
+        defer { window.close() }
+        controller.viewDidAppear()
+        let table = try XCTUnwrap(descendant(identifier: "ForgeAttentionTable", in: controller.view) as? NSTableView)
+        await waitUntil("Attention table to display both rows") { table.numberOfRows == 2 }
+
+        var offered: [Int] = []
+        for row in 0 ..< table.numberOfRows {
+            table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            if controller.selectedFailedCheckPullRequest != nil {
+                offered.append(row)
+            }
+        }
+        XCTAssertEqual(offered.count, 1, "Only the failed check offers its jobs")
+        try table.selectRowIndexes(IndexSet(integer: XCTUnwrap(offered.first)), byExtendingSelection: false)
+        try XCTAssertEqual(controller.selectedFailedCheckPullRequest?.number, ForgeItemNumber(42))
+        controller.showFailedJobs(nil)
+        let sheet = try XCTUnwrap(window.attachedSheet)
+        XCTAssertEqual(sheet.accessibilityIdentifier(), "GitX.Workflows.Sheet")
+        window.endSheet(sheet)
+    }
+
+    func testAttentionAuthorizationRecoveryRetriesTheRefreshAndTheReload() async throws {
+        let session = try FakeAttentionSession()
+        session.lastRefreshError = ReadFixture.failure("Credential expired")
+        var retries: [@MainActor () -> Void] = []
+        let controller = try ForgeAttentionViewController(
+            session: session,
+            markdownRenderer: RecordingMarkdownRenderer(),
+            avatarRenderer: RecordingAvatarRenderer(),
+            destinationRouter: RecordingDestinationRouter(),
+            defaultRevision: .branch(ForgeRefName("main")),
+            authorizationRecoveryHandler: { _, retry in retries.append(retry) }
+        )
+        let window = makeWindow(controller)
+        defer { window.close() }
+
+        controller.refresh()
+        await waitUntil("the refresh to offer recovery and reload") { retries.count == 1 && session.entriesCompletionCount == 1 }
+        session.lastRefreshError = nil
+        retries[0]()
+        await waitUntil("the recovery to refresh and reload again") { session.refreshCount == 2 && session.entriesCompletionCount == 2 }
+        XCTAssertEqual(retries.count, 1, "A successful refresh offers no recovery")
+
+        session.entriesError = ReadFixture.failure("Credential expired")
+        controller.viewDidAppear()
+        await waitUntil("the reload to offer recovery") { retries.count == 2 && session.entriesCompletionCount == 3 }
+        session.entriesError = nil
+        retries[1]()
+        await waitUntil("the recovery to reload again") { session.entriesCompletionCount == 4 }
+        XCTAssertEqual(retries.count, 2, "A successful reload offers no recovery")
+    }
+
     func testAttentionLoadMoreFailureDoesNotReplaceANewSelection() async throws {
         let session = try FakeAttentionSession()
         _ = try session.appendDuplicateEntry()
@@ -2170,6 +2234,8 @@ final class ForgeReadSurfaceViewControllerTests: XCTestCase {
             defer: false
         )
         window.title = "GitHub Read Surface Harness"
+        // ARC owns the window; AppKit's close-time release would over-release it.
+        window.isReleasedWhenClosed = false
         window.contentViewController = controller
         controller.view.frame = window.contentView?.bounds ?? .zero
         window.layoutIfNeeded()
@@ -2340,6 +2406,7 @@ private final class FakeAttentionSession: RepositoryAttentionServing {
     let entry: ForgeAttentionInboxEntry
     let readService: FakeReadService
     var lastRefreshErrorDescription: String?
+    var lastRefreshError: Error?
     var entriesError: Error?
     var mutationError: Error?
     private(set) var entryStates: [ForgeAttentionViewState] = []
@@ -2451,6 +2518,27 @@ private final class FakeAttentionSession: RepositoryAttentionServing {
         return itemID
     }
 
+    /// Adds a failed-check row for the same pull request.
+    func appendFailedCheckEntry() throws -> ForgeAttentionItemID {
+        let itemID = try ForgeAttentionItemID(
+            accountID: account.id,
+            repository: repositoryIdentity,
+            kind: .failedCheck,
+            subjectID: ForgeAttentionSubjectID("checks-42")
+        )
+        let record = try ForgeAttentionRecord(
+            item: ForgeAttentionItem(
+                id: itemID,
+                destination: entry.record.item.destination,
+                becameActionableAt: ReadFixture.date(9)
+            ),
+            sourceIdentifier: ForgeAttentionSubjectID("checks-source-42"),
+            sourceOccurredAt: ReadFixture.date(9)
+        )
+        try returnedEntries.append(ForgeAttentionInboxEntry(record: record, subject: entry.subject))
+        return itemID
+    }
+
     func markOpen(_ itemID: ForgeAttentionItemID) async throws {
         markedOpen.append(itemID)
         if let mutationError {
@@ -2478,6 +2566,33 @@ private final class FakeAttentionSession: RepositoryAttentionServing {
 
     func makeReadService(for _: ForgeRepositoryIdentity) throws -> ForgeReadSurfaceServing {
         readService
+    }
+}
+
+/// A workflow reader whose reads all fail, for views that only need to open.
+private struct UnavailableWorkflowReader: ForgeWorkflowReading {
+    let repository: ForgeRepositoryIdentity
+
+    func readCapability() async throws -> ForgeOperationCapability {
+        .unavailable(.credentialUnavailable)
+    }
+
+    func record(_: ForgeCapabilityAttemptOutcome, for _: ForgeUnverifiedReadAttempt) async {}
+
+    func commitWorkflowRuns(
+        commit _: ForgeCommitID,
+        includeWorkflowRuns _: Bool,
+        after _: ForgePageCursor?
+    ) async throws -> ForgeWorkflowReadPage<ForgeCommitWorkflowSnapshot> {
+        throw ReadFixture.failure("Checks unavailable")
+    }
+
+    func jobs(of _: ForgeWorkflowRun, after _: ForgePageCursor) async throws -> ForgeWorkflowReadPage<ForgeWorkflowPage<ForgeWorkflowJob>> {
+        throw ReadFixture.failure("Jobs unavailable")
+    }
+
+    func steps(of _: ForgeWorkflowJob) async throws -> ForgeWorkflowReadPage<ForgeWorkflowPage<ForgeWorkflowStep>> {
+        throw ReadFixture.failure("Steps unavailable")
     }
 }
 

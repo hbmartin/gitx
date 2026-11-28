@@ -1732,6 +1732,26 @@ final class RepositoryDocumentScriptingCharacterizationTests: XCTestCase {
         wait(for: [moved], timeout: 5)
     }
 
+    @objc(gitx_testMissingGitExecutablePath)
+    private nonisolated class func missingGitExecutablePath() -> String? {
+        nil
+    }
+
+    func testReadRefusesARepositoryWhileGitIsMissing() throws {
+        try prepareFixture()
+        defer { try? removeFixture() }
+        let reason = PBGitBinary.notFoundError()
+        let original = try XCTUnwrap(class_getClassMethod(PBGitBinary.self, NSSelectorFromString("path")))
+        let replacement = try XCTUnwrap(class_getClassMethod(Self.self, #selector(Self.missingGitExecutablePath)))
+        method_exchangeImplementations(original, replacement)
+        defer { method_exchangeImplementations(original, replacement) }
+
+        XCTAssertThrowsError(try PBGitRepositoryDocument(contentsOf: directory, ofType: PBGitRepositoryDocumentType)) { error in
+            XCTAssertEqual((error as NSError).localizedDescription, "Unable to find git")
+            XCTAssertEqual((error as NSError).localizedFailureReason, reason)
+        }
+    }
+
     func testReadRejectsShallowAndNonDirectoryInputsWithoutChangingTheirBytes() throws {
         try prepareFixture()
         defer { try? removeFixture() }
@@ -4325,12 +4345,15 @@ final class RepositoryDocumentScriptingCharacterizationTests: XCTestCase {
             self.localBranch(in: actual.window?.contentView) == "main"
         }, object: nil)
         wait(for: [rendered], timeout: 5)
-        let focus = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            (try? String(contentsOf: commands, encoding: .utf8))?.contains("for-each-ref --format=") == true
-        }, object: nil)
+        // Branch recency and remote reads list refs too; only the focus snapshot's own listing counts.
+        let focusCapture = "for-each-ref --format=%(refname)%00%(objectname)%00"
+        func launched() -> [Substring] {
+            ((try? String(contentsOf: commands, encoding: .utf8)) ?? "").split(separator: "\n")
+        }
+        let focus = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in launched().contains { $0 == focusCapture } }, object: nil)
         wait(for: [focus], timeout: 5)
-        XCTAssertEqual(try String(contentsOf: commands, encoding: .utf8).split(separator: "\n").filter { $0.hasPrefix("for-each-ref ") }.count, 1,
-                       "The installation activation must not start and cancel a redundant initial focus capture")
+        XCTAssertEqual(launched().filter { $0 == focusCapture }.count, 1,
+                       "The installation activation must not start and cancel a redundant initial focus capture: \(launched())")
 
         XCTAssertTrue((try? String(contentsOf: commands, encoding: .utf8))?.contains("status --porcelain=v2 --branch -z --untracked-files=normal") == true)
         actual.close()

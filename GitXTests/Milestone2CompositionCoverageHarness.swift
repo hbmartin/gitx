@@ -43,8 +43,11 @@
                 let service = await loggedProof("clone-service") {
                     try await cloneServiceProof(fixture, environment: environment)
                 }
+                let classic = await loggedProof("classic-credential") {
+                    try await classicCredentialProof(fixture, environment: environment)
+                }
                 await environment.cleanup()
-                return bitProof([state, provider, loader, service])
+                return bitProof([state, provider, loader, service, classic])
             } catch {
                 NSLog("[M2CompositionCoverage] setup failed: %@", error.localizedDescription)
                 return 0
@@ -426,6 +429,44 @@
         }
 
         // MARK: Pull Request dependency provider
+
+        /// A classic token's stored scopes resolve to known permissions, so creating a pull request is not refused.
+        private static func classicCredentialProof(
+            _ fixture: CompositionCoverageFixture,
+            environment: CompositionCoverageEnvironment
+        ) async throws -> Bool {
+            let accountID = try ForgeAccountID(forge: fixture.repository.forge, value: "composition-classic")
+            _ = try await environment.services.accountStore.addPersonalAccessToken(
+                accountID: accountID,
+                login: "octocat",
+                credentialID: ForgeCredentialID("composition-classic"),
+                kind: .classic,
+                token: Data("local-classic-token".utf8),
+                expiresAt: nil,
+                authorizationEvidence: .githubClassicScopes(["repo"])
+            )
+            try CompositionCoverageURLProtocol.setHTTP(
+                statusCode: 200,
+                headers: ["x-github-request-id": "classic-capability-proof"],
+                body: repositoryFactsBody()
+            )
+            let provider = ForgeGitHubPullRequestDependencyProvider(
+                loader: environment.loader,
+                now: { fixture.now },
+                sessionConfiguration: { CompositionCoverageURLProtocol.configuration() }
+            )
+            let capabilities = try await provider.operationCapabilities(
+                accountID: accountID,
+                repository: fixture.repository,
+                operations: [.createPullRequest]
+            )
+            try await environment.services.accountStore.removeAccount(accountID)
+            guard let capability = capabilities[.createPullRequest] else { return false }
+            if case .unavailable = capability {
+                return false
+            }
+            return true
+        }
 
         // swiftlint:disable:next function_body_length
         private static func dependencyProviderProof(

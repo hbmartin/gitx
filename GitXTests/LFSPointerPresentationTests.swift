@@ -132,6 +132,40 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(try String(contentsOfFile: preview, encoding: .utf8), Self.storedText)
     }
 
+    func testHistoryTreeShowsThePointerWhenItsStoredObjectDisappears() throws {
+        let content = try committedNode("stored/content.bin")
+        XCTAssertEqual(content.contents, String(Self.storedText.dropLast()))
+        try FileManager.default.removeItem(at: directory.appendingPathComponent(".git/lfs/objects"))
+        XCTAssertTrue(try XCTUnwrap(content.contents).hasPrefix("version https://git-lfs.github.com/spec/v1"), "The blob is shown as it is")
+    }
+
+    func testQuickLookExportOfAWorkingFileWritesItsStoredObjectAndRefusesOneNotDownloaded() throws {
+        let (descriptor, _) = try exporter()
+        let parent = FileManager.default.temporaryDirectory.appendingPathComponent("GitXLFSExport-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: parent) }
+        func working(_ path: String) -> QuickLookExportDescriptor {
+            let name = (path as NSString).lastPathComponent
+            return QuickLookExportDescriptor(fileName: name, isDirectory: false, source: .workingFile(
+                repository: descriptor,
+                entry: QuickLookWorkingTreeEntry(relativePath: name, repositoryPath: path, fileURL: directory.appendingPathComponent(path))
+            ))
+        }
+
+        let stored = parent.appendingPathComponent("content.bin")
+        try QuickLookFilePromiseExporter().export(working("stored/content.bin"), to: stored)
+        XCTAssertEqual(try Data(contentsOf: stored), Data(Self.storedText.utf8), "The working file's pointer exports as its stored object")
+
+        XCTAssertThrowsError(try QuickLookFilePromiseExporter().export(working("model.bin"), to: parent.appendingPathComponent("model.bin"))) { error in
+            guard case let .lfsObjectNotDownloaded(path, size) = error as? QuickLookExportError else {
+                return XCTFail("Unexpected error \(error)")
+            }
+            XCTAssertEqual(path, "model.bin")
+            XCTAssertEqual(size, 12_400_000)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: parent.appendingPathComponent("model.bin").path), "No pointer text is written")
+    }
+
     func testQuickLookExportRefusesContentThatIsNotDownloaded() throws {
         let (descriptor, revision) = try exporter()
         let parent = FileManager.default.temporaryDirectory.appendingPathComponent("GitXLFSExport-\(UUID().uuidString)")
@@ -193,6 +227,12 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
         )
         XCTAssertEqual(controller.data(forGitObject: "HEAD:assets/logo.png", imageSource: imageSource), Data(Self.pointerText.utf8),
                        "The raw object reader keeps returning the blob")
+        let workingTree: [String: Any] = [PBNativeImageSourceWorkingTreeKey: true, PBNativeImageSourceWorkingTreeURLKey: directory as URL]
+        XCTAssertEqual(
+            controller.nativeContentView(view, imageDataForPath: "assets/logo.png", section: 0, imageSource: workingTree),
+            Data(Self.pointerText.utf8),
+            "Without Git to ask, the working file is shown as it is"
+        )
     }
 }
 

@@ -3224,6 +3224,24 @@ final class HistoryControllerTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(image, Data(contents.utf8))
     }
 
+    func testStagingAsksItsWindowToDownloadGitLFSContentAndChecksTheContextLines() throws {
+        try fixture.write("working\n", to: "lfs-download-unstaged.txt")
+        let pane = try openStagingPane()
+        let context = NSMenuItem(title: "Context", action: NSSelectorFromString("changeContextLines:"), keyEquivalent: "")
+        context.tag = Int(pane.diffPaneController.contextLines)
+        XCTAssertTrue(pane.validate(context))
+        XCTAssertEqual(context.state, .on)
+        context.tag += 1
+        XCTAssertTrue(pane.validate(context))
+        XCTAssertEqual(context.state, .off)
+
+        let window = try XCTUnwrap(windowController.window)
+        let download = NSMenuItem(title: "Download LFS Content", action: NSSelectorFromString("downloadLFSContent:"), keyEquivalent: "")
+        pane.perform(NSSelectorFromString("downloadLFSContent:"), with: download)
+        let refusal = try XCTUnwrap(window.attachedSheet, "The window explains that nothing selected needs downloading")
+        window.endSheet(refusal, returnCode: .alertFirstButtonReturn)
+    }
+
     func testStagingImageCallbackShowsAGitLFSImageOnlyOnceItsObjectIsStored() throws {
         let missing = "version https://git-lfs.github.com/spec/v1\noid sha256:\(String(repeating: "c", count: 64))\nsize 2048\n"
         let image = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x2A])
@@ -6091,6 +6109,15 @@ final class HistoryControllerTests: XCTestCase, @unchecked Sendable {
                     candidate == mode ? .on : .off
                 )
             }
+        }
+
+        // A tag outside the modes, such as a sender that has none, selects Basic.
+        for tag in [0, 99] {
+            let sender = NSButton()
+            sender.tag = tag
+            searchController.selectSearchMode(sender)
+            XCTAssertEqual(searchController.searchMode, .basic, "tag \(tag)")
+            XCTAssertEqual(searchField.placeholderString, "Subject, Author, SHA")
         }
     }
 
