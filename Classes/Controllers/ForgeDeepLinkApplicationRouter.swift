@@ -11,6 +11,8 @@ final class ForgeDeepLinkApplicationRouter: NSObject {
     private var installed = false
     #if DEBUG
         private var productProofPresentationResponse: NSApplication.ModalResponse?
+        /// Records browser fallbacks during product proofs instead of opening a browser.
+        var productProofOpenURL: ((URL) -> Void)?
     #endif
 
     func installIfNeeded() {
@@ -276,6 +278,13 @@ final class ForgeDeepLinkApplicationRouter: NSObject {
 
     private func openInBrowser(_ destination: ForgeDestination) {
         guard let url = try? ForgeDestinationURLCodec.url(for: destination) else { return }
+        #if DEBUG
+            if let productProofOpenURL {
+                productProofOpenURL(url)
+                logger.info("Recorded a validated deep-link browser fallback for a product proof")
+                return
+            }
+        #endif
         NSWorkspace.shared.open(url)
         logger.info("Opened validated deep-link browser fallback")
     }
