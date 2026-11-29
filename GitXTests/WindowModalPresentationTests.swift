@@ -83,6 +83,18 @@ final class WindowModalPresentationTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(installer.compileAndReturnError(&error), "\(String(describing: error))")
     }
 
+    func testFreshQuitConsentReportsBothChoicesInItsOwnSheet() throws {
+        var responses: [Bool] = []
+        GitX.RepositoryTerminationCoordinator.presentFreshQuitConsent(for: window) { responses.append($0) }
+        let sheet = try XCTUnwrap(window.attachedSheet)
+        XCTAssertTrue(texts(in: sheet.contentView).contains("Quit Half Dark?"))
+        try attachScreenshot(of: sheet, named: "Fresh Quit Consent Sheet")
+        try end(sheet, response: .alertFirstButtonReturn)
+        GitX.RepositoryTerminationCoordinator.presentFreshQuitConsent(for: window) { responses.append($0) }
+        try end(window.attachedSheet, response: .alertSecondButtonReturn)
+        XCTAssertEqual(responses, [false, true])
+    }
+
     func testTerminalChooserIsASheetAndOnlyAnAcceptedChoiceIsRemembered() throws {
         ApplicationSettings.terminalBundleIdentifier = nil
         ApplicationSettings.customTerminalExecutable = "/usr/bin/true"

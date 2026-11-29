@@ -78,12 +78,7 @@ final class RepositoryTerminationCoordinator: NSObject {
          hasBlockingSheets: @escaping (Set<ObjectIdentifier>) -> Bool = { _ in false },
          terminate: @escaping () -> Void = { NSApp.terminate(nil) },
          askForFreshQuitConsent: @escaping (@escaping (Bool) -> Void) -> Void = { respond in
-             let alert = NSAlert()
-             alert.messageText = "Quit Half Dark?"
-             alert.informativeText = "A new quit request arrived after the earlier request was cancelled."
-             alert.addButton(withTitle: "Keep Working")
-             alert.addButton(withTitle: "Quit")
-             WindowModalPresenter.present(alert, for: NSApp.keyWindow) { respond($0 == .alertSecondButtonReturn) }
+             RepositoryTerminationCoordinator.presentFreshQuitConsent(for: NSApp.keyWindow, respond: respond)
          },
          reply: @escaping (Bool) -> Void)
     {
@@ -96,6 +91,15 @@ final class RepositoryTerminationCoordinator: NSObject {
         NotificationCenter.default.addObserver(self, selector: #selector(sheetAvailabilityChanged), name: NSWindow.didEndSheetNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(sheetAvailabilityChanged), name: NSWindow.willCloseNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(sheetAvailabilityChanged), name: ForgePullRequestSheetController.terminationReadinessDidChange, object: nil)
+    }
+
+    static func presentFreshQuitConsent(for window: NSWindow?, respond: @escaping (Bool) -> Void) {
+        let alert = NSAlert()
+        alert.messageText = "Quit Half Dark?"
+        alert.informativeText = "A new quit request arrived after the earlier request was cancelled."
+        alert.addButton(withTitle: "Keep Working")
+        alert.addButton(withTitle: "Quit")
+        WindowModalPresenter.present(alert, for: window) { respond($0 == .alertSecondButtonReturn) }
     }
 
     isolated deinit {
