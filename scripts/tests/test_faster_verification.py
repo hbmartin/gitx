@@ -187,6 +187,7 @@ class VerificationSchedulingTests(unittest.TestCase):
     def test_interruption_during_last_admission_stops_parallel_scheduler(self):
         current = {"head": "test"}
         root = pathlib.Path("/tmp")
+        payload = {"runId": "test", "inputsBefore": current}
         def prepare(*_):
             signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
             return ["true"], "child", None
@@ -194,10 +195,12 @@ class VerificationSchedulingTests(unittest.TestCase):
                 mock.patch.object(workflow, "prepare_check", side_effect=prepare), \
                 mock.patch.object(workflow.subprocess, "Popen") as launch:
             status, _ = workflow.execute_parallel(root, root / "workflow.json",
-                {"runId": "test", "inputsBefore": current}, SimpleNamespace(timeout=1, resume=None),
+                payload, SimpleNamespace(timeout=1, resume=None),
                 [("static", ["true"])], {"toolchain": "test"}, {}, {}, None)
         self.assertEqual(status, 130)
         launch.assert_not_called()
+        self.assertEqual(payload["interruption"]["notStartedChecks"], ["static"])
+        self.assertEqual(payload["interruption"]["unrecordedChecks"], [])
 
     def test_interruption_records_started_and_unstarted_checks_without_a_snapshot(self):
         current = {"head": "candidate"}
@@ -215,15 +218,10 @@ class VerificationSchedulingTests(unittest.TestCase):
                         interrupted = True
                     return None
 
-                def inputs(*_):
-                    if interrupted:
-                        raise session.ResourceBusy("/fixture", {"runId": "holder"})
-                    return current
-
                 child.poll.side_effect = poll
                 payload = {"runId": "reader", "inputsBefore": current, "selectedChecks": ["static", "stage-debug"]}
                 with mock.patch.object(workflow.subprocess, "Popen", return_value=child), \
-                        mock.patch.object(workflow, "parallel_inputs", side_effect=inputs), \
+                        mock.patch.object(workflow, "parallel_inputs", return_value=current), \
                         mock.patch.object(workflow, "record_check") as record:
                     status, _ = workflow.execute_parallel(
                         root, root / "workflow.json", payload, SimpleNamespace(timeout=2, resume=None),
@@ -235,6 +233,31 @@ class VerificationSchedulingTests(unittest.TestCase):
                 self.assertEqual(payload["interruption"]["notStartedChecks"], ["stage-debug"])
                 self.assertEqual(payload["interruption"]["unrecordedChecks"][0]["name"], "static")
                 self.assertEqual(payload["interruption"]["unrecordedChecks"][0]["status"], "interrupted")
+
+    def test_interruption_records_a_buffered_success_without_publishing_proof(self):
+        current = {"head": "candidate"}
+        root = pathlib.Path("/tmp")
+        child = mock.Mock()
+        child.poll.return_value = 0
+
+        def inputs(*_):
+            if child.poll.called:
+                signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+                raise session.ResourceBusy("/fixture", {"runId": "holder"})
+            return current
+
+        payload = {"runId": "reader", "inputsBefore": current}
+        with mock.patch.object(workflow.subprocess, "Popen", return_value=child), \
+                mock.patch.object(workflow, "parallel_inputs", side_effect=inputs), \
+                mock.patch.object(workflow, "record_check") as record:
+            status, _ = workflow.execute_parallel(
+                root, root / "workflow.json", payload, SimpleNamespace(timeout=2, resume=None),
+                [("static", ["true"])], {"toolchain": "test"}, {}, {}, None)
+        self.assertEqual(status, 130)
+        record.assert_not_called()
+        self.assertEqual(payload["interruption"]["notStartedChecks"], [])
+        self.assertEqual([(check["name"], check["status"]) for check in payload["interruption"]["unrecordedChecks"]],
+                         [("static", "passed")])
 
     def test_interruption_during_output_close_is_recorded_before_publication(self):
         with tempfile.TemporaryDirectory() as directory:

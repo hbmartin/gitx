@@ -434,7 +434,7 @@ def execute_parallel(root, path, payload, args, commands, selection, env, prior_
     for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         originals[signum] = signal.signal(signum, interrupt)
     try:
-        while pending or running or completed:
+        while pending or running or completed or cancelled:
             for name, (process, prepared) in list(running.items()):
                 status = process.poll()
                 if status is None:
