@@ -106,20 +106,24 @@ final class ReflogBrowserTests: XCTestCase {
         let refresh = try XCTUnwrap(browser.controller.operation)
         try dismissSheet(browser.window, response: .alertFirstButtonReturn)
         let reset = try control("Reset", in: browser.controller, as: NSButton.self)
+        let retry = try control("ResetRetry", in: browser.controller, as: NSTextField.self)
         XCTAssertFalse(reset.isEnabled)
         XCTAssertTrue(browser.controller.isBusy)
-        XCTAssertTrue(browser.controller.status?.contains("try Preview Reset again") == true)
+        XCTAssertTrue(retry.stringValue.contains("try Preview Reset again"))
+        XCTAssertEqual(browser.controller.status, "Loading reflog…")
         try gate.open()
         await refresh.value
         let popup = try control("Reference", in: browser.controller, as: NSPopUpButton.self)
         XCTAssertTrue(popup.itemTitles.contains("refresh-branch"))
         XCTAssertNil(browser.window.attachedSheet)
         XCTAssertTrue(reset.isEnabled)
-        XCTAssertTrue(browser.controller.status?.contains("try Preview Reset again") == true)
+        XCTAssertTrue(retry.stringValue.contains("try Preview Reset again"))
+        XCTAssertTrue(browser.controller.status?.contains("events.") == true)
         try attachScreenshot(of: browser.window, named: "Reflog requires a fresh reset preview")
         reset.performClick(nil)
-        XCTAssertFalse(browser.controller.status?.contains("try Preview Reset again") == true)
+        XCTAssertTrue(retry.isHidden)
         try dismissSheet(browser.window, response: .alertSecondButtonReturn)
+        XCTAssertTrue(browser.controller.status?.contains("events.") == true)
     }
 
     func testInvalidatedReadsExplainWhyTheirResultWasDropped() async throws {

@@ -32,6 +32,7 @@ final class ReflogBrowserController: PBViewController, NSTableViewDataSource, NS
     private let split = NSSplitView()
     private let detailText = NSTextView()
     private let message = NSTextField(labelWithString: "Loading reflog…")
+    private let retryMessage = NSTextField(wrappingLabelWithString: "")
     private let moreButton = NSButton(title: "Load More", target: nil, action: nil)
     private let refreshButton = NSButton(title: "Refresh", target: nil, action: nil)
     private let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
@@ -39,7 +40,13 @@ final class ReflogBrowserController: PBViewController, NSTableViewDataSource, NS
     private var entries: [ReflogEntry] = []
     private var references: [RepositoryReflogReference] = []
     private var requests = ReflogBrowserRequestPolicy()
-    private var resetRetryNotice: String?
+    private var resetRetryNotice: String? {
+        didSet {
+            retryMessage.stringValue = resetRetryNotice ?? ""
+            retryMessage.isHidden = resetRetryNotice == nil
+        }
+    }
+
     private var refreshTask: Task<Void, Never>?
     private var slowMutationTask: Task<Void, Never>?
     private var delay: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
@@ -162,13 +169,21 @@ final class ReflogBrowserController: PBViewController, NSTableViewDataSource, NS
         message.textColor = .secondaryLabelColor
         message.lineBreakMode = .byTruncatingTail
         message.setAccessibilityIdentifier("GitX.Reflog.Status")
+        retryMessage.textColor = .secondaryLabelColor
+        retryMessage.setAccessibilityIdentifier("GitX.Reflog.ResetRetry")
+        retryMessage.isHidden = resetRetryNotice == nil
+        let statusRows = NSStackView(views: [retryMessage, message])
+        statusRows.orientation = .vertical
+        statusRows.alignment = .leading
+        statusRows.spacing = 4
+        statusRows.setHuggingPriority(.required, for: .vertical)
         resultSummary.isSelectable = true
         resultSummary.maximumNumberOfLines = 2
         resultSummary.setAccessibilityIdentifier("GitX.Reflog.LastResult")
         resultSummary.textColor = .secondaryLabelColor
         emptyResultHeight = resultSummary.heightAnchor.constraint(equalToConstant: 0)
         emptyResultHeight?.isActive = true
-        for child in [header, split, footer, resultSummary, message] {
+        for child in [header, split, footer, resultSummary, statusRows] {
             child.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview(child)
         }
@@ -185,11 +200,13 @@ final class ReflogBrowserController: PBViewController, NSTableViewDataSource, NS
             resultSummary.topAnchor.constraint(equalTo: footer.bottomAnchor, constant: 6),
             resultSummary.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 10),
             resultSummary.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -10),
-            message.topAnchor.constraint(equalTo: resultSummary.bottomAnchor, constant: 6),
-            message.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 10),
-            message.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -10),
+            statusRows.topAnchor.constraint(equalTo: resultSummary.bottomAnchor, constant: 6),
+            statusRows.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 10),
+            statusRows.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -10),
+            retryMessage.widthAnchor.constraint(equalTo: statusRows.widthAnchor),
+            message.widthAnchor.constraint(equalTo: statusRows.widthAnchor),
             message.heightAnchor.constraint(equalToConstant: 18),
-            message.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -8),
+            statusRows.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -8),
         ])
         view = root
         updateControls()
@@ -358,6 +375,9 @@ final class ReflogBrowserController: PBViewController, NSTableViewDataSource, NS
                 self.operation = nil
                 self.requests.active = nil
                 self.mutating = false
+                if mutation != nil {
+                    self.resetRetryNotice = nil
+                }
                 self.isBusy = false
                 self.updateControls()
                 Self.logger.debug("Reflog request finished duration=\(String(describing: started.duration(to: .now)), privacy: .public)")
@@ -379,9 +399,8 @@ final class ReflogBrowserController: PBViewController, NSTableViewDataSource, NS
     }
 
     private func showStatus(_ text: String) {
-        let displayed = resetRetryNotice ?? text
-        message.stringValue = displayed
-        status = displayed
+        message.stringValue = text
+        status = text
     }
 
     private func show(_ error: Error) {
@@ -392,6 +411,7 @@ final class ReflogBrowserController: PBViewController, NSTableViewDataSource, NS
     }
 
     override func refresh(_: Any?) {
+        resetRetryNotice = nil
         loadPage(append: false)
     }
 
@@ -448,6 +468,7 @@ final class ReflogBrowserController: PBViewController, NSTableViewDataSource, NS
                     : "\(owner.entries.count) events. Recovery is available only while Git retains the selected commit.")
                 owner.updateControls()
             case let .failure(error):
+                owner.resetRetryNotice = nil
                 if !append {
                     owner.requests.refreshFailed()
                 }
@@ -544,10 +565,7 @@ final class ReflogBrowserController: PBViewController, NSTableViewDataSource, NS
 
     @objc private func resetCheckout() {
         guard let entry = selectedEntry, let window = view.window, !closed, !isBusy else { return }
-        if resetRetryNotice != nil {
-            resetRetryNotice = nil
-            showStatus("Choose a reset mode to preview the affected paths.")
-        }
+        resetRetryNotice = nil
         let alert = NSAlert()
         alert.messageText = "Reset Current Checkout to This Commit"
         alert.informativeText = "Choose a mode, then review the affected paths before making changes."
@@ -563,7 +581,7 @@ final class ReflogBrowserController: PBViewController, NSTableViewDataSource, NS
             guard self.requests.permitsResetPreview(at: revision) else {
                 let notice = "The repository changed. Review the current reflog and try Preview Reset again."
                 self.resetRetryNotice = notice
-                self.showStatus(notice)
+                AccessibilityAnnouncer.announce(notice, from: self.retryMessage)
                 self.scheduleRefresh()
                 return
             }
