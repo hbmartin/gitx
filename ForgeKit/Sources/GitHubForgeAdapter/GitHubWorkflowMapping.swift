@@ -33,25 +33,29 @@ extension GitHubGraphQLDocumentMapper {
         var isPartial = !workflowRunProblems.isEmpty && !workflowRunDenied
         var skipped = 0
         let mapped = try mapNodes(connection.nodes) { node -> ForgeWorkflowRun? in
+            let suite = node.fragments.gitHubWorkflowCheckSuite
+            let isActions = suite.app?.slug == Self.actionsAppSlug
             let jobCount = node.checkRuns?.totalCount ?? 0
-            if node.workflowRun == nil, node.checkRuns != nil, jobCount == 0 {
+            if !isActions, node.workflowRun == nil, node.checkRuns != nil, jobCount == 0 {
                 // GitHub leaves an empty suite for an app that had nothing to run; it is not a run.
                 skipped += 1
                 return nil
             }
-            let suite = node.fragments.gitHubWorkflowCheckSuite
-            let isActions = suite.app?.slug == Self.actionsAppSlug
             let run: ForgeWorkflowRunSection
             if !isActions || !includeWorkflowRuns {
                 run = .notRequested
             } else if let workflowRun = node.workflowRun {
-                guard let details = try workflowRunDetails(workflowRun, repository: repository) else { return nil }
-                run = .available(details)
+                if let details = try? workflowRunDetails(workflowRun, repository: repository) {
+                    run = .available(details)
+                } else {
+                    run = .notRequested
+                    isPartial = true
+                }
             } else if workflowRunDenied {
                 run = .permissionDenied
             } else {
                 run = .notRequested
-                isPartial = true
+                isPartial = isPartial || jobCount > 0
             }
             let runID: ForgeWorkflowRunID? = if case let .available(details) = run,
                                                 case let .workflowRun(_, identifier) = details.destination
@@ -60,15 +64,21 @@ extension GitHubGraphQLDocumentMapper {
             } else {
                 nil
             }
-            guard let jobs = node.checkRuns else { return nil }
-            let jobPage = try workflowJobPage(
-                nodes: jobs.nodes?.map { $0?.fragments.gitHubWorkflowJob },
-                totalCount: jobs.totalCount,
-                pageInfo: jobs.pageInfo.fragments.gitHubPageInfo,
-                repository: repository,
-                runID: runID
-            )
-            isPartial = isPartial || jobPage.isPartial
+            let jobPage: ForgeWorkflowPage<ForgeWorkflowJob>
+            if let jobs = node.checkRuns {
+                let mappedJobs = try workflowJobPage(
+                    nodes: jobs.nodes?.map { $0?.fragments.gitHubWorkflowJob },
+                    totalCount: jobs.totalCount,
+                    pageInfo: jobs.pageInfo.fragments.gitHubPageInfo,
+                    repository: repository,
+                    runID: runID
+                )
+                jobPage = mappedJobs.page
+                isPartial = isPartial || mappedJobs.isPartial
+            } else {
+                jobPage = try ForgeWorkflowPage(items: [])
+                isPartial = true
+            }
             guard let outcome = workflowOutcome(status: suite.status.value, conclusion: suite.conclusion?.value),
                   let appName = printable(suite.app?.name) ?? (suite.app == nil ? "Checks" : nil)
             else { return nil }
@@ -79,7 +89,7 @@ extension GitHubGraphQLDocumentMapper {
                 isActions: isActions,
                 run: run,
                 outcome: outcome,
-                jobs: jobPage.page,
+                jobs: jobPage,
                 updatedAt: date(suite.updatedAt)
             )
         }

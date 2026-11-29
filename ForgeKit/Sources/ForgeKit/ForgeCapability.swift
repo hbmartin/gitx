@@ -377,6 +377,12 @@ public struct ForgeCapabilityPromotionLedger: Hashable, Sendable {
         deniedReadKeys.contains(key)
     }
 
+    public mutating func allowWorkflowReadRetry(accountID: ForgeAccountID, repository: ForgeRepositoryIdentity) {
+        deniedReadKeys = deniedReadKeys.filter {
+            $0.credential.accountID != accountID || $0.repository != repository || $0.operation != .readWorkflowRuns
+        }
+    }
+
     /// Records an unverified read's outcome: success promotes the key, and a denial holds for the session.
     public mutating func record(_ outcome: ForgeCapabilityAttemptOutcome, for attempt: ForgeUnverifiedReadAttempt) {
         let key = attempt.key

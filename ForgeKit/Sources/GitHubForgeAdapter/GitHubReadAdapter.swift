@@ -413,7 +413,8 @@ public actor GitHubReadAdapter {
             query,
             repository: repository,
             authentication: authentication,
-            permit: permit
+            permit: permit,
+            problemMakesResponsePartial: { $0.classification != "FORBIDDEN" || !$0.path.contains("workflowRun") }
         ) { data, problems in
             try mapper.commitWorkflowRuns(
                 data: data,
@@ -484,6 +485,7 @@ private extension GitHubReadAdapter {
         repository: ForgeRepositoryIdentity,
         authentication: GitHubReadAuthentication,
         permit: GitHubCredentialRequestPermit,
+        problemMakesResponsePartial: (GitHubGraphQLProblem) -> Bool = { _ in true },
         map: (Query.Data, [GitHubGraphQLProblem]) throws -> GitHubMappedValue<Value>
     ) async throws -> GitHubReadResult<Value> where Query.ResponseFormat == SingleResponseFormat {
         let credential = authentication.credential
@@ -529,7 +531,8 @@ private extension GitHubReadAdapter {
             } catch {
                 throw GitHubReadError.mapping(.malformedResponse, problems, response)
             }
-            let completeness: GitHubReadCompleteness = mapped.isPartial || !problems.isEmpty ? .partial : .complete
+            let completeness: GitHubReadCompleteness = mapped.isPartial || problems.contains(where: problemMakesResponsePartial)
+                ? .partial : .complete
             let duration = ContinuousClock.now - startedAt
             logger.info(
                 "operation=\(Query.operationName, privacy: .public) status=\(response.statusCode) partial=\(completeness == .partial) duration=\(String(describing: duration), privacy: .public)"
