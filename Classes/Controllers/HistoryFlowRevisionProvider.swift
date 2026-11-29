@@ -16,6 +16,7 @@ nonisolated enum HistoryFlowRevisionProviderError: Error, Equatable, Sendable, C
     case unsupportedSourcePath(String)
     /// The file stores a Git LFS pointer whose object is not in the local store.
     case lfsObjectNotDownloaded(String)
+    case lfsObjectExceedsBlobLimit(path: String, limit: Int, size: Int64)
 
     var description: String {
         switch self {
@@ -33,6 +34,8 @@ nonisolated enum HistoryFlowRevisionProviderError: Error, Equatable, Sendable, C
             "\(path) is not in a language Flow can analyze."
         case let .lfsObjectNotDownloaded(path):
             "\(path): \(LFSPresentation.flowSkipReason)."
+        case let .lfsObjectExceedsBlobLimit(path, limit, size):
+            "\(path): the \(size)-byte Git LFS object exceeds Flow’s \(limit)-byte source limit."
         }
     }
 }
@@ -114,6 +117,8 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             } catch let HistoryFlowRevisionProviderError.lfsObjectNotDownloaded(path) {
                 // Pointer text is not source; analyzing it would report a meaningless change.
                 Self.logger.notice("Skipping \(path, privacy: .private): \(LFSPresentation.flowSkipReason, privacy: .public)")
+            } catch let HistoryFlowRevisionProviderError.lfsObjectExceedsBlobLimit(path, limit, size) {
+                Self.logger.notice("Skipping \(path, privacy: .private): LFS size \(size) exceeds the Flow blob limit \(limit)")
             }
         }
 
@@ -210,11 +215,7 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             return data
         case let .stored(pointer, url):
             guard pointer.size <= Int64(limits.maximumBlobBytes) else {
-                throw GitRevisionProviderError.blobLimitExceeded(
-                    path: path,
-                    limit: limits.maximumBlobBytes,
-                    actual: Int(clamping: pointer.size)
-                )
+                throw HistoryFlowRevisionProviderError.lfsObjectExceedsBlobLimit(path: path, limit: limits.maximumBlobBytes, size: pointer.size)
             }
             Self.logger.info("Analyzing the stored Git LFS object for \(path, privacy: .private)")
             return try Data(contentsOf: url)

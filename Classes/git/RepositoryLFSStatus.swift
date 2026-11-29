@@ -9,6 +9,15 @@ import OSLog
 nonisolated struct RepositoryLFSStatusSnapshot: Equatable, Sendable {
     let tool: LFSToolStatus
     let summary: LFSWorktreeSummary
+    let indexObjects: [Data: String]
+    let materializedPaths: Set<Data>
+
+    init(tool: LFSToolStatus, summary: LFSWorktreeSummary, indexObjects: [Data: String] = [:], materializedPaths: Set<Data> = []) {
+        self.tool = tool
+        self.summary = summary
+        self.indexObjects = indexObjects
+        self.materializedPaths = materializedPaths
+    }
 
     static let none = RepositoryLFSStatusSnapshot(tool: .missing, summary: .empty)
 
@@ -63,7 +72,16 @@ final nonisolated class RepositoryLFSStatusScan: @unchecked Sendable {
         Self.logger.info(
             "Scanned \(scanned.count) Git LFS paths: \(summary.pointerCount) pointers, \(summary.notDownloadedPaths.count) not downloaded, truncated \(truncated, privacy: .public)"
         )
-        return RepositoryLFSStatusSnapshot(tool: tool, summary: summary)
+        var indexObjects: [Data: String] = [:]
+        var materialized: Set<Data> = []
+        for (entry, observation) in zip(scanned, observations) where observation.pointer != nil {
+            let path = Data(entry.path.utf8)
+            indexObjects[path] = entry.objectID
+            if LFSWorktreeClassifier.state(of: observation) == .downloaded {
+                materialized.insert(path)
+            }
+        }
+        return RepositoryLFSStatusSnapshot(tool: tool, summary: summary, indexObjects: indexObjects, materializedPaths: materialized)
     }
 
     // MARK: Steps

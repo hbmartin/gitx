@@ -71,7 +71,7 @@ nonisolated struct LFSPointerInspector: Sendable {
         }
         let storedSize = (try? FileManager.default.attributesOfItem(atPath: object.path)[.size] as? NSNumber)?.int64Value
         let decision = LFSObjectStore.decision(for: pointer, storedSize: storedSize)
-        guard decision == .verify else {
+        guard decision == .verify || decision == .tooLargeToPreview else {
             Self.logger.info(
                 "Git LFS object \(pointer.abbreviatedOID, privacy: .public) for \(path, privacy: .private) is \(String(describing: decision), privacy: .public)"
             )
@@ -89,11 +89,12 @@ nonisolated struct LFSPointerInspector: Sendable {
     func displayData(for data: Data, path: String) -> Data? {
         switch resolve(data, path: path) {
         case .ordinary:
-            data
-        case let .stored(_, url):
-            try? Data(contentsOf: url, options: .mappedIfSafe)
+            return data
+        case let .stored(pointer, url):
+            guard pointer.size <= LFSObjectStore.previewByteLimit else { return nil }
+            return try? Data(contentsOf: url, options: .mappedIfSafe)
         case .pointer:
-            nil
+            return nil
         }
     }
 

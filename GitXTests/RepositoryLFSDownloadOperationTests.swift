@@ -135,8 +135,8 @@ final class RepositoryLFSDownloadOperationTests: XCTestCase, @unchecked Sendable
         }
 
         XCTAssertEqual(result.phases.first, .fetching(fraction: nil, detail: nil))
-        XCTAssertTrue(result.phases.contains(.fetching(fraction: 0.25, detail: "1 of 2 files — 100 bytes of 400 bytes")), "\(result.phases)")
-        XCTAssertTrue(result.phases.contains(.fetching(fraction: 1, detail: "2 of 2 files — 400 bytes of 400 bytes")), "\(result.phases)")
+        XCTAssertTrue(result.phases.contains(.fetching(fraction: 0.25, detail: "File 1 of 2 — 100 bytes of 400 bytes")), "\(result.phases)")
+        XCTAssertTrue(result.phases.contains(.fetching(fraction: 1, detail: "File 2 of 2 — 400 bytes of 400 bytes")), "\(result.phases)")
         XCTAssertEqual(Array(result.phases.suffix(2)), [.finishing, .finished(.checkedOut)])
         XCTAssertEqual(result.operation.phase, .finished(.checkedOut))
         XCTAssertFalse(result.operation.isCancellable)
@@ -164,7 +164,7 @@ final class RepositoryLFSDownloadOperationTests: XCTestCase, @unchecked Sendable
         }
 
         XCTAssertEqual(result.phases.last, .failed("Git LFS could not download the content. batch response: Repository or object not found"))
-        XCTAssertEqual(fake.invocations, [["lfs", "fetch"]])
+        XCTAssertEqual(fake.invocations, [plan.fetchArguments])
     }
 
     func testCancelTerminatesTheFetchAndLeavesTheCheckoutUntouched() throws {
@@ -190,7 +190,7 @@ final class RepositoryLFSDownloadOperationTests: XCTestCase, @unchecked Sendable
 
         XCTAssertEqual(result.phases.last, .cancelled)
         XCTAssertLessThan(Date().timeIntervalSince(started), 10, "Cancel does not wait for the fetch")
-        XCTAssertEqual(fake.invocations, [["lfs", "fetch"]])
+        XCTAssertEqual(fake.invocations, [plan.fetchArguments])
         result.operation.cancel()
         XCTAssertEqual(result.operation.phase, .cancelled, "A second Cancel changes nothing")
     }
@@ -210,7 +210,7 @@ final class RepositoryLFSDownloadOperationTests: XCTestCase, @unchecked Sendable
 
         XCTAssertTrue(cancelledWhileFinishing)
         XCTAssertEqual(result.phases.last, .finished(.checkedOut))
-        XCTAssertEqual(fake.invocations, [["lfs", "fetch"], ["lfs", "checkout"]])
+        XCTAssertEqual(fake.invocations, [plan.fetchArguments, plan.checkoutArguments])
     }
 
     func testCheckoutWaitsForAdmissionAndDefersWhenGitXIsQuitting() throws {
@@ -227,7 +227,7 @@ final class RepositoryLFSDownloadOperationTests: XCTestCase, @unchecked Sendable
         }
 
         XCTAssertEqual(result.phases.last, .finished(.checkoutDeferred))
-        XCTAssertEqual(fake.invocations, [["lfs", "fetch"]], "A refused checkout never runs")
+        XCTAssertEqual(fake.invocations, [plan.fetchArguments], "A refused checkout never runs")
         XCTAssertFalse(mutations.hasActivity)
     }
 
@@ -248,19 +248,22 @@ final class RepositoryLFSDownloadOperationTests: XCTestCase, @unchecked Sendable
     }
 
     func testAFetchThatStopsReportingProgressIsTerminated() throws {
-        let fake = try fakeGit(fetch: "sleep 30")
+        let fake = try fakeGit(fetch: """
+        printf 'download 1/1 1/9 model.bin\\n' >> "$GIT_LFS_PROGRESS"
+        sleep 30
+        """)
         let plan = try plan(.all)
-        var clock = Date(timeIntervalSinceReferenceDate: 800_000_000)
+        var clock = SuspendingClock.now
         let result = run { update in
             GitX.RepositoryLFSDownloadOperation(plan: plan, writer: nil, now: { clock }, makeTask: fake.makeTask, update: update)
         } onPhase: { phase, _ in
-            if phase == .fetching(fraction: nil, detail: nil) {
-                clock += GitX.RepositoryLFSDownloadOperation.stallInterval + 1
+            if case let .fetching(fraction?, _) = phase, fraction > 0 {
+                clock = clock.advanced(by: .seconds(GitX.RepositoryLFSDownloadOperation.stallInterval + 1))
             }
         }
 
         XCTAssertEqual(result.phases.last, .failed("Git LFS stopped making progress. Check your network connection, then try again."))
-        XCTAssertEqual(fake.invocations, [["lfs", "fetch"]])
+        XCTAssertEqual(fake.invocations, [plan.fetchArguments])
     }
 
     func testFailureMessagesFallBackToTheTaskError() {
@@ -301,22 +304,28 @@ final class RepositoryLFSDownloadOperationTests: XCTestCase, @unchecked Sendable
         // Without a global filter.lfs, the clone checks out the pointer text.
         try lfsGit(["clone", "-q", "file://\(origin.path)", clone.path], in: directory)
         try lfsGit(["lfs", "install", "--local"], in: clone)
+        try lfsGit(["config", "lfs.fetchexclude", "model.bin"], in: clone)
         let pointer = try String(contentsOf: clone.appendingPathComponent("model.bin"), encoding: .utf8)
         XCTAssertNotNil(LFSPointer.parse(Data(pointer.utf8)))
 
-        let before = try XCTUnwrap(RepositoryLFSStatusScan(executablePath: "/usr/bin/git", workingDirectory: clone.path, knownTool: nil).run())
+        let before = try XCTUnwrap(GitX.RepositoryLFSStatusScan(executablePath: "/usr/bin/git", workingDirectory: clone.path, knownTool: nil).run())
         XCTAssertEqual(before.summary.notDownloadedPaths, ["model.bin"])
         XCTAssertTrue(before.tool.isAvailable)
 
         let repository = try GitXTestGitRepository(url: clone)
         let plan = try plan(.paths(["model.bin"]))
         let result = run({ update in
-            GitX.RepositoryLFSDownloadOperation(repository: repository, plan: plan, update: update)
+            let operation = GitX.RepositoryLFSDownloadOperation(repository: repository, plan: plan, update: update)
+            operation.checkoutVerification = GitX.RepositoryLFSCheckoutVerification(
+                executablePath: "/usr/bin/git", workingDirectory: clone.path, snapshot: before,
+                paths: [Data("model.bin".utf8)], verifiesEntireIndex: false
+            )
+            return operation
         }, timeout: 60)
 
         XCTAssertEqual(result.phases.last, .finished(.checkedOut), "\(result.phases)")
         XCTAssertEqual(try String(contentsOf: clone.appendingPathComponent("model.bin"), encoding: .utf8), content)
-        let after = try XCTUnwrap(RepositoryLFSStatusScan(executablePath: "/usr/bin/git", workingDirectory: clone.path, knownTool: before.tool).run())
+        let after = try XCTUnwrap(GitX.RepositoryLFSStatusScan(executablePath: "/usr/bin/git", workingDirectory: clone.path, knownTool: before.tool).run())
         XCTAssertEqual(after.summary.pointerCount, 1)
         XCTAssertEqual(after.summary.notDownloadedPaths, [])
         let status = try lfsGit(["status", "--porcelain"], in: clone).standardOutput

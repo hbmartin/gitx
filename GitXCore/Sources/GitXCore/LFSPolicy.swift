@@ -214,7 +214,7 @@ public enum LFSWorktreeClassifier {
 
 /// Where git-lfs keeps downloaded objects, and whether a stored object can stand in for its pointer.
 public enum LFSObjectStore {
-    /// The largest object GitX hashes to show its content in place of the pointer.
+    /// The largest object GitX loads for an inline preview.
     public static let previewByteLimit: Int64 = 64 * 1024 * 1024
 
     /// The `lfs.storage` directory, which is relative to the Git common directory unless absolute.
@@ -269,6 +269,7 @@ public enum LFSDownloadPlanIssue: Error, Equatable, Sendable {
     /// git-lfs cannot name this path on its own; Download All still can.
     case inexpressiblePath(String)
     case tooManyPaths(count: Int)
+    case tooManyConfirmedPaths(count: Int)
 
     public var message: String {
         switch self {
@@ -279,6 +280,8 @@ public enum LFSDownloadPlanIssue: Error, Equatable, Sendable {
                 + "Use Download All instead."
         case let .tooManyPaths(count):
             "\(count) files are too many to download one by one. Use Download All instead."
+        case let .tooManyConfirmedPaths(count):
+            "Git LFS cannot check out all \(count) confirmed paths in one operation. Select a smaller group of files."
         }
     }
 }
@@ -296,10 +299,12 @@ public struct LFSDownloadPlan: Equatable, Sendable {
 
     public static func make(_ scope: LFSDownloadScope) -> Result<LFSDownloadPlan, LFSDownloadPlanIssue> {
         guard case let .paths(requested) = scope else {
-            return .success(LFSDownloadPlan(fetchArguments: ["lfs", "fetch"], checkoutArguments: ["lfs", "checkout"], paths: nil))
+            return .success(LFSDownloadPlan(
+                fetchArguments: ["lfs", "fetch", "--include=", "--exclude="], checkoutArguments: ["lfs", "checkout"], paths: nil
+            ))
         }
-        var seen = Set<String>()
-        let paths = requested.filter { seen.insert($0).inserted }
+        var seen = Set<Data>()
+        let paths = requested.filter { seen.insert(Data($0.utf8)).inserted }
         guard !paths.isEmpty else { return .failure(.noPaths) }
         guard paths.count <= maximumPathCount else { return .failure(.tooManyPaths(count: paths.count)) }
         var patterns: [String] = []
@@ -310,7 +315,24 @@ public struct LFSDownloadPlan: Equatable, Sendable {
         let include = patterns.joined(separator: ",")
         guard include.utf8.count <= maximumPatternBytes else { return .failure(.tooManyPaths(count: paths.count)) }
         return .success(LFSDownloadPlan(
-            fetchArguments: ["lfs", "fetch", "--include=\(include)"],
+            fetchArguments: ["lfs", "fetch", "--include=\(include)", "--exclude="],
+            checkoutArguments: ["lfs", "checkout", "--"] + patterns,
+            paths: paths
+        ))
+    }
+
+    /// Limits changes to the confirmed checkout paths, even when fetch needs an unfiltered query.
+    public static func confirmedAll(_ paths: [String]) -> Result<LFSDownloadPlan, LFSDownloadPlanIssue> {
+        if case let .success(plan) = make(.paths(paths)) {
+            return .success(plan)
+        }
+        guard !paths.isEmpty else { return .failure(.noPaths) }
+        let patterns = paths.map(checkoutPattern(for:))
+        guard patterns.reduce(0, { $0 + $1.utf8.count + 1 }) <= maximumPatternBytes else {
+            return .failure(.tooManyConfirmedPaths(count: paths.count))
+        }
+        return .success(LFSDownloadPlan(
+            fetchArguments: ["lfs", "fetch", "--include=", "--exclude="],
             checkoutArguments: ["lfs", "checkout", "--"] + patterns,
             paths: paths
         ))
@@ -319,16 +341,20 @@ public struct LFSDownloadPlan: Equatable, Sendable {
     /// A pattern matching exactly one repository-relative path: anchored with `/`, with wildcard characters escaped.
     /// Nil when git-lfs cannot express the path: it splits `--include` at commas and trims surrounding whitespace.
     public static func pattern(for path: String) -> String? {
-        let forbidden: Set<Character> = [",", "\n", "\r", "\0"]
-        guard !path.isEmpty, !path.hasPrefix("/"), !path.contains(where: forbidden.contains),
+        let forbidden: Set<Unicode.Scalar> = [",", "\n", "\r", "\0"]
+        guard !path.isEmpty, !path.hasPrefix("/"), !path.unicodeScalars.contains(where: forbidden.contains),
               path.last?.isWhitespace == false
         else { return nil }
+        return checkoutPattern(for: path)
+    }
+
+    private static func checkoutPattern(for path: String) -> String {
         var pattern = "/"
-        for character in path {
-            if "\\*?[]".contains(character) {
+        for scalar in path.unicodeScalars {
+            if "\\*?[]".unicodeScalars.contains(scalar) {
                 pattern.append("\\")
             }
-            pattern.append(character)
+            pattern.unicodeScalars.append(scalar)
         }
         return pattern
     }

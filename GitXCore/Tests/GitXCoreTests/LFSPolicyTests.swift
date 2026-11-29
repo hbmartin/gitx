@@ -173,7 +173,7 @@ final class LFSPolicyTests: XCTestCase {
     func testDownloadPlanAnchorsAndEscapesEachPath() throws {
         let plan = try LFSDownloadPlan.make(.paths(["a.bin", "dir with space/it's.bin", "st*r?.bin", "b[1].bin", "back\\slash.bin", "a.bin"])).get()
         let patterns = ["/a.bin", "/dir with space/it's.bin", "/st\\*r\\?.bin", "/b\\[1\\].bin", "/back\\\\slash.bin"]
-        XCTAssertEqual(plan.fetchArguments, ["lfs", "fetch", "--include=" + patterns.joined(separator: ",")])
+        XCTAssertEqual(plan.fetchArguments, ["lfs", "fetch", "--include=" + patterns.joined(separator: ","), "--exclude="])
         XCTAssertEqual(plan.checkoutArguments, ["lfs", "checkout", "--"] + patterns)
         XCTAssertEqual(plan.paths, ["a.bin", "dir with space/it's.bin", "st*r?.bin", "b[1].bin", "back\\slash.bin"])
         XCTAssertEqual(LFSDownloadPlan.pattern(for: " leading.bin"), "/ leading.bin")
@@ -181,9 +181,18 @@ final class LFSPolicyTests: XCTestCase {
 
     func testDownloadAllNeedsNoPatterns() throws {
         let plan = try LFSDownloadPlan.make(.all).get()
-        XCTAssertEqual(plan.fetchArguments, ["lfs", "fetch"])
+        XCTAssertEqual(plan.fetchArguments, ["lfs", "fetch", "--include=", "--exclude="])
         XCTAssertEqual(plan.checkoutArguments, ["lfs", "checkout"])
         XCTAssertNil(plan.paths)
+    }
+
+    func testConfirmedDownloadAllScopesCheckoutEvenWhenFetchNeedsNoFilter() throws {
+        let paths = ["a.bin", "dir/file, with comma.bin"]
+        let plan = try LFSDownloadPlan.confirmedAll(paths).get()
+        XCTAssertEqual(plan.fetchArguments, ["lfs", "fetch", "--include=", "--exclude="])
+        XCTAssertEqual(plan.checkoutArguments, ["lfs", "checkout", "--", "/a.bin", "/dir/file, with comma.bin"])
+        XCTAssertEqual(plan.paths, paths)
+        XCTAssertNil(LFSDownloadPlan.pattern(for: "a\r\nb.bin"))
     }
 
     func testDownloadPlanRefusesPathsGitLFSCannotName() {

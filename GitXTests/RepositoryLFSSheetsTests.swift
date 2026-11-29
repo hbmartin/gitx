@@ -181,6 +181,7 @@ final class RepositoryLFSSheetsTests: XCTestCase {
     private func repositoryWindow(
         fetch: String = "while [ ! -f release ]; do sleep 0.05; done",
         checkout: String = "exit 0",
+        trackedPaths: [String] = [],
         mutations: GitX.RepositoryLocalMutationRegistry = .shared
     ) throws -> RepositoryWindow {
         let ready = expectation(description: "Git is available")
@@ -190,6 +191,15 @@ final class RepositoryLFSSheetsTests: XCTestCase {
         let checkoutURL = directory.appendingPathComponent("checkout", isDirectory: true)
         try FileManager.default.createDirectory(at: checkoutURL, withIntermediateDirectories: true)
         try GitXTestGitFixture.run(["init", "-q", "-b", "main"], in: checkoutURL)
+        if !trackedPaths.isEmpty {
+            try "*.bin filter=lfs\n".write(to: checkoutURL.appendingPathComponent(".gitattributes"), atomically: true, encoding: .utf8)
+            let oid = String(repeating: "a", count: 64)
+            let pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:\(oid)\nsize 7\n"
+            for path in trackedPaths {
+                try pointer.write(to: checkoutURL.appendingPathComponent(path), atomically: true, encoding: .utf8)
+            }
+            try GitXTestGitFixture.run(["-c", "filter.lfs.process=", "-c", "filter.lfs.clean=", "-c", "filter.lfs.required=false", "add", "-A"], in: checkoutURL)
+        }
         try GitXTestGitFixture.run(["commit", "-q", "--allow-empty", "-m", "fixture"], in: checkoutURL)
         let executable = directory.appendingPathComponent("git")
         try """
@@ -286,14 +296,17 @@ final class RepositoryLFSSheetsTests: XCTestCase {
     }
 
     func testDownloadAllFromDetailsConfirmsShowsProgressAndRefreshesTheWindow() throws {
-        let repository = try repositoryWindow()
+        let repository = try repositoryWindow(checkout: "printf 'content' | tee checkout/a.bin > checkout/b.bin", trackedPaths: ["a.bin", "b.bin"])
         defer { repository.close() }
+        spin(until: "the LFS status") { repository.controller.lfsStatusSnapshot.summary.notDownloadedPaths == ["a.bin", "b.bin"] }
+        let snapshot = repository.controller.lfsStatusSnapshot
+        try XCTSkipUnless(snapshot.tool.isAvailable, "The real status requires the supported git-lfs executable")
         var announcements: [String] = []
         let post = GitX.AccessibilityAnnouncer.post
         GitX.AccessibilityAnnouncer.post = { message, _ in announcements.append(message) }
         defer { GitX.AccessibilityAnnouncer.post = post }
 
-        repository.controller.showLFSDetails(Snapshot(tool: available, summary: summary(["a.bin", "b.bin"])))
+        repository.controller.showLFSDetails(snapshot)
         let details = try XCTUnwrap(repository.window.attachedSheet)
         repository.window.endSheet(details, returnCode: .alertFirstButtonReturn)
         spin(until: "the confirmation", in: repository.window) { isConfirmation(repository.window.attachedSheet) }
@@ -344,12 +357,19 @@ final class RepositoryLFSSheetsTests: XCTestCase {
     }
 
     func testAClosedWindowSkipsTheRefreshAfterADownload() throws {
-        let repository = try repositoryWindow()
+        let repository = try repositoryWindow(fetch: "exit 0", checkout: "while [ ! -f release ]; do sleep 0.05; done")
         defer { repository.close() }
-
+        var refreshes = 0
+        repository.controller.refreshLFSCheckout = { _ in refreshes += 1 }
+        repository.controller.downloadLFS(.all)
+        try XCTUnwrap(repository.window.attachedSheet).endSheetIn(repository.window, returnCode: .alertFirstButtonReturn)
+        spin(until: "checkout starts") { repository.invocations == ["fetch", "checkout"] }
+        let operation = try XCTUnwrap(repository.controller.activeLFSDownload)
         repository.controller.close()
-        repository.controller.refreshAfterLFSDownload()
-        XCTAssertNil(repository.controller.activeLFSDownload, "A closed window holds no download")
+        try repository.release()
+        spin(until: "checkout completes") { operation.phase.isFinal }
+        XCTAssertEqual(operation.phase, .finished(.checkedOut))
+        XCTAssertEqual(refreshes, 0)
     }
 
     func testTheStatusBarShowsTheCheckoutsLFSStatusAndItsDetailsOpenTheSheet() throws {

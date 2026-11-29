@@ -301,11 +301,19 @@ private final nonisolated class HistoryCommittedTreeNode: PBGitTree {
     }
 
     /// The object's LFS resolution, read once per object: a blob too large to be a pointer costs one size query.
+    private let lfsCacheLock = NSLock()
     private var lfsCache: (objectSpec: String, size: Int64, resolution: LFSPointerInspector.Resolution)?
 
     private var lfs: (size: Int64, resolution: LFSPointerInspector.Resolution) {
+        lfsCacheLock.lock()
+        defer { lfsCacheLock.unlock() }
         if let lfsCache, lfsCache.objectSpec == objectSpec {
-            return (lfsCache.size, lfsCache.resolution)
+            switch lfsCache.resolution {
+            case .ordinary, .stored:
+                return (lfsCache.size, lfsCache.resolution)
+            case .pointer:
+                break
+            }
         }
         let size = output(["cat-file", "-s", objectSpec]).flatMap(Int64.init) ?? -1
         var resolution = LFSPointerInspector.Resolution.ordinary
@@ -322,10 +330,14 @@ private final nonisolated class HistoryCommittedTreeNode: PBGitTree {
 
     override var contents: String! {
         guard canPreview else { return "This filename cannot be represented for preview." }
+        let resolution = lfs.resolution
+        if case let .stored(pointer, _) = resolution, pointer.size > LFSObjectStore.previewByteLimit {
+            return LFSPresentation.tooLargePlaceholder(for: pointer)
+        }
         if hasCurrentPreview, let previewPath, let data = try? Data(contentsOf: URL(fileURLWithPath: previewPath)) {
             return String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1)
         }
-        switch lfs.resolution {
+        switch resolution {
         case .ordinary:
             return output(["show", objectSpec])
         case let .stored(_, url):
@@ -389,14 +401,7 @@ private final nonisolated class HistoryCommittedTreeNode: PBGitTree {
             NSLog("[GitX] History preview unavailable for %@: its Git LFS object is not downloaded", fullPath ?? "")
             return nil
         }
-        let command = task(["show", objectSpec])
-        command.separatesStandardError = true
         do {
-            try command.launch()
-            var contents = command.standardOutputData
-            if case let .stored(_, url) = resolution {
-                contents = try Data(contentsOf: url, options: .mappedIfSafe)
-            }
             let destination: URL
             if let previewPath {
                 destination = URL(fileURLWithPath: previewPath)
@@ -405,7 +410,22 @@ private final nonisolated class HistoryCommittedTreeNode: PBGitTree {
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
                 destination = directory.appendingPathComponent((fullPath as NSString).lastPathComponent)
             }
-            try contents.write(to: destination, options: .atomic)
+            if case let .stored(_, url) = resolution {
+                let manager = FileManager.default
+                let temporary = destination.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+                defer { try? manager.removeItem(at: temporary) }
+                try manager.copyItem(at: url, to: temporary)
+                if manager.fileExists(atPath: destination.path) {
+                    _ = try manager.replaceItemAt(destination, withItemAt: temporary)
+                } else {
+                    try manager.moveItem(at: temporary, to: destination)
+                }
+            } else {
+                let command = task(["show", objectSpec])
+                command.separatesStandardError = true
+                try command.launch()
+                try command.standardOutputData.write(to: destination, options: .atomic)
+            }
             previewPath = destination.path
             previewModificationDate = (try? FileManager.default.attributesOfItem(atPath: destination.path))?[.modificationDate] as? Date
             return previewPath

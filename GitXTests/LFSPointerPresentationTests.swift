@@ -217,6 +217,30 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(try Data(contentsOf: notes), Data(Self.pointerText.utf8))
     }
 
+    func testLargeStoredObjectCanBePreviewedAsAFileAndExportedWithoutInlineLoading() throws {
+        let size = 64 * 1024 * 1024 + 1
+        let pointer = try store(Data(repeating: 0, count: size))
+        try "stored/large.bin".write(to: directory, contents: pointer)
+        try git(["-c", "filter.lfs.process=", "-c", "filter.lfs.clean=", "-c", "filter.lfs.required=false", "add", "--", "stored/large.bin"])
+        try git(["commit", "-q", "-m", "Add a large LFS object"])
+        let node = try committedNode("stored/large.bin")
+        XCTAssertTrue(node.contents.contains("too large"))
+        let preview = try XCTUnwrap(node.tmpFileNameForContents())
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: preview)[.size] as? NSNumber, NSNumber(value: size))
+        XCTAssertTrue(node.contents.contains("too large"), "Opening a file preview does not bypass the inline preview limit")
+
+        let (descriptor, revision) = try exporter()
+        let destination = directory.appendingPathComponent("exported-large.bin")
+        try QuickLookFilePromiseExporter().export(
+            QuickLookExportDescriptor(
+                fileName: "large.bin", isDirectory: false,
+                source: .committedFile(repository: descriptor, revision: revision, path: "stored/large.bin")
+            ),
+            to: destination
+        )
+        XCTAssertEqual(try destination.resourceValues(forKeys: [.fileSizeKey]).fileSize, size)
+    }
+
     func testHistoryImageCallbackShowsNoImageUntilTheObjectIsDownloaded() {
         let controller = PBWebHistoryController()
         let view = PBNativeContentView(frame: .zero)
