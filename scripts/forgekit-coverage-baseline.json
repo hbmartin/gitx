@@ -1,7 +1,7 @@
 {
   "version": 1,
   "target": "ForgeKit handwritten sources",
-  "minimumLineCoverage": 0.9965,
+  "minimumLineCoverage": 0.9966,
   "files": {
     "ForgeKit/Sources/ForgeKit/ForgeAccount.swift": 1.0,
     "ForgeKit/Sources/ForgeKit/ForgeAttention.swift": 1.0,
@@ -45,8 +45,8 @@
     "ForgeKit/Sources/GitHubForgeAdapter/GitHubMutationRESTTransport.swift": 1.0,
     "ForgeKit/Sources/GitHubForgeAdapter/GitHubMutationResult.swift": 0.9951,
     "ForgeKit/Sources/GitHubForgeAdapter/GitHubMutationSessionGate.swift": 1.0,
-    "ForgeKit/Sources/GitHubForgeAdapter/GitHubReadAdapter.swift": 0.9916,
+    "ForgeKit/Sources/GitHubForgeAdapter/GitHubReadAdapter.swift": 0.9926,
     "ForgeKit/Sources/GitHubForgeAdapter/GitHubReadResult.swift": 0.9923,
-    "ForgeKit/Sources/GitHubForgeAdapter/GitHubWorkflowMapping.swift": 0.9968
+    "ForgeKit/Sources/GitHubForgeAdapter/GitHubWorkflowMapping.swift": 0.997
   }
 }
