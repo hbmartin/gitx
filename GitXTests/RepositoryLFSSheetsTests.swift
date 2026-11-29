@@ -1,3 +1,4 @@
+import CryptoKit
 @testable import GitX
 import GitXCore
 import XCTest
@@ -6,6 +7,7 @@ import XCTest
 @MainActor
 final class RepositoryLFSSheetsTests: XCTestCase {
     private typealias Snapshot = GitX.RepositoryLFSStatusSnapshot
+    private static let checkoutPayload = Data("content".utf8)
     private let available = LFSToolStatus.available(version: "3.8.1")
 
     private func summary(_ paths: [String], truncated: Bool = false) -> LFSWorktreeSummary {
@@ -193,8 +195,10 @@ final class RepositoryLFSSheetsTests: XCTestCase {
         try GitXTestGitFixture.run(["init", "-q", "-b", "main"], in: checkoutURL)
         if !trackedPaths.isEmpty {
             try "*.bin filter=lfs\n".write(to: checkoutURL.appendingPathComponent(".gitattributes"), atomically: true, encoding: .utf8)
-            let oid = String(repeating: "a", count: 64)
-            let pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:\(oid)\nsize 7\n"
+            let payload = Self.checkoutPayload
+            try payload.write(to: directory.appendingPathComponent("checkout-payload"))
+            let oid = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+            let pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:\(oid)\nsize \(payload.count)\n"
             for path in trackedPaths {
                 try pointer.write(to: checkoutURL.appendingPathComponent(path), atomically: true, encoding: .utf8)
             }
@@ -296,9 +300,10 @@ final class RepositoryLFSSheetsTests: XCTestCase {
     }
 
     func testDownloadAllFromDetailsConfirmsShowsProgressAndRefreshesTheWindow() throws {
-        let repository = try repositoryWindow(checkout: "printf 'content' | tee checkout/a.bin > checkout/b.bin", trackedPaths: ["a.bin", "b.bin"])
+        let paths = ["a.bin", "b.bin"]
+        let repository = try repositoryWindow(checkout: "tee checkout/a.bin < checkout-payload > checkout/b.bin", trackedPaths: paths)
         defer { repository.close() }
-        spin(until: "the LFS status") { repository.controller.lfsStatusSnapshot.summary.notDownloadedPaths == ["a.bin", "b.bin"] }
+        spin(until: "the LFS status") { repository.controller.lfsStatusSnapshot.summary.notDownloadedPaths == paths }
         let snapshot = repository.controller.lfsStatusSnapshot
         try XCTSkipUnless(snapshot.tool.isAvailable, "The real status requires the supported git-lfs executable")
         var announcements: [String] = []
@@ -322,10 +327,16 @@ final class RepositoryLFSSheetsTests: XCTestCase {
         XCTAssertTrue(repository.controller.activeLFSDownload === active)
 
         try repository.release()
-        spin(until: "the download to finish") { repository.controller.activeLFSDownload == nil && repository.window.attachedSheet == nil }
+        spin(until: "the download to finish", in: repository.window) {
+            repository.controller.activeLFSDownload == nil && repository.window.attachedSheet == nil
+        }
         XCTAssertEqual(repository.invocations, ["fetch", "checkout"])
         XCTAssertEqual(active.phase, .finished(.checkedOut))
         XCTAssertTrue(announcements.contains("Git LFS content downloaded"))
+        for path in paths {
+            let file = repository.directory.appendingPathComponent("checkout", isDirectory: true).appendingPathComponent(path)
+            XCTAssertEqual(try Data(contentsOf: file), Self.checkoutPayload, path)
+        }
     }
 
     func testAFailedFetchExplainsTheFailure() throws {
