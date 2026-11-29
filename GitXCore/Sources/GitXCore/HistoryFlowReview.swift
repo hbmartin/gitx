@@ -120,6 +120,59 @@ public enum HistoryFlowStoredValue: Equatable, Sendable {
     case bool(Bool)
 }
 
+/// One explicit preference choice. Applying it never copies unrelated state from the originating window.
+public enum HistoryFlowPreferenceChange: Sendable {
+    case presentation(HistoryFlowPresentation)
+    case slice(HistoryFlowSliceDirection?)
+    case noise(HistoryFlowNoiseLevel)
+    case groupByConcern(Bool)
+    case exportFormat(HistoryFlowExportFormat)
+
+    public var storedValue: (key: ApplicationPreferenceKey, value: HistoryFlowStoredValue) {
+        switch self {
+        case let .presentation(value): (.historyFlowPresentation, .string(value.rawValue))
+        case let .slice(value): (.historyFlowSliceDirection, .string(value?.rawValue ?? "none"))
+        case let .noise(value): (.historyFlowNoiseLevel, .string(value.rawValue))
+        case let .groupByConcern(value): (.historyFlowGroupsByConcern, .bool(value))
+        case let .exportFormat(value): (.historyFlowExportFormat, .string(value.rawValue))
+        }
+    }
+}
+
+/// Keeps the desired slice separate from the slice FlowDelta can currently draw.
+public struct HistoryFlowSlicePreference: Sendable {
+    public struct ReviewContext: Equatable, Sendable {
+        public let isShowingDelta: Bool
+        public let isInWalkthrough: Bool
+        public let hasVisibleSlice: Bool
+        public let function: String?
+        public let node: String?
+
+        public init(isShowingDelta: Bool, isInWalkthrough: Bool, hasVisibleSlice: Bool, function: String?, node: String?) {
+            self.isShowingDelta = isShowingDelta
+            self.isInWalkthrough = isInWalkthrough
+            self.hasVisibleSlice = hasVisibleSlice
+            self.function = function
+            self.node = node
+        }
+    }
+
+    public var direction: HistoryFlowSliceDirection?
+    private var lastContext: ReviewContext?
+
+    public init() {}
+
+    public mutating func sliceToRestore(in context: ReviewContext) -> HistoryFlowSliceDirection? {
+        let previous = lastContext
+        lastContext = context
+        guard context.isShowingDelta, !context.isInWalkthrough, !context.hasVisibleSlice,
+              previous?.isShowingDelta != true || previous?.isInWalkthrough == true
+              || previous?.function != context.function || previous?.node != context.node
+        else { return nil }
+        return direction
+    }
+}
+
 /// A Flow Review menu command.
 public enum HistoryFlowCommand: Equatable, Sendable {
     case presentation(HistoryFlowPresentation)

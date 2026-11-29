@@ -81,6 +81,26 @@ final class HistoryFlowReviewTests: XCTestCase {
         XCTAssertNil(unknownSlice.slice)
     }
 
+    func testTheDesiredSliceSurvivesNavigationUntilExplicitlyCleared() {
+        func context(_ function: String, node: String? = nil, delta: Bool = true, walkthrough: Bool = false, slice: Bool = false)
+            -> HistoryFlowSlicePreference.ReviewContext
+        {
+            .init(isShowingDelta: delta, isInWalkthrough: walkthrough, hasVisibleSlice: slice, function: function, node: node)
+        }
+        var preference = HistoryFlowSlicePreference()
+        preference.direction = .backward
+        XCTAssertEqual(preference.sliceToRestore(in: context("one")), .backward)
+        XCTAssertNil(preference.sliceToRestore(in: context("one", node: "start", slice: true)))
+        XCTAssertEqual(preference.sliceToRestore(in: context("two")), .backward)
+        XCTAssertNil(preference.sliceToRestore(in: context("two", delta: false)))
+        XCTAssertEqual(preference.sliceToRestore(in: context("two")), .backward)
+        XCTAssertNil(preference.sliceToRestore(in: context("two", node: "end", walkthrough: true)))
+        XCTAssertEqual(preference.sliceToRestore(in: context("two", node: "end")), .backward)
+        XCTAssertNil(preference.sliceToRestore(in: context("two", node: "end")))
+        preference.direction = nil
+        XCTAssertNil(preference.sliceToRestore(in: context("one")))
+    }
+
     func testNoiseLevelsUseFlowDeltaSpellingsAndMenuTitles() {
         XCTAssertEqual(HistoryFlowNoiseLevel.allCases.map(\.rawValue), ["show-all", "hide-formatting", "hide-cosmetic"])
         XCTAssertEqual(

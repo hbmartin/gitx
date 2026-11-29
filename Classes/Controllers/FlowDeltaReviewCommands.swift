@@ -69,17 +69,18 @@ extension FlowDeltaAdapterView: NSMenuItemValidation {
         switch command {
         case let .presentation(presentation):
             reviewView.setPresentation(Self.flowPresentation(presentation))
-            rememberReviewPreferences()
+            rememberPreference(.presentation(presentation))
         case let .slice(direction):
             // Choosing the checked slice again hides it, like any checked menu item.
-            reviewView.setSlice(context.slice == direction ? nil : Self.flowSlice(direction))
-            rememberReviewPreferences()
+            let next = context.slice == direction ? nil : direction
+            rememberPreference(.slice(next))
+            reviewView.setSlice(next.map(Self.flowSlice))
         case let .noise(level):
             reviewView.setNoise(FlowNoisePolicy(rawValue: level.rawValue) ?? .showAll)
-            rememberReviewPreferences()
+            rememberPreference(.noise(level))
         case .toggleGroupByConcern:
             reviewView.setGroupsByConcern(!context.groupsByConcern)
-            rememberReviewPreferences()
+            rememberPreference(.groupByConcern(!context.groupsByConcern))
         case .startWalkthrough:
             reviewView.startWalkthrough()
         case .nextWalkthroughStep:
@@ -105,8 +106,8 @@ extension FlowDeltaAdapterView: NSMenuItemValidation {
         guard let report = displayedReport else { return }
         let options = exportOptions
         let pasteboard = reportPasteboard
-        exportTask?.cancel()
-        exportTask = Task { [weak self] in
+        copyTask?.cancel()
+        copyTask = Task { [weak self] in
             do {
                 let text = try await Self.render(report, format: Self.flowFormat(format), options: options)
                 try Task.checkCancellation()
@@ -155,9 +156,7 @@ extension FlowDeltaAdapterView: NSMenuItemValidation {
                 return
             }
             let format = chooser.format
-            var preferences = ApplicationSettings.historyFlowReviewPreferences
-            preferences.exportFormat = format
-            ApplicationSettings.historyFlowReviewPreferences = preferences
+            ApplicationSettings.saveHistoryFlowPreference(.exportFormat(format))
             self?.exportTask?.cancel()
             self?.exportTask = Task { [weak self] in
                 do {
@@ -257,6 +256,7 @@ private final class ExportFormatChooser: NSObject {
     private let panel: NSSavePanel
     private let report: RevisionFlowDeltaReport
     private(set) var format: HistoryFlowExportFormat = .markdown
+    private var hasSuggestedName = false
 
     init(panel: NSSavePanel, report: RevisionFlowDeltaReport) {
         self.panel = panel
@@ -264,13 +264,20 @@ private final class ExportFormatChooser: NSObject {
     }
 
     func select(_ format: HistoryFlowExportFormat) {
+        let name: String
+        if hasSuggestedName {
+            let current = panel.nameFieldStringValue
+            let file = current as NSString
+            let basename = file.pathExtension.caseInsensitiveCompare(self.format.fileExtension) == .orderedSame
+                ? file.deletingPathExtension : current
+            name = basename.isEmpty ? basename : "\(basename).\(format.fileExtension)"
+        } else {
+            name = HistoryFlowExportPolicy.fileName(base: report.base.value, target: report.target.value, format: format)
+            hasSuggestedName = true
+        }
         self.format = format
         panel.allowedContentTypes = [UTType(filenameExtension: format.fileExtension) ?? .plainText]
-        panel.nameFieldStringValue = HistoryFlowExportPolicy.fileName(
-            base: report.base.value,
-            target: report.target.value,
-            format: format
-        )
+        panel.nameFieldStringValue = name
     }
 
     @objc func formatChanged(_ sender: NSPopUpButton) {
