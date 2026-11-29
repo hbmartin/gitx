@@ -40,7 +40,8 @@ final class RepositoryLFSDetailsSheet: NSObject {
     /// Completes with true when the user chose Download All….
     func present(for window: NSWindow?, completion: @escaping (Bool) -> Void) {
         presentedSelf = self
-        Self.logger.info("Showing Git LFS details: \(snapshot.summary.notDownloadedPaths.count) files not downloaded")
+        let notDownloaded = snapshot.summary.notDownloadedPaths.count
+        Self.logger.info("Showing Git LFS details: \(notDownloaded) files not downloaded")
         let finish: (NSApplication.ModalResponse) -> Void = { [self] response in
             presentedSelf = nil
             completion(canDownloadAll && response == .alertFirstButtonReturn)
@@ -155,7 +156,7 @@ final class RepositoryLFSDownloadSheet: NSObject {
             progress.isIndeterminate = true
             progress.startAnimation(nil)
             cancelButton.isEnabled = false
-            AccessibilityNotifier.announce(titleLabel.stringValue, from: panel)
+            AccessibilityAnnouncer.announce(titleLabel.stringValue, from: panel)
         case .finished, .failed, .cancelled:
             progress.stopAnimation(nil)
             close()
@@ -215,17 +216,5 @@ final class RepositoryLFSDownloadSheet: NSObject {
             buttons.widthAnchor.constraint(equalTo: progress.widthAnchor),
         ])
         panel.contentView = contentView
-    }
-}
-
-/// VoiceOver announcements for the LFS sheets.
-@MainActor
-enum AccessibilityNotifier {
-    static func announce(_ message: String, from element: Any) {
-        NSAccessibility.post(
-            element: element,
-            notification: .announcementRequested,
-            userInfo: [.announcement: message, .priority: NSAccessibilityPriorityLevel.high.rawValue]
-        )
     }
 }

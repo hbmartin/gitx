@@ -1688,14 +1688,18 @@ final class RepositoryDocumentScriptingCharacterizationTests: XCTestCase {
             andAppleEventCode: fourCharacterCode("Srch")
         ))
         XCTAssertEqual(description.commandName, "search")
-        XCTAssertEqual(Set(description.argumentNames), ["searchString", "inMode", "savedSearchName"])
-        for name in description.argumentNames {
+        // Cocoa scripting lists the direct parameter, the document, under an empty name, and reports the sdef's types.
+        XCTAssertEqual(Set(description.argumentNames), ["", "searchString", "inMode", "savedSearchName"])
+        XCTAssertFalse(description.isOptionalArgument(withName: ""), "A search names its document")
+        for (name, code, type) in [
+            ("searchString", "SRCH", "text"),
+            ("inMode", "Mode", "integer"),
+            ("savedSearchName", "SNam", "text"),
+        ] {
             XCTAssertTrue(description.isOptionalArgument(withName: name), name)
+            XCTAssertEqual(description.appleEventCodeForArgument(withName: name), try fourCharacterCode(code), name)
+            XCTAssertEqual(description.typeForArgument(withName: name), type, name)
         }
-        XCTAssertEqual(description.typeForArgument(withName: "searchString"), "NSString")
-        XCTAssertEqual(description.typeForArgument(withName: "savedSearchName"), "NSString")
-        XCTAssertTrue(description.typeForArgument(withName: "inMode")?.hasPrefix("NSNumber") == true)
-        XCTAssertEqual(description.appleEventCodeForArgument(withName: "savedSearchName"), try fourCharacterCode("SNam"))
     }
 
     private func fourCharacterCode(_ text: String) throws -> FourCharCode {
@@ -1726,6 +1730,26 @@ final class RepositoryDocumentScriptingCharacterizationTests: XCTestCase {
         let moved = expectation(description: "File-presenter move drains on main queue")
         DispatchQueue.main.async { moved.fulfill() }
         wait(for: [moved], timeout: 5)
+    }
+
+    @objc(gitx_testMissingGitExecutablePath)
+    private nonisolated class func missingGitExecutablePath() -> String? {
+        nil
+    }
+
+    func testReadRefusesARepositoryWhileGitIsMissing() throws {
+        try prepareFixture()
+        defer { try? removeFixture() }
+        let reason = PBGitBinary.notFoundError()
+        let original = try XCTUnwrap(class_getClassMethod(PBGitBinary.self, NSSelectorFromString("path")))
+        let replacement = try XCTUnwrap(class_getClassMethod(Self.self, #selector(Self.missingGitExecutablePath)))
+        method_exchangeImplementations(original, replacement)
+        defer { method_exchangeImplementations(original, replacement) }
+
+        XCTAssertThrowsError(try PBGitRepositoryDocument(contentsOf: directory, ofType: PBGitRepositoryDocumentType)) { error in
+            XCTAssertEqual((error as NSError).localizedDescription, "Unable to find git")
+            XCTAssertEqual((error as NSError).localizedFailureReason, reason)
+        }
     }
 
     func testReadRejectsShallowAndNonDirectoryInputsWithoutChangingTheirBytes() throws {
@@ -4310,9 +4334,19 @@ final class RepositoryDocumentScriptingCharacterizationTests: XCTestCase {
         let ready = expectation(description: "The isolated selection becomes available")
         discovery.whenAvailable { _, error in XCTAssertNil(error); ready.fulfill() }
         release.signal()
+        if activationBeforeNotification {
+            // Any window event that runs after discovery publishes installs the loaders, and an activation after
+            // that rightly takes a second snapshot. Hold the main thread, without running it, until the selection
+            // is published, so this activation is the one that installs them.
+            let deadline = Date().addingTimeInterval(3)
+            while discovery.currentSelection == nil, Date() < deadline {
+                usleep(1000)
+            }
+            XCTAssertNotNil(discovery.currentSelection, "Discovery never published the isolated selection")
+            actual.applicationDidBecomeActive(Notification(name: NSApplication.didBecomeActiveNotification))
+        }
         wait(for: [ready], timeout: 3)
         if activationBeforeNotification {
-            actual.applicationDidBecomeActive(Notification(name: NSApplication.didBecomeActiveNotification))
             notifications.post(name: .PBGitBinaryDidChange, object: nil)
         }
         let installed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in actual.gitLoaderSelection?.path == executable.path }, object: nil)
@@ -4321,12 +4355,15 @@ final class RepositoryDocumentScriptingCharacterizationTests: XCTestCase {
             self.localBranch(in: actual.window?.contentView) == "main"
         }, object: nil)
         wait(for: [rendered], timeout: 5)
-        let focus = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            (try? String(contentsOf: commands, encoding: .utf8))?.contains("for-each-ref --format=") == true
-        }, object: nil)
+        // Branch recency and remote reads list refs too; only the focus snapshot's own listing counts.
+        let focusCapture = "for-each-ref --format=%(refname)%00%(objectname)%00"
+        func launched() -> [Substring] {
+            ((try? String(contentsOf: commands, encoding: .utf8)) ?? "").split(separator: "\n")
+        }
+        let focus = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in launched().contains { $0 == focusCapture } }, object: nil)
         wait(for: [focus], timeout: 5)
-        XCTAssertEqual(try String(contentsOf: commands, encoding: .utf8).split(separator: "\n").filter { $0.hasPrefix("for-each-ref ") }.count, 1,
-                       "The installation activation must not start and cancel a redundant initial focus capture")
+        XCTAssertEqual(launched().filter { $0 == focusCapture }.count, 1,
+                       "The installation activation must not start and cancel a redundant initial focus capture: \(launched())")
 
         XCTAssertTrue((try? String(contentsOf: commands, encoding: .utf8))?.contains("status --porcelain=v2 --branch -z --untracked-files=normal") == true)
         actual.close()

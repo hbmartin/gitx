@@ -11,7 +11,8 @@ final class FlowReviewWorkflowUITests: XCTestCase, @unchecked Sendable {
     override nonisolated func tearDown() {
         // swift6-safety-justification: XCUITest invokes teardown on the main thread.
         MainActor.assumeIsolated {
-            if testRun?.hasSucceeded == false {
+            // The journey ends by quitting GitX, which leaves no window to capture.
+            if (testRun?.totalFailureCount ?? 0) > 0, application?.state != .notRunning {
                 screenshot("FlowReview-Failure")
             }
             application?.terminate()
@@ -28,16 +29,21 @@ final class FlowReviewWorkflowUITests: XCTestCase, @unchecked Sendable {
         try showFlow(in: app)
 
         let noise = app.popUpButtons["FlowDelta.Review.Noise"]
-        XCTAssertEqual(noise.value as? String, "Hide Cosmetic Changes", "Cosmetic noise is hidden by default")
+        XCTAssertEqual(
+            noise.value as? String,
+            "Hide Cosmetic Changes",
+            "Cosmetic noise is hidden by default; a failed run can leave its choices in the shared preferences"
+        )
         XCTAssertTrue(app.buttons["FlowDelta.Review.HiddenNoise"].waitForExistence(timeout: 5))
         screenshot("FlowReview-Default-Hides-Cosmetic-Noise")
 
-        let presentation = app.segmentedControls["FlowDelta.Review.Presentation"]
+        // macOS 26 and later expose the presentation control as radio buttons whose value is 1 when selected.
+        let presentation = app.radioGroups["FlowDelta.Review.Presentation"]
         choose("GitX.FlowReview.Calls", in: app)
-        wait(for: presentation.buttons["Calls"], "selected == true")
+        wait(for: presentation.radioButtons["Calls"], "value == 1")
         screenshot("FlowReview-Calls-From-Menu")
         app.typeKey("1", modifierFlags: [.control, .command])
-        wait(for: presentation.buttons["Delta"], "selected == true")
+        wait(for: presentation.radioButtons["Delta"], "value == 1")
 
         choose("GitX.FlowReview.ShowAllChanges", in: app)
         wait(for: noise, "value == 'Show All Changes'")
@@ -54,7 +60,6 @@ final class FlowReviewWorkflowUITests: XCTestCase, @unchecked Sendable {
         screenshot("FlowReview-Walkthrough-Next-Step")
         app.typeKey("[", modifierFlags: [.control, .command])
         wait(for: step, "value BEGINSWITH 'Step 1 of'")
-        app.buttons["FlowDelta.Review.Walkthrough.Done"].click()
 
         app.typeKey("e", modifierFlags: [.shift, .command])
         let format = app.popUpButtons["History.Flow.ExportFormat"]
@@ -64,14 +69,24 @@ final class FlowReviewWorkflowUITests: XCTestCase, @unchecked Sendable {
         app.typeKey(.escape, modifierFlags: [])
         wait(for: format, "exists == false")
 
-        waitForSavedPreference("PBHistoryFlowGroupsByConcern", in: home)
-        app.terminate()
+        quit(app)
 
         app = try launch(repository, home: home)
         try showFlow(in: app)
         wait(for: app.popUpButtons["FlowDelta.Review.Noise"], "value == 'Show All Changes'")
         wait(for: app.checkBoxes["FlowDelta.Review.GroupByConcern"], "value == 1")
         screenshot("FlowReview-Choices-Restored-After-Relaunch")
+
+        // On macOS 26 and later CFFIXED_USER_HOME no longer redirects preferences, so UI tests share the app's real
+        // domain, and app-hosted unit tests read it too. Put the Flow choices and History's Detail View back so the
+        // next run starts from the defaults.
+        choose("GitX.FlowReview.HideCosmeticChanges", in: app)
+        wait(for: app.popUpButtons["FlowDelta.Review.Noise"], "value == 'Hide Cosmetic Changes'")
+        choose("GitX.FlowReview.GroupByConcern", in: app)
+        wait(for: app.checkBoxes["FlowDelta.Review.GroupByConcern"], "value == 0")
+        app.typeKey("1", modifierFlags: [.option, .command])
+        wait(for: app.textViews["NativeContentText"], "exists == true")
+        quit(app)
     }
 
     // MARK: Helpers
@@ -102,14 +117,10 @@ final class FlowReviewWorkflowUITests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(XCTWaiter.wait(for: [condition], timeout: timeout), .completed, "\(element) never matched \(format)")
     }
 
-    /// Waits until GitX has written `key` to its preferences in `home`, so terminating cannot lose it.
-    private func waitForSavedPreference(_ key: String, in home: URL) {
-        let preferences = home.appendingPathComponent("Library/Preferences", isDirectory: true)
-        let saved = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            let files = (try? FileManager.default.contentsOfDirectory(at: preferences, includingPropertiesForKeys: nil)) ?? []
-            return files.contains { NSDictionary(contentsOf: $0)?[key] != nil }
-        }, object: nil)
-        XCTAssertEqual(XCTWaiter.wait(for: [saved], timeout: 15), .completed, "GitX never saved \(key)")
+    /// Quits as a person would, so GitX writes its preferences before the next launch reads them.
+    private func quit(_ app: XCUIApplication) {
+        app.typeKey("q", modifierFlags: .command)
+        XCTAssertTrue(app.wait(for: .notRunning, timeout: 20), "GitX did not quit")
     }
 
     private func makeFixture() throws -> URL {

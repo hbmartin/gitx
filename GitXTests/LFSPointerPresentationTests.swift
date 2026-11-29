@@ -6,7 +6,8 @@ import XCTest
 /// and the object itself once the local store holds it. `git show` and `git cat-file` never run the smudge filter,
 /// so none of this contacts a remote.
 @MainActor
-final class LFSPointerPresentationTests: XCTestCase {
+// swift6-safety-justification: XCTest's nonisolated setup and teardown enter MainActor synchronously; every fixture access stays on main.
+final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
     private static let oid = "28720365c5e7476a011e4f43ac003ee5f16247a263b9d623aa85ed311d73bf39"
     private static let pointerText = "version https://git-lfs.github.com/spec/v1\noid sha256:\(oid)\nsize 12400000\n"
     private static let placeholder = "Git LFS object not downloaded — 12.4 MB (sha256 28720365…)"
@@ -16,8 +17,19 @@ final class LFSPointerPresentationTests: XCTestCase {
     private var directory: URL!
     private var repository: GitXTestGitRepository!
 
-    override func setUpWithError() throws {
+    override nonisolated func setUpWithError() throws {
         try super.setUpWithError()
+        // swift6-safety-justification: App-hosted XCTest invokes setup on the main thread, where the repository fixture is MainActor-isolated.
+        try MainActor.assumeIsolated { try prepareFixture() }
+    }
+
+    override nonisolated func tearDownWithError() throws {
+        // swift6-safety-justification: App-hosted XCTest invokes teardown on the main thread, where the repository fixture is MainActor-isolated.
+        MainActor.assumeIsolated { removeFixture() }
+        try super.tearDownWithError()
+    }
+
+    private func prepareFixture() throws {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("GitXLFSPointer-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try git(["init", "-q", "-b", "main"])
@@ -33,13 +45,12 @@ final class LFSPointerPresentationTests: XCTestCase {
         repository = try XCTUnwrap(GitXTestGitRepository(url: directory))
     }
 
-    override func tearDownWithError() throws {
+    private func removeFixture() {
         repository?.revisionList?.cleanup()
         repository = nil
         if let directory {
             try? FileManager.default.removeItem(at: directory)
         }
-        try super.tearDownWithError()
     }
 
     @discardableResult
@@ -121,6 +132,40 @@ final class LFSPointerPresentationTests: XCTestCase {
         XCTAssertEqual(try String(contentsOfFile: preview, encoding: .utf8), Self.storedText)
     }
 
+    func testHistoryTreeShowsThePointerWhenItsStoredObjectDisappears() throws {
+        let content = try committedNode("stored/content.bin")
+        XCTAssertEqual(content.contents, String(Self.storedText.dropLast()))
+        try FileManager.default.removeItem(at: directory.appendingPathComponent(".git/lfs/objects"))
+        XCTAssertTrue(try XCTUnwrap(content.contents).hasPrefix("version https://git-lfs.github.com/spec/v1"), "The blob is shown as it is")
+    }
+
+    func testQuickLookExportOfAWorkingFileWritesItsStoredObjectAndRefusesOneNotDownloaded() throws {
+        let (descriptor, _) = try exporter()
+        let parent = FileManager.default.temporaryDirectory.appendingPathComponent("GitXLFSExport-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: parent) }
+        func working(_ path: String) -> QuickLookExportDescriptor {
+            let name = (path as NSString).lastPathComponent
+            return QuickLookExportDescriptor(fileName: name, isDirectory: false, source: .workingFile(
+                repository: descriptor,
+                entry: QuickLookWorkingTreeEntry(relativePath: name, repositoryPath: path, fileURL: directory.appendingPathComponent(path))
+            ))
+        }
+
+        let stored = parent.appendingPathComponent("content.bin")
+        try QuickLookFilePromiseExporter().export(working("stored/content.bin"), to: stored)
+        XCTAssertEqual(try Data(contentsOf: stored), Data(Self.storedText.utf8), "The working file's pointer exports as its stored object")
+
+        XCTAssertThrowsError(try QuickLookFilePromiseExporter().export(working("model.bin"), to: parent.appendingPathComponent("model.bin"))) { error in
+            guard case let .lfsObjectNotDownloaded(path, size) = error as? QuickLookExportError else {
+                return XCTFail("Unexpected error \(error)")
+            }
+            XCTAssertEqual(path, "model.bin")
+            XCTAssertEqual(size, 12_400_000)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: parent.appendingPathComponent("model.bin").path), "No pointer text is written")
+    }
+
     func testQuickLookExportRefusesContentThatIsNotDownloaded() throws {
         let (descriptor, revision) = try exporter()
         let parent = FileManager.default.temporaryDirectory.appendingPathComponent("GitXLFSExport-\(UUID().uuidString)")
@@ -182,6 +227,12 @@ final class LFSPointerPresentationTests: XCTestCase {
         )
         XCTAssertEqual(controller.data(forGitObject: "HEAD:assets/logo.png", imageSource: imageSource), Data(Self.pointerText.utf8),
                        "The raw object reader keeps returning the blob")
+        let workingTree: [String: Any] = [PBNativeImageSourceWorkingTreeKey: true, PBNativeImageSourceWorkingTreeURLKey: directory as URL]
+        XCTAssertEqual(
+            controller.nativeContentView(view, imageDataForPath: "assets/logo.png", section: 0, imageSource: workingTree),
+            Data(Self.pointerText.utf8),
+            "Without Git to ask, the working file is shown as it is"
+        )
     }
 }
 

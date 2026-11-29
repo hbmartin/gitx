@@ -2229,6 +2229,18 @@
                 controller: deepLinkController,
                 identity: fixture.repository
             )
+            var browserFallbacks: [URL] = []
+            applicationRouter.productProofOpenURL = { browserFallbacks.append($0) }
+            let workflowRun = try ForgeDestination.workflowRun(fixture.repository, ForgeWorkflowRunID(7))
+            let workflowRunURL = try ForgeDestinationURLCodec.url(for: workflowRun)
+            let workflowRunOpened = applicationRouter.runProductProof(
+                scenario: 0,
+                destination: workflowRun,
+                controller: deepLinkController,
+                identity: fixture.repository
+            )
+            applicationRouter.productProofOpenURL = nil
+            let workflowRunOnForge = workflowRunOpened && browserFallbacks == [workflowRunURL]
             deepLinkWindow.orderOut(nil)
 
             retainedObjects.append(staging)
@@ -2241,17 +2253,18 @@
                 in: controller.window?.contentView
             )
             NSLog(
-                "[M2ProductCoverage] launch marker=%d existing=%d internal=%d checkout=%d sync=%d deepReady=%d branches=%d",
+                "[M2ProductCoverage] launch marker=%d existing=%d internal=%d checkout=%d sync=%d deepReady=%d branches=%d workflowRun=%d",
                 marker != nil,
                 existingDestination,
                 internalProof,
                 checkoutDestination,
                 syncReady,
                 deepLinkReady,
-                deepLinkBranches
+                deepLinkBranches,
+                workflowRunOnForge
             )
             return existingDestination && internalProof
-                && checkoutDestination && syncReady && deepLinkReady && deepLinkBranches
+                && checkoutDestination && syncReady && deepLinkReady && deepLinkBranches && workflowRunOnForge
         }
 
         private static func descendant(_ identifier: String, in view: NSView?) -> NSView? {

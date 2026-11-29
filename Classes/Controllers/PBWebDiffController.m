@@ -1,11 +1,5 @@
 #import "PBWebDiffController.h"
 #import "PBNativeContentView.h"
-#import "PBGitCommit.h"
-#import "PBGitRepository.h"
-#import "PBGitRepository_PBGitBinarySupport.h"
-#import "PBTask.h"
-#import "PBGitBinary.h"
-#import "GitX-Swift.h"
 
 @interface PBWebDiffController () <PBNativeContentViewDelegate>
 @end
@@ -23,22 +17,6 @@
 		PBDiffWindowController *target = notification.target;
 		[notification.observer showDiff:target.diff];
 	}];
-}
-
-- (NSImage *)nativeContentView:(PBNativeContentView *)view imageForPath:(NSString *)path section:(NSUInteger)sectionIndex
-{
-	PBGitCommit *commit = diffController.diffCommit;
-	if (!commit.SHA.length) return nil;
-	PBTask *task = [commit.repository taskWithArguments:@[ @"show", [NSString stringWithFormat:@"%@:%@", commit.SHA, path] ]];
-	if (![task launchTask:nil]) return nil;
-	NSString *launchPath = [PBGitBinary path];
-	NSData *data = launchPath ? [PBLFSContentResolver displayDataForData:task.standardOutputData
-																	path:path
-														   gitLaunchPath:launchPath
-															gitDirectory:commit.repository.gitURL.path
-														workingDirectory:commit.repository.workingDirectoryURL.path] :
-								task.standardOutputData;
-	return data ? [[NSImage alloc] initWithData:data] : nil;
 }
 
 - (void)didLoad

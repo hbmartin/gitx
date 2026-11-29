@@ -215,6 +215,32 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(comparison.files.first?.new?.text, "func stored() -> Int { 2 }\n")
     }
 
+    func testPointerTextGitLFSDoesNotTrackIsSourceAndAStoredObjectOverTheBlobLimitIsRefused() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        let pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:\(String(repeating: "a", count: 64))\nsize 4096\n"
+        try fixture.write("let notes = 1\n", to: "Notes.swift")
+        let base = try fixture.commit("base")
+        try fixture.write(pointer, to: "Notes.swift")
+        let untracked = try fixture.commit("pointer text")
+
+        let ordinary = try await successfulComparison(repositoryURL: fixture.url, base: base, target: untracked)
+        XCTAssertEqual(ordinary.files.first?.new?.text, pointer, "Without the lfs filter attribute the blob is source")
+
+        let content = Data(String(repeating: "let large = 1\n", count: 32).utf8)
+        let oid = SHA256.hash(data: content).map { String(format: "%02x", $0) }.joined()
+        let objects = fixture.url
+            .appendingPathComponent(".git/lfs/objects/\(oid.prefix(2))/\(oid.dropFirst(2).prefix(2))", isDirectory: true)
+        try FileManager.default.createDirectory(at: objects, withIntermediateDirectories: true)
+        try content.write(to: objects.appendingPathComponent(oid))
+        try fixture.write("*.swift filter=lfs diff=lfs merge=lfs -text\n", to: ".gitattributes")
+        try fixture.write("version https://git-lfs.github.com/spec/v1\noid sha256:\(oid)\nsize \(content.count)\n", to: "Notes.swift")
+        let stored = try fixture.commit("stored object")
+
+        let message = await failedComparison(repositoryURL: fixture.url, base: base, target: stored, maximumBlobBytes: 256)
+        XCTAssertTrue(message.contains("Notes.swift"), message)
+    }
+
     func testMissingRepositoryIsRejectedBeforeLaunchingGit() async {
         let repositoryURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("gitx-missing-history-flow-repository-\(UUID().uuidString)")

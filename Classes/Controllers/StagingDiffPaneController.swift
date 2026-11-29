@@ -114,9 +114,9 @@ private nonisolated struct StagingDiscardCapture {
     static let defaultCaptureBudget: TimeInterval = 30
     let runner: IndexCommandRunning
     let service: IndexMutationService
-    var timeout: TimeInterval = Self.defaultCaptureBudget
+    let timeout: TimeInterval
     var clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
-    var shouldCancel: () -> Bool = { false }
+    let shouldCancel: () -> Bool
 
     /// Every query and hash chunk shares one monotonic capture budget.
     func snapshot(_ requests: [StagingDiffLoadRequest], parentTree: String) throws -> StagingDiscardSnapshot {
