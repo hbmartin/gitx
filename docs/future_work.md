@@ -66,12 +66,8 @@ obstructions without traversing existing submodule directories. Staged gitlink
 type changes are refused before any backup or reset is attempted.
 
 Recovery of expired objects, recursive submodule reset, and hard-reset handling
-of incomplete or hidden-index previews remain outside this surface. The next
-approved slices are visible history-search modes and shared named searches, and
-passive LFS diagnostics with explicit current-revision downloads. GitHub.com
+of incomplete or hidden-index previews remain outside this surface. GitHub.com
 Actions inspection through Pull Requests and Attention shipped under ADR 0015.
-GitHub.com Actions inspection and rerun-failed through Pull Requests and
-Attention.
 
 ## Git LFS Boundary
 
@@ -87,9 +83,6 @@ for revisions other than the checkout, `git lfs prune` and `migrate`, progress
 for `file://` remotes (git-lfs writes none), and downloading a single path
 whose name contains a comma. GitX's own checkout, reset and stash commands keep
 running whatever filters the repository configures.
-approved slices are passive LFS diagnostics with explicit current-revision
-downloads, and GitHub.com Actions inspection and rerun-failed through Pull
-Requests and Attention.
 
 ## History Search Boundary
 

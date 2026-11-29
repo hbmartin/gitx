@@ -990,9 +990,11 @@ struct ForgeReadSurfaceAccumulator: Sendable {
 }
 
 struct ForgeReadInspectorMetadata: Equatable, Sendable {
+    enum Kind: Equatable, Sendable { case detail, checks }
     let title: String
     let value: String
     let isUnavailable: Bool
+    var kind: Kind = .detail
 }
 
 struct ForgeReadTimelinePresentation: Equatable, Sendable {
@@ -1057,7 +1059,7 @@ enum ForgeReadInspectorPresenter {
                 case .unknown: "Unknown"
                 }
             },
-            readMetadata("Checks", section: details.checks, value: checkList),
+            readMetadata("Checks", section: details.checks, value: checkList, kind: .checks),
         ]
         let body = markdown(details.bodyMarkdown)
         let timeline = timeline(details.timeline)
@@ -1156,16 +1158,18 @@ enum ForgeReadInspectorPresenter {
     private static func readMetadata<Value: Codable & Hashable & Sendable>(
         _ title: String,
         section: ForgeReadSection<Value>,
-        value: (Value) -> String
+        value: (Value) -> String,
+        kind: ForgeReadInspectorMetadata.Kind = .detail
     ) -> ForgeReadInspectorMetadata {
         switch section {
         case let .available(content):
-            ForgeReadInspectorMetadata(title: title, value: value(content), isUnavailable: false)
+            ForgeReadInspectorMetadata(title: title, value: value(content), isUnavailable: false, kind: kind)
         case let .unavailable(reason):
             ForgeReadInspectorMetadata(
                 title: title,
                 value: unavailableDescription(reason),
-                isUnavailable: true
+                isUnavailable: true,
+                kind: kind
             )
         }
     }

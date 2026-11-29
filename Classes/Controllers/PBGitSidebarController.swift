@@ -97,8 +97,8 @@ open class PBGitSidebarController: PBViewController, NSMenuDelegate, NSOutlineVi
 
     private static let logger = Logger(subsystem: "com.gitx.gitx", category: "RepositorySidebar")
     /// Saves a chosen Forge Repository Binding. Tests replace it to exercise a failed save.
-    static var saveForgeBinding: @MainActor (RepositoryForgeCoordinator, RepositoryForgeBindingCandidate) throws -> Void = {
-        _ = try $0.select(candidate: $1)
+    static var saveForgeBinding: @MainActor (RepositoryForgeCoordinator, RepositoryForgeBindingCandidate, Data?) throws -> Void = {
+        _ = try $0.confirmChoice($1, replacing: $2)
     }
 
     @IBOutlet private weak var window: NSWindow?
@@ -359,9 +359,10 @@ open class PBGitSidebarController: PBViewController, NSMenuDelegate, NSOutlineVi
                 sidebar.restoringSidebarSelection {
                     let selected = sidebar.selectedItem() as? PBSourceViewGitWorktreeItem
                     let selectedReflog = sidebar.isReflogSelected
+                    let selectedForge = sidebar.selectedForgeSurface()
                     let revision = sidebar.repository?.currentBranch
                     sidebar.sourceView?.reloadData()
-                    if sidebar.restoreReflogSelection(selectedReflog) {
+                    if sidebar.restoreReflogSelection(selectedReflog) || sidebar.restoreForgeSelection(selectedForge) {
                         return
                     }
                     let policy = WorktreeSidebarSelectionPolicy(selected: selected, viewedRevision: revision, origin: sidebar.worktreeHistoryOrigin)
@@ -674,14 +675,17 @@ open class PBGitSidebarController: PBViewController, NSMenuDelegate, NSOutlineVi
         }
 
         populateList()
-        var restored = restoreReflogSelection(selectedReflog) || restoreWorktreeSelection(selectedWorktree)
+        let restoredSurface = restoreReflogSelection(selectedReflog) || restoreWorktreeSelection(selectedWorktree)
             || restoreForgeSelection(selectedForgeSurface)
-        if !restored, let viewedRevision, let item = item(for: viewedRevision) {
+        var restoredRevision = false
+        if !restoredSurface, let viewedRevision, let item = item(for: viewedRevision) {
             expandItemAndParents(item)
             select(item)
-            restored = true
+            restoredRevision = true
         }
-        fallBackIfViewedReferenceDisappeared(restored: restored, viewedRevision: viewedRevision, checkedOut: newHead)
+        fallBackIfViewedReferenceDisappeared(
+            restored: restoredRevision, viewedRevision: viewedRevision, checkedOut: newHead, preservingSurface: restoredSurface
+        )
 
         let previousHeadName = lastKnownHeadRef?.simpleRef() ?? "(none)"
         let newHeadName = newHead?.simpleRef() ?? "(none)"
@@ -696,14 +700,15 @@ open class PBGitSidebarController: PBViewController, NSMenuDelegate, NSOutlineVi
     final func fallBackIfViewedReferenceDisappeared(
         restored: Bool,
         viewedRevision: PBGitRevSpecifier?,
-        checkedOut: PBGitRevSpecifier?
+        checkedOut: PBGitRevSpecifier?,
+        preservingSurface: Bool = false
     ) {
-        guard let repository else { return }
-        let viewedRef = viewedRevision.flatMap { $0.isSimpleRef ? $0.ref() : nil }
+        guard let repository, let viewedRef = viewedRevision?.ref(), viewedRef.ref.hasPrefix("refs/") else { return }
+        let referenceSurvives = repository.refExists(viewedRef)
         let fallback = SidebarSelectionFallbackPolicy.resolve(
-            restoredSelection: restored,
-            viewedReferenceName: viewedRef?.ref,
-            viewedReferenceSurvives: viewedRef.map { repository.refExists($0) } ?? false,
+            restoredSelection: restored && referenceSurvives,
+            viewedReferenceName: viewedRef.ref,
+            viewedReferenceSurvives: referenceSurvives,
             checkedOutReferenceName: checkedOut?.simpleRef()
         )
         switch fallback {
@@ -714,7 +719,7 @@ open class PBGitSidebarController: PBViewController, NSMenuDelegate, NSOutlineVi
         case let .checkedOutBranch(announcement):
             guard let checkedOut else { return }
             repository.currentBranch = checkedOut
-            if let item = item(for: checkedOut) ?? add(revision: checkedOut) {
+            if !preservingSurface, let item = item(for: checkedOut) ?? add(revision: checkedOut) {
                 expandItemAndParents(item)
                 select(item)
             }
@@ -932,6 +937,7 @@ open class PBGitSidebarController: PBViewController, NSMenuDelegate, NSOutlineVi
     private func chooseForgeBinding() {
         guard !hasClosed, let repository else { return }
         let coordinator = RepositoryForgeCoordinator(repository: repository)
+        let expectedBinding = coordinator.bindingChoicePayload
         let resolution = coordinator.resolveBinding()
         guard resolution.kind == .requiresChoice else { return }
         let presenter = AppKitRepositoryForgeLinkAlertPresenter(
@@ -941,7 +947,7 @@ open class PBGitSidebarController: PBViewController, NSMenuDelegate, NSOutlineVi
         presenter.chooseBinding(from: resolution.candidates) { [weak self] candidate in
             guard let self, !self.hasClosed, let candidate else { return }
             do {
-                try Self.saveForgeBinding(coordinator, candidate)
+                try Self.saveForgeBinding(coordinator, candidate, expectedBinding)
                 self.collaborationController?.repositoryBindingDidChange()
                 self.populateList()
             } catch {

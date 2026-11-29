@@ -1159,7 +1159,7 @@ final class RepositoryToolbarController: NSObject, NSToolbarDelegate, NSMenuDele
         case Item.terminal:
             return Descriptor(label: "Terminal", toolTip: "Open the repository in the configured terminal", symbol: "terminal", action: #selector(PBGitWindowController.openInTerminal(_:)), topColor: grayTop, bottomColor: grayBottom)
         case Item.repositorySettings:
-            return Descriptor(label: "Repo Settings", toolTip: "Open settings for this repository", symbol: "gearshape", action: #selector(PBGitWindowController.showRepositorySettings(_:)), topColor: grayTop, bottomColor: grayBottom)
+            return Descriptor(label: "Repository Configuration", toolTip: "Open the configuration for this repository", symbol: "gearshape", action: #selector(PBGitWindowController.showRepositorySettings(_:)), topColor: grayTop, bottomColor: grayBottom)
         case Item.addRemote:
             return Descriptor(label: "Add Remote", toolTip: "Add a repository remote", symbol: "network.badge.shield.half.filled", action: #selector(PBGitWindowController.addRemote(_:)), topColor: blueTop, bottomColor: blueBottom)
         case Item.createBranch:

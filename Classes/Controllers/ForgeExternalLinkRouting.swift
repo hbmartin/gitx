@@ -278,13 +278,17 @@ final class ForgeCentralDestinationRouter: ForgeMarkdownNavigationRouting, Forge
     }
 
     func activateMarkdownLink(_ target: ForgeMarkdownLinkTarget) {
+        activateMarkdownLink(target, presenting: nil)
+    }
+
+    func activateMarkdownLink(_ target: ForgeMarkdownLinkTarget, presenting window: NSWindow?) {
         do {
             let activation = try ForgeMarkdownLinkActivationPolicy.activation(
                 for: target,
                 boundTo: repository,
                 trustedExternalOrigins: trustedOrigins.origins()
             )
-            handle(activation, source: "markdown")
+            handle(activation, source: "markdown", presenting: window)
         } catch {
             logger.error("Rejected invalid sanitized Markdown link activation")
         }
@@ -316,7 +320,7 @@ final class ForgeCentralDestinationRouter: ForgeMarkdownNavigationRouting, Forge
         }
     }
 
-    private func handle(_ activation: ForgeMarkdownLinkActivation, source: String) {
+    private func handle(_ activation: ForgeMarkdownLinkActivation, source: String, presenting window: NSWindow? = nil) {
         switch activation {
         case .scrollToHeading:
             logger.debug("Ignored heading activation outside the native Markdown view")
@@ -338,7 +342,13 @@ final class ForgeCentralDestinationRouter: ForgeMarkdownNavigationRouting, Forge
             logger.info("Opened validated HTTPS Forge link source=\(source, privacy: .public)")
         case let .confirmHTTPS(confirmation):
             logger.info("Requesting confirmation for cross-origin HTTPS Forge link")
-            confirmations.confirmExternalLink(confirmation) { [weak self] decision in
+            let presenter: any ForgeLinkConfirmationPresenting
+            if let window {
+                presenter = AppKitForgeLinkConfirmationPresenter(windowProvider: { window })
+            } else {
+                presenter = confirmations
+            }
+            presenter.confirmExternalLink(confirmation) { [weak self] decision in
                 guard let self else { return }
                 guard case let .open(alwaysTrustOrigin) = decision else {
                     self.logger.info("Cancelled cross-origin HTTPS Forge link")

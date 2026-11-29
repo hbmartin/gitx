@@ -635,7 +635,9 @@ final class ForgeAttentionViewController: NSSplitViewController, NSTableViewData
         guard let workflowInspection, let pullRequest = selectedFailedCheckPullRequest, let window = view.window else { return }
         Self.logger.info("Showing failed jobs for an Attention item")
         let sheet = ForgeWorkflowChecksSheet(service: workflowInspection, pullRequest: pullRequest)
-        sheet.checks.openTarget = { [weak self] target in self?.inspectorController.openWorkflowTarget(target) }
+        sheet.checks.openTarget = { [weak self, weak sheet] target in
+            self?.inspectorController.openWorkflowTarget(target, presenting: sheet?.panel)
+        }
         failedJobsSheet = sheet
         sheet.present(for: window) { [weak self] in self?.failedJobsSheet = nil }
     }

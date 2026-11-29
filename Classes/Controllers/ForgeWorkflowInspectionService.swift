@@ -23,15 +23,17 @@ struct ForgeWorkflowInspection: Equatable, Sendable {
     let permissionsURL: URL?
     /// Whether GitHub left some of the answer out.
     let isPartial: Bool
+    var accessUnavailable: ForgeCapabilityUnavailableReason?
 
-    func replacingSnapshot(_ snapshot: ForgeCommitWorkflowSnapshot, isPartial: Bool) -> ForgeWorkflowInspection {
+    func replacingSnapshot(_ snapshot: ForgeCommitWorkflowSnapshot, isPartial: Bool, permissionsURL: URL? = nil) -> ForgeWorkflowInspection {
         ForgeWorkflowInspection(
             pullRequest: pullRequest,
             commit: commit,
             snapshot: snapshot,
-            access: access,
-            permissionsURL: permissionsURL,
-            isPartial: self.isPartial || isPartial
+            access: snapshot.actionsUnavailable ? .denied : access,
+            permissionsURL: permissionsURL ?? self.permissionsURL,
+            isPartial: self.isPartial || isPartial,
+            accessUnavailable: accessUnavailable
         )
     }
 }
@@ -79,6 +81,16 @@ protocol ForgeWorkflowReading: Sendable {
     ) async throws -> ForgeWorkflowReadPage<ForgeCommitWorkflowSnapshot>
     func jobs(of suite: ForgeWorkflowRun, after: ForgePageCursor) async throws -> ForgeWorkflowReadPage<ForgeWorkflowPage<ForgeWorkflowJob>>
     func steps(of job: ForgeWorkflowJob) async throws -> ForgeWorkflowReadPage<ForgeWorkflowPage<ForgeWorkflowStep>>
+    func steps(of job: ForgeWorkflowJob, after: ForgePageCursor) async throws -> ForgeWorkflowReadPage<ForgeWorkflowPage<ForgeWorkflowStep>>
+    func allowActionsRetry() async
+}
+
+extension ForgeWorkflowReading {
+    func steps(of _: ForgeWorkflowJob, after _: ForgePageCursor) async throws -> ForgeWorkflowReadPage<ForgeWorkflowPage<ForgeWorkflowStep>> {
+        try ForgeWorkflowReadPage(value: ForgeWorkflowPage(items: []), isPartial: false, permissionsURL: nil)
+    }
+
+    func allowActionsRetry() async {}
 }
 
 /// Decides whether to ask for workflow runs and what the answer proves about the credential.
@@ -138,7 +150,10 @@ final class ForgeWorkflowInspectionService {
 
     private let reader: any ForgeWorkflowReading
     private var inspections: [ForgeCommitID: ForgeWorkflowInspection] = [:]
+    private var cachedCapability: ForgeOperationCapability?
+    private var deniedCommits: Set<ForgeCommitID> = []
     private var steps: [ForgeObjectID: [ForgeWorkflowStep]] = [:]
+    private var refreshGenerations: [ForgeCommitID: UInt64] = [:]
     private var generation: UInt64 = 0
 
     init(reader: any ForgeWorkflowReading) {
@@ -167,27 +182,63 @@ final class ForgeWorkflowInspectionService {
         if !refresh, let cached = inspections[commit] {
             return cached
         }
+        if refresh {
+            generation &+= 1
+            steps.removeAll()
+            refreshGenerations[commit] = generation
+        }
         let started = generation
+        defer {
+            if refresh, refreshGenerations[commit] == started {
+                refreshGenerations[commit] = nil
+            }
+        }
         Self.logger.info("Reading workflow runs pr=\(pullRequest.number.rawValue) refresh=\(refresh)")
-        let capability = try await read { try await reader.readCapability() }
-        let includeWorkflowRuns = ForgeWorkflowAccessPolicy.includesWorkflowRuns(capability)
+        let capability: ForgeOperationCapability
+        if let cachedCapability {
+            capability = cachedCapability
+        } else {
+            do {
+                capability = try await read { try await reader.readCapability() }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                Self.logger.notice("Actions capability unavailable; reading ordinary checks")
+                capability = .unavailable(.authorizationEvidenceUnavailable)
+            }
+        }
+        let includeWorkflowRuns = ForgeWorkflowAccessPolicy.includesWorkflowRuns(capability) && !deniedCommits.contains(commit)
         let page = try await read {
             try await reader.commitWorkflowRuns(commit: commit, includeWorkflowRuns: includeWorkflowRuns, after: nil)
         }
-        if let (outcome, attempt) = ForgeWorkflowAccessPolicy.outcome(capability, snapshot: page.value) {
+        guard started == generation, page.value.commit == commit else { throw ForgeWorkflowInspectionError.superseded }
+        if includeWorkflowRuns, let (outcome, attempt) = ForgeWorkflowAccessPolicy.outcome(capability, snapshot: page.value) {
             Self.logger.notice("Recorded unverified Actions read outcome=\(String(describing: outcome), privacy: .public)")
             await reader.record(outcome, for: attempt)
         }
         guard started == generation else { throw ForgeWorkflowInspectionError.superseded }
-        guard page.value.commit == commit else { throw ForgeWorkflowInspectionError.superseded }
+        if page.value.actionsUnavailable {
+            deniedCommits.insert(commit)
+        }
+        let unavailable: ForgeCapabilityUnavailableReason? = if case let .unavailable(reason) = capability {
+            reason
+        } else {
+            nil
+        }
         let inspection = ForgeWorkflowInspection(
             pullRequest: pullRequest.number,
             commit: commit,
             snapshot: page.value,
-            access: ForgeWorkflowAccessPolicy.access(capability, snapshot: page.value),
-            permissionsURL: page.permissionsURL,
-            isPartial: page.isPartial
+            access: deniedCommits.contains(commit) ? .denied : ForgeWorkflowAccessPolicy.access(capability, snapshot: page.value),
+            permissionsURL: page.permissionsURL ?? inspections[commit]?.permissionsURL,
+            isPartial: page.isPartial,
+            accessUnavailable: unavailable
         )
+        if page.value.actionsUnavailable {
+            cachedCapability = .unavailable(.missingPermission(.actions))
+        } else if unavailable != .authorizationEvidenceUnavailable {
+            cachedCapability = capability
+        }
         inspections[commit] = inspection
         Self.logger.info("Read workflow runs suites=\(page.value.suites.items.count) access=\(String(describing: inspection.access), privacy: .public) partial=\(page.isPartial)")
         return inspection
@@ -195,29 +246,53 @@ final class ForgeWorkflowInspectionService {
 
     /// Reads the next page of check suites.
     func loadMoreSuites(_ inspection: ForgeWorkflowInspection) async throws -> ForgeWorkflowInspection {
-        guard let cursor = inspection.snapshot.suites.nextCursor else { return inspection }
+        guard refreshGenerations[inspection.commit] == nil, let snapshot = inspections[inspection.commit] else {
+            throw ForgeWorkflowInspectionError.superseded
+        }
+        guard let cursor = snapshot.snapshot.suites.nextCursor else { return snapshot }
         let started = generation
         let page = try await read {
             try await reader.commitWorkflowRuns(
                 commit: inspection.commit,
-                includeWorkflowRuns: inspection.access != .denied,
+                includeWorkflowRuns: snapshot.access != .denied,
                 after: cursor
             )
         }
-        guard started == generation, inspections[inspection.commit] != nil else { throw ForgeWorkflowInspectionError.superseded }
-        let merged = try inspection.replacingSnapshot(inspection.snapshot.appendingSuites(page.value), isPartial: page.isPartial)
+        guard started == generation, let beforeRecording = inspections[inspection.commit],
+              beforeRecording.snapshot.suites.nextCursor == cursor
+        else { throw ForgeWorkflowInspectionError.superseded }
+        if let capability = cachedCapability,
+           let (outcome, attempt) = ForgeWorkflowAccessPolicy.outcome(capability, snapshot: page.value)
+        {
+            await reader.record(outcome, for: attempt)
+        }
+        guard started == generation, let current = inspections[inspection.commit],
+              current.snapshot.suites.nextCursor == cursor
+        else { throw ForgeWorkflowInspectionError.superseded }
+        if page.value.actionsUnavailable {
+            deniedCommits.insert(inspection.commit)
+            cachedCapability = .unavailable(.missingPermission(.actions))
+        }
+        let merged = try current.replacingSnapshot(
+            current.snapshot.appendingSuites(page.value), isPartial: page.isPartial, permissionsURL: page.permissionsURL
+        )
         inspections[inspection.commit] = merged
         return merged
     }
 
     /// Reads the next page of one suite's jobs.
     func loadMoreJobs(of suite: ForgeWorkflowRun, in inspection: ForgeWorkflowInspection) async throws -> ForgeWorkflowInspection {
-        guard let cursor = suite.jobs.nextCursor else { return inspection }
+        guard refreshGenerations[inspection.commit] == nil, let snapshot = inspections[inspection.commit],
+              let currentSuite = snapshot.snapshot.suites.items.first(where: { $0.id == suite.id })
+        else { throw ForgeWorkflowInspectionError.superseded }
+        guard let cursor = currentSuite.jobs.nextCursor else { return snapshot }
         let started = generation
-        let page = try await read { try await reader.jobs(of: suite, after: cursor) }
-        guard started == generation, let current = inspections[inspection.commit] else { throw ForgeWorkflowInspectionError.superseded }
+        let page = try await read { try await reader.jobs(of: currentSuite, after: cursor) }
+        guard started == generation, let current = inspections[inspection.commit],
+              current.snapshot.suites.items.first(where: { $0.id == suite.id })?.jobs.nextCursor == cursor
+        else { throw ForgeWorkflowInspectionError.superseded }
         let suites = try current.snapshot.suites.items.map { $0.id == suite.id ? try $0.appendingJobs(page.value) : $0 }
-        let snapshot = try ForgeCommitWorkflowSnapshot(
+        let updatedSnapshot = try ForgeCommitWorkflowSnapshot(
             repository: current.snapshot.repository,
             commit: current.commit,
             suites: ForgeWorkflowPage(
@@ -227,7 +302,7 @@ final class ForgeWorkflowInspectionService {
             ),
             actionsUnavailable: current.snapshot.actionsUnavailable
         )
-        let merged = current.replacingSnapshot(snapshot, isPartial: page.isPartial)
+        let merged = current.replacingSnapshot(updatedSnapshot, isPartial: page.isPartial)
         inspections[inspection.commit] = merged
         return merged
     }
@@ -238,18 +313,34 @@ final class ForgeWorkflowInspectionService {
             return cached
         }
         let started = generation
-        let page = try await read { try await reader.steps(of: job) }
+        var page = try await read { try await reader.steps(of: job) }
+        var items = page.value.items
+        var cursors: Set<ForgePageCursor> = []
+        var numbers = Set(items.map(\.number))
+        while let cursor = page.value.nextCursor, cursors.insert(cursor).inserted {
+            guard started == generation else { throw ForgeWorkflowInspectionError.superseded }
+            page = try await read { try await reader.steps(of: job, after: cursor) }
+            items.append(contentsOf: page.value.items.filter { numbers.insert($0.number).inserted })
+        }
         guard started == generation else { throw ForgeWorkflowInspectionError.superseded }
-        steps[job.id] = page.value.items
-        return page.value.items
+        steps[job.id] = items
+        return items
     }
 
     /// Forgets every answer, for example after the credential changes.
     func invalidate() {
         generation &+= 1
         inspections.removeAll()
+        cachedCapability = nil
+        deniedCommits.removeAll()
         steps.removeAll()
+        refreshGenerations.removeAll()
         Self.logger.info("Invalidated workflow inspection cache")
+    }
+
+    func allowActionsRetry() async {
+        invalidate()
+        await reader.allowActionsRetry()
     }
 
     static func headCommit(of pullRequest: ForgePullRequestSummary) -> ForgeCommitID? {
@@ -267,8 +358,10 @@ final class ForgeWorkflowInspectionService {
         } catch let GitHubReadError.rateLimited(response) {
             Self.logger.error("Workflow read rate limited")
             throw ForgeWorkflowInspectionError.rateLimited(until: response.rateLimit.retryAt ?? response.rateLimit.resetAt)
+        } catch let ForgeGitHubPullRequestCompositionError.rateLimited(until) {
+            throw ForgeWorkflowInspectionError.rateLimited(until: until)
         } catch {
-            Self.logger.error("Workflow read failed: \(error.localizedDescription, privacy: .public)")
+            Self.logger.error("Workflow read failed: \(error.localizedDescription, privacy: .private)")
             throw ForgeWorkflowInspectionError.readFailed(error.localizedDescription)
         }
     }
@@ -296,6 +389,10 @@ struct ForgeGitHubWorkflowReader: ForgeWorkflowReading {
         await state.recordUnverifiedRead(outcome, for: attempt)
     }
 
+    func allowActionsRetry() async {
+        await state.allowWorkflowReadRetry(accountID: accountID, repository: repository)
+    }
+
     func commitWorkflowRuns(
         commit: ForgeCommitID,
         includeWorkflowRuns: Bool,
@@ -316,6 +413,10 @@ struct ForgeGitHubWorkflowReader: ForgeWorkflowReading {
 
     func steps(of job: ForgeWorkflowJob) async throws -> ForgeWorkflowReadPage<ForgeWorkflowPage<ForgeWorkflowStep>> {
         try await page(adapter.workflowJobSteps(repository: repository, job: job))
+    }
+
+    func steps(of job: ForgeWorkflowJob, after: ForgePageCursor) async throws -> ForgeWorkflowReadPage<ForgeWorkflowPage<ForgeWorkflowStep>> {
+        try await page(adapter.workflowJobSteps(repository: repository, job: job, after: after))
     }
 
     private func page<Value>(_ result: GitHubReadResult<Value>) -> ForgeWorkflowReadPage<Value> {

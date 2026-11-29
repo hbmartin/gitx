@@ -87,6 +87,31 @@ final class SidebarSelectionFallbackTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(announcements, [])
     }
 
+    func testViewedCommitByObjectIDSurvivesPassiveReferenceReload() async throws {
+        let fixture = try ReflogGitFixture()
+        defer { fixture.remove() }
+        let sha = try fixture.git(["rev-parse", "HEAD"])
+        try fixture.git(["commit", "--allow-empty", "--quiet", "-m", "Advance the branch"])
+        let repository = try GitXTestGitRepository(url: fixture.url)
+        let owner = GitX.PBGitWindowController()
+        owner.repository = repository
+        owner.showWindow(nil)
+        defer { owner.close(); repository.worktreeService.cancel() }
+        let sidebar = try XCTUnwrap(owner.sidebarViewController)
+        let revision = PBGitRevSpecifier(ref: PBGitRef(string: sha))
+        repository.currentBranch = try XCTUnwrap(repository.addBranch(revision))
+        sidebar.selectCurrentBranch()
+
+        try fixture.git(["branch", "topic"])
+        repository.reloadRefs()
+        await waitUntil { repository.branches.contains { $0.simpleRef() == "refs/heads/topic" } }
+        sidebar.reloadSidebarAfterReferencesChange()
+
+        XCTAssertEqual(repository.currentBranch?.simpleRef(), sha)
+        XCTAssertTrue(repository.branches.contains { $0.simpleRef() == sha })
+        XCTAssertEqual(announcements, [])
+    }
+
     func testDetachedHeadIsShownWhenTheViewedBranchDisappears() async throws {
         let fixture = try ReflogGitFixture()
         defer { fixture.remove() }
@@ -138,7 +163,7 @@ final class SidebarSelectionFallbackTests: XCTestCase, @unchecked Sendable {
         try fixture.git(["remote", "add", "fork", "https://github.com/hbmartin/gitx.git"])
         try fixture.git(["remote", "add", "upstream", "https://github.com/gitx/gitx.git"])
         let originalSave = GitX.PBGitSidebarController.saveForgeBinding
-        GitX.PBGitSidebarController.saveForgeBinding = { _, _ in
+        GitX.PBGitSidebarController.saveForgeBinding = { _, _, _ in
             throw NSError(domain: "GitXTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "The binding could not be saved."])
         }
         defer { GitX.PBGitSidebarController.saveForgeBinding = originalSave }
@@ -154,7 +179,9 @@ final class SidebarSelectionFallbackTests: XCTestCase, @unchecked Sendable {
 
         try outline.selectRowIndexes(IndexSet(integer: XCTUnwrap(row(titled: choiceTitle, in: outline))), byExtendingSelection: false)
         await waitUntil { self.sheet(in: window, containing: "Use Repository") != nil }
-        try window.endSheet(XCTUnwrap(sheet(in: window, containing: "Use Repository")), returnCode: .alertFirstButtonReturn)
+        let chooser = try XCTUnwrap(sheet(in: window, containing: "Use Repository"))
+        try attachScreenshot(of: chooser, named: "Forge-Primary-Repository-Chooser")
+        window.endSheet(chooser, returnCode: .alertFirstButtonReturn)
         await waitUntil { self.sheet(in: window, containing: "The binding could not be saved.") != nil }
         let failure = try XCTUnwrap(sheet(in: window, containing: "The binding could not be saved."))
 
@@ -163,6 +190,32 @@ final class SidebarSelectionFallbackTests: XCTestCase, @unchecked Sendable {
         XCTAssertNotNil(row(titled: choiceTitle, in: outline))
         window.endSheet(failure, returnCode: .alertFirstButtonReturn)
         await waitUntil { window.attachedSheet == nil }
+    }
+
+    func testAStaleForgeChoiceCannotReplaceTheBindingFromAnotherWorktree() throws {
+        let fixture = try ReflogGitFixture()
+        defer { fixture.remove() }
+        try fixture.git(["remote", "add", "fork", "https://github.com/hbmartin/gitx.git"])
+        try fixture.git(["remote", "add", "upstream", "https://github.com/gitx/gitx.git"])
+        let linkedURL = fixture.url.appendingPathComponent("linked", isDirectory: true)
+        try fixture.git(["worktree", "add", "--quiet", "--detach", linkedURL.path, "HEAD"])
+        let repository = try GitXTestGitRepository(url: fixture.url)
+        let linked = try GitXTestGitRepository(url: linkedURL)
+        let settings = GitX.RepositoryUISettings(repository: repository)
+        defer { settings.forgeRepositoryBinding = nil }
+        XCTAssertEqual(settings.repositoryViewStateIdentifier, GitX.RepositoryUISettings(repository: linked).repositoryViewStateIdentifier)
+
+        let mainChoice = GitX.RepositoryForgeCoordinator(repository: repository)
+        let linkedChoice = GitX.RepositoryForgeCoordinator(repository: linked)
+        let expectedMain = mainChoice.bindingChoicePayload
+        let expectedLinked = linkedChoice.bindingChoicePayload
+        let fork = try XCTUnwrap(mainChoice.resolveBinding().candidates.first { $0.localRemoteName == "fork" })
+        let upstream = try XCTUnwrap(linkedChoice.resolveBinding().candidates.first { $0.localRemoteName == "upstream" })
+
+        let saved = try linkedChoice.confirmChoice(upstream, replacing: expectedLinked)
+        XCTAssertThrowsError(try mainChoice.confirmChoice(fork, replacing: expectedMain))
+        XCTAssertEqual(mainChoice.storedBinding, saved)
+        XCTAssertEqual(mainChoice.resolveBinding().repositoryURL?.absoluteString, "https://github.com/gitx/gitx")
     }
 
     private func row(titled title: String, in outline: NSOutlineView) -> Int? {

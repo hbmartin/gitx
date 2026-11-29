@@ -200,6 +200,7 @@ final class ForgeReadSurfaceViewController: NSSplitViewController {
     }
 
     func refresh() {
+        inspectorController.refreshWorkflowChecks()
         reload(query: listController.query)
     }
 
@@ -1163,6 +1164,11 @@ final class ForgeReadInspectorViewController: NSViewController {
     var editPullRequestControl = ForgeMutationControlPresentation.hidden
     /// Reads a pull request's workflow runs; without it the inspector lists checks as one Details row.
     var workflowInspector: ForgeWorkflowInspectionService?
+
+    func refreshWorkflowChecks() {
+        workflowChecksView?.load(refresh: true)
+    }
+
     private(set) weak var workflowChecksView: ForgeWorkflowChecksView?
 
     private let markdownRenderer: any ForgeReadMarkdownRendering
@@ -1420,8 +1426,13 @@ final class ForgeReadInspectorViewController: NSViewController {
         }
         contentStack.addArrangedSubview(separator())
         contentStack.addArrangedSubview(sectionTitle("Details"))
-        for entry in presentation.metadata where workflowPullRequest == nil || entry.title != "Checks" {
-            contentStack.addArrangedSubview(metadataRow(entry))
+        var fallbackChecks: [NSView] = []
+        for entry in presentation.metadata {
+            let row = metadataRow(entry)
+            contentStack.addArrangedSubview(row)
+            if entry.kind == .checks {
+                fallbackChecks.append(row)
+            }
         }
         if let workflowPullRequest, let workflowInspector {
             contentStack.addArrangedSubview(separator())
@@ -1432,7 +1443,6 @@ final class ForgeReadInspectorViewController: NSViewController {
             contentStack.addArrangedSubview(checks)
             checks.widthAnchor.constraint(equalTo: contentStack.widthAnchor, constant: -28).isActive = true
             workflowChecksView = checks
-            checks.start()
         }
 
         contentStack.addArrangedSubview(separator())
@@ -1485,13 +1495,18 @@ final class ForgeReadInspectorViewController: NSViewController {
             continuationButtons.append(button)
             contentStack.addArrangedSubview(button)
         }
-        if presentation.nextCheckCursor != nil, workflowPullRequest == nil {
+        if presentation.nextCheckCursor != nil {
             let button = NSButton(title: "Load More Checks", target: self, action: #selector(loadMoreChecks(_:)))
             button.bezelStyle = .rounded
             button.setAccessibilityIdentifier("ForgeInspectorLoadMoreChecks")
             continuationButtons.append(button)
             contentStack.addArrangedSubview(button)
+            fallbackChecks.append(button)
         }
+        workflowChecksView?.onChecksAvailability = { showRichChecks in
+            fallbackChecks.forEach { $0.isHidden = showRichChecks }
+        }
+        workflowChecksView?.start()
     }
 
     func showContinuationLoading(_ continuation: ForgeReadDetailsContinuation) {
@@ -1842,7 +1857,7 @@ final class ForgeReadInspectorViewController: NSViewController {
 
     /// Opens a workflow run or job on GitHub, or another app's check page through the link policy, which
     /// confirms an untrusted origin first.
-    func openWorkflowTarget(_ target: ForgeWorkflowLinkTarget) {
+    func openWorkflowTarget(_ target: ForgeWorkflowLinkTarget, presenting window: NSWindow? = nil) {
         switch target {
         case let .destination(destination):
             destinationRouter.openInBrowser(destination: destination)
@@ -1850,7 +1865,11 @@ final class ForgeReadInspectorViewController: NSViewController {
             guard let router = destinationRouter as? any ForgeMarkdownNavigationRouting,
                   let link = try? ForgeHTTPSLink(url.absoluteString)
             else { return }
-            router.activateMarkdownLink(.https(link))
+            if let window, let central = router as? ForgeCentralDestinationRouter {
+                central.activateMarkdownLink(.https(link), presenting: window)
+            } else {
+                router.activateMarkdownLink(.https(link))
+            }
         }
     }
 
