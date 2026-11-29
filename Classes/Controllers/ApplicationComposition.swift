@@ -116,16 +116,22 @@ final nonisolated class ApplicationComposition: NSObject {
 
     @objc(startupUserDefaults)
     static func startupUserDefaults() -> UserDefaults {
-        let environment = ProcessInfo.processInfo.environment
+        // Stop an invalid test launch before it can write to the real preferences.
+        try! startupUserDefaults(environment: ProcessInfo.processInfo.environment)
+    }
+
+    private enum PreferencesLaunchError: Error {
+        case invalidTestSuite
+    }
+
+    static func startupUserDefaults(environment: [String: String]) throws -> UserDefaults {
         guard let name = environment["GITX_UITEST_PREFERENCES_SUITE"] else { return .standard }
         let prefix = "gitx.uitest."
         guard environment["GITX_UITEST_REPO"]?.isEmpty == false,
               name.hasPrefix(prefix),
               UUID(uuidString: String(name.dropFirst(prefix.count))) != nil,
               let defaults = UserDefaults(suiteName: name)
-        else {
-            preconditionFailure("Invalid GitX UI test preferences suite")
-        }
+        else { throw PreferencesLaunchError.invalidTestSuite }
         return defaults
     }
 

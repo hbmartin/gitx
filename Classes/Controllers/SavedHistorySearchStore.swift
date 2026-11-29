@@ -48,7 +48,7 @@ final class SavedHistorySearchStore {
     private static let recentsKey = ApplicationPreferenceKey.historySearchRecents.rawValue
 
     private let preferences: ApplicationPreferences
-    private let notificationCenter: NotificationCenter
+    let notificationCenter: NotificationCenter
 
     init(
         preferences: ApplicationPreferences = ApplicationComposition.shared.applicationPreferences,

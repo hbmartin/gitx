@@ -60,6 +60,22 @@ final class SavedHistorySearchStoreTests: XCTestCase, @unchecked Sendable {
 
     // MARK: Saved searches
 
+    func testUITestLaunchPreferencesUseAnIsolatedDomainAndRejectAnUnsafeSuite() throws {
+        let suite = "gitx.uitest.\(UUID().uuidString)"
+        let environment = ["GITX_UITEST_REPO": "/tmp/gitx-fixture", "GITX_UITEST_PREFERENCES_SUITE": suite]
+        let launchDefaults = try GitX.ApplicationComposition.startupUserDefaults(environment: environment)
+        defer { launchDefaults.removePersistentDomain(forName: suite) }
+        let key = "GitXTests.LaunchPreference.\(UUID().uuidString)"
+        launchDefaults.set("fixture-only", forKey: key)
+        XCTAssertEqual(UserDefaults(suiteName: suite)?.string(forKey: key), "fixture-only")
+        XCTAssertNil(UserDefaults.standard.object(forKey: key))
+        XCTAssertTrue(try GitX.ApplicationComposition.startupUserDefaults(environment: [:]) === UserDefaults.standard)
+        XCTAssertThrowsError(try GitX.ApplicationComposition.startupUserDefaults(environment: ["GITX_UITEST_PREFERENCES_SUITE": suite]))
+        XCTAssertThrowsError(try GitX.ApplicationComposition.startupUserDefaults(environment: [
+            "GITX_UITEST_REPO": "/tmp/gitx-fixture", "GITX_UITEST_PREFERENCES_SUITE": "gitx.uitest.not-a-uuid",
+        ]))
+    }
+
     func testSavingPersistsTheLibraryForEveryStoreAndAnnouncesEachChange() throws {
         let posted = try notificationCount(.savedHistorySearchesDidChange) {
             let saved = try store.save(name: " Ada ", query: raw).get()

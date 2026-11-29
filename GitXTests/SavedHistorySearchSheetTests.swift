@@ -203,11 +203,15 @@ final class SavedHistorySearchSheetTests: XCTestCase, @unchecked Sendable {
 
     // MARK: Saved Searches sheet
 
-    private func makeManageSheet(onApply: @escaping (SavedHistorySearch) -> Void = { _ in }) -> GitX.SavedHistorySearchesSheetController {
+    private func makeManageSheet(
+        chooseBackupDestination: GitX.SavedHistorySearchesSheetController.BackupDestinationChooser? = nil,
+        onApply: @escaping (SavedHistorySearch) -> Void = { _ in }
+    ) -> GitX.SavedHistorySearchesSheetController {
         GitX.SavedHistorySearchesSheetController(
             store: store,
             modeLabel: { $0 == .raw ? "Raw" : "Commit (pickaxe)" },
             notificationCenter: notificationCenter,
+            chooseBackupDestination: chooseBackupDestination,
             onApply: onApply
         )
     }
@@ -294,14 +298,97 @@ final class SavedHistorySearchSheetTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(store.library.search(id: original.id)?.name, "Grace")
     }
 
+    func testCorruptLibraryCanBeBackedUpFromItsOwnSheet() throws {
+        let original = Data([0xFF, 0x00, 0x7B])
+        defaults.set(original, forKey: "PBSavedHistorySearches")
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var destination: ((URL?) -> Void)?
+        let sheet = makeManageSheet(chooseBackupDestination: { owner, choose in
+            XCTAssertEqual(owner.title, "Saved Searches")
+            destination = choose
+        })
+        sheet.present(for: window)
+        let button = try XCTUnwrap(button("GitX.SavedSearches.BackUpAndReset", in: sheet.panel.contentView))
+        XCTAssertFalse(button.isHidden)
+        try attachScreenshot(of: sheet.panel, named: "Saved Searches - Back Up and Reset")
+
+        button.performClick(nil)
+        let newer = Data(#"{"version":2,"searches":[]}"#.utf8)
+        defaults.set(newer, forKey: "PBSavedHistorySearches")
+        try XCTUnwrap(destination)(directory.appendingPathComponent("Changed Library.json"))
+        XCTAssertEqual(defaults.data(forKey: "PBSavedHistorySearches"), newer)
+        XCTAssertEqual(sheet.messageField.stringValue, GitX.SavedHistorySearchStoreIssue.libraryChanged.message)
+
+        defaults.set(original, forKey: "PBSavedHistorySearches")
+        button.performClick(nil)
+        let url = directory.appendingPathComponent("Original Library.json")
+        try XCTUnwrap(destination)(url)
+        XCTAssertNil(defaults.data(forKey: "PBSavedHistorySearches"))
+        XCTAssertEqual(try Data(contentsOf: url), original)
+        XCTAssertTrue(sheet.messageField.isHidden)
+        XCTAssertTrue(button.isHidden)
+    }
+
+    func testCancellingNativeBackupKeepsTheCorruptLibrary() throws {
+        let original = Data([0xFF])
+        defaults.set(original, forKey: "PBSavedHistorySearches")
+        let sheet = makeManageSheet()
+        sheet.present(for: window)
+        let backup = try XCTUnwrap(button("GitX.SavedSearches.BackUpAndReset", in: sheet.panel.contentView))
+        backup.performClick(nil)
+        let deadline = Date().addingTimeInterval(5)
+        while sheet.panel.attachedSheet == nil, Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
+        let chooser = try XCTUnwrap(sheet.panel.attachedSheet)
+        sheet.panel.endSheet(chooser, returnCode: .cancel)
+        chooser.orderOut(nil)
+        XCTAssertEqual(defaults.data(forKey: "PBSavedHistorySearches"), original)
+        XCTAssertFalse(backup.isHidden)
+    }
+
+    func testRecoveryClearsTheLibraryIssueInOtherOpenSheets() throws {
+        defaults.set(Data([0xFF]), forKey: "PBSavedHistorySearches")
+        let other = NSWindow(contentRect: window.frame, styleMask: .titled, backing: .buffered, defer: false)
+        other.isReleasedWhenClosed = false
+        defer {
+            if let attached = other.attachedSheet {
+                other.endSheet(attached, returnCode: .alertSecondButtonReturn)
+                attached.orderOut(nil)
+            }
+            other.close()
+        }
+        let manage = makeManageSheet()
+        manage.present(for: window)
+        let prompt = makePrompt(raw)
+        prompt.present(for: other) { _ in }
+        type("Ada", into: prompt)
+        let save = try XCTUnwrap(button("GitX.SavedSearches.Save", in: other.attachedSheet?.contentView))
+        XCTAssertFalse(save.isEnabled)
+        XCTAssertFalse(manage.messageField.isHidden)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let recoveringStore = GitX.SavedHistorySearchStore(
+            preferences: GitX.ApplicationPreferences(userDefaults: defaults),
+            notificationCenter: notificationCenter
+        )
+        try recoveringStore.backUpAndResetCorruptLibrary(to: url).get()
+        XCTAssertTrue(save.isEnabled)
+        XCTAssertTrue(prompt.messageField.isHidden)
+        XCTAssertTrue(manage.messageField.isHidden)
+    }
+
     func testRunningASavedSearchClosesTheSheetFirst() throws {
         let saved = try store.save(name: "Ada", query: raw).get()
         var applied: [SavedHistorySearch] = []
         var sheetWasOpen: [Bool] = []
-        let sheet = makeManageSheet { [self] search in
+        let sheet = makeManageSheet(onApply: { [self] search in
             applied.append(search)
             sheetWasOpen.append(window.attachedSheet != nil)
-        }
+        })
         sheet.present(for: window)
         sheet.tableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
 

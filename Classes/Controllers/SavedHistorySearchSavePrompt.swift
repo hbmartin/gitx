@@ -56,6 +56,9 @@ final class SavedHistorySearchSavePrompt: NSObject, NSTextFieldDelegate {
             .setAccessibilityIdentifier("GitX.SavedSearches.Cancel")
         alert.accessoryView = makeAccessoryView()
         alert.window.initialFirstResponder = nameField
+        store.notificationCenter.addObserver(
+            self, selector: #selector(savedSearchesDidChange(_:)), name: .savedHistorySearchesDidChange, object: nil
+        )
         updateFeedback()
         let text = query.text
         Self.logger.info("Asking for a name for history search \(text, privacy: .private)")
@@ -88,6 +91,10 @@ final class SavedHistorySearchSavePrompt: NSObject, NSTextFieldDelegate {
         updateFeedback()
     }
 
+    @objc private func savedSearchesDidChange(_: Notification) {
+        updateFeedback()
+    }
+
     private func updateFeedback() {
         let feedback = store.library.nameFeedback(for: nameField.stringValue)
         let issue = store.libraryIssue
@@ -104,6 +111,7 @@ final class SavedHistorySearchSavePrompt: NSObject, NSTextFieldDelegate {
     }
 
     private func finishNaming(_ response: NSApplication.ModalResponse) {
+        store.notificationCenter.removeObserver(self, name: .savedHistorySearchesDidChange, object: nil)
         guard response == .alertFirstButtonReturn else {
             Self.logger.info("Cancelled saving a history search")
             finish(nil)
