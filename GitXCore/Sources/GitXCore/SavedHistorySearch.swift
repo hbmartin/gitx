@@ -177,18 +177,22 @@ public struct SavedHistorySearchLibrary: Equatable, Sendable {
     }
 
     /// Reads a stored library. Entries that cannot be used are dropped and counted, so the caller can log them.
-    /// `isSupported` is false for a payload written by a newer GitX, which the caller must not overwrite.
+    /// The format distinguishes corrupt data eligible for explicit recovery from an unsupported format the caller must preserve.
     public static func decoded(from data: Data?) -> SavedHistorySearchLibraryDecoding {
         guard let data else {
-            return SavedHistorySearchLibraryDecoding(library: SavedHistorySearchLibrary(), droppedEntryCount: 0, isSupported: true)
+            return SavedHistorySearchLibraryDecoding(library: SavedHistorySearchLibrary(), droppedEntryCount: 0, format: .current)
         }
         guard let header = try? JSONDecoder().decode(VersionPayload.self, from: data) else {
-            return SavedHistorySearchLibraryDecoding(library: SavedHistorySearchLibrary(), droppedEntryCount: 0, isSupported: false)
+            return SavedHistorySearchLibraryDecoding(library: SavedHistorySearchLibrary(), droppedEntryCount: 0, format: .corrupt)
         }
         guard header.version == currentVersion else {
-            return SavedHistorySearchLibraryDecoding(library: SavedHistorySearchLibrary(), droppedEntryCount: 0, isSupported: false)
+            return SavedHistorySearchLibraryDecoding(
+                library: SavedHistorySearchLibrary(), droppedEntryCount: 0, format: .unsupportedVersion(header.version)
+            )
         }
-        let entries = (try? JSONDecoder().decode(LossyEntriesPayload.self, from: data))?.searches ?? []
+        guard let entries = (try? JSONDecoder().decode(LossyEntriesPayload.self, from: data))?.searches else {
+            return SavedHistorySearchLibraryDecoding(library: SavedHistorySearchLibrary(), droppedEntryCount: 0, format: .corrupt)
+        }
         var library = SavedHistorySearchLibrary()
         var dropped = 0
         for entry in entries {
@@ -201,7 +205,7 @@ public struct SavedHistorySearchLibrary: Equatable, Sendable {
                 continue
             }
         }
-        return SavedHistorySearchLibraryDecoding(library: library, droppedEntryCount: dropped, isSupported: true)
+        return SavedHistorySearchLibraryDecoding(library: library, droppedEntryCount: dropped, format: .current)
     }
 
     /// Adds a stored search if it is still valid; duplicate names and identities keep the first entry.
@@ -313,9 +317,18 @@ public extension SavedHistorySearchLibrary {
 }
 
 public struct SavedHistorySearchLibraryDecoding: Equatable, Sendable {
+    public enum Format: Equatable, Sendable {
+        case current
+        case corrupt
+        case unsupportedVersion(Int)
+    }
+
     public let library: SavedHistorySearchLibrary
     public let droppedEntryCount: Int
-    public let isSupported: Bool
+    public let format: Format
+    public var isSupported: Bool {
+        format == .current
+    }
 }
 
 /// The most recent history searches, newest first, remembered with their modes.
@@ -349,7 +362,12 @@ public struct HistorySearchRecents: Equatable, Sendable {
 
     /// Converts the search field's old text-only recents, newest first, by giving each one `mode`.
     public static func migrated(legacy: [String], mode: HistorySearchMode) -> HistorySearchRecents {
-        HistorySearchRecents(queries: legacy.map { HistorySearchQuery(mode: mode, text: $0) })
+        HistorySearchRecents(queries: legacy.map { text in
+            guard mode == .raw else { return HistorySearchQuery(mode: mode, text: text) }
+            // Older Raw searches split on whitespace and treated quotes and backslashes as data.
+            let arguments = text.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }
+            return HistorySearchQuery(mode: mode, text: HistorySearchArgumentSyntax.joined(arguments))
+        })
     }
 
     public func encoded() -> Data {

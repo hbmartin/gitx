@@ -31,4 +31,7 @@ NSString *GitXCommandLineSearchQuotedArgument(NSString *argument);
 /// arguments joined by spaces.
 NSString *GitXCommandLineSearchQuery(NSArray<NSString *> *arguments, PBHistorySearchMode mode);
 
+/// A path-mode query after a -- delimiter. Every nonempty argument is an operand.
+NSString *GitXCommandLineLiteralPathQuery(NSArray<NSString *> *paths);
+
 NS_ASSUME_NONNULL_END

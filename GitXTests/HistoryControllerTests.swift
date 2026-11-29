@@ -8,6 +8,9 @@ import XCTest
 @MainActor
 // swift6-safety-justification: XCTest owns the test case lifetime, while every mutable access is confined to the main actor.
 final class HistoryControllerTests: XCTestCase, @unchecked Sendable {
+    private var completedBackgroundSearches = 0
+
+    // swift6-safety-justification: The fixture stores an immutable reference and confines its use to the caller's queue.
     private final class UncheckedSendableBox<Value>: @unchecked Sendable {
         let value: Value
 
@@ -1477,11 +1480,17 @@ final class HistoryControllerTests: XCTestCase, @unchecked Sendable {
 
     func testFlowReviewCommandsRouteFromTheCommitListToTheVisibleFlowTab() throws {
         let presentationKey = "PBHistoryFlowPresentation"
-        let savedPresentation = UserDefaults.standard.object(forKey: presentationKey)
+        let keys = [
+            presentationKey,
+            "PBHistoryFlowSliceDirection",
+            "PBHistoryFlowNoiseLevel",
+            "PBHistoryFlowGroupsByConcern",
+            "PBHistoryFlowExportFormat",
+        ]
+        let savedPreferences = keys.map { ($0, UserDefaults.standard.object(forKey: $0)) }
         defer {
-            UserDefaults.standard.removeObject(forKey: presentationKey)
-            if let savedPresentation {
-                UserDefaults.standard.set(savedPresentation, forKey: presentationKey)
+            for (key, value) in savedPreferences {
+                UserDefaults.standard.set(value, forKey: key)
             }
         }
         UserDefaults.standard.removeObject(forKey: presentationKey)
@@ -6449,8 +6458,18 @@ final class HistoryControllerTests: XCTestCase, @unchecked Sendable {
         let wrapper = try installStaleHistorySearchGitWrapper(started: started, terminated: terminated)
         XCTAssertTrue(PBGitBinary.accept(wrapper.path))
         let searchController = historyController.searchController
+        let savedMode = UserDefaults.standard.object(forKey: "PBHistorySearchMode")
+        defer { UserDefaults.standard.set(savedMode, forKey: "PBHistorySearchMode") }
         let searchField = try XCTUnwrap(searchController.searchField)
         let matches = try XCTUnwrap(searchController.numberOfMatchesField)
+        completedBackgroundSearches = 0
+        let completions = NotificationCenter.default.addObserver(
+            forName: Notification.Name("PBHistoryBackgroundSearchDidFinish"), object: searchController, queue: .main
+        ) { [weak self] _ in
+            // swift6-safety-justification: NotificationCenter delivers this observer on the main queue.
+            MainActor.assumeIsolated { self?.completedBackgroundSearches += 1 }
+        }
+        defer { NotificationCenter.default.removeObserver(completions) }
         func startStaleSearch() {
             for marker in [started, terminated] {
                 try? FileManager.default.removeItem(at: marker)
@@ -6463,16 +6482,14 @@ final class HistoryControllerTests: XCTestCase, @unchecked Sendable {
                 "The superseded history search never started"
             )
         }
-        func waitForStaleSearchToFinish() {
+        func waitForSearchesToFinish(_ count: Int) {
             XCTAssertTrue(
                 waitForCondition(timeout: 10) {
                     FileManager.default.fileExists(atPath: terminated.path)
-                        && searchController.value(forKey: "backgroundSearchTask") == nil
+                        && self.completedBackgroundSearches == count
                 },
                 "The superseded history search did not finish"
             )
-            // Let the superseded task's completion reach the main queue.
-            pumpRunLoop(for: 0.5)
         }
 
         // The running search exits successfully with a match after it is terminated; the newer
@@ -6481,7 +6498,7 @@ final class HistoryControllerTests: XCTestCase, @unchecked Sendable {
         searchField.stringValue = "--grep='unclosed"
         searchController.updateSearch(self)
         XCTAssertEqual(matches.stringValue, "Unclosed quote")
-        waitForStaleSearchToFinish()
+        waitForSearchesToFinish(1)
         XCTAssertEqual(matches.stringValue, "Unclosed quote")
         XCTAssertFalse(searchController.hasSearchResults())
 
@@ -6489,8 +6506,22 @@ final class HistoryControllerTests: XCTestCase, @unchecked Sendable {
         startStaleSearch()
         searchField.stringValue = "--grep=NoCommitHasThisSubject"
         searchController.updateSearch(self)
-        waitForStaleSearchToFinish()
+        waitForSearchesToFinish(3)
         XCTAssertEqual(matches.stringValue, "Not found")
+        XCTAssertFalse(searchController.hasSearchResults())
+
+        startStaleSearch()
+        searchController.searchMode = .basic
+        searchField.stringValue = "NoCommitHasThisSubject"
+        searchController.updateSearch(self)
+        waitForSearchesToFinish(4)
+        XCTAssertEqual(matches.stringValue, "Not found")
+        XCTAssertFalse(searchController.hasSearchResults())
+
+        startStaleSearch()
+        searchController.clearSearch()
+        waitForSearchesToFinish(5)
+        XCTAssertTrue(matches.isHidden)
         XCTAssertFalse(searchController.hasSearchResults())
     }
 
@@ -7550,10 +7581,11 @@ final class HistoryControllerTests: XCTestCase, @unchecked Sendable {
         let terminatedPath = shellSingleQuoted(terminated.path)
         let script = """
         #!/bin/bash
+        terminated=\(terminatedPath)
         for argument in "$@"; do
             if [[ "$argument" == *":Cancelled.swift" ]]; then
                 : > \(startedPath)
-                trap ': > \(terminatedPath); exit 143' TERM
+                trap ': > "$terminated"; exit 143' TERM
                 while true; do
                     sleep 1
                 done
@@ -7574,9 +7606,10 @@ final class HistoryControllerTests: XCTestCase, @unchecked Sendable {
         let terminatedPath = shellSingleQuoted(terminated.path)
         let script = """
         #!/bin/bash
+        terminated=\(terminatedPath)
         for argument in "$@"; do
             if [[ "$argument" == "--grep=GitXStaleHistorySearch" ]]; then
-                trap '/usr/bin/git log -1 --pretty=format:%H; : > \(terminatedPath); exit 0' TERM
+                trap '/usr/bin/git log -1 --pretty=format:%H; : > "$terminated"; exit 0' TERM
                 : > \(startedPath)
                 /bin/sleep 30 &
                 wait $!
@@ -7601,9 +7634,10 @@ final class HistoryControllerTests: XCTestCase, @unchecked Sendable {
         let terminatedPath = shellSingleQuoted(terminated.path)
         let script = """
         #!/bin/bash
+        terminated=\(terminatedPath)
         for argument in "$@"; do
             if [[ "$argument" == "--grep=GitXSlowHistorySearch" ]]; then
-                trap ': > \(terminatedPath); trap - TERM; kill -TERM $$' TERM
+                trap ': > "$terminated"; trap - TERM; kill -TERM $$' TERM
                 : > \(startedPath)
                 /bin/sleep 30 &
                 wait $!

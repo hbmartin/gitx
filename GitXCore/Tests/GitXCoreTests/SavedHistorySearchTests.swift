@@ -157,7 +157,7 @@ final class SavedHistorySearchTests: XCTestCase {
 
         let decoded = SavedHistorySearchLibrary.decoded(from: library.encoded())
 
-        XCTAssertEqual(decoded, SavedHistorySearchLibraryDecoding(library: library, droppedEntryCount: 0, isSupported: true))
+        XCTAssertEqual(decoded, SavedHistorySearchLibraryDecoding(library: library, droppedEntryCount: 0, format: .current))
         let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: library.encoded()) as? [String: Any])
         XCTAssertEqual(payload["version"] as? Int, 1)
     }
@@ -217,16 +217,16 @@ final class SavedHistorySearchTests: XCTestCase {
     func testMissingUnreadableAndNewerLibrariesDecodeEmpty() {
         XCTAssertEqual(
             SavedHistorySearchLibrary.decoded(from: nil),
-            SavedHistorySearchLibraryDecoding(library: SavedHistorySearchLibrary(), droppedEntryCount: 0, isSupported: true)
+            SavedHistorySearchLibraryDecoding(library: SavedHistorySearchLibrary(), droppedEntryCount: 0, format: .current)
         )
-        for data in [Data("garbage".utf8), Data(#"{"version":2,"searches":[]}"#.utf8), Data(#"{"searches":[]}"#.utf8)] {
+        for data in [Data("garbage".utf8), Data(#"{"version":1}"#.utf8), Data(#"{"searches":[]}"#.utf8)] {
             let decoded = SavedHistorySearchLibrary.decoded(from: data)
-            XCTAssertFalse(decoded.isSupported)
+            XCTAssertEqual(decoded.format, .corrupt)
             XCTAssertTrue(decoded.library.searches.isEmpty)
         }
-        let withoutList = SavedHistorySearchLibrary.decoded(from: Data(#"{"version":1}"#.utf8))
-        XCTAssertTrue(withoutList.isSupported)
-        XCTAssertTrue(withoutList.library.searches.isEmpty)
+        let newer = SavedHistorySearchLibrary.decoded(from: Data(#"{"version":2,"searches":[]}"#.utf8))
+        XCTAssertEqual(newer.format, .unsupportedVersion(2))
+        XCTAssertTrue(newer.library.searches.isEmpty)
     }
 
     // MARK: Recents
@@ -263,6 +263,12 @@ final class SavedHistorySearchTests: XCTestCase {
             HistorySearchQuery(mode: .regex, text: "  alpha  "),
             HistorySearchQuery(mode: .regex, text: "beta"),
         ])
+    }
+
+    func testLegacyRawRecentKeepsBackslashesAsLiteralArguments() throws {
+        let query = try XCTUnwrap(HistorySearchRecents.migrated(legacy: [#"--grep A\\B"#], mode: .raw).queries.first)
+        let operands = try HistorySearchArgumentSyntax.arguments(in: query.text).get()
+        XCTAssertEqual(operands.map { Array($0.utf8) }, ["--grep", #"A\\B"#].map { Array($0.utf8) })
     }
 
     func testRecentsRoundTripAndSkipDamagedEntries() {

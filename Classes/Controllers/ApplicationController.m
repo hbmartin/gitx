@@ -48,7 +48,7 @@
 	if (!(self = [super init]))
 		return nil;
 
-	self.composition = [[PBApplicationComposition alloc] initWithUserDefaults:NSUserDefaults.standardUserDefaults];
+	self.composition = [[PBApplicationComposition alloc] initWithUserDefaults:[PBApplicationComposition startupUserDefaults]];
 	[PBApplicationComposition setSharedComposition:self.composition];
 
 	if (![[NSBundle bundleWithPath:@"/System/Library/Frameworks/Quartz.framework/Frameworks/QuickLookUI.framework"] load])
@@ -347,27 +347,10 @@
 	NSString *toolPath = [[NSBundle mainBundle] pathForResource:@"gitx" ofType:@""];
 
 	if (toolPath) {
-		// Escape paths for shell script
-		NSString *escapedToolPath = [toolPath stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"];
-		NSString *escapedInstallPath = [installationPath stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"];
 		NSString *destinationPath = [installationPath stringByAppendingString:installationName];
-		NSString *escapedDestinationPath = [destinationPath stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"];
-
-		// Build shell script with proper error handling
-		NSString *script = [NSString stringWithFormat:
-										 @"do shell script \"mkdir -p '%@' && ln -fs '%@' '%@'\" with administrator privileges",
-										 escapedInstallPath, escapedToolPath, escapedDestinationPath];
-
-		// Execute AppleScript
-		NSAppleScript *appleScript = [[NSAppleScript alloc] initWithSource:script];
-		NSDictionary *errorDict = nil;
-		NSAppleEventDescriptor *result = [appleScript executeAndReturnError:&errorDict];
-
-		if (result && !errorDict) {
-			success = YES;
-		} else {
-			NSLog(@"Installation failed with error: %@", errorDict);
-		}
+		success = [PBCommandLineToolInstallation installToolPath:toolPath
+													 inDirectory:installationPath
+												 destinationPath:destinationPath];
 	}
 
 	NSAlert *alert = [[NSAlert alloc] init];

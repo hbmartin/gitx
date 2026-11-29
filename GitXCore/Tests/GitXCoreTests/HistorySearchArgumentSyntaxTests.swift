@@ -33,11 +33,16 @@ final class HistorySearchArgumentSyntaxTests: XCTestCase {
         XCTAssertEqual(arguments(#"trailing\"#), .success([#"trailing\"#]))
     }
 
-    func testMalformedQuotingAndEmptyArgumentsAreReported() {
+    func testMalformedQuotingIsReportedAndEmptyArgumentsArePreserved() {
         XCTAssertEqual(arguments("don't"), .failure(.unclosedQuote("'")))
         XCTAssertEqual(arguments(#"open "quote"#), .failure(.unclosedQuote("\"")))
-        XCTAssertEqual(arguments("''"), .failure(.emptyArgument(index: 0)))
-        XCTAssertEqual(arguments(#"a "" b"#), .failure(.emptyArgument(index: 1)))
+        XCTAssertEqual(arguments("''"), .success([""]))
+        XCTAssertEqual(arguments(#"a "" b"#), .success(["a", "", "b"]))
+    }
+
+    func testBackslashPreservesTheEntireCRLFInsideAnArgument() throws {
+        let actual = try arguments("before\\\r\nafter").get()
+        XCTAssertEqual(actual.map { Array($0.utf8) }, [Array("before\r\nafter".utf8)])
     }
 
     func testDelimitersFollowedByCombiningMarksAreStillRecognized() {
@@ -54,6 +59,7 @@ final class HistorySearchArgumentSyntaxTests: XCTestCase {
 
     func testQuotedAndJoinedRoundTripThroughTheParser() {
         let corpus = [
+            "",
             "plain",
             "with space",
             "tab\there",
@@ -76,7 +82,8 @@ final class HistorySearchArgumentSyntaxTests: XCTestCase {
         XCTAssertEqual(HistorySearchArgumentSyntax.quoted("it's"), #"'it'\''s'"#)
         XCTAssertEqual(HistorySearchArgumentSyntax.quoted(""), "''")
         for argument in corpus {
-            XCTAssertEqual(arguments(HistorySearchArgumentSyntax.quoted(argument)), .success([argument]), argument)
+            let parsed = try? arguments(HistorySearchArgumentSyntax.quoted(argument)).get()
+            XCTAssertEqual(parsed?.map { Array($0.utf8) }, [Array(argument.utf8)], argument)
         }
         XCTAssertEqual(arguments(HistorySearchArgumentSyntax.joined(corpus)), .success(corpus))
         XCTAssertEqual(HistorySearchArgumentSyntax.joined([]), "")

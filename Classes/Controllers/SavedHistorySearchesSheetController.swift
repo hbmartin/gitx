@@ -22,8 +22,10 @@ final class SavedHistorySearchesSheetController: NSObject {
     let removeButton = NSButton()
     let applyButton = NSButton()
     let doneButton = NSButton()
+    private let backupButton = NSButton()
     let messageField = NSTextField(wrappingLabelWithString: "")
     private(set) var searches: [SavedHistorySearch] = []
+    private var renameAccepted = true
     private weak var hostWindow: NSWindow?
     /// Keeps the controller alive while its sheet is open.
     private var presentedSelf: SavedHistorySearchesSheetController?
@@ -115,11 +117,13 @@ final class SavedHistorySearchesSheetController: NSObject {
         configure(doneButton, title: NSLocalizedString("Done", comment: "Saved Searches: close the sheet"),
                   action: #selector(done(_:)), identifier: "GitX.SavedSearches.Done")
         doneButton.keyEquivalent = "\r"
+        configure(backupButton, title: "Back Up and Reset…", action: #selector(backUpAndReset(_:)),
+                  identifier: "GitX.SavedSearches.BackUpAndReset")
 
         let buttons = NSStackView()
         buttons.orientation = .horizontal
         buttons.spacing = 8
-        buttons.setViews([removeButton], in: .leading)
+        buttons.setViews([removeButton, backupButton], in: .leading)
         buttons.setViews([applyButton, doneButton], in: .trailing)
         let content = NSStackView(views: [title, scrollView, messageField, buttons])
         content.orientation = .vertical
@@ -173,6 +177,11 @@ final class SavedHistorySearchesSheetController: NSObject {
             tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         }
         updateButtons()
+        let issue = store.libraryIssue
+        backupButton.isHidden = issue != .corruptLibrary
+        if let issue {
+            show(issue.message)
+        }
     }
 
     private var selectedSearch: SavedHistorySearch? {
@@ -205,6 +214,7 @@ final class SavedHistorySearchesSheetController: NSObject {
     }
 
     @objc func applySelected(_: Any?) {
+        guard finishRename() else { return }
         guard let search = selectedSearch else { return }
         Self.logger.info("Running saved history search \(search.name, privacy: .private) from the Saved Searches sheet")
         close()
@@ -212,7 +222,28 @@ final class SavedHistorySearchesSheetController: NSObject {
     }
 
     @objc func done(_: Any?) {
+        guard finishRename() else { return }
         close()
+    }
+
+    @objc private func backUpAndReset(_: Any?) {
+        let backup = NSSavePanel()
+        backup.nameFieldStringValue = "Saved Searches Backup.json"
+        backup.message = "Save a copy of the original data before clearing the saved-search library."
+        backup.beginSheetModal(for: panel) { [weak self, backup] response in
+            guard let self, response == .OK, let url = backup.url else { return }
+            switch self.store.backUpAndResetCorruptLibrary(to: url) {
+            case .success:
+                self.show(nil)
+            case let .failure(issue):
+                self.show(issue.message)
+            }
+        }
+    }
+
+    private func finishRename() -> Bool {
+        renameAccepted = true
+        return panel.makeFirstResponder(nil) && renameAccepted
     }
 
     private func close() {
@@ -229,6 +260,7 @@ final class SavedHistorySearchesSheetController: NSObject {
         case .success:
             show(nil)
         case let .failure(issue):
+            renameAccepted = false
             show(issue.message)
             tableView.reloadData(forRowIndexes: IndexSet(integer: row), columnIndexes: IndexSet(integer: 0))
         }
@@ -278,5 +310,11 @@ extension SavedHistorySearchesSheetController: NSTableViewDataSource, NSTableVie
     func controlTextDidEndEditing(_ notification: Notification) {
         guard let field = notification.object as? NSTextField else { return }
         rename(row: tableView.row(for: field), to: field.stringValue)
+    }
+
+    func control(_: NSControl, textView _: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        guard commandSelector == #selector(NSResponder.insertNewline(_:)) else { return false }
+        _ = finishRename()
+        return true
     }
 }

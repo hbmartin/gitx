@@ -24,6 +24,8 @@ typedef NS_ENUM(NSInteger, PBHistorySearchMode) {
 
 PBHistorySearchMode PBSearchModeForInteger(NSInteger modeInteger);
 
+enum { GitXUnknownSavedSearchScriptingError = 18006 };
+
 NS_ASSUME_NONNULL_END
 
 #endif /* PBHistorySearchMode_h */

@@ -42,6 +42,7 @@ final class SavedHistorySearchSheetTests: XCTestCase, @unchecked Sendable {
             backing: .buffered,
             defer: false
         )
+        window.isReleasedWhenClosed = false
     }
 
     private func dismissPresentations() {
@@ -49,6 +50,7 @@ final class SavedHistorySearchSheetTests: XCTestCase, @unchecked Sendable {
             window.endSheet(sheet)
             sheet.orderOut(nil)
         }
+        window?.close()
         window = nil
         defaults.removePersistentDomain(forName: suiteName)
     }
@@ -263,6 +265,35 @@ final class SavedHistorySearchSheetTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(window.attachedSheet)
     }
 
+    func testReturnKeepsARefusedRenameVisibleAndDoneCommitsAnAcceptedRename() throws {
+        let original = try store.save(name: "Ada", query: raw).get()
+        _ = try store.save(name: "Needles", query: pickaxe).get()
+        let sheet = makeManageSheet()
+        window.makeKeyAndOrderFront(nil)
+        sheet.present(for: window)
+
+        func edit(_ name: String) throws -> (NSTextField, NSTextView) {
+            let cell = try XCTUnwrap(sheet.tableView.view(atColumn: 0, row: 0, makeIfNecessary: true) as? NSTableCellView)
+            let field = try XCTUnwrap(cell.textField)
+            XCTAssertTrue(sheet.panel.makeFirstResponder(field))
+            let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+            editor.insertText(name, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+            return (field, editor)
+        }
+
+        let (field, editor) = try edit("Needles")
+        XCTAssertTrue(sheet.control(field, textView: editor, doCommandBy: #selector(NSResponder.insertNewline(_:))))
+        XCTAssertIdentical(window.attachedSheet, sheet.panel)
+        XCTAssertEqual(store.library.search(id: original.id)?.name, "Ada")
+        XCTAssertFalse(sheet.messageField.isHidden)
+        XCTAssertTrue(sheet.messageField.stringValue.contains("Needles"))
+
+        _ = try edit("Grace")
+        sheet.done(nil)
+        XCTAssertNil(window.attachedSheet)
+        XCTAssertEqual(store.library.search(id: original.id)?.name, "Grace")
+    }
+
     func testRunningASavedSearchClosesTheSheetFirst() throws {
         let saved = try store.save(name: "Ada", query: raw).get()
         var applied: [SavedHistorySearch] = []
@@ -295,7 +326,7 @@ final class SavedHistorySearchSheetTests: XCTestCase, @unchecked Sendable {
         sheet.removeSelected(nil)
         XCTAssertEqual(
             sheet.messageField.stringValue,
-            "A newer version of Half Dark saved these searches, so they can’t be changed in this version."
+            "These searches use a format this version of Half Dark can’t change."
         )
     }
 }

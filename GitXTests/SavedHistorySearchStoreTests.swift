@@ -121,7 +121,7 @@ final class SavedHistorySearchStoreTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(defaults.data(forKey: "PBSavedHistorySearches"), newer)
         XCTAssertEqual(
             GitX.SavedHistorySearchStoreIssue.unsupportedLibrary.message,
-            "A newer version of Half Dark saved these searches, so they can’t be changed in this version."
+            "These searches use a format this version of Half Dark can’t change."
         )
         XCTAssertEqual(
             GitX.SavedHistorySearchStoreIssue.library(.emptyName).message,
@@ -143,6 +143,30 @@ final class SavedHistorySearchStoreTests: XCTestCase, @unchecked Sendable {
         let stored = SavedHistorySearchLibrary.decoded(from: defaults.data(forKey: "PBSavedHistorySearches"))
         XCTAssertEqual(stored.droppedEntryCount, 0)
         XCTAssertEqual(stored.library.searches.map(\.name), ["Ada", "Kept"])
+    }
+
+    func testCorruptLibraryIsOnlyResetAfterBackingUpTheOriginalBytes() throws {
+        let corrupt = Data([0xFF, 0x7B, 0x00])
+        defaults.set(corrupt, forKey: "PBSavedHistorySearches")
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let backup = directory.appendingPathComponent("Saved Searches Backup.json")
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        XCTAssertEqual(store.libraryIssue, .corruptLibrary)
+        XCTAssertEqual(store.save(name: "Ada", query: raw), .failure(.corruptLibrary))
+        guard case .failure(.backupFailed) = store.backUpAndResetCorruptLibrary(to: backup) else {
+            return XCTFail("A failed backup must fail the reset")
+        }
+        XCTAssertEqual(defaults.data(forKey: "PBSavedHistorySearches"), corrupt)
+
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let posted = try notificationCount(.savedHistorySearchesDidChange) {
+            try store.backUpAndResetCorruptLibrary(to: backup).get()
+        }
+        XCTAssertEqual(posted, 1)
+        XCTAssertEqual(try Data(contentsOf: backup), corrupt)
+        XCTAssertNil(store.libraryIssue)
+        XCTAssertEqual(try store.save(name: "Ada", query: raw).get().query, raw)
     }
 
     // MARK: Recent searches

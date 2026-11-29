@@ -174,7 +174,9 @@ final class GitXSwiftFeatureTests: XCTestCase {
         XCTAssertEqual(GitXCommandLineSearchQuery(["--path=dir name/a.txt"], .path), "'dir name/a.txt'")
         XCTAssertEqual(GitXCommandLineSearchQuery(["--grep=two words"], .raw), "'--grep=two words'")
         XCTAssertEqual(GitXCommandLineSearchQuery([], .path), "")
-        XCTAssertEqual(GitXCommandLineSearchQuery(["-s", "two", "words"], .basic), " two words")
+        XCTAssertEqual(GitXCommandLineSearchQuery(["-s", "two", "words"], .basic), "two words")
+        XCTAssertEqual(GitXCommandLineLiteralPathQuery(["-setup.sh", "", "two words"]), "-setup.sh 'two words'")
+        XCTAssertEqual(GitXCommandLineSearchQuery(["--raw-search=--grep", ""], .raw), "--grep ''")
         XCTAssertEqual(GitXCommandLineSearchQuery(["--Search=needle"], .pickaxe), "needle")
 
         let roundTrip = PBHistorySearchPolicy.plan(
@@ -345,6 +347,13 @@ final class GitXSwiftFeatureTests: XCTestCase {
         XCTAssertEqual(PBTerminalUtil.shellQuote("/repo/`id`"), "'/repo/`id`'")
         // An embedded single quote is escaped so it cannot terminate the quoting and break out.
         XCTAssertEqual(PBTerminalUtil.shellQuote("/repo/it's mine"), "'/repo/it'\\''s mine'")
+    }
+
+    func testTerminalAndRaycastQuoteEveryLiteralApostrophe() {
+        let path = "/Volumes/Editors'\u{0301} Disk/Half Dark.app"
+        let quoted = "'/Volumes/Editors'\\''\u{0301} Disk/Half Dark.app'"
+        XCTAssertEqual(Array(PBTerminalUtil.shellQuote(path).utf8), Array(quoted.utf8))
+        XCTAssertEqual(Array(PBRaycastScriptCatalog.shellQuoted(path).utf8), Array(quoted.utf8))
     }
 
     func testRecentRepositoryKeyNavigationReportsNoSelectableRowWhenEmpty() {
@@ -1813,6 +1822,12 @@ final class GitXSwiftFeatureTests: XCTestCase {
         XCTAssertTrue(openRepository.contains("APP='/Volumes/Ben'\\''s Disk/Git X.app'"))
         XCTAssertEqual(PBRaycastScriptCatalog.shellQuoted("$(rm -rf ~)"), "'$(rm -rf ~)'")
         XCTAssertEqual(PBRaycastScriptCatalog.shellQuoted("it's"), "'it'\\''s'")
+    }
+
+    func testManagedRaycastScriptPreservesCarriageReturnInTheApplicationPath() throws {
+        let scripts = PBRaycastScriptCatalog.scriptContents(forApplicationPath: "/Applications/Half\rDark.app")
+        let script = try XCTUnwrap(scripts["open-repository.sh"])
+        XCTAssertTrue(script.contains(#"APP='/Applications/Half'$'\r''Dark.app'"#))
     }
 
     func testRaycastScriptsAreValidZshPrograms() throws {

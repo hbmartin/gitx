@@ -60,8 +60,12 @@ final class HistorySearchPolicyTests: XCTestCase {
             .invalid(query: "don't", issue: .unclosedQuote("'"))
         )
         XCTAssertEqual(
-            HistorySearchPolicy.execution(query: "--all ''", mode: .raw),
-            .invalid(query: "--all ''", issue: .emptyArgument(index: 1))
+            HistorySearchPolicy.execution(query: "--grep ''", mode: .raw),
+            .background(query: "--grep ''", arguments: prefix + ["--grep", ""])
+        )
+        XCTAssertEqual(
+            HistorySearchPolicy.execution(query: "file ''", mode: .path),
+            .invalid(query: "file ''", issue: .emptyArgument(index: 1))
         )
         XCTAssertEqual(
             HistorySearchPolicy.execution(query: "don't", mode: .pickaxe),

@@ -28,6 +28,7 @@ final class WindowModalPresentationTests: XCTestCase, @unchecked Sendable {
             "PBRaycastScriptsDirectory",
         ].map(preservePersistentDefault(forKey:))
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 320), styleMask: .titled, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
     }
 
     private func dismissPresentations() {
@@ -36,6 +37,8 @@ final class WindowModalPresentationTests: XCTestCase, @unchecked Sendable {
             window.endSheet(sheet)
             sheet.orderOut(nil)
         }
+        window?.orderOut(nil)
+        window?.close()
         window = nil
         restorers.reversed().forEach { $0() }
         restorers = []
@@ -54,6 +57,30 @@ final class WindowModalPresentationTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(NSApp.modalWindow)
         try end(window.attachedSheet, response: .alertSecondButtonReturn)
         XCTAssertEqual(responses, [.alertSecondButtonReturn])
+    }
+
+    func testCommandLineInstallerPassesPathsAsDataToTheFixedHandler() throws {
+        let tool = "/Volumes/Editors'\u{0301} Disk/Half Dark.app/Contents/Resources/gitx"
+        let directory = "/usr/local/bin/"
+        let destination = directory + "gitx"
+        let event = CommandLineToolInstallation.installationEvent(
+            toolPath: tool,
+            installPath: directory,
+            destinationPath: destination
+        )
+        // Exercise argument delivery without running a shell or requesting authorization.
+        let echo = try XCTUnwrap(NSAppleScript(source: """
+        on installgitx(toolPath, installPath, destinationPath)
+            return {toolPath, installPath, destinationPath}
+        end installgitx
+        """))
+        var error: NSDictionary?
+        let result = try XCTUnwrap(echo.executeAppleEvent(event, error: &error), "\(String(describing: error))")
+        XCTAssertEqual(result.numberOfItems, 3)
+        let actual = (1 ... 3).compactMap { result.atIndex($0)?.stringValue }.map { Array($0.utf8) }
+        XCTAssertEqual(actual, [tool, directory, destination].map { Array($0.utf8) })
+        let installer = try XCTUnwrap(NSAppleScript(source: CommandLineToolInstallation.source))
+        XCTAssertTrue(installer.compileAndReturnError(&error), "\(String(describing: error))")
     }
 
     func testTerminalChooserIsASheetAndOnlyAnAcceptedChoiceIsRemembered() throws {
@@ -159,6 +186,7 @@ final class WindowModalPresentationTests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(panel.canChooseFiles)
         XCTAssertEqual(panel.prompt, "Choose")
         XCTAssertNil(NSApp.modalWindow)
+        try attachScreenshot(of: panel, named: "Raycast-Folder-Chooser-Sheet")
         window.endSheet(panel, returnCode: .cancel)
         try waitUntil { results.count == 1 }
         XCTAssertEqual(results, [nil])

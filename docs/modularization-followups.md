@@ -8,8 +8,8 @@ All six defects are resolved.
 
 1. **Sidebar branch-change selection could use `NSNotFound`.** Resolved by the Swift conversion of `PBGitSidebarController`: the `currentBranch` observer restores selection through `selectCurrentBranch()` and never rebuilds an index set from `selectedRow`.
 2. **Sidebar edit validation emitted a stray log.** Resolved by the same conversion; `outlineView(_:shouldEdit:item:)` rejects editing without logging.
-3. **The search recents separator had the title-item tag.** Resolved: only the "Recent Searches" item carries `NSSearchFieldRecentsTitleMenuItemTag`.
-4. **Raw and path search split on every whitespace character.** Resolved: GitXCore's `HistorySearchArgumentSyntax` tokenizes raw and path searches with single quotes, double quotes, and backslash escapes for whitespace, quotes, and backslash. Repeated whitespace no longer produces empty arguments, and explicitly empty quotes are rejected before Git starts.
+3. **The search menu needs to hide separators with their sections.** The custom Recent Searches menu inserts a separator only when its neighboring section exists. AppKit's template tag also supports separators that disappear with recents.
+4. **Raw and path search split on every whitespace character.** GitXCore's `HistorySearchArgumentSyntax` tokenizes both modes with quotes and backslash escapes. Repeated whitespace produces no empty arguments. Raw search preserves explicit empty option values, while Path mode rejects an empty pathspec.
 5. **Terminal and remote choosers ignored their presenting window.** Resolved: `WindowModalPresenter` presents the terminal, Raycast folder, Raycast replacement, and forge repository choices as sheets on the asking window and completes asynchronously.
 6. **Two relative-date implementations coexisted.** Resolved: GitXCore's `RelativeDatePolicy` owns classification and wording, and the Swift `GitXRelativeDateFormatter` adapter is the only app implementation.
 

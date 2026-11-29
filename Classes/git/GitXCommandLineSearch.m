@@ -82,19 +82,31 @@ NSString *GitXCommandLineSearchQuotedArgument(NSString *argument)
 	return [NSString stringWithFormat:@"'%@'", escaped];
 }
 
-NSString *GitXCommandLineSearchQuery(NSArray<NSString *> *arguments, PBHistorySearchMode mode)
+static NSString *GitXJoinSearchOperands(NSArray<NSString *> *terms, PBHistorySearchMode mode)
 {
 	if (mode != PBHistorySearchModePath && mode != PBHistorySearchModeRaw)
-		return GitXCommandLineSearchRemovingPrefix([arguments componentsJoinedByString:@" "]);
+		return [terms componentsJoinedByString:@" "];
 
+	NSMutableArray<NSString *> *quoted = [NSMutableArray arrayWithCapacity:terms.count];
+	for (NSString *term in terms) {
+		if (mode == PBHistorySearchModeRaw || term.length > 0)
+			[quoted addObject:GitXCommandLineSearchQuotedArgument(term)];
+	}
+	return [quoted componentsJoinedByString:@" "];
+}
+
+NSString *GitXCommandLineSearchQuery(NSArray<NSString *> *arguments, PBHistorySearchMode mode)
+{
 	NSMutableArray<NSString *> *terms = [arguments mutableCopy];
 	if (terms.count > 0) {
 		terms[0] = GitXCommandLineSearchRemovingPrefix(terms[0]);
 		if (terms[0].length == 0)
 			[terms removeObjectAtIndex:0];
 	}
-	NSMutableArray<NSString *> *quoted = [NSMutableArray arrayWithCapacity:terms.count];
-	for (NSString *term in terms)
-		[quoted addObject:GitXCommandLineSearchQuotedArgument(term)];
-	return [quoted componentsJoinedByString:@" "];
+	return GitXJoinSearchOperands(terms, mode);
+}
+
+NSString *GitXCommandLineLiteralPathQuery(NSArray<NSString *> *paths)
+{
+	return GitXJoinSearchOperands(paths, PBHistorySearchModePath);
 }

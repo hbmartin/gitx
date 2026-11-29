@@ -17,13 +17,22 @@ enum SavedHistorySearchStoreIssue: Error, Equatable {
     case library(SavedHistorySearchIssue)
     /// A newer GitX wrote the stored searches; changing them here would discard them.
     case unsupportedLibrary
+    case corruptLibrary
+    case backupFailed(String)
+    case libraryChanged
 
     var message: String {
         switch self {
         case let .library(issue):
             issue.message
         case .unsupportedLibrary:
-            "A newer version of Half Dark saved these searches, so they can’t be changed in this version."
+            "These searches use a format this version of Half Dark can’t change."
+        case .corruptLibrary:
+            "Saved searches could not be read. In Manage Saved Searches, back up the original data before starting a new library."
+        case let .backupFailed(message):
+            "The original saved searches could not be backed up. \(message)"
+        case .libraryChanged:
+            "The saved searches changed during backup. Review them again before resetting."
         }
     }
 }
@@ -55,6 +64,34 @@ final class SavedHistorySearchStore {
         decodedLibrary().library
     }
 
+    var libraryIssue: SavedHistorySearchStoreIssue? {
+        libraryIssue(for: decodedLibrary().format)
+    }
+
+    func backUpAndResetCorruptLibrary(to url: URL) -> Result<Void, SavedHistorySearchStoreIssue> {
+        guard let original = preferences.data(forKey: Self.libraryKey),
+              SavedHistorySearchLibrary.decoded(from: original).format == .corrupt
+        else { return .failure(.libraryChanged) }
+        do {
+            try original.write(to: url, options: .atomic)
+        } catch {
+            return .failure(.backupFailed(error.localizedDescription))
+        }
+        guard preferences.data(forKey: Self.libraryKey) == original else { return .failure(.libraryChanged) }
+        preferences.removeObject(forKey: Self.libraryKey)
+        Self.logger.notice("Reset a corrupt saved-search library after backing up its original data")
+        notificationCenter.post(name: .savedHistorySearchesDidChange, object: self)
+        return .success(())
+    }
+
+    private func libraryIssue(for format: SavedHistorySearchLibraryDecoding.Format) -> SavedHistorySearchStoreIssue? {
+        switch format {
+        case .current: nil
+        case .corrupt: .corruptLibrary
+        case .unsupportedVersion: .unsupportedLibrary
+        }
+    }
+
     func save(
         name: String,
         query: HistorySearchQuery,
@@ -78,9 +115,9 @@ final class SavedHistorySearchStore {
         _ body: (inout SavedHistorySearchLibrary) -> Result<SavedHistorySearch, SavedHistorySearchIssue>
     ) -> Result<SavedHistorySearch, SavedHistorySearchStoreIssue> {
         let decoding = decodedLibrary()
-        guard decoding.isSupported else {
-            Self.logger.error("Refused to \(action, privacy: .public) a saved history search in a newer library")
-            return .failure(.unsupportedLibrary)
+        if let issue = libraryIssue(for: decoding.format) {
+            Self.logger.error("Refused to \(action, privacy: .public) a search in an unreadable saved-search library")
+            return .failure(issue)
         }
         var library = decoding.library
         switch body(&library) {

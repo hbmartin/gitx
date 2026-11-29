@@ -39,6 +39,7 @@ final class PBHistorySearchController: NSObject {
     private var searchTimer: Timer?
     /// The running background search; key-value readable so tests can wait for it to finish.
     @objc private(set) var backgroundSearchTask: PBTask?
+    private var lastAnnouncedValidation: String?
     private var rewindPanel: NSPanel?
     private var arrangedObjectsObservation: NSKeyValueObservation?
     /// App-wide saved and recent searches, read from application preferences when first needed.
@@ -47,6 +48,10 @@ final class PBHistorySearchController: NSObject {
     @objc dynamic var searchMode: PBHistorySearchMode {
         get { storedSearchMode }
         set {
+            if storedSearchMode != newValue {
+                invalidateBackgroundSearch()
+                lastAnnouncedValidation = nil
+            }
             storedSearchMode = newValue
             PBGitDefaults.setHistorySearchMode(newValue.rawValue)
             updateSearchMenuState()
@@ -94,6 +99,8 @@ final class PBHistorySearchController: NSObject {
     }
 
     @objc func clearSearch() {
+        invalidateBackgroundSearch()
+        lastAnnouncedValidation = nil
         searchField?.stringValue = ""
         numberOfMatchesField?.toolTip = nil
         if results != nil {
@@ -104,11 +111,22 @@ final class PBHistorySearchController: NSObject {
     }
 
     @IBAction func updateSearch(_ sender: Any?) {
+        invalidateBackgroundSearch()
         if searchMode == .basic {
+            lastAnnouncedValidation = nil
             startBasicSearch()
         } else {
-            startBackgroundSearch()
+            let event = NSApp.currentEvent
+            let submitted = (sender as? NSSearchField) === searchField && event?.type == .keyDown
+                && (event?.characters == "\r" || event?.characters == "\u{03}")
+            startBackgroundSearch(submitted: submitted)
         }
+    }
+
+    @objc func closeSearch() {
+        arrangedObjectsObservation = nil
+        invalidateBackgroundSearch()
+        closeRewindPanel()
     }
 
     /// Ignores a nil or empty search string; otherwise selects the mode, submits the text and remembers it as
@@ -528,16 +546,21 @@ final class PBHistorySearchController: NSObject {
 
     // MARK: Background search
 
-    private func startBackgroundSearch() {
-        backgroundSearchTask?.terminate()
+    private func invalidateBackgroundSearch() {
+        let oldTask = backgroundSearchTask
+        backgroundSearchTask = nil
+        clearProgressIndicator()
+        oldTask?.terminate()
+    }
 
+    private func startBackgroundSearch(submitted: Bool) {
         let plan = HistorySearchPolicyAdapter.plan(query: searchField?.stringValue ?? "", mode: searchMode.rawValue)
         switch plan.kind {
         case .clear:
             clearSearch()
             return
         case .invalid:
-            showInvalidSearchPlan(plan)
+            showInvalidSearchPlan(plan, submitted: submitted)
             return
         case .basic:
             return
@@ -545,6 +568,7 @@ final class PBHistorySearchController: NSObject {
             break
         }
 
+        lastAnnouncedValidation = nil
         results = nil
         numberOfMatchesField?.toolTip = plan.message
         Self.logger.info("Starting background history search with \(plan.arguments.count, privacy: .public) Git arguments")
@@ -553,24 +577,30 @@ final class PBHistorySearchController: NSObject {
 
         let task = repository.task(withArguments: plan.arguments)
         backgroundSearchTask = task
+        startProgressIndicator()
         task.perform(completionHandler: { [weak self, weak task] readData, taskError in
             guard let self else { return }
+            defer {
+                NotificationCenter.default.post(name: Notification.Name("PBHistoryBackgroundSearchDidFinish"), object: self)
+            }
             // A newer search or a malformed query replaced this one; its results no longer apply,
             // even when it exited successfully before the termination signal arrived.
             guard let task, self.backgroundSearchTask === task else {
                 Self.logger.info("Ignoring the result of a superseded history search")
                 return
             }
+            self.backgroundSearchTask = nil
+            self.clearProgressIndicator()
             if let taskError = taskError as NSError?,
                taskError.domain == PBTaskErrorDomain,
                taskError.code == Int(PBTaskErrorCode.caughtSignalError.rawValue)
             {
-                // A newer search terminated this one.
+                // This request was interrupted without being replaced by another query.
+                self.updateUI()
                 return
             }
             guard let readData else {
-                self.clearProgressIndicator()
-                Self.logger.error("Background history search failed: \(taskError?.localizedDescription ?? "", privacy: .public)")
+                Self.logger.error("Background history search failed: \(taskError?.localizedDescription ?? "", privacy: .private)")
                 let description = NSLocalizedString(
                     "Search failed",
                     comment: "Search Controller - Background search failed error description"
@@ -588,13 +618,10 @@ final class PBHistorySearchController: NSObject {
             }
             self.parseBackgroundSearchResults(readData)
         })
-
-        startProgressIndicator()
     }
 
     /// Malformed raw or path queries never start Git; the match field explains how to fix them.
-    private func showInvalidSearchPlan(_ plan: HistorySearchPlan) {
-        backgroundSearchTask = nil
+    private func showInvalidSearchPlan(_ plan: HistorySearchPlan, submitted: Bool) {
         if results != nil {
             results = nil
             historyController?.commitList.reloadData()
@@ -605,12 +632,14 @@ final class PBHistorySearchController: NSObject {
         numberOfMatchesField?.isHidden = false
         stepper?.isHidden = true
         Self.logger.info("Rejected malformed history search: \(plan.summary, privacy: .public)")
-        AccessibilityAnnouncer.announce("\(plan.summary). \(plan.message)", from: searchField)
+        let announcement = "\(plan.summary). \(plan.message)"
+        if submitted || lastAnnouncedValidation != announcement {
+            lastAnnouncedValidation = announcement
+            AccessibilityAnnouncer.announce(announcement, from: searchField)
+        }
     }
 
     private func parseBackgroundSearchResults(_ data: Data) {
-        backgroundSearchTask = nil
-
         let output = NSString(data: data, encoding: String.Encoding.utf8.rawValue) as String? ?? ""
         let matches = Set(output.components(separatedBy: "\n").compactMap { GTOID(sha: $0) })
         var matchingRows = IndexSet()
@@ -621,7 +650,6 @@ final class PBHistorySearchController: NSObject {
         }
         results = matchingRows
         Self.logger.debug("Background history search matched \(matchingRows.count, privacy: .public) loaded commits")
-        clearProgressIndicator()
         updateSelectedResult()
     }
 
@@ -727,7 +755,7 @@ extension PBHistorySearchController: NSMenuItemValidation {
         case #selector(saveSearchAs(_:)):
             HistorySearchMenu.canSaveSearch(currentQuery)
         case #selector(manageSavedSearches(_:)):
-            HistorySearchMenu.canManageSavedSearches(searchStore.library)
+            HistorySearchMenu.canManageSavedSearches(searchStore.library) || searchStore.libraryIssue != nil
         default:
             true
         }

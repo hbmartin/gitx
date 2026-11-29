@@ -105,9 +105,6 @@ public enum HistorySearchArgumentSyntax {
                 }
             }
             finishArgument()
-            if let empty = arguments.firstIndex(where: \.isEmpty) {
-                return .failure(.emptyArgument(index: empty))
-            }
             return .success(arguments)
         }
 
@@ -133,8 +130,13 @@ public enum HistorySearchArgumentSyntax {
                 current.append("\\")
                 return
             }
-            current.append(scalars[index])
+            let escaped = scalars[index]
+            current.append(escaped)
             index += 1
+            if escaped == "\r", index < scalars.count, scalars[index] == "\n" {
+                current.append("\n")
+                index += 1
+            }
         }
 
         private mutating func finishArgument() {

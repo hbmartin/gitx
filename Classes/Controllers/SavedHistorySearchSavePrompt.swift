@@ -78,7 +78,7 @@ final class SavedHistorySearchSavePrompt: NSObject, NSTextFieldDelegate {
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 6
-        stack.frame = NSRect(x: 0, y: 0, width: 300, height: 52)
+        stack.frame = NSRect(x: 0, y: 0, width: 300, height: nameField.intrinsicContentSize.height)
         nameField.widthAnchor.constraint(equalToConstant: 300).isActive = true
         messageField.widthAnchor.constraint(equalToConstant: 300).isActive = true
         return stack
@@ -90,9 +90,17 @@ final class SavedHistorySearchSavePrompt: NSObject, NSTextFieldDelegate {
 
     private func updateFeedback() {
         let feedback = store.library.nameFeedback(for: nameField.stringValue)
-        messageField.stringValue = feedback.message ?? ""
-        messageField.isHidden = feedback.message == nil
-        saveButton.isEnabled = feedback.canSave
+        let issue = store.libraryIssue
+        let message = issue?.message ?? feedback.message
+        messageField.stringValue = message ?? ""
+        messageField.isHidden = message == nil
+        saveButton.isEnabled = issue == nil && feedback.canSave
+        if let accessory = alert.accessoryView {
+            let bounds = NSRect(x: 0, y: 0, width: accessory.frame.width, height: 1000)
+            let messageHeight = messageField.isHidden ? 0 : (messageField.cell?.cellSize(forBounds: bounds).height ?? 0) + 6
+            accessory.setFrameSize(NSSize(width: bounds.width, height: nameField.intrinsicContentSize.height + messageHeight))
+            alert.layout()
+        }
     }
 
     private func finishNaming(_ response: NSApplication.ModalResponse) {
