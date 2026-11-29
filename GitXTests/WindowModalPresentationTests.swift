@@ -79,7 +79,7 @@ final class WindowModalPresentationTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(result.numberOfItems, 3)
         let actual = (1 ... 3).compactMap { result.atIndex($0)?.stringValue }.map { Array($0.utf8) }
         XCTAssertEqual(actual, [tool, directory, destination].map { Array($0.utf8) })
-        let installer = try XCTUnwrap(NSAppleScript(source: CommandLineToolInstallation.source))
+        let installer = try XCTUnwrap(CommandLineToolInstallation.makeInstallationScript())
         XCTAssertTrue(installer.compileAndReturnError(&error), "\(String(describing: error))")
     }
 

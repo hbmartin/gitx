@@ -18,13 +18,15 @@ final nonisolated class ShellPathQuoting: NSObject {
 final class CommandLineToolInstallation: NSObject {
     private static let logger = Logger(subsystem: "com.gitx.gitx", category: "CommandLineToolInstallation")
 
-    static let source = """
-    on installgitx(toolPath, installPath, destinationPath)
-        set createDirectory to "/bin/mkdir -p " & quoted form of installPath
-        set createLink to "/bin/ln -fs " & quoted form of toolPath & " " & quoted form of destinationPath
-        do shell script (createDirectory & " && " & createLink) with administrator privileges
-    end installgitx
-    """
+    static func makeInstallationScript() -> NSAppleScript? {
+        NSAppleScript(source: """
+        on installgitx(toolPath, installPath, destinationPath)
+            set createDirectory to "/bin/mkdir -p " & quoted form of installPath
+            set createLink to "/bin/ln -fs " & quoted form of toolPath & " " & quoted form of destinationPath
+            do shell script (createDirectory & " && " & createLink) with administrator privileges
+        end installgitx
+        """)
+    }
 
     static func installationEvent(
         toolPath: String,
@@ -51,7 +53,7 @@ final class CommandLineToolInstallation: NSObject {
     static func install(toolPath: String, inDirectory installPath: String, destinationPath: String) -> Bool {
         let event = installationEvent(toolPath: toolPath, installPath: installPath, destinationPath: destinationPath)
         var error: NSDictionary?
-        let result = NSAppleScript(source: source)?.executeAppleEvent(event, error: &error)
+        let result = makeInstallationScript()?.executeAppleEvent(event, error: &error)
         guard result != nil, error == nil else {
             logger.error("Command-line tool installation failed: \(String(describing: error), privacy: .private)")
             return false
