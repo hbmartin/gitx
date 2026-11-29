@@ -3578,8 +3578,8 @@
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/hbmartin/FlowDelta.git";
 			requirement = {
-				kind = exactVersion;
-				version = 0.3.2;
+				kind = revision;
+				revision = 9bde3f6ea2f6e15299f2ac19d757acd2aaf1d09f;
 			};
 		};
 		C0DE10000000000000000017 /* XCRemoteSwiftPackageReference "HighlightKit" */ = {

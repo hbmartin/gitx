@@ -1,5 +1,5 @@
 {
-  "originHash" : "0ed8a88435b9c1ed78228399c433fa19af72ce8c47d74ebf31097e8da6f46552",
+  "originHash" : "33f7376a7b062fb656741195b93581627a08957e52a7f44b318938709539578f",
   "pins" : [
     {
       "identity" : "apollo-ios",
@@ -15,8 +15,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/hbmartin/FlowDelta.git",
       "state" : {
-        "revision" : "d0290e6020f25389c5df625b2832b213cb683d64",
-        "version" : "0.3.2"
+        "revision" : "9bde3f6ea2f6e15299f2ac19d757acd2aaf1d09f"
       }
     },
     {
