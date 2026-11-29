@@ -266,6 +266,53 @@ final class RepositoryLFSDownloadOperationTests: XCTestCase, @unchecked Sendable
         XCTAssertEqual(fake.invocations, [plan.fetchArguments])
     }
 
+    func testASilentFetchGetsItsOwnDeadline() throws {
+        let start = SuspendingClock.now
+        let plan = try plan(.all)
+        for (elapsed, body) in [(GitX.RepositoryLFSDownloadOperation.stallInterval + 1, "sleep 1"),
+                                (GitX.RepositoryLFSDownloadOperation.silentFetchInterval + 1, "sleep 30")]
+        {
+            let fake = try fakeGit(fetch: body)
+            var clock = start
+            let result = run { update in
+                GitX.RepositoryLFSDownloadOperation(plan: plan, writer: nil, now: { clock }, makeTask: fake.makeTask, update: update)
+            } onPhase: { phase, _ in
+                if case .fetching = phase {
+                    clock = start.advanced(by: .seconds(elapsed))
+                }
+            }
+            if body == "sleep 1" {
+                XCTAssertEqual(result.phases.last, .finished(.checkedOut))
+            } else {
+                guard case .failed? = result.phases.last else { return XCTFail("Expected timeout: \(result.phases)") }
+            }
+        }
+    }
+
+    func testCheckoutVerificationRequiresTheExpectedBytesAndLeavesEditsAlone() throws {
+        let path = directory.appendingPathComponent("model.bin")
+        let oid = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        let pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:\(oid)\nsize 3\n"
+        try GitXTestGitFixture.run(["init", "-q", "-b", "main"], in: directory)
+        try "*.bin filter=lfs -text\n".write(to: directory.appendingPathComponent(".gitattributes"), atomically: true, encoding: .utf8)
+        try pointer.write(to: path, atomically: true, encoding: .utf8)
+        try GitXTestGitFixture.run(["add", "--", ".gitattributes", "model.bin"], in: directory)
+        let scan = GitX.RepositoryLFSStatusScan(executablePath: "/usr/bin/git", workingDirectory: directory.path, knownTool: nil)
+        let snapshot = try XCTUnwrap(scan.run())
+        let verification = GitX.RepositoryLFSCheckoutVerification(
+            executablePath: "/usr/bin/git", workingDirectory: directory.path, snapshot: snapshot,
+            paths: [Data("model.bin".utf8)], verifiesEntireIndex: false
+        )
+        XCTAssertNoThrow(try verification.validate(beforeWriting: true))
+        try "xyz".write(to: path, atomically: true, encoding: .utf8)
+        XCTAssertThrowsError(try verification.validate(beforeWriting: true))
+        XCTAssertThrowsError(try verification.validate(beforeWriting: false))
+        XCTAssertEqual(try String(contentsOf: path, encoding: .utf8), "xyz")
+        try "abc".write(to: path, atomically: true, encoding: .utf8)
+        XCTAssertNoThrow(try verification.validate(beforeWriting: true))
+        XCTAssertNoThrow(try verification.validate(beforeWriting: false))
+    }
+
     func testFailureMessagesFallBackToTheTaskError() {
         let error = NSError(domain: "Test", code: 1, userInfo: [NSLocalizedDescriptionKey: "Task exited unsuccessfully"])
         XCTAssertEqual(

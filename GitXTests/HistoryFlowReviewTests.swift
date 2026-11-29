@@ -135,6 +135,26 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         try attachScreenshot(of: adapter, named: "Flow review defaults hide cosmetic noise")
     }
 
+    func testEmbeddedChoicesPersistAndSavedSliceIsRestoredAfterReturningToDelta() throws {
+        let adapter = try makeAdapter()
+        try adapter.display(Self.report())
+        try selectSourceNode(in: adapter)
+        let slice = try XCTUnwrap(control(NSButton.self, "FlowDelta.Review.Slice", in: adapter))
+        slice.performClick(nil)
+        let direction = try XCTUnwrap(adapter.reviewView.state.slice)
+        XCTAssertEqual(defaults.string(forKey: "PBHistoryFlowSliceDirection"), direction == .forward ? "forward" : "backward")
+
+        let group = try XCTUnwrap(control(NSButton.self, "FlowDelta.Review.GroupByConcern", in: adapter))
+        group.performClick(nil)
+        XCTAssertTrue(defaults.bool(forKey: "PBHistoryFlowGroupsByConcern"))
+        adapter.reviewView.setPresentation(.calls)
+        XCTAssertNil(adapter.reviewView.state.slice)
+        adapter.reviewView.setPresentation(.delta)
+        try selectSourceNode(in: adapter)
+        XCTAssertEqual(adapter.reviewView.state.slice, direction)
+        XCTAssertEqual(defaults.string(forKey: "PBHistoryFlowSliceDirection"), direction == .forward ? "forward" : "backward")
+    }
+
     func testUserChangesInTheReviewAreRemembered() throws {
         let adapter = try makeAdapter()
         try adapter.display(Self.report())

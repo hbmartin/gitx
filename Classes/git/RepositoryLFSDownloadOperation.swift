@@ -14,8 +14,10 @@ import OSLog
 @MainActor
 final class RepositoryLFSDownloadOperation: NSObject {
     private static let logger = Logger(subsystem: "com.gitx.gitx", category: "LFS")
-    /// A fetch that reports no progress for this long has stalled.
+    /// A reporting fetch that makes no further progress for this long has stalled.
     static let stallInterval: TimeInterval = 600
+    /// Local and custom transfers can run without progress records. Give them a separate deadline.
+    static let silentFetchInterval: TimeInterval = 3600
 
     enum Phase: Equatable {
         /// Fetching objects; the fraction is nil until git-lfs reports progress.
@@ -56,6 +58,7 @@ final class RepositoryLFSDownloadOperation: NSObject {
     private var progressDirectory: URL?
     private var progressReadOffset: UInt64 = 0
     private var progressRemainder = ""
+    private var fetchStarted: SuspendingClock.Instant?
     private var lastProgress: SuspendingClock.Instant?
     private var stallCancellationRequested = false
     private var pollTimer: Timer?
@@ -112,6 +115,7 @@ final class RepositoryLFSDownloadOperation: NSObject {
         }
         task.additionalEnvironment = environment
         fetchTask = task
+        fetchStarted = now()
         lastProgress = nil
         terminationObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification,
@@ -177,8 +181,10 @@ final class RepositoryLFSDownloadOperation: NSObject {
             let detail = "File \(event.completedFiles) of \(event.totalFiles) — "
                 + "\(LFSPresentation.byteCount(event.completedBytes)) of \(LFSPresentation.byteCount(event.totalBytes))"
             set(.fetching(fraction: event.totalBytes > 0 ? event.fractionCompleted : nil, detail: detail))
-        } else if let lastProgress, lastProgress.duration(to: now()) > .seconds(Self.stallInterval) {
-            Self.logger.error("git lfs fetch reported no progress for \(Self.stallInterval) seconds")
+        } else if let since = lastProgress ?? fetchStarted {
+            let deadline = lastProgress == nil ? Self.silentFetchInterval : Self.stallInterval
+            guard since.duration(to: now()) > .seconds(deadline) else { return }
+            Self.logger.error("git lfs fetch reported no progress for \(deadline) seconds")
             stallCancellationRequested = true
             stopPolling()
             // Let the process completion settle the result. Git may already
@@ -297,7 +303,7 @@ nonisolated struct RepositoryLFSCheckoutVerification: Sendable {
         let scan = RepositoryLFSStatusScan(
             executablePath: executablePath, workingDirectory: workingDirectory, knownTool: snapshot.tool
         )
-        guard let current = scan.run(),
+        guard let current = scan.run(verifying: Set(paths)),
               paths.allSatisfy({ snapshot.indexObjects[$0] != nil && current.indexObjects[$0] == snapshot.indexObjects[$0] }),
               !beforeWriting || !verifiesEntireIndex || current.indexObjects == snapshot.indexObjects
         else { throw VerificationError.indexChanged }

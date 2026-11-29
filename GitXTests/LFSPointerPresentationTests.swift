@@ -1,5 +1,7 @@
 import AppKit
 import CryptoKit
+@testable import GitX
+import GitXCore
 import XCTest
 
 /// What each read surface shows for a Git LFS pointer: a placeholder or nothing while its object is not downloaded,
@@ -241,8 +243,38 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(try destination.resourceValues(forKeys: [.fileSizeKey]).fileSize, size)
     }
 
+    func testSizeLimitedLFSReadsSkipDigestButFileReadsStillVerify() throws {
+        let pointerText = try store(Data(repeating: 0, count: 513))
+        let bytes = Data(pointerText.utf8)
+        let pointer = try XCTUnwrap(GitXCore.LFSPointer.parse(bytes))
+        let inspector = try XCTUnwrap(GitX.LFSPointerInspector(repository: repository))
+        try Data(repeating: 1, count: 513).write(to: XCTUnwrap(inspector.objectURL(for: pointer)))
+        XCTAssertEqual(inspector.resolve(bytes, path: "model.bin", maximumObjectBytes: 512), .pointer(pointer, .tooLargeToPreview))
+        XCTAssertEqual(inspector.resolve(bytes, path: "model.bin"), .pointer(pointer, .incomplete))
+    }
+
+    func testFlowReportsMissingAndOversizedLFSFilesAlongsideRegularSource() async throws {
+        try ".gitattributes".write(to: directory, contents: "*.swift filter=lfs -text\nplain.swift -filter\n")
+        try "missing.swift".write(to: directory, contents: Self.pointerText)
+        try "large.swift".write(to: directory, contents: store(Data(repeating: 0x20, count: 513)))
+        try "plain.swift".write(to: directory, contents: "func plain() {}\n")
+        try git(["add", "-A"])
+        try git(["commit", "-q", "-m", "Add sources with LFS objects"])
+        let result = try await GitX.HistoryFlowRevisionProvider(gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git"))
+            .comparisonWithDiagnostics(repositoryURL: directory, base: "HEAD^", target: "HEAD", limits: .init(maximumBlobBytes: 512))
+        XCTAssertEqual(result.comparison.files.count, 1)
+        XCTAssertEqual(result.diagnostics.map(\.path), ["large.swift", "missing.swift"])
+        XCTAssertEqual(result.diagnostics.map(\.severity), [.warning, .warning])
+        XCTAssertEqual(result.diagnostics.first?.code, .resourceLimit)
+        let warning = try XCTUnwrap(result.diagnostics.first)
+        XCTAssertEqual(
+            "large.swift: \(warning.message)",
+            GitX.HistoryFlowRevisionProviderError.lfsObjectExceedsBlobLimit(path: "large.swift", limit: 512, size: 513).description
+        )
+    }
+
     func testHistoryImageCallbackShowsNoImageUntilTheObjectIsDownloaded() {
-        let controller = PBWebHistoryController()
+        let controller = GitX.PBWebHistoryController()
         let view = PBNativeContentView(frame: .zero)
         XCTAssertNil(controller.nativeContentView(view, imageDataForPath: "assets/logo.png", section: 0, imageSource: imageSource))
         XCTAssertEqual(

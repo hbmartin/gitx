@@ -305,10 +305,16 @@ private final nonisolated class HistoryCommittedTreeNode: PBGitTree {
     private var lfsCache: (objectSpec: String, size: Int64, resolution: LFSPointerInspector.Resolution)?
 
     private var lfs: (size: Int64, resolution: LFSPointerInspector.Resolution) {
+        inspectLFS(limit: LFSObjectStore.previewByteLimit)
+    }
+
+    private func inspectLFS(limit: Int64?) -> (size: Int64, resolution: LFSPointerInspector.Resolution) {
         lfsCacheLock.lock()
         defer { lfsCacheLock.unlock() }
         if let lfsCache, lfsCache.objectSpec == objectSpec {
             switch lfsCache.resolution {
+            case let .stored(pointer, _) where limit.map { pointer.size > $0 } == true:
+                return (lfsCache.size, .pointer(pointer, .tooLargeToPreview))
             case .ordinary, .stored:
                 return (lfsCache.size, lfsCache.resolution)
             case .pointer:
@@ -321,7 +327,7 @@ private final nonisolated class HistoryCommittedTreeNode: PBGitTree {
             let command = task(["cat-file", "blob", objectSpec])
             command.separatesStandardError = true
             if (try? command.launch()) != nil {
-                resolution = inspector.resolve(command.standardOutputData, path: fullPath ?? "")
+                resolution = inspector.resolve(command.standardOutputData, path: fullPath ?? "", maximumObjectBytes: limit)
             }
         }
         lfsCache = (objectSpec, size, resolution)
@@ -331,8 +337,8 @@ private final nonisolated class HistoryCommittedTreeNode: PBGitTree {
     override var contents: String! {
         guard canPreview else { return "This filename cannot be represented for preview." }
         let resolution = lfs.resolution
-        if case let .stored(pointer, _) = resolution, pointer.size > LFSObjectStore.previewByteLimit {
-            return LFSPresentation.tooLargePlaceholder(for: pointer)
+        if case .pointer(_, .tooLargeToPreview) = resolution {
+            return resolution.placeholder
         }
         if hasCurrentPreview, let previewPath, let data = try? Data(contentsOf: URL(fileURLWithPath: previewPath)) {
             return String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1)
@@ -396,7 +402,7 @@ private final nonisolated class HistoryCommittedTreeNode: PBGitTree {
         if hasCurrentPreview, let previewPath {
             return previewPath
         }
-        let resolution = lfs.resolution
+        let resolution = inspectLFS(limit: nil).resolution
         if resolution.placeholder != nil {
             NSLog("[GitX] History preview unavailable for %@: its Git LFS object is not downloaded", fullPath ?? "")
             return nil

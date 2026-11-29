@@ -217,9 +217,9 @@ final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
         analysisTask = Task { [weak self] in
             do {
                 try await Task.sleep(for: Self.selectionDebounce)
-                let report = try await Self.analyze(request, gitExecutableURL: gitExecutableURL)
+                let (report, diagnostics) = try await Self.analyze(request, gitExecutableURL: gitExecutableURL)
                 try Task.checkCancellation()
-                self?.display(report)
+                self?.display(report, omitting: diagnostics)
             } catch is CancellationError {
                 Self.logger.debug("Cancelled stale History flow analysis")
             } catch {
@@ -237,21 +237,22 @@ final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
     private nonisolated static func analyze(
         _ request: HistoryFlowRevisionRequest,
         gitExecutableURL: URL
-    ) async throws -> RevisionFlowDeltaReport {
-        let comparison = try await HistoryFlowRevisionProvider(gitExecutableURL: gitExecutableURL).comparison(
+    ) async throws -> (RevisionFlowDeltaReport, [HistoryFlowDiagnosticInput]) {
+        let (comparison, diagnostics) = try await HistoryFlowRevisionProvider(gitExecutableURL: gitExecutableURL).comparisonWithDiagnostics(
             repositoryURL: request.repositoryURL,
             base: request.base,
             target: request.target
         )
         try Task.checkCancellation()
-        return try FlowDeltaAnalyzer().analyze(comparison)
+        return try (FlowDeltaAnalyzer().analyze(comparison), diagnostics)
     }
 
     /// Shows `report` with the saved Flow review preferences. Tests display reports directly.
-    func display(_ report: RevisionFlowDeltaReport) {
+    func display(_ report: RevisionFlowDeltaReport, omitting diagnostics: [HistoryFlowDiagnosticInput] = []) {
         guard !report.files.isEmpty else {
             Self.logger.notice("History flow delta has no analyzable files")
             showMessage(Self.noAnalyzableFilesMessage)
+            showDiagnostics(HistoryFlowDiagnosticsSummary.make(from: diagnostics))
             return
         }
         let preferences = ApplicationSettings.historyFlowReviewPreferences
@@ -261,14 +262,14 @@ final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
         // Showing a function turns Slice off, so the saved slice applies after the report is on screen.
         applySavedSlice(preferences)
         displayedReport = report
-        showDiagnostics(Self.diagnosticsSummary(for: report))
+        showDiagnostics(Self.diagnosticsSummary(for: report, omitting: diagnostics))
         reviewView.isHidden = false
         statusOverlay.isHidden = true
         progressIndicator.stopAnimation(nil)
         Self.logger.notice("Displayed History flow delta with \(report.functionDeltas.count) functions")
     }
 
-    private static func diagnosticsSummary(for report: RevisionFlowDeltaReport) -> HistoryFlowDiagnosticsSummary? {
+    private static func diagnosticsSummary(for report: RevisionFlowDeltaReport, omitting diagnostics: [HistoryFlowDiagnosticInput]) -> HistoryFlowDiagnosticsSummary? {
         let inputs = report.files.flatMap(\.diagnostics).map { diagnostic in
             let severity: HistoryFlowDiagnosticInput.Severity = switch diagnostic.severity {
             case .information: .information
@@ -288,7 +289,7 @@ final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
                 code: code
             )
         }
-        return HistoryFlowDiagnosticsSummary.make(from: inputs)
+        return HistoryFlowDiagnosticsSummary.make(from: inputs + diagnostics)
     }
 
     private func showDiagnostics(_ summary: HistoryFlowDiagnosticsSummary?) {

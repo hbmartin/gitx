@@ -74,9 +74,8 @@ Actions inspection through Pull Requests and Attention shipped under ADR 0015.
 GitX reads Git LFS repositories passively and downloads LFS Objects only for
 the current checkout, on request (ADR 0014). The status bar reports Not
 Downloaded paths and a missing or outdated git-lfs. History and staging show
-a placeholder or the verified stored object, Quick Look export refuses content
-that is not downloaded, and Flow analyzes the stored object or leaves the file
-out.
+a placeholder or the verified stored object, Quick Look export requires the
+verified object, and Flow reports any LFS files it omits from a comparison.
 
 Still outside this surface: file locking, pushing LFS Objects, fetching objects
 for revisions other than the checkout, `git lfs prune` and `migrate`, progress
