@@ -222,6 +222,14 @@ final class PBHistorySearchController: NSObject {
         numberOfMatchesField?.setAccessibilityIdentifier("GitX.History.SearchMatches")
         rebuildSearchMenu()
         setupModePopUp()
+        for control in [modePopUp as NSView?, stepper as NSView?] {
+            guard let control else { continue }
+            control.postsFrameChangedNotifications = true
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(layoutMatchCount(_:)), name: NSView.frameDidChangeNotification, object: control
+            )
+        }
+        layoutMatchCount()
         for name in [Notification.Name.historySearchRecentsDidChange, .savedHistorySearchesDidChange] {
             NotificationCenter.default.addObserver(self, selector: #selector(searchListsDidChange(_:)), name: name, object: nil)
         }
@@ -231,6 +239,16 @@ final class PBHistorySearchController: NSObject {
             // The commit list changed, so the result indexes no longer describe the same commits.
             self?.clearSearchOnMain()
         }
+    }
+
+    @objc private func layoutMatchCount(_: Notification? = nil) {
+        guard let numberOfMatchesField, let modePopUp, let stepper else { return }
+        let right = stepper.frame.minX - 4
+        let left = max(modePopUp.frame.maxX + 4, right - 120)
+        var frame = numberOfMatchesField.frame
+        frame.origin.x = left
+        frame.size.width = max(0, right - left)
+        numberOfMatchesField.frame = frame
     }
 
     // MARK: Navigation
@@ -279,10 +297,14 @@ final class PBHistorySearchController: NSObject {
         if searchField?.stringValue.isEmpty ?? true {
             numberOfMatchesField?.isHidden = true
             stepper?.isHidden = true
+            searchField?.toolTip = nil
+            searchField?.setAccessibilityHelp(nil)
         } else {
             numberOfMatchesField?.stringValue = numberOfMatchesString
             numberOfMatchesField?.isHidden = false
             stepper?.isHidden = false
+            searchField?.toolTip = numberOfMatchesString
+            searchField?.setAccessibilityHelp(numberOfMatchesString)
             if let commitList = historyController?.commitList {
                 // Preserve the selection across the reload that redraws the match highlighting.
                 let selectedRowIndexes = commitList.selectedRowIndexes
@@ -633,6 +655,8 @@ final class PBHistorySearchController: NSObject {
         stepper?.isHidden = true
         Self.logger.info("Rejected malformed history search: \(plan.summary, privacy: .public)")
         let announcement = "\(plan.summary). \(plan.message)"
+        searchField?.toolTip = announcement
+        searchField?.setAccessibilityHelp(announcement)
         if submitted || lastAnnouncedValidation != announcement {
             lastAnnouncedValidation = announcement
             AccessibilityAnnouncer.announce(announcement, from: searchField)

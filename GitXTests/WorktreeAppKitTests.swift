@@ -791,6 +791,17 @@ final class WorktreeAppKitTests: XCTestCase {
         XCTAssertEqual(try fixture.git(["symbolic-ref", "HEAD"], in: fixture.linked), linkedHead)
         XCTAssertEqual(try fixture.git(["rev-parse", "HEAD"]), originalMainOID)
         XCTAssertEqual(try registrationMetadata(administrative), metadata)
+
+        _ = try fixture.git(["branch", "-m", "renamed"], in: fixture.linked)
+        repository.reloadRefs()
+        let oldReference = try XCTUnwrap(viewedRevision.ref())
+        XCTAssertFalse(repository.refExists(oldReference))
+        await waitUntil { service.worktrees.contains { $0.branchRefName == "refs/heads/renamed" } }
+        sidebar.reloadSidebarAfterReferencesChange()
+        XCTAssertTrue(repository.currentBranch === viewedRevision)
+        XCTAssertEqual((sidebar.selectedItem() as? PBSourceViewGitWorktreeItem)?.identity, clicked.identity)
+        XCTAssertTrue(alternate.view.window === window)
+        XCTAssertEqual(history.selectedCommits.first?.sha, selectedOID)
     }
 
     func testReturnToHistoryAdoptsLatestCapturedCheckoutWhileDeepLinksKeepTheirTarget() async throws {

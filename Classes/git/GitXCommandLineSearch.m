@@ -43,6 +43,20 @@ PBHistorySearchMode GitXCommandLineSearchModeForArgument(NSString *argument)
 	return 0;
 }
 
+NSUInteger GitXCommandLineRepositoryScanLimit(NSArray<NSString *> *arguments)
+{
+	BOOL inDiffMode = NO;
+	for (NSUInteger index = 0; index < arguments.count; index++) {
+		NSString *argument = arguments[index];
+		if ([argument isEqualToString:@"--"] ||
+			(!inDiffMode && ([argument hasPrefix:GitXSavedSearch] || GitXCommandLineSearchModeForArgument(argument) != 0)))
+			return index;
+		if ([argument isEqualToString:@"--diff"] || [argument isEqualToString:@"-d"])
+			inDiffMode = YES;
+	}
+	return arguments.count;
+}
+
 NSString *_Nullable GitXCommandLineSavedSearchName(NSArray<NSString *> *arguments)
 {
 	NSString *first = arguments.firstObject;

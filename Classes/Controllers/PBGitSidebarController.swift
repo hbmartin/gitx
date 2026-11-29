@@ -675,17 +675,20 @@ open class PBGitSidebarController: PBViewController, NSMenuDelegate, NSOutlineVi
         }
 
         populateList()
-        let restoredSurface = restoreReflogSelection(selectedReflog) || restoreWorktreeSelection(selectedWorktree)
-            || restoreForgeSelection(selectedForgeSurface)
+        let restoredReflog = restoreReflogSelection(selectedReflog)
+        let restoredWorktree = !restoredReflog && restoreWorktreeSelection(selectedWorktree)
+        let restoredSurface = restoredReflog || restoredWorktree || restoreForgeSelection(selectedForgeSurface)
         var restoredRevision = false
         if !restoredSurface, let viewedRevision, let item = item(for: viewedRevision) {
             expandItemAndParents(item)
             select(item)
             restoredRevision = true
         }
-        fallBackIfViewedReferenceDisappeared(
-            restored: restoredRevision, viewedRevision: viewedRevision, checkedOut: newHead, preservingSurface: restoredSurface
-        )
+        if !restoredWorktree || !preservesWorktreeHistory {
+            fallBackIfViewedReferenceDisappeared(
+                restored: restoredRevision, viewedRevision: viewedRevision, checkedOut: newHead, preservingSurface: restoredSurface
+            )
+        }
 
         let previousHeadName = lastKnownHeadRef?.simpleRef() ?? "(none)"
         let newHeadName = newHead?.simpleRef() ?? "(none)"

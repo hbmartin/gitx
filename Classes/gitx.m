@@ -277,11 +277,6 @@ void handleGitXSavedSearch(NSURL *repositoryURL, NSString *name)
 
 #define kGitDirPrefix @"--git-dir"
 
-static BOOL startsSearchOperands(NSString *argument)
-{
-	return [argument isEqualToString:@"--"] || [argument hasPrefix:@"--saved-search="] || GitXCommandLineSearchModeForArgument(argument) != 0;
-}
-
 NSURL *checkWorkingDirectoryPath(NSString *path)
 {
 	NSString *workingDirectory = [[[NSProcessInfo processInfo] environment] objectForKey:@"PWD"];
@@ -305,13 +300,12 @@ NSURL *checkWorkingDirectoryPath(NSString *path)
 NSURL *workingDirectoryURL(NSMutableArray *arguments)
 {
 	NSString *workingDirectory = [[[NSProcessInfo processInfo] environment] objectForKey:@"PWD"];
+	NSUInteger repositoryScanLimit = GitXCommandLineRepositoryScanLimit(arguments);
 
 	// First check our arguments for a --git-dir option
-	for (NSUInteger i = 0; i < [arguments count]; i++) {
+	for (NSUInteger i = 0; i < repositoryScanLimit; i++) {
 		NSString *argument = [arguments objectAtIndex:i];
 		NSString *path = nil;
-		if (startsSearchOperands(argument))
-			break;
 
 		if (![argument isEqualToString:kGitDirPrefix] && ![argument hasPrefix:kGitDirPrefix @"="]) {
 			// That's not a --git-dir argument, don't bother
@@ -351,12 +345,8 @@ NSURL *workingDirectoryURL(NSMutableArray *arguments)
 	}
 
 	// No --git-dir option, let's use the first thing that looks like a path
-	for (NSUInteger i = 0; i < [arguments count]; i++) {
+	for (NSUInteger i = 0; i < repositoryScanLimit; i++) {
 		NSString *path = [arguments objectAtIndex:i];
-
-		// Stop processing arguments willy-nilly, we'll just give the CWD a spin.
-		// The user might be trying todo a `gitx log -- path` or something.
-		if (startsSearchOperands(path)) break;
 
 		// Prefer the closest repository, but preserve an existing plain folder
 		// so the app can offer to initialize it.

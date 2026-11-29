@@ -1,4 +1,5 @@
 import AppKit
+import ObjectiveC.runtime
 import XCTest
 
 @MainActor
@@ -133,6 +134,14 @@ final class GitXSwiftFeatureTests: XCTestCase {
             PBHistorySearchArgumentSyntax.joinedArguments(["plain", "dir name/it's.txt"]),
             #"plain 'dir name/it'\''s.txt'"#
         )
+    }
+
+    func testCommandLineRepositoryScanStopsBeforeSearchTermsAndDiffPaths() {
+        XCTAssertEqual(GitXCommandLineRepositoryScanLimit(["--diff", "-p", "/repo/B"]), 3)
+        XCTAssertEqual(GitXCommandLineRepositoryScanLimit(["/repo/B", "-d", "-p", "--", "file"]), 3)
+        XCTAssertEqual(GitXCommandLineRepositoryScanLimit(["-p", "/repo/B"]), 0)
+        XCTAssertEqual(GitXCommandLineRepositoryScanLimit(["/repo/B", "--saved-search=Release", "notes"]), 1)
+        XCTAssertEqual(GitXCommandLineRepositoryScanLimit(["--raw-search=--since=1.week", "src"]), 0)
     }
 
     func testCommandLineSearchFlagsSelectModesAndQuotePathAndRawArguments() {
@@ -337,6 +346,32 @@ final class GitXSwiftFeatureTests: XCTestCase {
         // A not-found selection bridges from NSNotFound to -1; it must be treated as the nearest valid row.
         XCTAssertEqual(PBRecentRepositoryKeyNavigation.nextRow(fromRow: -1, rowCount: 5, movingDown: false), 0)
         XCTAssertEqual(PBRecentRepositoryKeyNavigation.nextRow(fromRow: -1, rowCount: 5, movingDown: true), 1)
+    }
+
+    func testUnavailableITermFallsBackToTerminalWithoutSendingACommand() throws {
+        let scriptingApplication: AnyClass = try XCTUnwrap(NSClassFromString("SBApplication"))
+        let factory = try XCTUnwrap(class_getClassMethod(scriptingApplication, NSSelectorFromString("applicationWithBundleIdentifier:")))
+        let handler = try XCTUnwrap(class_getClassMethod(PBGitDefaults.self, NSSelectorFromString("terminalHandler")))
+        var lookedUp: [String] = []
+        let lookup: @convention(block) (AnyObject, NSString) -> AnyObject? = { _, bundle in
+            lookedUp.append(bundle as String)
+            return nil
+        }
+        let chooseITerm: @convention(block) (AnyObject) -> NSString = { _ in "com.googlecode.iterm2" }
+        let replacementFactory = imp_implementationWithBlock(lookup)
+        let replacementHandler = imp_implementationWithBlock(chooseITerm)
+        let originalFactory = method_setImplementation(factory, replacementFactory)
+        let originalHandler = method_setImplementation(handler, replacementHandler)
+        defer {
+            method_setImplementation(handler, originalHandler)
+            method_setImplementation(factory, originalFactory)
+            imp_removeBlock(replacementHandler)
+            imp_removeBlock(replacementFactory)
+        }
+
+        PBTerminalUtil.runCommand("", inDirectory: FileManager.default.temporaryDirectory)
+
+        XCTAssertEqual(lookedUp, ["com.googlecode.iterm2", "com.apple.Terminal"])
     }
 
     func testTerminalShellQuoteNeutralizesCommandSubstitution() {

@@ -1611,6 +1611,20 @@ final class HistoryControllerTests: XCTestCase, @unchecked Sendable {
         // The previous commit's review must not linger under the message.
         let reviewView = try XCTUnwrap(descendant(identifier: "History.Flow.Review", in: flowView))
         XCTAssertTrue(reviewView.isHiddenOrHasHiddenAncestor, "The review view stayed visible for a commit without analyzable files")
+
+        try fixture.write("Missing.swift filter=lfs -text\n", to: ".gitattributes")
+        try fixture.write(
+            "version https://git-lfs.github.com/spec/v1\noid sha256:\(String(repeating: "0", count: 64))\nsize 300\n",
+            to: "Missing.swift"
+        )
+        try fixture.git(["add", ".gitattributes", "Missing.swift"])
+        try commitAndReloadHistory("add a missing LFS source")
+        selectCommitForFlowAnalysis(revision: "HEAD")
+        let banner = try XCTUnwrap(descendant(identifier: "History.Flow.Diagnostics", in: flowView) as? NSTextField)
+        XCTAssertTrue(waitForCondition(timeout: 10) {
+            !banner.isHiddenOrHasHiddenAncestor && banner.stringValue.contains("Missing.swift:")
+        })
+        XCTAssertTrue(reviewView.isHiddenOrHasHiddenAncestor)
     }
 
     func testHistoryFlowAnalyzesRenamesAcrossTheSupportedLanguageBoundary() throws {
@@ -5484,7 +5498,7 @@ final class HistoryControllerTests: XCTestCase, @unchecked Sendable {
         let featureCheckout = try XCTUnwrap(singlePaths.first { $0.action == NSSelectorFromString("checkoutFiles:") })
         XCTAssertTrue(featureDiff.isEnabled)
         XCTAssertTrue(featureCheckout.isEnabled)
-        XCTAssertEqual(featureDiff.representedObject as? [String], ["nested/tracked.txt"])
+        XCTAssertEqual(featureDiff.representedObject as? [String], [" nested/tracked.txt "])
 
         historyController.selectedCommits = [headCommit]
         let headPathItems = historyController.menuItems(forPaths: ["nested/tracked.txt"])
@@ -5986,9 +6000,12 @@ final class HistoryControllerTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(announcements, ["Unclosed quote. Close the single quote or escape it with a backslash."])
         try attachScreenshot(of: XCTUnwrap(windowController.window?.contentView), named: "History-Search-Unclosed-Quote")
 
-        XCTAssertTrue(try searchResultRows(for: "--all ''", mode: .raw).isEmpty)
+        XCTAssertTrue(try searchResultRows(for: "nested/tracked.txt ''", mode: .path).isEmpty)
         XCTAssertEqual(matches.stringValue, "Empty argument")
         XCTAssertEqual(matches.toolTip, "Argument 2 is empty. Remove the empty quotes.")
+
+        XCTAssertFalse(try searchResultRows(for: "--grep ''", mode: .raw).isEmpty)
+        XCTAssertEqual(matches.toolTip, "Git arguments: [--grep] []")
 
         XCTAssertEqual(try searchResultRows(for: "Track", mode: .basic).count, 1)
         XCTAssertNil(matches.toolTip)
@@ -6175,7 +6192,20 @@ final class HistoryControllerTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(PBGitDefaults.historySearchMode(), PBHistorySearchMode.pickaxe.rawValue)
         XCTAssertGreaterThan(popUp.frame.width, popUp.intrinsicContentSize.width - 1)
 
-        try attachScreenshot(of: XCTUnwrap(popUp.superview), named: "PR2-History-Search-Mode-Scope-Bar")
+        let bar = try XCTUnwrap(popUp.superview)
+        let originalSize = bar.frame.size
+        defer { bar.setFrameSize(originalSize) }
+        let count = try XCTUnwrap(searchController.numberOfMatchesField)
+        let search = try XCTUnwrap(searchController.searchField)
+        searchController.setHistorySearch("\"unclosed", mode: .raw)
+        for width: CGFloat in [705, 415] {
+            bar.setFrameSize(NSSize(width: width, height: bar.frame.height))
+            XCTAssertGreaterThanOrEqual(count.frame.minX, popUp.frame.maxX)
+            XCTAssertFalse(count.frame.intersects(popUp.frame))
+            XCTAssertTrue(search.accessibilityHelp()?.contains("quote") == true)
+        }
+        bar.setFrameSize(NSSize(width: 705, height: bar.frame.height))
+        try attachScreenshot(of: bar, named: "History-Search-Mode-and-Validation")
     }
 
     /// Keeps the app-wide saved and recent search preferences of the test host intact around a test.

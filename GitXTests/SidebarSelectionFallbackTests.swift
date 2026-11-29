@@ -110,6 +110,12 @@ final class SidebarSelectionFallbackTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(repository.currentBranch?.simpleRef(), sha)
         XCTAssertTrue(repository.branches.contains { $0.simpleRef() == sha })
         XCTAssertEqual(announcements, [])
+
+        let branch = try XCTUnwrap(repository.branches.first { $0.simpleRef() == "refs/heads/topic" })
+        try fixture.git(["branch", "-D", "topic"])
+        repository.reloadRefs()
+        XCTAssertFalse(repository.removeBranch(branch))
+        XCTAssertTrue(repository.branches.contains { $0.simpleRef() == sha })
     }
 
     func testDetachedHeadIsShownWhenTheViewedBranchDisappears() async throws {
@@ -213,7 +219,9 @@ final class SidebarSelectionFallbackTests: XCTestCase, @unchecked Sendable {
         let upstream = try XCTUnwrap(linkedChoice.resolveBinding().candidates.first { $0.localRemoteName == "upstream" })
 
         let saved = try linkedChoice.confirmChoice(upstream, replacing: expectedLinked)
-        XCTAssertThrowsError(try mainChoice.confirmChoice(fork, replacing: expectedMain))
+        XCTAssertThrowsError(try mainChoice.confirmChoice(fork, replacing: expectedMain)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("The repository binding or remote changed."))
+        }
         XCTAssertEqual(mainChoice.storedBinding, saved)
         XCTAssertEqual(mainChoice.resolveBinding().repositoryURL?.absoluteString, "https://github.com/gitx/gitx")
     }

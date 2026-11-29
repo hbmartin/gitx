@@ -250,12 +250,14 @@ NSString *const PBHookNameErrorKey = @"PBHookNameErrorKey";
 		[self addBranch:revSpec];
 		[oldBranches removeObject:revSpec];
 	}
+	PBGitRevSpecifier *head = self.headRef;
+	PBGitRevSpecifier *viewedRevision = self.currentBranch;
 	for (PBGitRevSpecifier *branch in oldBranches) {
-		if (![branch isSimpleRef] || [branch isEqual:[self headRef]])
+		if (![branch isSimpleRef] || [branch isEqual:head])
 			continue;
-		NSString *name = [branch simpleRef];
-		if ([name hasPrefix:@"refs/"] || ![self revisionExists:name])
-			[self removeBranch:branch];
+		if ([branch isEqual:viewedRevision] && ![[branch simpleRef] hasPrefix:@"refs/"])
+			continue;
+		[self removeBranch:branch];
 	}
 	self.submodules = [snapshot.submodules mutableCopy];
 	[self willChangeValueForKey:@"refs"];
