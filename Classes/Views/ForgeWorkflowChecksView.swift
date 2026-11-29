@@ -155,12 +155,14 @@ final class ForgeWorkflowChecksView: NSView, NSOutlineViewDataSource, NSOutlineV
     }
 
     /// Shows the cached answer at once, if any, and reads it otherwise.
-    func start() {
+    func start(refresh: Bool = false) {
         if let cached = service.cachedInspection(for: pullRequest) {
             apply(cached)
-        } else {
-            load(refresh: false)
+            if !refresh {
+                return
+            }
         }
+        load(refresh: refresh)
     }
 
     func load(refresh: Bool) {

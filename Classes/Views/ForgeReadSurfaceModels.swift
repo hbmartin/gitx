@@ -990,7 +990,7 @@ struct ForgeReadSurfaceAccumulator: Sendable {
 }
 
 struct ForgeReadInspectorMetadata: Equatable, Sendable {
-    enum Kind: Equatable, Sendable { case detail, checks }
+    enum Kind: Equatable, Sendable { case detail, checks, checksWithCommitStatuses }
     let title: String
     let value: String
     let isUnavailable: Bool
@@ -1044,6 +1044,13 @@ enum ForgeReadInspectorPresenter {
     ) -> ForgeReadInspectorPresentation {
         let details = page.details
         let summary = details.summary
+        let checkKind: ForgeReadInspectorMetadata.Kind = if case let .available(checks) = details.checks,
+                                                            checks.contains(where: { $0.kind == .commitStatus })
+        {
+            .checksWithCommitStatuses
+        } else {
+            .checks
+        }
         var metadata = summaryMetadata(summary, formatDate: formatDate)
         metadata += [
             readMetadata("Assignees", section: details.assignees, value: actorList),
@@ -1059,7 +1066,7 @@ enum ForgeReadInspectorPresenter {
                 case .unknown: "Unknown"
                 }
             },
-            readMetadata("Checks", section: details.checks, value: checkList, kind: .checks),
+            readMetadata("Checks", section: details.checks, value: checkList, kind: checkKind),
         ]
         let body = markdown(details.bodyMarkdown)
         let timeline = timeline(details.timeline)

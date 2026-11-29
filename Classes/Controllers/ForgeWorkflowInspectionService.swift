@@ -25,12 +25,14 @@ struct ForgeWorkflowInspection: Equatable, Sendable {
     let isPartial: Bool
     var accessUnavailable: ForgeCapabilityUnavailableReason?
 
-    func replacingSnapshot(_ snapshot: ForgeCommitWorkflowSnapshot, isPartial: Bool, permissionsURL: URL? = nil) -> ForgeWorkflowInspection {
+    func replacingSnapshot(
+        _ snapshot: ForgeCommitWorkflowSnapshot, isPartial: Bool, permissionsURL: URL? = nil, access: ForgeWorkflowAccess? = nil
+    ) -> ForgeWorkflowInspection {
         ForgeWorkflowInspection(
             pullRequest: pullRequest,
             commit: commit,
             snapshot: snapshot,
-            access: snapshot.actionsUnavailable ? .denied : access,
+            access: snapshot.actionsUnavailable ? .denied : access ?? self.access,
             permissionsURL: permissionsURL ?? self.permissionsURL,
             isPartial: self.isPartial || isPartial,
             accessUnavailable: accessUnavailable
@@ -212,7 +214,8 @@ final class ForgeWorkflowInspectionService {
             try await reader.commitWorkflowRuns(commit: commit, includeWorkflowRuns: includeWorkflowRuns, after: nil)
         }
         guard started == generation, page.value.commit == commit else { throw ForgeWorkflowInspectionError.superseded }
-        if includeWorkflowRuns, let (outcome, attempt) = ForgeWorkflowAccessPolicy.outcome(capability, snapshot: page.value) {
+        let evidence = includeWorkflowRuns ? ForgeWorkflowAccessPolicy.outcome(capability, snapshot: page.value) : nil
+        if let (outcome, attempt) = evidence {
             Self.logger.notice("Recorded unverified Actions read outcome=\(String(describing: outcome), privacy: .public)")
             await reader.record(outcome, for: attempt)
         }
@@ -236,6 +239,8 @@ final class ForgeWorkflowInspectionService {
         )
         if page.value.actionsUnavailable {
             cachedCapability = .unavailable(.missingPermission(.actions))
+        } else if evidence?.0 == .success {
+            promoteUnverifiedRead(capability)
         } else if unavailable != .authorizationEvidenceUnavailable {
             cachedCapability = capability
         }
@@ -251,19 +256,20 @@ final class ForgeWorkflowInspectionService {
         }
         guard let cursor = snapshot.snapshot.suites.nextCursor else { return snapshot }
         let started = generation
+        let capability = cachedCapability
+        let includeWorkflowRuns = snapshot.access != .denied && capability.map(ForgeWorkflowAccessPolicy.includesWorkflowRuns) == true
         let page = try await read {
             try await reader.commitWorkflowRuns(
                 commit: inspection.commit,
-                includeWorkflowRuns: snapshot.access != .denied,
+                includeWorkflowRuns: includeWorkflowRuns,
                 after: cursor
             )
         }
         guard started == generation, let beforeRecording = inspections[inspection.commit],
               beforeRecording.snapshot.suites.nextCursor == cursor
         else { throw ForgeWorkflowInspectionError.superseded }
-        if let capability = cachedCapability,
-           let (outcome, attempt) = ForgeWorkflowAccessPolicy.outcome(capability, snapshot: page.value)
-        {
+        let evidence = includeWorkflowRuns ? capability.flatMap { ForgeWorkflowAccessPolicy.outcome($0, snapshot: page.value) } : nil
+        if let (outcome, attempt) = evidence {
             await reader.record(outcome, for: attempt)
         }
         guard started == generation, let current = inspections[inspection.commit],
@@ -272,12 +278,26 @@ final class ForgeWorkflowInspectionService {
         if page.value.actionsUnavailable {
             deniedCommits.insert(inspection.commit)
             cachedCapability = .unavailable(.missingPermission(.actions))
+        } else if evidence?.0 == .success, let capability {
+            promoteUnverifiedRead(capability)
         }
-        let merged = try current.replacingSnapshot(
-            current.snapshot.appendingSuites(page.value), isPartial: page.isPartial, permissionsURL: page.permissionsURL
+        let mergedSnapshot = try current.snapshot.appendingSuites(page.value)
+        let access = if includeWorkflowRuns, let capability, current.access != .denied {
+            ForgeWorkflowAccessPolicy.access(capability, snapshot: mergedSnapshot)
+        } else {
+            current.access
+        }
+        let merged = current.replacingSnapshot(
+            mergedSnapshot, isPartial: page.isPartial, permissionsURL: page.permissionsURL, access: access
         )
         inspections[inspection.commit] = merged
         return merged
+    }
+
+    private func promoteUnverifiedRead(_ capability: ForgeOperationCapability) {
+        if cachedCapability == nil || cachedCapability == capability {
+            cachedCapability = .verified(.successfulConfirmedOperation)
+        }
     }
 
     /// Reads the next page of one suite's jobs.

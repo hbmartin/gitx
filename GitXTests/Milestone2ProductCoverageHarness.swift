@@ -2239,8 +2239,13 @@
                 controller: deepLinkController,
                 identity: fixture.repository
             )
+            let pullRequest = try ForgeDestination.pullRequest(fixture.repository, ForgeItemNumber(42))
+            let pullRequestURL = try ForgeDestinationURLCodec.url(for: pullRequest)
+            let pullRequestOpened = applicationRouter.runProductProof(
+                scenario: 0, destination: pullRequest, controller: deepLinkController, identity: fixture.repository
+            )
             applicationRouter.productProofOpenURL = nil
-            let workflowRunOnForge = workflowRunOpened && browserFallbacks == [workflowRunURL]
+            let workflowRunOnForge = workflowRunOpened && pullRequestOpened && browserFallbacks == [workflowRunURL, pullRequestURL]
             deepLinkWindow.orderOut(nil)
 
             retainedObjects.append(staging)

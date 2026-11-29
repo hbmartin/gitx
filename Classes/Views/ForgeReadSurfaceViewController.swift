@@ -117,6 +117,7 @@ final class ForgeReadSurfaceViewController: NSSplitViewController {
         listController.onReload = { [weak self] query in
             self?.reload(query: query)
         }
+        listController.onRefresh = { [weak self] in self?.refresh() }
         listController.onLoadNextPage = { [weak self] in
             self?.loadNextPage()
         }
@@ -200,8 +201,7 @@ final class ForgeReadSurfaceViewController: NSSplitViewController {
     }
 
     func refresh() {
-        inspectorController.refreshWorkflowChecks()
-        reload(query: listController.query)
+        reload(query: listController.query, refreshWorkflowChecks: true)
     }
 
     func updateDefaultRevision(_ revision: ForgeRevision) {
@@ -264,7 +264,7 @@ final class ForgeReadSurfaceViewController: NSSplitViewController {
         return true
     }
 
-    private func reload(kind: ForgeReadSurfaceKind? = nil, query: ForgeReadSurfaceQuery) {
+    private func reload(kind: ForgeReadSurfaceKind? = nil, query: ForgeReadSurfaceQuery, refreshWorkflowChecks: Bool = false) {
         listTask?.cancel()
         let changesKind = (kind ?? accumulator.kind) != accumulator.kind
         let invalidatesSelection = changesKind || query != accumulator.query
@@ -296,7 +296,7 @@ final class ForgeReadSurfaceViewController: NSSplitViewController {
                     logger.info("Installed \(page.items.count) Forge list items")
                     let resolvedPendingDestination = renderList()
                     if !resolvedPendingDestination {
-                        refreshSelectedInspectorAfterReload()
+                        refreshSelectedInspectorAfterReload(refreshWorkflowChecks: refreshWorkflowChecks)
                     }
                 } else {
                     logger.debug("Rejected an obsolete Forge list response")
@@ -310,6 +310,9 @@ final class ForgeReadSurfaceViewController: NSSplitViewController {
                     renderList()
                     if !invalidatesSelection {
                         retainSelectedInspectorAfterRefreshFailure(error.localizedDescription)
+                        if refreshWorkflowChecks {
+                            inspectorController.refreshWorkflowChecks()
+                        }
                     }
                     authorizationRecoveryHandler?(error) { [weak self] in
                         self?.reload(kind: request.kind, query: request.query)
@@ -389,7 +392,8 @@ final class ForgeReadSurfaceViewController: NSSplitViewController {
     private func loadDetails(
         for item: ForgeRepositoryItem,
         rowNumber: String,
-        preservingCurrentSnapshot: Bool
+        preservingCurrentSnapshot: Bool,
+        refreshWorkflowChecks: Bool = false
     ) {
         detailsTask?.cancel()
         if !preservingCurrentSnapshot {
@@ -424,7 +428,7 @@ final class ForgeReadSurfaceViewController: NSSplitViewController {
                 )
                 currentDetailsSnapshot = snapshot
                 selectedItem = snapshot.details.item
-                inspectorController.apply(presentation)
+                inspectorController.apply(presentation, refreshWorkflowChecks: refreshWorkflowChecks)
                 logger.info("Installed Forge inspector details")
             } catch is CancellationError {
                 self?.logger.debug("Cancelled Forge inspector request")
@@ -437,6 +441,8 @@ final class ForgeReadSurfaceViewController: NSSplitViewController {
                     preservingCurrentSnapshot: preservingCurrentSnapshot
                 ) {
                     inspectorController.showError(error.localizedDescription, item: item)
+                } else if refreshWorkflowChecks {
+                    inspectorController.refreshWorkflowChecks()
                 }
                 authorizationRecoveryHandler?(error) { [weak self] in
                     self?.loadDetails(
@@ -506,7 +512,7 @@ final class ForgeReadSurfaceViewController: NSSplitViewController {
         )
     }
 
-    private func refreshSelectedInspectorAfterReload() {
+    private func refreshSelectedInspectorAfterReload(refreshWorkflowChecks: Bool) {
         guard var item = selectedItem else { return }
         let row = rows.firstIndex(where: { $0.destination == item.destination })
         if let row {
@@ -520,8 +526,11 @@ final class ForgeReadSurfaceViewController: NSSplitViewController {
                     loadDetails(
                         for: item,
                         rowNumber: ForgeReadSurfaceRow(item: item).number,
-                        preservingCurrentSnapshot: false
+                        preservingCurrentSnapshot: false,
+                        refreshWorkflowChecks: refreshWorkflowChecks
                     )
+                } else if refreshWorkflowChecks {
+                    inspectorController.refreshWorkflowChecks()
                 }
                 return
             }
@@ -538,7 +547,8 @@ final class ForgeReadSurfaceViewController: NSSplitViewController {
         loadDetails(
             for: item,
             rowNumber: ForgeReadSurfaceRow(item: item).number,
-            preservingCurrentSnapshot: true
+            preservingCurrentSnapshot: true,
+            refreshWorkflowChecks: refreshWorkflowChecks
         )
         logger.info("Refreshing Forge inspector after the selected item list reloaded")
     }
@@ -732,6 +742,7 @@ private final class ForgeReadListViewController: NSViewController, NSTableViewDa
     NSSearchFieldDelegate
 {
     var onReload: ((ForgeReadSurfaceQuery) -> Void)?
+    var onRefresh: (() -> Void)?
     var onLoadNextPage: (() -> Void)?
     var onSelectRow: ((Int) -> Void)?
     var onOpenRow: ((Int) -> Void)?
@@ -1117,7 +1128,7 @@ private final class ForgeReadListViewController: NSViewController, NSTableViewDa
     }
 
     @objc private func refresh(_: Any?) {
-        onReload?(query)
+        onRefresh?()
     }
 
     @objc private func loadMore(_: Any?) {
@@ -1307,7 +1318,7 @@ final class ForgeReadInspectorViewController: NSViewController {
         editPullRequestButton?.setAccessibilityHelp(editPullRequestButton?.toolTip)
     }
 
-    func apply(_ presentation: ForgeReadInspectorPresentation) {
+    func apply(_ presentation: ForgeReadInspectorPresentation, refreshWorkflowChecks: Bool = false) {
         refreshFailureMessage = nil
         changesTask?.cancel()
         currentPresentation = presentation
@@ -1501,12 +1512,11 @@ final class ForgeReadInspectorViewController: NSViewController {
             button.setAccessibilityIdentifier("ForgeInspectorLoadMoreChecks")
             continuationButtons.append(button)
             contentStack.addArrangedSubview(button)
-            fallbackChecks.append(button)
         }
         workflowChecksView?.onChecksAvailability = { showRichChecks in
             fallbackChecks.forEach { $0.isHidden = showRichChecks }
         }
-        workflowChecksView?.start()
+        workflowChecksView?.start(refresh: refreshWorkflowChecks)
     }
 
     func showContinuationLoading(_ continuation: ForgeReadDetailsContinuation) {

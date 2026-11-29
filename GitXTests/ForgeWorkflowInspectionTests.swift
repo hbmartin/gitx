@@ -322,6 +322,26 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
         XCTAssertEqual(reader.reads.map(\.includeWorkflowRuns), [true, true, true])
     }
 
+    func testLaterSuitePagePromotesActionsReadWithoutRecordingAlreadyProvedAccessAgain() async throws {
+        let reader = FakeReader()
+        reader.capability = WorkflowFixture.unverified
+        reader.snapshots = try [
+            .success(WorkflowFixture.snapshot([], next: ForgePageCursor("next"))),
+            .success(WorkflowFixture.snapshot([WorkflowFixture.suite("ci", .failed)])),
+            .success(WorkflowFixture.snapshot([])),
+        ]
+        let service = ForgeWorkflowInspectionService(reader: reader)
+        let pullRequest = try WorkflowFixture.pullRequest()
+        let first = try await service.inspect(pullRequest)
+        XCTAssertEqual(first.access, .unverified)
+        let second = try await service.loadMoreSuites(first)
+        XCTAssertEqual(second.access, .granted)
+        XCTAssertEqual(service.cachedInspection(for: pullRequest)?.access, .granted)
+        let refreshed = try await service.inspect(pullRequest, refresh: true)
+        XCTAssertEqual(refreshed.access, .granted)
+        XCTAssertEqual(reader.recorded, [.success])
+    }
+
     func testServiceRefusesOtherRepositoriesUnknownHeadsAndSupersededReads() async throws {
         let reader = FakeReader()
         let service = ForgeWorkflowInspectionService(reader: reader)
@@ -736,7 +756,7 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
             destinationRouter: router,
             defaultRevision: .branch(ForgeRefName("main"))
         )
-        func presentation(_ pullRequest: ForgePullRequestSummary) throws -> ForgeReadInspectorPresentation {
+        func presentation(_ pullRequest: ForgePullRequestSummary, legacyStatus: Bool = false) throws -> ForgeReadInspectorPresentation {
             try ForgeReadInspectorPresentation(
                 item: .pullRequest(pullRequest),
                 title: pullRequest.title,
@@ -744,7 +764,10 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
                 author: nil,
                 metadata: [
                     ForgeReadInspectorMetadata(title: "Author", value: "Deleted user", isUnavailable: false),
-                    ForgeReadInspectorMetadata(title: "Checks", value: "build: Failed", isUnavailable: false, kind: .checks),
+                    ForgeReadInspectorMetadata(
+                        title: "Checks", value: legacyStatus ? "Jenkins: Failed" : "build: Failed", isUnavailable: false,
+                        kind: legacyStatus ? .checksWithCommitStatuses : .checks
+                    ),
                 ],
                 bodyMarkdown: nil,
                 bodyUnavailableMessage: "No description",
@@ -779,7 +802,7 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
         XCTAssertTrue(texts().contains("Load More Checks"))
         waitUntil { checks.inspection != nil }
         XCTAssertFalse(texts().contains("build: Failed"))
-        XCTAssertFalse(texts().contains("Load More Checks"))
+        XCTAssertTrue(texts().contains("Load More Checks"), "Later summary pages can contain status contexts")
         checks.rerunFailedJobs(nil)
         XCTAssertEqual(router.browser, try [.workflowRun(WorkflowFixture.repository, ForgeWorkflowRunID(777))])
         try controller.openWorkflowTarget(.url(XCTUnwrap(URL(string: "https://lint.example/1"))))
@@ -791,6 +814,13 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
         checks.load(refresh: true)
         waitUntil { checks.statusLabel.stringValue.hasPrefix("Couldn’t load checks:") }
         XCTAssertTrue(texts().contains("build: Failed"))
+        XCTAssertTrue(texts().contains("Load More Checks"))
+
+        reader.snapshots = try [.success(WorkflowFixture.snapshot([WorkflowFixture.suite("ci", .succeeded)]))]
+        try controller.apply(presentation(WorkflowFixture.pullRequest(), legacyStatus: true), refreshWorkflowChecks: true)
+        let refreshed = try XCTUnwrap(controller.workflowChecksView)
+        waitUntil { refreshed.inspection?.snapshot.suites.items.first?.outcome == .succeeded }
+        XCTAssertTrue(texts().contains("Jenkins: Failed"))
         XCTAssertTrue(texts().contains("Load More Checks"))
 
         try controller.apply(presentation(WorkflowFixture.pullRequest(repository: WorkflowFixture.other)))
