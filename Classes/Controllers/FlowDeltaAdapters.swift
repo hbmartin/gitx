@@ -1,7 +1,6 @@
 import AppKit
 import FlowDeltaAnalysis
 import FlowDeltaCore
-import FlowDeltaGit
 import FlowDeltaUI
 import GitXCore
 import OSLog // swiftlint:disable:this unused_import -- Logger and privacy interpolation require OSLog.

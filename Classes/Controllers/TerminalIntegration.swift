@@ -50,6 +50,8 @@ final class CommandLineToolInstallation: NSObject {
     }
 
     @objc(installToolPath:inDirectory:destinationPath:)
+    // ApplicationController.m calls this Objective-C selector.
+    // swiftlint:disable:next unused_declaration
     static func install(toolPath: String, inDirectory installPath: String, destinationPath: String) -> Bool {
         let event = installationEvent(toolPath: toolPath, installPath: installPath, destinationPath: destinationPath)
         var error: NSDictionary?
