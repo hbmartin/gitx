@@ -17,7 +17,7 @@ final class SavedHistorySearchSavePrompt: NSObject, NSTextFieldDelegate {
     let nameField = NSTextField()
     let messageField = NSTextField(wrappingLabelWithString: "")
     private var window: NSWindow?
-    private var completion: (SavedHistorySearch?) -> Void = { _ in }
+    private var completion: ((SavedHistorySearch?) -> Void)?
     /// Keeps the prompt alive while its sheets are open.
     private var presentedSelf: SavedHistorySearchSavePrompt?
 
@@ -171,8 +171,8 @@ final class SavedHistorySearchSavePrompt: NSObject, NSTextFieldDelegate {
 
     private func finish(_ search: SavedHistorySearch?) {
         let completion = completion
-        self.completion = { _ in }
+        self.completion = nil
         presentedSelf = nil
-        completion(search)
+        completion?(search)
     }
 }

@@ -170,9 +170,10 @@ final class SavedHistorySearchStoreTests: XCTestCase, @unchecked Sendable {
 
         XCTAssertEqual(store.libraryIssue, .corruptLibrary)
         XCTAssertEqual(store.save(name: "Ada", query: raw), .failure(.corruptLibrary))
-        guard case .failure(.backupFailed) = store.backUpAndResetCorruptLibrary(to: backup) else {
+        guard case let .failure(issue) = store.backUpAndResetCorruptLibrary(to: backup), case .backupFailed = issue else {
             return XCTFail("A failed backup must fail the reset")
         }
+        XCTAssertTrue(issue.message.hasPrefix("The original saved searches could not be backed up."))
         XCTAssertEqual(defaults.data(forKey: "PBSavedHistorySearches"), corrupt)
 
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

@@ -1353,6 +1353,12 @@ static void PBFeatureSwapClassMethods(Class cls, SEL original, SEL replacement)
 		[controller setValue:clonePanel forKey:@"cloneRepositoryPanel"];
 		[controller showCloneRepository:nil];
 		XCTAssertEqualObjects(objc_getAssociatedObject(clonePanel, @selector(pb_feature_showWindow:)), @YES);
+
+		[controller setValue:nil forKey:@"cloneRepositoryPanel"];
+		[controller showCloneRepository:nil];
+		id created = [controller valueForKey:@"cloneRepositoryPanel"];
+		XCTAssertNotNil(created);
+		XCTAssertEqualObjects(objc_getAssociatedObject(created, @selector(pb_feature_showWindow:)), @YES);
 	} @finally {
 		[controller setValue:originalClonePanel forKey:@"cloneRepositoryPanel"];
 		PBFeatureSwapInstanceMethods(NSApplication.class,

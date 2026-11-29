@@ -220,6 +220,43 @@ final class RepositoryTerminationTests: XCTestCase {
         await fulfillment(of: [refused], timeout: 5)
     }
 
+    func testReentrantQuitWaitsForTheRevokedInvocationAndCanBeCancelled() async {
+        for cancelRetry in [true, false] {
+            let firstReturned = expectation(description: "The original native invocation unwinds")
+            let retried = expectation(description: "Only an authorized replacement requests a native quit")
+            var invocationCount = 0
+            weak var coordinator: GitX.RepositoryTerminationCoordinator?
+            let owner = GitX.RepositoryTerminationCoordinator(
+                mutations: GitX.RepositoryLocalMutationRegistry(), sessions: { [] },
+                remoteDecision: { .terminateNow }, remoteCancelled: {}, terminate: {
+                    invocationCount += 1
+                    if invocationCount == 1 {
+                        coordinator?.cancelPendingQuit()
+                        coordinator?.requestTermination()
+                        XCTAssertEqual(invocationCount, 1)
+                        if cancelRetry {
+                            coordinator?.cancelPendingQuit()
+                        }
+                        self.onNextNativeTurn { firstReturned.fulfill() }
+                    } else {
+                        XCTAssertFalse(cancelRetry)
+                        XCTAssertEqual(coordinator?.applicationShouldTerminate(), .terminateNow)
+                        retried.fulfill()
+                    }
+                }, reply: { _ in XCTFail("Both callback decisions are synchronous") }
+            )
+            coordinator = owner
+            defer { owner.cancelPendingQuit() }
+            owner.requestTermination()
+            await fulfillment(of: [firstReturned], timeout: 5)
+            if cancelRetry {
+                XCTAssertEqual(invocationCount, 1)
+                retried.fulfill()
+            }
+            await fulfillment(of: [retried], timeout: 5)
+        }
+    }
+
     func testWorkRegisteredBeforeQueuedHandoffDefersNativeQuit() async throws {
         let registry = GitX.RepositoryLocalMutationRegistry()
         let waiting = expectation(description: "Quit waits for work registered before its native handoff")
