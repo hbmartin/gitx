@@ -195,6 +195,18 @@ final class LFSPolicyTests: XCTestCase {
         XCTAssertNil(LFSDownloadPlan.pattern(for: "a\r\nb.bin"))
     }
 
+    func testConfirmedDownloadAllUsesExactFiltersAndRefusesAnOversizedSelection() throws {
+        let paths = ["a.bin", "dir/b c.bin"]
+        let confirmed = try LFSDownloadPlan.confirmedAll(paths).get()
+        XCTAssertEqual(confirmed, try LFSDownloadPlan.make(.paths(paths)).get())
+        XCTAssertEqual(LFSDownloadPlan.confirmedAll([]), .failure(.noPaths))
+
+        let oversized = (0 ..< 300).map { "\($0)-" + String(repeating: "x", count: 250) }
+        let issue = LFSDownloadPlanIssue.tooManyConfirmedPaths(count: oversized.count)
+        XCTAssertEqual(LFSDownloadPlan.confirmedAll(oversized), .failure(issue))
+        XCTAssertEqual(issue.message, "Git LFS cannot check out all 300 confirmed paths in one operation. Select a smaller group of files.")
+    }
+
     func testDownloadPlanRefusesPathsGitLFSCannotName() {
         XCTAssertEqual(LFSDownloadPlan.make(.paths([])), .failure(.noPaths))
         for path in ["com,ma.bin", "new\nline.bin", "carriage\r.bin", "nul\0.bin", "trailing.bin ", "trailing.bin\t", "/abs.bin", ""] {

@@ -81,6 +81,21 @@ final class HistoryFlowReviewTests: XCTestCase {
         XCTAssertNil(unknownSlice.slice)
     }
 
+    func testEachExplicitFlowChoiceWritesItsOwnPreference() {
+        let cases: [(HistoryFlowPreferenceChange, ApplicationPreferenceKey, HistoryFlowStoredValue)] = [
+            (.presentation(.calls), .historyFlowPresentation, .string("calls")),
+            (.slice(.backward), .historyFlowSliceDirection, .string("backward")),
+            (.slice(nil), .historyFlowSliceDirection, .string("none")),
+            (.noise(.showAll), .historyFlowNoiseLevel, .string("show-all")),
+            (.groupByConcern(true), .historyFlowGroupsByConcern, .bool(true)),
+            (.exportFormat(.mermaid), .historyFlowExportFormat, .string("mermaid")),
+        ]
+        for (choice, key, value) in cases {
+            XCTAssertEqual(choice.storedValue.key, key)
+            XCTAssertEqual(choice.storedValue.value, value)
+        }
+    }
+
     func testTheDesiredSliceSurvivesNavigationUntilExplicitlyCleared() {
         func context(_ function: String, node: String? = nil, delta: Bool = true, walkthrough: Bool = false, slice: Bool = false)
             -> HistoryFlowSlicePreference.ReviewContext

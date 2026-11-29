@@ -75,13 +75,12 @@ public enum RelativeDatePolicy {
         // transition at midnight can otherwise give consecutive day starts different wall times.
         var civil = calendar
         civil.timeZone = .gmt
-        let dateUnits: Set<Calendar.Component> = [.era, .year, .month, .day]
-        let from = civil.date(from: calendar.dateComponents(dateUnits, from: date))
-        let to = civil.date(from: calendar.dateComponents(dateUnits, from: now))
+        let localFrom = date.addingTimeInterval(TimeInterval(calendar.timeZone.secondsFromGMT(for: date)))
+        let localTo = now.addingTimeInterval(TimeInterval(calendar.timeZone.secondsFromGMT(for: now)))
         return civil.dateComponents(
             [.year, .month, .day],
-            from: from ?? civil.startOfDay(for: date),
-            to: to ?? civil.startOfDay(for: now)
+            from: civil.startOfDay(for: localFrom),
+            to: civil.startOfDay(for: localTo)
         )
     }
 
