@@ -401,6 +401,7 @@ def execute_parallel(root, path, payload, args, commands, selection, env, prior_
     pending = dict(commands)
     running = {}
     completed = {}
+    launched = set()
     stopped = 0
     observed_failure = None
     snapshot_wait = None
@@ -465,6 +466,23 @@ def execute_parallel(root, path, payload, args, commands, selection, env, prior_
                             stopped, last_failure = status, step
                     completed.clear()
             if cancelled:
+                for name, (process, prepared) in running.items():
+                    status = process.wait()
+                    completed[name] = (prepared, 128 - status if status < 0 else status)
+                running.clear()
+                # Until there is a coherent input snapshot, exit codes are diagnostics
+                # and cannot make these steps eligible for reuse.
+                checks = [
+                    {"name": name, "runId": prepared[4], "exitCode": status, "status": status_for_exit(status)}
+                    for name, (prepared, status) in completed.items()
+                ]
+                selected = payload.get("selectedChecks", list(dict(commands)))
+                reused = set(payload.get("reusedChecks", ()))
+                payload["interruption"] = {
+                    "signal": signal.Signals(cancelled).name,
+                    "unrecordedChecks": checks,
+                    "notStartedChecks": [name for name in selected if name not in launched and name not in reused],
+                }
                 if stopped:
                     return stopped, last_failure
                 return observed_failure or (128 + cancelled, None)
@@ -503,6 +521,7 @@ def execute_parallel(root, path, payload, args, commands, selection, env, prior_
                         break
                     started = time.monotonic()
                     process = subprocess.Popen(supervisor, env=os.environ | child_env, cwd=root, start_new_session=True)
+                    launched.add(name)
                     running[name] = (process, (command, current, selection["toolchain"], reason, child_id, started))
             if running or completed or (pending and not stopped):
                 time.sleep(.15)
@@ -590,7 +609,8 @@ def verify(args):
                 raise ValueError("Run already exists; use --resume or a fresh run ID")
             env = leases.environment() | {"GITX_SESSION_ID": run_id, "GITX_COMMAND_TIMEOUT": str(args.timeout),
                                           "GITX_RESOURCE_WAIT_SECONDS": str(getattr(args, "wait_for_resources", 0))}
-            for key in ("category", "problem", "owner", "resource", "exitCode", "finishedAt", "evidenceProblems", "firstFailureAt"):
+            for key in ("category", "problem", "owner", "resource", "exitCode", "finishedAt", "evidenceProblems",
+                        "firstFailureAt", "interruption"):
                 payload.pop(key, None)
             payload.update(status="running", deliveryEligible=False, profile=args.profile, producer=owner["producer"],
                            artifactProofVersion=session.ARTIFACT_PROOF_VERSION, resources=sorted(leases.held),

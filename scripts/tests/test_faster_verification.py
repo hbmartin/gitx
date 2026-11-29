@@ -199,6 +199,43 @@ class VerificationSchedulingTests(unittest.TestCase):
         self.assertEqual(status, 130)
         launch.assert_not_called()
 
+    def test_interruption_records_started_and_unstarted_checks_without_a_snapshot(self):
+        current = {"head": "candidate"}
+        root = pathlib.Path("/tmp")
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=signum):
+                child = mock.Mock()
+                child.wait.return_value = -signal.SIGTERM
+                interrupted = False
+
+                def poll():
+                    nonlocal interrupted
+                    if not interrupted:
+                        signal.getsignal(signum)(signum, None)
+                        interrupted = True
+                    return None
+
+                def inputs(*_):
+                    if interrupted:
+                        raise session.ResourceBusy("/fixture", {"runId": "holder"})
+                    return current
+
+                child.poll.side_effect = poll
+                payload = {"runId": "reader", "inputsBefore": current, "selectedChecks": ["static", "stage-debug"]}
+                with mock.patch.object(workflow.subprocess, "Popen", return_value=child), \
+                        mock.patch.object(workflow, "parallel_inputs", side_effect=inputs), \
+                        mock.patch.object(workflow, "record_check") as record:
+                    status, _ = workflow.execute_parallel(
+                        root, root / "workflow.json", payload, SimpleNamespace(timeout=2, resume=None),
+                        [("static", ["true"])], {"toolchain": "test"}, {}, {}, None)
+                self.assertEqual(status, 128 + signum)
+                child.terminate.assert_called_once()
+                child.wait.assert_called_once()
+                record.assert_not_called()
+                self.assertEqual(payload["interruption"]["notStartedChecks"], ["stage-debug"])
+                self.assertEqual(payload["interruption"]["unrecordedChecks"][0]["name"], "static")
+                self.assertEqual(payload["interruption"]["unrecordedChecks"][0]["status"], "interrupted")
+
     def test_interruption_during_output_close_is_recorded_before_publication(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
