@@ -222,6 +222,30 @@ final class RepositoryForgeCoordinator: NSObject {
         resolveBinding(persistAutomaticBinding: true)
     }
 
+    var bindingChoicePayload: Data? {
+        settings.forgeBindingPayload
+    }
+
+    func confirmChoice(_ candidate: RepositoryForgeBindingCandidate, replacing expected: Data?) throws -> ForgeRepositoryBinding {
+        guard remoteCandidates().contains(where: {
+            $0.candidate == candidate.candidate && $0.originalRemoteURL == candidate.originalRemoteURL
+        }) else { throw BindingChoiceError.changed }
+        let binding = try ForgeRepositoryBinding(
+            localRemoteName: candidate.localRemoteName, primaryRepository: candidate.candidate.repository
+        )
+        guard try settings.saveForgeBinding(binding, replacing: expected) else { throw BindingChoiceError.changed }
+        logger.notice("Saved a revalidated Forge repository choice")
+        return binding
+    }
+
+    private enum BindingChoiceError: LocalizedError {
+        case changed
+
+        var errorDescription: String? {
+            "The repository binding or remote changed. Open the repository chooser again to use the current configuration."
+        }
+    }
+
     private var configurationPathCache: (inputs: [String: String], home: URL, paths: [String])?
     private var queryRefreshPolicy = RepositoryForgeQueryRefreshPolicy()
     private var queryResolution: RepositoryForgeBindingResolution?
@@ -655,7 +679,7 @@ final class RepositoryForgeCoordinator: NSObject {
         return "\(path):\(modificationBits):\(size):\(fileNumber)"
     }
 
-    private func route(
+    func route(
         _ request: RepositoryForgeDestinationRequest,
         binding: ForgeRepositoryBinding
     ) throws -> ForgeDestinationRoute {

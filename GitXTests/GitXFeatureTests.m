@@ -172,11 +172,25 @@ static NSUInteger PBWelcomePresentationCount;
 
 @interface NSAppleScript (GitXApplicationControllerTests)
 - (nullable NSAppleEventDescriptor *)pb_feature_executeAndReturnError:(NSDictionary<NSString *, id> *_Nullable *_Nullable)errorInfo;
+- (nullable NSAppleEventDescriptor *)pb_feature_executeAppleEvent:(NSAppleEventDescriptor *)event
+															error:(NSDictionary<NSString *, id> *_Nullable *_Nullable)errorInfo;
 @end
 
 @implementation NSAppleScript (GitXApplicationControllerTests)
+static NSUInteger PBApplicationInstallerEventCount;
+static BOOL PBApplicationInstallerUsedUnexpectedEntryPoint;
+
 - (NSAppleEventDescriptor *)pb_feature_executeAndReturnError:(NSDictionary<NSString *, id> **)errorInfo
 {
+	PBApplicationInstallerUsedUnexpectedEntryPoint = YES;
+	if (errorInfo) *errorInfo = @{NSLocalizedDescriptionKey : @"unexpected AppleScript entry point"};
+	return nil;
+}
+
+- (NSAppleEventDescriptor *)pb_feature_executeAppleEvent:(NSAppleEventDescriptor *)event
+												   error:(NSDictionary<NSString *, id> **)errorInfo
+{
+	if (event) PBApplicationInstallerEventCount++;
 	if (PBApplicationAppleScriptSucceeds)
 		return [NSAppleEventDescriptor descriptorWithBoolean:YES];
 	if (errorInfo) *errorInfo = @{NSLocalizedDescriptionKey : @"installation failed"};
@@ -1339,6 +1353,12 @@ static void PBFeatureSwapClassMethods(Class cls, SEL original, SEL replacement)
 		[controller setValue:clonePanel forKey:@"cloneRepositoryPanel"];
 		[controller showCloneRepository:nil];
 		XCTAssertEqualObjects(objc_getAssociatedObject(clonePanel, @selector(pb_feature_showWindow:)), @YES);
+
+		[controller setValue:nil forKey:@"cloneRepositoryPanel"];
+		[controller showCloneRepository:nil];
+		id created = [controller valueForKey:@"cloneRepositoryPanel"];
+		XCTAssertNotNil(created);
+		XCTAssertEqualObjects(objc_getAssociatedObject(created, @selector(pb_feature_showWindow:)), @YES);
 	} @finally {
 		[controller setValue:originalClonePanel forKey:@"cloneRepositoryPanel"];
 		PBFeatureSwapInstanceMethods(NSApplication.class,
@@ -1354,8 +1374,13 @@ static void PBFeatureSwapClassMethods(Class cls, SEL original, SEL replacement)
 	PBFeatureSwapInstanceMethods(NSAppleScript.class,
 								 @selector(executeAndReturnError:),
 								 @selector(pb_feature_executeAndReturnError:));
+	PBFeatureSwapInstanceMethods(NSAppleScript.class,
+								 @selector(executeAppleEvent:error:),
+								 @selector(pb_feature_executeAppleEvent:error:));
 	PBFeatureSwapInstanceMethods(NSAlert.class, @selector(runModal), @selector(pb_feature_runModal));
 	@try {
+		PBApplicationInstallerEventCount = 0;
+		PBApplicationInstallerUsedUnexpectedEntryPoint = NO;
 		PBApplicationAppleScriptSucceeds = YES;
 		[controller installCliTool:nil];
 		XCTAssertEqualObjects(PBApplicationAlertMessage, @"Installation Complete");
@@ -1364,8 +1389,13 @@ static void PBFeatureSwapClassMethods(Class cls, SEL original, SEL replacement)
 		PBApplicationAppleScriptSucceeds = NO;
 		[controller installCliTool:nil];
 		XCTAssertEqualObjects(PBApplicationAlertMessage, @"Installation Failed");
+		XCTAssertEqual(PBApplicationInstallerEventCount, 2U);
+		XCTAssertFalse(PBApplicationInstallerUsedUnexpectedEntryPoint);
 	} @finally {
 		PBFeatureSwapInstanceMethods(NSAlert.class, @selector(runModal), @selector(pb_feature_runModal));
+		PBFeatureSwapInstanceMethods(NSAppleScript.class,
+									 @selector(executeAppleEvent:error:),
+									 @selector(pb_feature_executeAppleEvent:error:));
 		PBFeatureSwapInstanceMethods(NSAppleScript.class,
 									 @selector(executeAndReturnError:),
 									 @selector(pb_feature_executeAndReturnError:));

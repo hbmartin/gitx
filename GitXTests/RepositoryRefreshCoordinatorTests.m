@@ -359,16 +359,31 @@ extern void PBGitRepositoryWatcherCallback(ConstFSEventStreamRef _Nullable strea
 {
 	PBGitRepositoryWatcher *watcher = [self.repository valueForKey:@"watcher"];
 	[watcher stop];
+	NSURL *linkedURL = [self.repositoryURL URLByAppendingPathComponent:@"linked checkout" isDirectory:YES];
+	NSError *error = nil;
+	NSString *output = [PBTask outputForCommand:@"/usr/bin/git"
+									  arguments:@[ @"worktree", @"add", @"--quiet", @"--detach", linkedURL.path, @"HEAD" ]
+									inDirectory:self.repositoryURL.path
+										  error:&error];
+	XCTAssertNotNil(output, @"%@", error);
+	PBGitRepository *linkedRepository = [[PBGitRepository alloc] initWithURL:linkedURL error:&error];
+	XCTAssertNotNil(linkedRepository, @"%@", error);
+	watcher = [linkedRepository valueForKey:@"watcher"];
+	XCTAssertNotNil(watcher);
+	[watcher stop];
+	NSString *commonDirectory = [watcher valueForKey:@"commonDir"];
+	XCTAssertNotNil(commonDirectory);
+	XCTAssertNotEqualObjects(commonDirectory, [watcher valueForKey:@"gitDir"]);
 	PBGitRepositoryWatcherCallbackContext *context =
 		[[PBGitRepositoryWatcherCallbackContext alloc] initWithWatcher:watcher];
 	// References live in the common Git directory, so they report as shared repository events.
-	NSString *referencePath = [[watcher valueForKey:@"commonDir"] stringByAppendingPathComponent:@"refs/heads/shared"];
+	NSString *referencePath = [commonDirectory.stringByStandardizingPath stringByAppendingPathComponent:@"refs/heads/shared"];
 	NSArray<NSString *> *eventPaths = @[ referencePath ];
 	FSEventStreamEventFlags eventFlags[] = {kFSEventStreamEventFlagNone};
 	FSEventStreamEventId eventIds[] = {3};
 	XCTestExpectation *notification =
 		[self expectationForNotification:PBGitRepositoryEventNotification
-								  object:self.repository
+								  object:linkedRepository
 								 handler:^BOOL(NSNotification *note) {
 									 NSUInteger eventType =
 										 [note.userInfo[kPBGitRepositoryEventTypeUserInfoKey] unsignedIntegerValue];

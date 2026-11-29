@@ -145,6 +145,13 @@ final class ForgeExternalLinkRoutingTests: XCTestCase {
         XCTAssertEqual(external.urls.map(\.absoluteString), ["https://gitlab.com/team/project/-/issues/3"])
         XCTAssertEqual(store.origins(), [])
 
+        let unsupported = try ForgeDestination.workflowRun(foreignRepository, ForgeWorkflowRunID(7))
+        router.openNative(destination: unsupported)
+        router.openInBrowser(destination: unsupported)
+        XCTAssertEqual(native.destinations, [])
+        XCTAssertEqual(confirmations.externalConfirmations.count, 1)
+        XCTAssertEqual(external.urls.count, 1)
+
         let mail = try ForgeMailLink(
             "mailto:dev@example.com?cc=review@example.com&bcc=audit@example.com"
                 + "&subject=Decoded%20Subject&body=Draft"

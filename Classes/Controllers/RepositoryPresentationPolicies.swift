@@ -181,6 +181,9 @@ final class RepositoryRemoteURLCoordinator: NSObject {
                 )
             case .cancelled:
                 logger.info("View Remote cancelled at the forge repository choice")
+            case let .failed(error):
+                logger.error("Could not confirm View Remote repository choice")
+                present(title: "Could Not Use the Forge Repository", message: error.localizedDescription, window: window)
             }
         }
     }
@@ -215,11 +218,7 @@ final class RepositoryRemoteURLCoordinator: NSObject {
             } else {
                 request = .repository
             }
-            if case let .route(route) = coordinator.resolve(request) {
-                url = route.browserURL
-            } else {
-                url = nil
-            }
+            url = try? coordinator.route(request, binding: binding).browserURL
         }
         guard let url else {
             present(
@@ -274,6 +273,7 @@ final class RepositoryRemoteURLCoordinator: NSObject {
         case chosen(ForgeRepositoryBinding)
         case unavailable
         case cancelled
+        case failed(Error)
     }
 
     /// Completes with the primary forge repository, asking on `window` when several remotes qualify.
@@ -282,6 +282,7 @@ final class RepositoryRemoteURLCoordinator: NSObject {
         presenting window: NSWindow?,
         completion: @escaping (BindingChoice) -> Void
     ) {
+        let expectedBinding = coordinator.bindingChoicePayload
         let resolution = coordinator.resolveBinding()
         if let binding = resolution.binding {
             completion(.chosen(binding))
@@ -306,15 +307,16 @@ final class RepositoryRemoteURLCoordinator: NSObject {
                 completion(.cancelled)
                 return
             }
-            guard resolution.candidates.indices.contains(popup.indexOfSelectedItem),
-                  let binding = try? coordinator.select(
-                      candidate: resolution.candidates[popup.indexOfSelectedItem]
-                  ).binding
-            else {
+            guard resolution.candidates.indices.contains(popup.indexOfSelectedItem) else {
                 completion(.unavailable)
                 return
             }
-            completion(.chosen(binding))
+            do {
+                let candidate = resolution.candidates[popup.indexOfSelectedItem]
+                try completion(.chosen(coordinator.confirmChoice(candidate, replacing: expectedBinding)))
+            } catch {
+                completion(.failed(error))
+            }
         }
     }
 

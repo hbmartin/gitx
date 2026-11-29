@@ -70,6 +70,14 @@ final class RepositoryConfigurationSheetTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(store.string(forKey: RepositorySettingsStore.webURLTemplateKey), "https://example.com/{branch}")
         XCTAssertEqual(store.string(forKey: RepositorySettingsStore.commitRulesKey), "fixup => squash")
         XCTAssertEqual(store.string(forKey: RepositorySettingsStore.diffSuppressionKey), "# generated\n\\.lock$")
+
+        WindowDialogPresenter.showRepositorySettings(for: owner)
+        let reopened = try XCTUnwrap(window.attachedSheet)
+        let editable = try XCTUnwrap(editableTextFields(in: reopened.contentView).last)
+        editable.stringValue = "https://discarded.example/{branch}"
+        try XCTUnwrap(firstSubview(of: NSButton.self, in: reopened.contentView) { $0.title == "Cancel" }).performClick(nil)
+        XCTAssertNil(window.attachedSheet)
+        XCTAssertEqual(store.string(forKey: RepositorySettingsStore.webURLTemplateKey), "https://example.com/{branch}")
     }
 
     func testInvalidValuesSelectTheirTabFocusTheControlAndExplainBesideSave() async throws {

@@ -14,8 +14,10 @@ import OSLog
 @MainActor
 final class RepositoryLFSDownloadOperation: NSObject {
     private static let logger = Logger(subsystem: "com.gitx.gitx", category: "LFS")
-    /// A fetch that reports no progress for this long has stalled.
+    /// A reporting fetch that makes no further progress for this long has stalled.
     static let stallInterval: TimeInterval = 600
+    /// Local and custom transfers can run without progress records. Give them a separate deadline.
+    static let silentFetchInterval: TimeInterval = 3600
 
     enum Phase: Equatable {
         /// Fetching objects; the fraction is nil until git-lfs reports progress.
@@ -50,21 +52,24 @@ final class RepositoryLFSDownloadOperation: NSObject {
     private let writer: IndexWriterCoordinator?
     private let mutations: RepositoryLocalMutationRegistry
     private let update: (Phase) -> Void
-    private let now: () -> Date
+    private let now: () -> SuspendingClock.Instant
     private(set) var phase: Phase = .fetching(fraction: nil, detail: nil)
     private var fetchTask: PBTask?
     private var progressDirectory: URL?
     private var progressReadOffset: UInt64 = 0
     private var progressRemainder = ""
-    private var lastProgress = Date()
+    private var fetchStarted: SuspendingClock.Instant?
+    private var lastProgress: SuspendingClock.Instant?
+    private var stallCancellationRequested = false
     private var pollTimer: Timer?
     private var terminationObserver: NSObjectProtocol?
+    var checkoutVerification: RepositoryLFSCheckoutVerification?
 
     init(
         plan: LFSDownloadPlan,
         writer: IndexWriterCoordinator?,
         mutations: RepositoryLocalMutationRegistry = .shared,
-        now: @escaping () -> Date = Date.init,
+        now: @escaping () -> SuspendingClock.Instant = { .now },
         makeTask: @escaping TaskFactory,
         update: @escaping (Phase) -> Void
     ) {
@@ -110,7 +115,8 @@ final class RepositoryLFSDownloadOperation: NSObject {
         }
         task.additionalEnvironment = environment
         fetchTask = task
-        lastProgress = now()
+        fetchStarted = now()
+        lastProgress = nil
         terminationObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification,
             object: nil,
@@ -153,11 +159,14 @@ final class RepositoryLFSDownloadOperation: NSObject {
     private func fetchFinished(taskID: ObjectIdentifier, error: Error?) {
         guard let task = fetchTask, ObjectIdentifier(task) == taskID else { return }
         fetchTask = nil
-        pollProgress()
         stopPolling()
         if let error {
+            if stallCancellationRequested {
+                set(.failed("Git LFS stopped making progress. Check your network connection, then try again."))
+                return
+            }
             let diagnostic = String(decoding: task.standardErrorData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            Self.logger.error("git lfs fetch failed: \(diagnostic, privacy: .public)")
+            Self.logger.error("git lfs fetch failed: \(diagnostic, privacy: .private)")
             set(.failed(Self.failureMessage(diagnostic: diagnostic, error: error)))
             return
         }
@@ -166,30 +175,35 @@ final class RepositoryLFSDownloadOperation: NSObject {
     }
 
     private func pollProgress() {
-        guard isCancellable else { return }
-        if now().timeIntervalSince(lastProgress) > Self.stallInterval {
-            Self.logger.error("git lfs fetch reported no progress for \(Self.stallInterval) seconds")
-            let task = fetchTask
-            fetchTask = nil
+        guard isCancellable, let task = fetchTask, !stallCancellationRequested else { return }
+        if let event = readProgress() {
+            lastProgress = now()
+            let detail = "File \(event.completedFiles) of \(event.totalFiles) — "
+                + "\(LFSPresentation.byteCount(event.completedBytes)) of \(LFSPresentation.byteCount(event.totalBytes))"
+            set(.fetching(fraction: event.totalBytes > 0 ? event.fractionCompleted : nil, detail: detail))
+        } else if let since = lastProgress ?? fetchStarted {
+            let deadline = lastProgress == nil ? Self.silentFetchInterval : Self.stallInterval
+            guard since.duration(to: now()) > .seconds(deadline) else { return }
+            Self.logger.error("git lfs fetch reported no progress for \(deadline) seconds")
+            stallCancellationRequested = true
             stopPolling()
-            task?.terminate()
-            set(.failed("Git LFS stopped making progress. Check your network connection, then try again."))
-            return
+            // Let the process completion settle the result. Git may already
+            // have exited successfully while its callback is queued.
+            task.terminate(afterGracePeriod: 0, forceKillAfter: 5)
         }
+    }
+
+    private func readProgress() -> LFSProgressEvent? {
         guard let file = progressDirectory?.appendingPathComponent("progress"),
               let handle = try? FileHandle(forReadingFrom: file)
-        else { return }
+        else { return nil }
         defer { try? handle.close() }
         try? handle.seek(toOffset: progressReadOffset)
-        guard let data = try? handle.readToEnd(), !data.isEmpty else { return }
+        guard let data = try? handle.readToEnd(), !data.isEmpty else { return nil }
         progressReadOffset += UInt64(data.count)
         let split = LFSProgressEvent.events(in: progressRemainder + String(decoding: data, as: UTF8.self))
         progressRemainder = split.remainder
-        guard let event = split.events.last else { return }
-        lastProgress = now()
-        let detail = "\(event.completedFiles) of \(event.totalFiles) files — "
-            + "\(LFSPresentation.byteCount(event.completedBytes)) of \(LFSPresentation.byteCount(event.totalBytes))"
-        set(.fetching(fraction: event.fractionCompleted, detail: detail))
+        return split.events.last
     }
 
     // MARK: Checkout
@@ -204,7 +218,7 @@ final class RepositoryLFSDownloadOperation: NSObject {
         task.additionalEnvironment = environment
         let writer = writer
         let mutations = mutations
-        let box = CheckoutBox(task: task)
+        let box = CheckoutBox(task: task, verification: checkoutVerification)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result = box.run(writer: writer, mutations: mutations)
             DispatchQueue.main.async { [weak self] in
@@ -231,6 +245,7 @@ final class RepositoryLFSDownloadOperation: NSObject {
     // MARK: Support
 
     private func set(_ phase: Phase) {
+        guard !self.phase.isFinal else { return }
         self.phase = phase
         if phase.isFinal {
             stopPolling()
@@ -277,6 +292,45 @@ final class RepositoryLFSDownloadOperation: NSObject {
     }
 }
 
+nonisolated struct RepositoryLFSCheckoutVerification: Sendable {
+    let executablePath: String
+    let workingDirectory: String
+    let snapshot: RepositoryLFSStatusSnapshot
+    let paths: [Data]
+    let verifiesEntireIndex: Bool
+
+    func validate(beforeWriting: Bool) throws {
+        let scan = RepositoryLFSStatusScan(
+            executablePath: executablePath, workingDirectory: workingDirectory, knownTool: snapshot.tool
+        )
+        guard let current = scan.run(verifying: Set(paths)),
+              paths.allSatisfy({ snapshot.indexObjects[$0] != nil && current.indexObjects[$0] == snapshot.indexObjects[$0] }),
+              !beforeWriting || !verifiesEntireIndex || current.indexObjects == snapshot.indexObjects
+        else { throw VerificationError.indexChanged }
+        if beforeWriting {
+            let remainingPointers = Set(current.summary.notDownloadedPaths.map { Data($0.utf8) })
+            guard paths.allSatisfy({ remainingPointers.contains($0) || current.materializedPaths.contains($0) }) else {
+                throw VerificationError.indexChanged
+            }
+        } else {
+            let missing = paths.filter { !current.materializedPaths.contains($0) }.count
+            guard missing == 0 else { throw VerificationError.pathsNotWritten(missing) }
+        }
+    }
+
+    private enum VerificationError: LocalizedError {
+        case indexChanged
+        case pathsNotWritten(Int)
+
+        var errorDescription: String? {
+            switch self {
+            case .indexChanged: "The checkout changed. Review the current Git LFS status and try again."
+            case let .pathsNotWritten(count): "Git LFS left \(count) confirmed files unchanged. Review Details to see which files still need content."
+            }
+        }
+    }
+}
+
 /// Runs the checkout on a background queue under the index writer; the task is created on the main actor and
 /// transferred once.
 // swift6-safety-justification: The task is created before transfer and only this box launches it, once.
@@ -288,20 +342,22 @@ private final nonisolated class CheckoutBox: @unchecked Sendable {
     }
 
     private let task: PBTask
+    private let verification: RepositoryLFSCheckoutVerification?
 
-    init(task: PBTask) {
+    init(task: PBTask, verification: RepositoryLFSCheckoutVerification?) {
         self.task = task
+        self.verification = verification
     }
 
     /// The index writer admits through the shared registry; without one, `mutations` admits the checkout.
     func run(writer: IndexWriterCoordinator?, mutations: RepositoryLocalMutationRegistry) -> Result {
         do {
             if let writer {
-                try writer.perform("lfs-checkout") { try task.launch() }
+                try writer.perform("lfs-checkout") { try performCheckout() }
             } else {
                 let activity = try mutations.admit()
                 defer { mutations.finish(activity) }
-                try task.launch()
+                try performCheckout()
             }
             return .checkedOut
         } catch RepositoryLocalMutationError.terminationPending {
@@ -311,5 +367,11 @@ private final nonisolated class CheckoutBox: @unchecked Sendable {
             let detail = diagnostic.split(whereSeparator: \.isNewline).last.map(String.init) ?? error.localizedDescription
             return .failed("Git LFS downloaded the content but could not write it into the checkout. \(detail)")
         }
+    }
+
+    private func performCheckout() throws {
+        try verification?.validate(beforeWriting: true)
+        try task.launch()
+        try verification?.validate(beforeWriting: false)
     }
 }

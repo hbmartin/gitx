@@ -20,10 +20,10 @@ enum WindowModalPresenter {
         completion: @escaping (NSApplication.ModalResponse) -> Void = { _ in }
     ) {
         if let window {
-            logger.debug("Presenting alert as a sheet: \(alert.messageText, privacy: .public)")
+            logger.debug("Presenting alert as a sheet: \(alert.messageText, privacy: .private)")
             alert.beginSheetModal(for: window, completionHandler: completion)
         } else {
-            logger.debug("Presenting a windowless alert modally: \(alert.messageText, privacy: .public)")
+            logger.debug("Presenting a windowless alert modally: \(alert.messageText, privacy: .private)")
             completion(alert.runModal())
         }
     }

@@ -119,8 +119,12 @@ public struct ForgeWorkflowPage<Element: Hashable & Sendable>: Hashable, Sendabl
 
     /// Appends the next page, keeping the first occurrence of an item the forge returned twice.
     public func appending(_ next: ForgeWorkflowPage<Element>) -> ForgeWorkflowPage<Element> {
-        var seen = Set(items)
-        let added = next.items.filter { seen.insert($0).inserted }
+        appending(next, keyedBy: { $0 })
+    }
+
+    func appending<Key: Hashable>(_ next: ForgeWorkflowPage<Element>, keyedBy key: (Element) -> Key) -> ForgeWorkflowPage<Element> {
+        var seen = Set(items.map(key))
+        let added = next.items.filter { seen.insert(key($0)).inserted }
         // swiftlint:disable:next force_try
         return try! ForgeWorkflowPage(items: items + added, nextCursor: next.nextCursor, totalCount: next.totalCount ?? totalCount)
     }
@@ -220,7 +224,7 @@ public struct ForgeWorkflowRun: Hashable, Sendable {
             isActions: isActions,
             run: run,
             outcome: outcome,
-            jobs: jobs.appending(next),
+            jobs: jobs.appending(next, keyedBy: \.id),
             updatedAt: updatedAt
         )
     }
@@ -253,7 +257,7 @@ public struct ForgeCommitWorkflowSnapshot: Hashable, Sendable {
         return try ForgeCommitWorkflowSnapshot(
             repository: repository,
             commit: commit,
-            suites: suites.appending(next.suites),
+            suites: suites.appending(next.suites, keyedBy: \.id),
             actionsUnavailable: actionsUnavailable || next.actionsUnavailable
         )
     }

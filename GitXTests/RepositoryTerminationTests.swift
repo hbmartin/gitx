@@ -79,26 +79,34 @@ final class RepositoryTerminationTests: XCTestCase {
         registry.finish(activity)
     }
 
-    func testCancelledMenuHandoffRejectsItsDelayedDelegate() async throws {
+    func testAnUnattributedDelegateAfterCancellationRequestsFreshRecoveryConsent() async throws {
         let session = try recovery()
-        session.attachedCloseDecision = { complete in complete(true); return true }
+        var prompts = 0
+        session.attachedCloseDecision = { complete in
+            prompts += 1
+            complete(prompts == 1)
+            return true
+        }
         let forwarded = expectation(description: "AppKit receives the menu request")
+        let replied = expectation(description: "The new recovery consent is declined")
         let coordinator = GitX.RepositoryTerminationCoordinator(
             mutations: GitX.RepositoryLocalMutationRegistry(), sessions: { [session] },
             remoteDecision: { .terminateNow }, remoteCancelled: {},
             terminate: { forwarded.fulfill() },
-            reply: { _ in XCTFail("A refused delegate callback requires no deferred reply") }
+            reply: { allowed in XCTAssertFalse(allowed); replied.fulfill() }
         )
         defer { coordinator.cancelPendingQuit() }
         let original = session.protectionState
         coordinator.requestTermination()
         await fulfillment(of: [forwarded], timeout: 5)
         coordinator.cancelPendingQuit()
-        XCTAssertEqual(coordinator.applicationShouldTerminate(), .terminateCancel)
+        XCTAssertEqual(coordinator.applicationShouldTerminate(), .terminateLater)
+        await fulfillment(of: [replied], timeout: 5)
+        XCTAssertEqual(prompts, 2)
         XCTAssertEqual(session.protectionState, original)
     }
 
-    func testFreshQuitRefusesTheCancelledHandoffBeforeSeekingNewConsent() async throws {
+    func testFreshMenuQuitSeeksNewConsentWithoutProbingTheRevokedHandoff() async throws {
         let session = try recovery()
         let firstHandoff = expectation(description: "AppKit delays its first delegate call")
         let freshConsent = expectation(description: "A new attempt requests fresh consent")
@@ -125,10 +133,8 @@ final class RepositoryTerminationTests: XCTestCase {
                 case 1:
                     firstHandoff.fulfill()
                 case 2:
-                    XCTAssertEqual(prompts, 1)
-                    XCTAssertEqual(coordinator?.applicationShouldTerminate(), .terminateCancel)
+                    XCTAssertEqual(prompts, 2)
                     XCTAssertFalse(session.protectionState.isEmpty)
-                case 3:
                     XCTAssertEqual(coordinator?.applicationShouldTerminate(), .terminateNow)
                     finalized.fulfill()
                 default:
@@ -144,9 +150,10 @@ final class RepositoryTerminationTests: XCTestCase {
         owner.requestTermination()
         owner.requestTermination()
         await fulfillment(of: [freshConsent], timeout: 5)
-        XCTAssertEqual(forwards, 2)
+        XCTAssertEqual(forwards, 1)
         try XCTUnwrap(freshAnswer)(true)
         await fulfillment(of: [finalized], timeout: 5)
+        XCTAssertEqual(forwards, 2)
         XCTAssertEqual(prompts, 2)
         XCTAssertTrue(session.protectionState.isEmpty)
     }
@@ -171,38 +178,83 @@ final class RepositoryTerminationTests: XCTestCase {
         await fulfillment(of: [forwarded], timeout: 5)
         XCTAssertTrue(registry.hasActivity(includingReservedFetches: true))
         owner.cancelPendingQuit()
-        XCTAssertEqual(owner.applicationShouldTerminate(), .terminateCancel)
         let fetch = try registry.beginReservedFetch(reservation)
         XCTAssertTrue(registry.hasActivity)
         registry.finish(fetch)
     }
 
-    func testCancelQuitWhileARevokedHandoffProbeIsStillWaiting() async throws {
+    func testUnattributedQuitAfterRevocationAsksBeforeQuittingWithoutProtectedEdits() async throws {
         let registry = GitX.RepositoryLocalMutationRegistry()
-        let probed = expectation(description: "Fresh Quit probes the revoked handoff once")
-        var forwards = 0
-        weak var coordinator: GitX.RepositoryTerminationCoordinator?
+        let forwarded = expectation(description: "AppKit receives the menu request")
+        let replied = expectation(description: "Fresh consent is required")
+        var prompts = 0
         let owner = GitX.RepositoryTerminationCoordinator(
             mutations: registry, sessions: { [] },
-            remoteDecision: { .terminateNow }, remoteCancelled: {}, terminate: {
-                forwards += 1
-                if forwards == 1 {
-                    coordinator?.cancelPendingQuit()
-                    coordinator?.requestTermination()
-                } else {
-                    probed.fulfill()
-                }
-            }, reply: { _ in XCTFail("The revoked requests never ask for a deferred reply") }
+            remoteDecision: { .terminateNow }, remoteCancelled: {}, terminate: { forwarded.fulfill() },
+            askForFreshQuitConsent: { answer in prompts += 1; answer(false) },
+            reply: { allowed in XCTAssertFalse(allowed); replied.fulfill() }
         )
-        coordinator = owner
         defer { owner.cancelPendingQuit() }
         owner.requestTermination()
-        await fulfillment(of: [probed], timeout: 5)
-        owner.requestTermination()
+        await fulfillment(of: [forwarded], timeout: 5)
         owner.cancelPendingQuit()
-        XCTAssertEqual(owner.applicationShouldTerminate(), .terminateCancel)
-        XCTAssertEqual(forwards, 2)
+        XCTAssertEqual(owner.applicationShouldTerminate(), .terminateLater)
+        await fulfillment(of: [replied], timeout: 5)
+        XCTAssertEqual(prompts, 1)
         try registry.finish(registry.admit())
+    }
+
+    func testDelegateInsideTheRevokedNativeInvocationIsRefused() async {
+        let refused = expectation(description: "AppKit receives a synchronous veto to the revoked request")
+        weak var coordinator: GitX.RepositoryTerminationCoordinator?
+        let owner = GitX.RepositoryTerminationCoordinator(
+            mutations: GitX.RepositoryLocalMutationRegistry(), sessions: { [] },
+            remoteDecision: { .terminateNow }, remoteCancelled: {}, terminate: {
+                coordinator?.cancelPendingQuit()
+                XCTAssertEqual(coordinator?.applicationShouldTerminate(), .terminateCancel)
+                refused.fulfill()
+            }, reply: { _ in XCTFail("The attributable revoked callback is answered synchronously") }
+        )
+        coordinator = owner
+        owner.requestTermination()
+        await fulfillment(of: [refused], timeout: 5)
+    }
+
+    func testReentrantQuitWaitsForTheRevokedInvocationAndCanBeCancelled() async {
+        for cancelRetry in [true, false] {
+            let firstReturned = expectation(description: "The original native invocation unwinds")
+            let retried = expectation(description: "Only an authorized replacement requests a native quit")
+            var invocationCount = 0
+            weak var coordinator: GitX.RepositoryTerminationCoordinator?
+            let owner = GitX.RepositoryTerminationCoordinator(
+                mutations: GitX.RepositoryLocalMutationRegistry(), sessions: { [] },
+                remoteDecision: { .terminateNow }, remoteCancelled: {}, terminate: {
+                    invocationCount += 1
+                    if invocationCount == 1 {
+                        coordinator?.cancelPendingQuit()
+                        coordinator?.requestTermination()
+                        XCTAssertEqual(invocationCount, 1)
+                        if cancelRetry {
+                            coordinator?.cancelPendingQuit()
+                        }
+                        self.onNextNativeTurn { firstReturned.fulfill() }
+                    } else {
+                        XCTAssertFalse(cancelRetry)
+                        XCTAssertEqual(coordinator?.applicationShouldTerminate(), .terminateNow)
+                        retried.fulfill()
+                    }
+                }, reply: { _ in XCTFail("Both callback decisions are synchronous") }
+            )
+            coordinator = owner
+            defer { owner.cancelPendingQuit() }
+            owner.requestTermination()
+            await fulfillment(of: [firstReturned], timeout: 5)
+            if cancelRetry {
+                XCTAssertEqual(invocationCount, 1)
+                retried.fulfill()
+            }
+            await fulfillment(of: [retried], timeout: 5)
+        }
     }
 
     func testWorkRegisteredBeforeQueuedHandoffDefersNativeQuit() async throws {

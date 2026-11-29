@@ -99,7 +99,8 @@
 
 	PBGitRepository *repository = self.repository;
 	stateCoordinator = [PBHistoryStateCoordinator new];
-	self.selectedCommitDetailsIndex = [stateCoordinator detailModeForPersistedIndex:[[NSUserDefaults standardUserDefaults] integerForKey:kHistorySelectedDetailIndexKey]];
+	PBApplicationPreferences *preferences = [PBApplicationComposition sharedComposition].applicationPreferences;
+	self.selectedCommitDetailsIndex = [stateCoordinator detailModeForPersistedIndex:[preferences integerForKey:kHistorySelectedDetailIndexKey]];
 	treePresentation = [[PBHistoryTreePresentation alloc] initWithRepository:repository];
 	menuBuilder = [[PBHistoryMenuBuilder alloc] initWithRepository:repository];
 	tableInteractionCoordinator = [[PBHistoryTableInteractionCoordinator alloc] initWithOwner:self commitList:commitList stateCoordinator:stateCoordinator];
@@ -545,7 +546,7 @@
 		return;
 
 	selectedCommitDetailsIndex = detailsIndex;
-	[[NSUserDefaults standardUserDefaults] setInteger:selectedCommitDetailsIndex forKey:kHistorySelectedDetailIndexKey];
+	[[PBApplicationComposition sharedComposition].applicationPreferences setInteger:selectedCommitDetailsIndex forKey:kHistorySelectedDetailIndexKey];
 	forceSelectionUpdate = YES;
 	[self updateKeys];
 }
@@ -659,6 +660,7 @@
 {
 	[[NSNotificationCenter defaultCenter] removeObserver:self];
 
+	[searchController closeSearch];
 	[webHistoryController closeView];
 	[fileView closeView];
 	[stagingViewController closeView];

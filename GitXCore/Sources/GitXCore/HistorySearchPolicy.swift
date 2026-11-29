@@ -39,6 +39,9 @@ public enum HistorySearchPolicy {
                 switch HistorySearchArgumentSyntax.arguments(in: query) {
                 case let .success(parsed):
                     if mode == .path {
+                        if let empty = parsed.firstIndex(where: \.isEmpty) {
+                            return .invalid(query: normalized, issue: .emptyArgument(index: empty))
+                        }
                         arguments.append("--")
                     }
                     arguments.append(contentsOf: parsed)

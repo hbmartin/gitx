@@ -1,5 +1,6 @@
 import AppKit
 @testable import GitX
+import ObjectiveC.runtime
 import XCTest
 
 /// Terminal, Raycast, and folder choices attach to the window that asked instead of blocking the app.
@@ -28,6 +29,7 @@ final class WindowModalPresentationTests: XCTestCase, @unchecked Sendable {
             "PBRaycastScriptsDirectory",
         ].map(preservePersistentDefault(forKey:))
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 320), styleMask: .titled, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
     }
 
     private func dismissPresentations() {
@@ -36,6 +38,8 @@ final class WindowModalPresentationTests: XCTestCase, @unchecked Sendable {
             window.endSheet(sheet)
             sheet.orderOut(nil)
         }
+        window?.orderOut(nil)
+        window?.close()
         window = nil
         restorers.reversed().forEach { $0() }
         restorers = []
@@ -54,6 +58,79 @@ final class WindowModalPresentationTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(NSApp.modalWindow)
         try end(window.attachedSheet, response: .alertSecondButtonReturn)
         XCTAssertEqual(responses, [.alertSecondButtonReturn])
+    }
+
+    func testCommandLineInstallerPassesPathsAsDataToTheFixedHandler() throws {
+        let tool = "/Volumes/Editors'\u{0301} Disk/Half Dark.app/Contents/Resources/gitx"
+        let directory = "/usr/local/bin/"
+        let destination = directory + "gitx"
+        let event = CommandLineToolInstallation.installationEvent(
+            toolPath: tool,
+            installPath: directory,
+            destinationPath: destination
+        )
+        // Exercise argument delivery without running a shell or requesting authorization.
+        let echo = try XCTUnwrap(NSAppleScript(source: """
+        on installgitx(toolPath, installPath, destinationPath)
+            return {toolPath, installPath, destinationPath}
+        end installgitx
+        """))
+        var error: NSDictionary?
+        let result = try XCTUnwrap(echo.executeAppleEvent(event, error: &error), "\(String(describing: error))")
+        XCTAssertEqual(result.numberOfItems, 3)
+        let actual = (1 ... 3).compactMap { result.atIndex($0)?.stringValue }.map { Array($0.utf8) }
+        XCTAssertEqual(actual, [tool, directory, destination].map { Array($0.utf8) })
+        let installer = try XCTUnwrap(CommandLineToolInstallation.makeInstallationScript())
+        XCTAssertTrue(installer.compileAndReturnError(&error), "\(String(describing: error))")
+    }
+
+    func testFreshQuitConsentReportsBothChoicesInItsOwnSheet() throws {
+        var responses: [Bool] = []
+        GitX.RepositoryTerminationCoordinator.presentFreshQuitConsent(for: window) { responses.append($0) }
+        let sheet = try XCTUnwrap(window.attachedSheet)
+        XCTAssertTrue(texts(in: sheet.contentView).contains("Quit Half Dark?"))
+        try attachScreenshot(of: sheet, named: "Fresh Quit Consent Sheet")
+        try end(sheet, response: .alertFirstButtonReturn)
+        GitX.RepositoryTerminationCoordinator.presentFreshQuitConsent(for: window) { responses.append($0) }
+        try end(window.attachedSheet, response: .alertSecondButtonReturn)
+        XCTAssertEqual(responses, [false, true])
+    }
+
+    func testDefaultQuitHandoffAndFreshConsentUseAppKitWithoutQuittingTheHost() async throws {
+        let applicationClass: AnyClass = try XCTUnwrap(object_getClass(NSApp))
+        let terminate = try XCTUnwrap(class_getInstanceMethod(applicationClass, #selector(NSApplication.terminate(_:))))
+        let keyWindow = try XCTUnwrap(class_getInstanceMethod(applicationClass, #selector(getter: NSApplication.keyWindow)))
+        let forwarded = expectation(description: "The actual default handoff calls AppKit")
+        let replied = expectation(description: "Fresh consent replies to AppKit")
+        let window = try XCTUnwrap(window)
+        let haltNativeQuit: @convention(block) (NSApplication, AnyObject?) -> Void = { _, _ in forwarded.fulfill() }
+        let useFixtureWindow: @convention(block) (NSApplication) -> NSWindow? = { _ in window }
+        let stop = imp_implementationWithBlock(haltNativeQuit)
+        let anchor = imp_implementationWithBlock(useFixtureWindow)
+        let native = method_setImplementation(terminate, stop)
+        let originalAnchor = method_setImplementation(keyWindow, anchor)
+        defer {
+            method_setImplementation(keyWindow, originalAnchor)
+            method_setImplementation(terminate, native)
+            imp_removeBlock(anchor)
+            imp_removeBlock(stop)
+        }
+        let owner = GitX.RepositoryTerminationCoordinator(
+            mutations: GitX.RepositoryLocalMutationRegistry(), sessions: { [] },
+            remoteDecision: { .terminateNow }, remoteCancelled: {},
+            reply: { allowed in XCTAssertTrue(allowed); replied.fulfill() }
+        )
+        defer { owner.cancelPendingQuit() }
+        owner.requestTermination()
+        await fulfillment(of: [forwarded], timeout: 5)
+        owner.cancelPendingQuit()
+        XCTAssertEqual(owner.applicationShouldTerminate(), .terminateLater)
+        let presented = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in window.attachedSheet != nil }, object: nil)
+        await fulfillment(of: [presented], timeout: 5)
+        let sheet = try XCTUnwrap(window.attachedSheet)
+        XCTAssertTrue(texts(in: sheet.contentView).contains("Quit Half Dark?"))
+        try end(sheet, response: .alertSecondButtonReturn)
+        await fulfillment(of: [replied], timeout: 5)
     }
 
     func testTerminalChooserIsASheetAndOnlyAnAcceptedChoiceIsRemembered() throws {
@@ -159,6 +236,7 @@ final class WindowModalPresentationTests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(panel.canChooseFiles)
         XCTAssertEqual(panel.prompt, "Choose")
         XCTAssertNil(NSApp.modalWindow)
+        try attachScreenshot(of: panel, named: "Raycast-Folder-Chooser-Sheet")
         window.endSheet(panel, returnCode: .cancel)
         try waitUntil { results.count == 1 }
         XCTAssertEqual(results, [nil])

@@ -9,6 +9,7 @@
 #import "Terminal.h"
 #import "iTerm2GeneratedScriptingBridge.h"
 #import "PBGitDefaults.h"
+#import "GitX-Swift.h"
 
 @interface PBTerminalUtil () <SBApplicationDelegate>
 @end
@@ -63,8 +64,7 @@
 // "$(...)" must not be able to execute arbitrary commands when opened in Terminal/iTerm.
 + (NSString *)shellQuote:(NSString *)string
 {
-	NSString *escaped = [string stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"];
-	return [NSString stringWithFormat:@"'%@'", escaped];
+	return [PBShellPathQuoting quote:string];
 }
 
 - (BOOL)runTerminalCommand:(NSString *)command inDirectory:(NSURL *)directory

@@ -25,7 +25,7 @@ final class AccessibilityAnnouncer: NSObject {
     @objc(announce:from:)
     static func announce(_ message: String, from element: Any?) {
         guard !message.isEmpty else { return }
-        logger.info("Accessibility announcement: \(message, privacy: .public)")
+        logger.info("Accessibility announcement: \(message, privacy: .private)")
         post(message, element ?? NSApp as Any)
     }
 }

@@ -1,7 +1,7 @@
 {
   "version": 1,
   "target": "GitXCore",
-  "minimumLineCoverage": 0.9995,
+  "minimumLineCoverage": 0.9996,
   "files": {
     "ApplicationPreferencesPolicy.swift": 1.0,
     "CommitPolicy.swift": 1.0,

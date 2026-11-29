@@ -176,15 +176,16 @@ final class Milestone2WorkflowUITests: XCTestCase, @unchecked Sendable {
         let recovered = app.buttons.matching(identifier: "GitX.PullRequest.Recovery.Copy")
         let both = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in recovered.count == 2 }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [both], timeout: 15), .completed)
+        let consent = recoveryQuitConfirmations(in: app).firstMatch
         try quitFromApplicationMenu(in: app)
-        try click(app.buttons["Close Without Saving"], timeout: 10)
-        try click(app.buttons["Keep Editing"], timeout: 10)
+        try click(consent.buttons["Close Without Saving"], timeout: 10)
+        try click(consent.buttons["Keep Editing"], timeout: 10)
         XCTAssertEqual(app.state, .runningForeground)
         XCTAssertEqual(recovered.count, 2, "Preflight approval must not discard either document's text")
         retainDiagnosticScreenshot(named: "Cancel Quit preserves both recovered documents", of: app.windows.firstMatch, in: app)
-        try quitFromApplicationMenu(in: app)
-        try click(app.buttons["Close Without Saving"], timeout: 10)
-        try click(app.buttons["Close Without Saving"], timeout: 10)
+        try retryQuitAfterKeepingEditing(in: app)
+        try click(consent.buttons["Close Without Saving"], timeout: 10)
+        try click(consent.buttons["Close Without Saving"], timeout: 10)
         let ended = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in app.state == .notRunning }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [ended], timeout: 10), .completed)
     }
@@ -213,15 +214,16 @@ final class Milestone2WorkflowUITests: XCTestCase, @unchecked Sendable {
         let standalone = app.dialogs["GitX.PullRequest.DetachedRecovery"]
         try requireExists(standalone, timeout: 15)
         XCTAssertEqual(standalone.textViews["GitX.PullRequest.Body"].value as? String, "Exact unsaved recovery body")
+        let consent = recoveryQuitConfirmations(in: app).firstMatch
         try quitFromApplicationMenu(in: app)
-        try requireExists(app.buttons["Keep Editing"], timeout: 10)
+        try requireExists(consent.buttons["Keep Editing"], timeout: 10)
         retainDiagnosticScreenshot(named: "Detached recovery participates in native Quit", of: standalone, in: app)
-        try click(app.buttons["Keep Editing"], timeout: 5)
+        try click(consent.buttons["Keep Editing"], timeout: 5)
         XCTAssertEqual(app.state, .runningForeground)
         XCTAssertTrue(standalone.exists)
         XCTAssertEqual(standalone.textViews["GitX.PullRequest.Body"].value as? String, "Exact unsaved recovery body")
-        try quitFromApplicationMenu(in: app)
-        try click(app.buttons["Close Without Saving"], timeout: 10)
+        try retryQuitAfterKeepingEditing(in: app)
+        try click(consent.buttons["Close Without Saving"], timeout: 10)
         let ended = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in app.state == .notRunning }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [ended], timeout: 10), .completed)
     }
@@ -271,17 +273,19 @@ final class Milestone2WorkflowUITests: XCTestCase, @unchecked Sendable {
         let repository = try makeWorkingRepository(name: "quit-recovery")
         let app = try launch(repository: repository, scenario: "recovery-quit")
         try submitEditForQuitRecovery(in: app)
+        let confirmations = recoveryQuitConfirmations(in: app)
+        let consent = confirmations.firstMatch
         try quitFromApplicationMenu(in: app)
-        try requireExists(app.buttons["Keep Editing"], timeout: 10)
+        try requireExists(consent.buttons["Keep Editing"], timeout: 10)
         app.typeKey("q", modifierFlags: .command)
-        XCTAssertEqual(app.buttons.matching(NSPredicate(format: "title == %@", "Keep Editing")).count, 1)
+        XCTAssertEqual(confirmations.count, 1)
         retainDiagnosticScreenshot(named: "Quit protects exact recovered text", of: app.windows.firstMatch, in: app)
-        try click(app.buttons["Keep Editing"], timeout: 5)
+        try click(consent.buttons["Keep Editing"], timeout: 5)
         XCTAssertEqual(app.state, .runningForeground)
         XCTAssertEqual(app.textFields["GitX.PullRequest.Title"].value as? String, "Recovery Quit title")
         XCTAssertEqual(app.textViews["GitX.PullRequest.Body"].value as? String, "Exact unsaved recovery body")
-        try quitFromApplicationMenu(in: app)
-        try click(app.buttons["Close Without Saving"], timeout: 10)
+        try retryQuitAfterKeepingEditing(in: app)
+        try click(consent.buttons["Close Without Saving"], timeout: 10)
         let ended = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in app.state == .notRunning }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [ended], timeout: 10), .completed)
     }
@@ -842,6 +846,22 @@ final class Milestone2WorkflowUITests: XCTestCase, @unchecked Sendable {
         try activateForQuitInteraction(app)
         app.menuBars.menuBarItems["Half Dark"].click()
         app.menuBars.menuItems["Quit Half Dark"].click()
+    }
+
+    private func retryQuitAfterKeepingEditing(in app: XCUIApplication) throws {
+        let consent = recoveryQuitConfirmations(in: app).firstMatch
+        guard consent.waitForNonExistence(timeout: 10) else {
+            XCTFail("The prior Quit consent sheet did not dismiss")
+            throw Milestone2UIError.elementUnavailable
+        }
+        try activateForQuitInteraction(app)
+        // The menu command's key equivalent avoids moving the pointer while the sheet closes.
+        app.typeKey("q", modifierFlags: .command)
+    }
+
+    private func recoveryQuitConfirmations(in app: XCUIApplication) -> XCUIElementQuery {
+        // AppKit also exposes the alert actions in Touch Bar, outside the interactive sheet.
+        app.descendants(matching: .sheet).matching(identifier: "GitX.PullRequest.Recovery.WindowCloseConfirmation")
     }
 
     private func requireExists(

@@ -22,8 +22,7 @@ final class HistoryMenuBuilder: NSObject {
 
     @objc(menuItemsForPaths:selectedCommit:)
     func menuItems(for paths: [String], selectedCommit: PBGitCommit?) -> [NSMenuItem] {
-        let filePaths = paths.map { $0.trimmingCharacters(in: .whitespaces) }
-        let multiple = filePaths.count != 1
+        let multiple = paths.count != 1
         let hasCommit = selectedCommit != nil
         if !hasCommit {
             logger.debug("Disabling commit-dependent path menu actions without a selected commit")
@@ -40,7 +39,7 @@ final class HistoryMenuBuilder: NSObject {
             // The window hides this outside checkouts that use Git LFS and enables it for content not downloaded.
             items.append(item("Download LFS Content", action: #selector(PBGitWindowController.downloadLFSContent(_:))))
         }
-        items.forEach { $0.representedObject = filePaths }
+        items.forEach { $0.representedObject = paths }
         return items
     }
 

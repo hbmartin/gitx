@@ -215,7 +215,7 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(comparison.files.first?.new?.text, "func stored() -> Int { 2 }\n")
     }
 
-    func testPointerTextGitLFSDoesNotTrackIsSourceAndAStoredObjectOverTheBlobLimitIsRefused() async throws {
+    func testPointerTextGitLFSDoesNotTrackIsSourceAndAnOversizedObjectIsOmitted() async throws {
         let fixture = try RepositoryFixture()
         defer { fixture.remove() }
         let pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:\(String(repeating: "a", count: 64))\nsize 4096\n"
@@ -237,8 +237,8 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         try fixture.write("version https://git-lfs.github.com/spec/v1\noid sha256:\(oid)\nsize \(content.count)\n", to: "Notes.swift")
         let stored = try fixture.commit("stored object")
 
-        let message = await failedComparison(repositoryURL: fixture.url, base: base, target: stored, maximumBlobBytes: 256)
-        XCTAssertTrue(message.contains("Notes.swift"), message)
+        let oversized = try await successfulComparison(repositoryURL: fixture.url, base: base, target: stored, maximumBlobBytes: 256)
+        XCTAssertTrue(oversized.files.isEmpty)
     }
 
     func testMissingRepositoryIsRejectedBeforeLaunchingGit() async {

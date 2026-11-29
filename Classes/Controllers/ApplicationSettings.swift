@@ -156,6 +156,14 @@ final nonisolated class ApplicationSettings: NSObject {
         }
     }
 
+    static func saveHistoryFlowPreference(_ choice: HistoryFlowPreferenceChange) {
+        let (key, value) = choice.storedValue
+        switch value {
+        case let .string(text): defaults.set(text, forKey: key.rawValue)
+        case let .bool(flag): defaults.set(flag, forKey: key.rawValue)
+        }
+    }
+
     @objc static var branchSort: BranchSortMode {
         get { enumValue(Key.branchSort, fallback: .alphabetical) }
         set { defaults.set(newValue.rawValue, forKey: Key.branchSort) }

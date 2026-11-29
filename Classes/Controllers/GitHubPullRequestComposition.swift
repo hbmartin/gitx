@@ -74,6 +74,10 @@ actor ForgeGitHubMutationStateStore {
         promotions.record(outcome, for: attempt)
     }
 
+    func allowWorkflowReadRetry(accountID: ForgeAccountID, repository: ForgeRepositoryIdentity) {
+        promotions.allowWorkflowReadRetry(accountID: accountID, repository: repository)
+    }
+
     func recordSuccess(
         response: GitHubResponseMetadata,
         credential: ForgeCredentialReference,

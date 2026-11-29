@@ -44,19 +44,21 @@ final class RepositoryTerminationCoordinator: NSObject {
     private let remoteCancelled: () -> Void
     private let reply: (Bool) -> Void
     private let terminate: () -> Void
+    private let askForFreshQuitConsent: (@escaping (Bool) -> Void) -> Void
     private let hasBlockingSheets: (Set<ObjectIdentifier>) -> Bool
     private var appKitReplyPending = false
     private enum NativeHandoff: Equatable {
         case idle
         case queued(UUID)
         case awaitingDelegate(UUID)
-        case cancelled
     }
 
     private var handoff: NativeHandoff = .idle
-    private var nativeInvocationInProgress = false
+    private var nativeInvocation: UUID?
+    private var revokedHandoff: UUID?
+    private var needsFreshQuitConsent = false
+    private var hasAskedForConsent = false
     private var retryRequested = false
-    private var probeScheduled = false
     private var activityObservation: UUID?
     private let waitingPresented: (NSPanel) -> Void
     private var attempt: UUID?
@@ -75,16 +77,29 @@ final class RepositoryTerminationCoordinator: NSObject {
          waitingPresented: @escaping (NSPanel) -> Void = { _ in },
          hasBlockingSheets: @escaping (Set<ObjectIdentifier>) -> Bool = { _ in false },
          terminate: @escaping () -> Void = { NSApp.terminate(nil) },
+         askForFreshQuitConsent: @escaping (@escaping (Bool) -> Void) -> Void = { respond in
+             RepositoryTerminationCoordinator.presentFreshQuitConsent(for: NSApp.keyWindow, respond: respond)
+         },
          reply: @escaping (Bool) -> Void)
     {
         self.mutations = mutations; self.sessions = sessions; self.remoteDecision = remoteDecision
         self.remoteCancelled = remoteCancelled; self.reply = reply; self.waitingPresented = waitingPresented
         self.terminate = terminate; self.hasBlockingSheets = hasBlockingSheets
+        self.askForFreshQuitConsent = askForFreshQuitConsent
         super.init()
         activityObservation = mutations.observe { [weak self] in Task { @MainActor in self?.activityDidChange() } }
         NotificationCenter.default.addObserver(self, selector: #selector(sheetAvailabilityChanged), name: NSWindow.didEndSheetNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(sheetAvailabilityChanged), name: NSWindow.willCloseNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(sheetAvailabilityChanged), name: ForgePullRequestSheetController.terminationReadinessDidChange, object: nil)
+    }
+
+    static func presentFreshQuitConsent(for window: NSWindow?, respond: @escaping (Bool) -> Void) {
+        let alert = NSAlert()
+        alert.messageText = "Quit Half Dark?"
+        alert.informativeText = "A new quit request arrived after the earlier request was cancelled."
+        alert.addButton(withTitle: "Keep Working")
+        alert.addButton(withTitle: "Quit")
+        WindowModalPresenter.present(alert, for: window) { respond($0 == .alertSecondButtonReturn) }
     }
 
     isolated deinit {
@@ -98,21 +113,21 @@ final class RepositoryTerminationCoordinator: NSObject {
         if terminationAccepted {
             return .terminateNow
         }
-        if handoff == .cancelled {
-            handoff = .idle
-            hideWaitingPanel()
-            if !nativeInvocationInProgress {
-                scheduleRequestedRetry()
-            }
+        if let revokedHandoff, nativeInvocation == revokedHandoff {
+            self.revokedHandoff = nil
+            logger.notice("Refused callback from the revoked native Quit invocation")
             return .terminateCancel
         }
-        if let attempt, handoff == .awaitingDelegate(attempt) {
+        let isUnattributed = revokedHandoff != nil
+        revokedHandoff = nil
+        if let attempt, handoff == .awaitingDelegate(attempt), !isUnattributed || nativeInvocation == attempt {
             handoff = .idle
             if presentationBlocker == nil, acceptIfReady(attempt) {
                 return .terminateNow
             }
             restorePresentations()
-            if !nativeInvocationInProgress {
+            logger.notice("Native Quit handoff needs revalidation")
+            if nativeInvocation == nil {
                 scheduleAdvance(attempt)
             }
             return .terminateCancel
@@ -124,7 +139,10 @@ final class RepositoryTerminationCoordinator: NSObject {
         if let attempt {
             scheduleAdvance(attempt)
         } else {
-            beginAttempt()
+            if isUnattributed {
+                logger.notice("Seeking fresh consent for Quit after a revoked handoff")
+            }
+            beginAttempt(needsFreshQuitConsent: isUnattributed)
         }
         return .terminateLater
     }
@@ -137,19 +155,20 @@ final class RepositoryTerminationCoordinator: NSObject {
             waitingPanel?.makeKeyAndOrderFront(nil)
             return
         }
-        if handoff == .cancelled || nativeInvocationInProgress {
+        if nativeInvocation != nil {
             retryRequested = true
             showNativeWait()
-            scheduleCancellationProbe()
         } else {
             beginAttempt()
         }
     }
 
-    private func beginAttempt() {
+    private func beginAttempt(needsFreshQuitConsent: Bool = false) {
         guard attempt == nil, handoff == .idle else { return }
         let identity = UUID()
         attempt = identity
+        self.needsFreshQuitConsent = needsFreshQuitConsent
+        hasAskedForConsent = false
         approved.removeAll()
         remoteApproval = nil
         waitingForRemote = false
@@ -171,7 +190,7 @@ final class RepositoryTerminationCoordinator: NSObject {
     }
 
     private func advance(_ identity: UUID) async {
-        guard attempt == identity, advancing != identity, handoff == .idle, !nativeInvocationInProgress else { return }
+        guard attempt == identity, advancing != identity, handoff == .idle, nativeInvocation == nil else { return }
         advancing = identity
         defer {
             if advancing == identity {
@@ -192,6 +211,9 @@ final class RepositoryTerminationCoordinator: NSObject {
                         guard !replied else { return }; replied = true
                         continuation.resume(returning: allowed)
                     }
+                    if deferred, attempt == identity {
+                        hasAskedForConsent = true
+                    }
                     if !deferred, !replied {
                         replied = true; continuation.resume(returning: session.protectionState.isEmpty)
                     }
@@ -210,6 +232,7 @@ final class RepositoryTerminationCoordinator: NSObject {
                 switch decision {
                 case .terminateNow: remoteApproval = .waitForFetches; waitingForRemote = false
                 case .terminateLater:
+                    hasAskedForConsent = true
                     // A native modal remote choice may deliver completion before
                     // its original delegate call returns.
                     if waitingForRemote {
@@ -218,6 +241,16 @@ final class RepositoryTerminationCoordinator: NSObject {
                 case .terminateCancel: finish(identity, allowed: false); return
                 @unknown default: finish(identity, allowed: false); return
                 }
+                continue
+            }
+            if needsFreshQuitConsent, !hasAskedForConsent {
+                needsFreshQuitConsent = false
+                hideWaitingPanel()
+                let allowed = await withCheckedContinuation { continuation in
+                    askForFreshQuitConsent { continuation.resume(returning: $0) }
+                }
+                guard attempt == identity else { return }
+                guard allowed else { finish(identity, allowed: false); return }
                 continue
             }
             guard readyForFinalDecision else { continue }
@@ -272,45 +305,31 @@ final class RepositoryTerminationCoordinator: NSObject {
             return
         }
         handoff = .awaitingDelegate(identity)
-        invokeNativeTermination()
+        invokeNativeTermination(identity)
     }
 
-    private func invokeNativeTermination(isCancellationProbe: Bool = false) {
-        nativeInvocationInProgress = true
+    private func invokeNativeTermination(_ identity: UUID) {
+        nativeInvocation = identity
+        logger.notice("Handing the authorized Quit attempt to AppKit")
         terminate()
-        nativeInvocationInProgress = false
+        nativeInvocation = nil
         if let attempt {
             if handoff == .awaitingDelegate(attempt) {
                 showNativeWait()
             } else if handoff == .idle {
                 scheduleAdvance(attempt)
             }
-        } else if handoff == .idle {
+        } else {
             scheduleRequestedRetry()
-        } else if handoff == .cancelled, retryRequested {
-            showNativeWait()
-            if !isCancellationProbe {
-                scheduleCancellationProbe()
-            }
-        }
-    }
-
-    private func scheduleCancellationProbe() {
-        guard handoff == .cancelled, !nativeInvocationInProgress, !probeScheduled else { return }
-        probeScheduled = true
-        scheduleOnDefaultRunLoop { [weak self] in
-            guard let self else { return }
-            self.probeScheduled = false
-            guard self.retryRequested, self.handoff == .cancelled else { return }
-            self.invokeNativeTermination(isCancellationProbe: true)
         }
     }
 
     private func scheduleRequestedRetry() {
         guard retryRequested, handoff == .idle else { return }
         scheduleOnDefaultRunLoop { [weak self] in
-            guard let self, self.retryRequested, self.handoff == .idle, !self.nativeInvocationInProgress else { return }
+            guard let self, self.retryRequested, self.handoff == .idle, self.nativeInvocation == nil else { return }
             self.retryRequested = false
+            self.logger.notice("Starting fresh Quit consent after the native invocation returned")
             self.beginAttempt()
         }
     }
@@ -365,7 +384,11 @@ final class RepositoryTerminationCoordinator: NSObject {
         attempt = nil
         let needsAppKitReply = appKitReplyPending
         appKitReplyPending = false
-        handoff = !allowed && handoff == .awaitingDelegate(identity) ? .cancelled : .idle
+        if !allowed, handoff == .awaitingDelegate(identity) {
+            revokedHandoff = identity
+            logger.notice("Revoked native Quit handoff")
+        }
+        handoff = .idle
         hideWaitingPanel()
         approved.removeAll()
         waitingForRemote = false

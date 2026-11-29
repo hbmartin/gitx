@@ -140,6 +140,7 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
         var snapshots: [Result<ForgeCommitWorkflowSnapshot, Error>] = []
         var jobPages: [ForgeWorkflowPage<ForgeWorkflowJob>] = []
         var stepPage = try! ForgeWorkflowPage<ForgeWorkflowStep>(items: [])
+        var moreStepPages: [ForgeWorkflowPage<ForgeWorkflowStep>] = []
         var recorded: [ForgeCapabilityAttemptOutcome] = []
         var reads: [(includeWorkflowRuns: Bool, after: ForgePageCursor?)] = []
         var stepReads = 0
@@ -168,6 +169,10 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
         func steps(of _: ForgeWorkflowJob) async throws -> ForgeWorkflowReadPage<ForgeWorkflowPage<ForgeWorkflowStep>> {
             stepReads += 1
             return ForgeWorkflowReadPage(value: stepPage, isPartial: false, permissionsURL: nil)
+        }
+
+        func steps(of _: ForgeWorkflowJob, after _: ForgePageCursor) async throws -> ForgeWorkflowReadPage<ForgeWorkflowPage<ForgeWorkflowStep>> {
+            ForgeWorkflowReadPage(value: moreStepPages.removeFirst(), isPartial: false, permissionsURL: nil)
         }
     }
 
@@ -293,6 +298,50 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
         XCTAssertEqual(reader.recorded, [.authorizationDenied], "Evidence-based answers are not recorded again")
     }
 
+    func testLaterSuitePageRecordsDenialAndPermissionReviewEnablesRetry() async throws {
+        let reader = FakeReader()
+        reader.capability = WorkflowFixture.unverified
+        reader.snapshots = try [
+            .success(WorkflowFixture.snapshot([], next: ForgePageCursor("next"))),
+            .success(WorkflowFixture.snapshot([WorkflowFixture.suite("ci", .failed, run: .permissionDenied)], denied: true)),
+            .success(WorkflowFixture.snapshot([WorkflowFixture.suite("ci", .failed)])),
+        ]
+        let service = ForgeWorkflowInspectionService(reader: reader)
+        let pullRequest = try WorkflowFixture.pullRequest()
+        let first = try await service.inspect(pullRequest)
+        XCTAssertEqual(first.access, .unverified)
+        reader.permissionsURL = URL(string: "https://github.com/settings/installations/1")
+        let second = try await service.loadMoreSuites(first)
+        XCTAssertEqual(second.access, .denied)
+        XCTAssertEqual(second.permissionsURL, reader.permissionsURL)
+        XCTAssertEqual(reader.recorded, [.authorizationDenied])
+
+        await service.allowActionsRetry()
+        let refreshed = try await service.inspect(pullRequest, refresh: true)
+        XCTAssertEqual(refreshed.access, .granted)
+        XCTAssertEqual(reader.reads.map(\.includeWorkflowRuns), [true, true, true])
+    }
+
+    func testLaterSuitePagePromotesActionsReadWithoutRecordingAlreadyProvedAccessAgain() async throws {
+        let reader = FakeReader()
+        reader.capability = WorkflowFixture.unverified
+        reader.snapshots = try [
+            .success(WorkflowFixture.snapshot([], next: ForgePageCursor("next"))),
+            .success(WorkflowFixture.snapshot([WorkflowFixture.suite("ci", .failed)])),
+            .success(WorkflowFixture.snapshot([])),
+        ]
+        let service = ForgeWorkflowInspectionService(reader: reader)
+        let pullRequest = try WorkflowFixture.pullRequest()
+        let first = try await service.inspect(pullRequest)
+        XCTAssertEqual(first.access, .unverified)
+        let second = try await service.loadMoreSuites(first)
+        XCTAssertEqual(second.access, .granted)
+        XCTAssertEqual(service.cachedInspection(for: pullRequest)?.access, .granted)
+        let refreshed = try await service.inspect(pullRequest, refresh: true)
+        XCTAssertEqual(refreshed.access, .granted)
+        XCTAssertEqual(reader.recorded, [.success])
+    }
+
     func testServiceRefusesOtherRepositoriesUnknownHeadsAndSupersededReads() async throws {
         let reader = FakeReader()
         let service = ForgeWorkflowInspectionService(reader: reader)
@@ -330,6 +379,33 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
         } catch {
             XCTAssertEqual(error as? ForgeWorkflowInspectionError, .superseded)
         }
+    }
+
+    func testPaginationCannotUseAnOldCursorWhileRefreshIsInFlight() async throws {
+        let reader = FakeReader()
+        reader.snapshots = try [
+            .success(WorkflowFixture.snapshot([WorkflowFixture.suite("ci", .running)], next: ForgePageCursor("shared-cursor"))),
+            .success(WorkflowFixture.snapshot([WorkflowFixture.suite("ci", .failed)], next: ForgePageCursor("shared-cursor"))),
+            .success(WorkflowFixture.snapshot([WorkflowFixture.suite("deploy", .succeeded)])),
+        ]
+        let service = ForgeWorkflowInspectionService(reader: reader)
+        let pullRequest = try WorkflowFixture.pullRequest()
+        let first = try await service.inspect(pullRequest)
+        reader.beforeReturning = { [weak reader] in
+            reader?.beforeReturning = nil
+            do {
+                _ = try await service.loadMoreSuites(first)
+                XCTFail("Refresh must finish before the old page can be requested")
+            } catch {
+                XCTAssertEqual(error as? ForgeWorkflowInspectionError, .superseded)
+            }
+        }
+
+        let refreshed = try await service.inspect(pullRequest, refresh: true)
+        XCTAssertEqual(refreshed.snapshot.suites.items.first?.outcome, .failed)
+        let extended = try await service.loadMoreSuites(first)
+        XCTAssertEqual(extended.snapshot.suites.items.map(\.id.value), ["suite-ci", "suite-deploy"])
+        XCTAssertEqual(extended.snapshot.suites.items.first?.outcome, .failed)
     }
 
     func testServiceMapsRateLimitsAndFailures() async throws {
@@ -397,13 +473,23 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
         let noCursor = try await service.loadMoreJobs(of: XCTUnwrap(grown.snapshot.suites.items.last), in: grown)
         XCTAssertEqual(noCursor, grown)
 
-        reader.stepPage = try ForgeWorkflowPage(items: [ForgeWorkflowStep(number: 1, name: "Set up job", outcome: .succeeded)])
+        reader.stepPage = try ForgeWorkflowPage(
+            items: [ForgeWorkflowStep(number: 1, name: "Set up job", outcome: .succeeded)], nextCursor: ForgePageCursor("more-steps")
+        )
+        reader.moreStepPages = try [.init(items: [ForgeWorkflowStep(number: 101, name: "Check build", outcome: .running)])]
         let job = try WorkflowFixture.job("build", .failed)
         let steps = try await service.steps(of: job)
         let again = try await service.steps(of: job)
-        XCTAssertEqual(steps.map(\.name), ["Set up job"])
+        XCTAssertEqual(steps.map(\.name), ["Set up job", "Check build"])
         XCTAssertEqual(again, steps)
         XCTAssertEqual(reader.stepReads, 1)
+
+        reader.snapshots = try [.success(WorkflowFixture.snapshot([suite]))]
+        _ = try await service.inspect(WorkflowFixture.pullRequest(), refresh: true)
+        reader.moreStepPages = try [.init(items: [ForgeWorkflowStep(number: 101, name: "Check build", outcome: .failed)])]
+        let refreshedSteps = try await service.steps(of: job)
+        XCTAssertEqual(refreshedSteps.last?.outcome, .failed)
+        XCTAssertEqual(reader.stepReads, 2)
 
         service.invalidate()
         reader.jobPages = try [ForgeWorkflowPage(items: [])]
@@ -670,7 +756,7 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
             destinationRouter: router,
             defaultRevision: .branch(ForgeRefName("main"))
         )
-        func presentation(_ pullRequest: ForgePullRequestSummary) throws -> ForgeReadInspectorPresentation {
+        func presentation(_ pullRequest: ForgePullRequestSummary, legacyStatus: Bool = false) throws -> ForgeReadInspectorPresentation {
             try ForgeReadInspectorPresentation(
                 item: .pullRequest(pullRequest),
                 title: pullRequest.title,
@@ -678,7 +764,10 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
                 author: nil,
                 metadata: [
                     ForgeReadInspectorMetadata(title: "Author", value: "Deleted user", isUnavailable: false),
-                    ForgeReadInspectorMetadata(title: "Checks", value: "build: Failed", isUnavailable: false),
+                    ForgeReadInspectorMetadata(
+                        title: "Checks", value: legacyStatus ? "Jenkins: Failed" : "build: Failed", isUnavailable: false,
+                        kind: legacyStatus ? .checksWithCommitStatuses : .checks
+                    ),
                 ],
                 bodyMarkdown: nil,
                 bodyUnavailableMessage: "No description",
@@ -692,6 +781,7 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
         }
         func texts() -> [String] {
             func collect(_ view: NSView) -> [String] {
+                guard !view.isHidden else { return [] }
                 let own = (view as? NSTextField).map { [$0.stringValue] } ?? (view as? NSButton).map { [$0.title] } ?? []
                 return own + view.subviews.flatMap(collect)
             }
@@ -708,15 +798,30 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
         controller.workflowInspector = ForgeWorkflowInspectionService(reader: reader)
         try controller.apply(presentation(WorkflowFixture.pullRequest()))
         let checks = try XCTUnwrap(controller.workflowChecksView)
-        XCTAssertFalse(texts().contains("build: Failed"))
-        XCTAssertFalse(texts().contains("Load More Checks"))
+        XCTAssertTrue(texts().contains("build: Failed"))
+        XCTAssertTrue(texts().contains("Load More Checks"))
         waitUntil { checks.inspection != nil }
+        XCTAssertFalse(texts().contains("build: Failed"))
+        XCTAssertTrue(texts().contains("Load More Checks"), "Later summary pages can contain status contexts")
         checks.rerunFailedJobs(nil)
         XCTAssertEqual(router.browser, try [.workflowRun(WorkflowFixture.repository, ForgeWorkflowRunID(777))])
         try controller.openWorkflowTarget(.url(XCTUnwrap(URL(string: "https://lint.example/1"))))
         XCTAssertEqual(router.links.count, 1)
         let window = host(controller.view, size: NSSize(width: 420, height: 640))
         try attachScreenshot(of: controller.view, named: "Workflow Checks - Pull Request Inspector")
+
+        reader.snapshots = [.failure(URLError(.notConnectedToInternet))]
+        checks.load(refresh: true)
+        waitUntil { checks.statusLabel.stringValue.hasPrefix("Couldn’t load checks:") }
+        XCTAssertTrue(texts().contains("build: Failed"))
+        XCTAssertTrue(texts().contains("Load More Checks"))
+
+        reader.snapshots = try [.success(WorkflowFixture.snapshot([WorkflowFixture.suite("ci", .succeeded)]))]
+        try controller.apply(presentation(WorkflowFixture.pullRequest(), legacyStatus: true), refreshWorkflowChecks: true)
+        let refreshed = try XCTUnwrap(controller.workflowChecksView)
+        waitUntil { refreshed.inspection?.snapshot.suites.items.first?.outcome == .succeeded }
+        XCTAssertTrue(texts().contains("Jenkins: Failed"))
+        XCTAssertTrue(texts().contains("Load More Checks"))
 
         try controller.apply(presentation(WorkflowFixture.pullRequest(repository: WorkflowFixture.other)))
         XCTAssertNil(controller.workflowChecksView, "Another repository's pull request keeps the Details row")

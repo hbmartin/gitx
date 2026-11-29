@@ -15,14 +15,28 @@ struct ForgeWorkflowChecksPresentation: Equatable {
         if inspection.snapshot.suites.items.isEmpty {
             notes.append("No checks have run on this commit.")
         }
-        if inspection.access == .denied {
+        let canReviewPermissions = switch inspection.accessUnavailable {
+        case nil, .missingPermission(.actions), .installationConfigurationRequired: inspection.access == .denied
+        default: false
+        }
+        switch inspection.accessUnavailable {
+        case .credentialExpired, .credentialUnavailable, .noCurrentCredential:
+            notes.append("Reconnect a GitHub account to see workflow run details.")
+        case .samlAuthorizationRequired:
+            notes.append("Authorize this credential for the organization’s SAML single sign-on to see workflow run details.")
+        case .authorizationEvidenceUnavailable, .authorizationEvidenceNotCurrent:
+            notes.append("Half Dark couldn’t verify Actions access. Ordinary checks are still available.")
+        default:
+            break
+        }
+        if canReviewPermissions {
             notes.append("Half Dark can’t see which workflow runs these checks belong to, because the GitHub App or token can’t read Actions. Jobs still open on GitHub.")
         }
         if inspection.isPartial {
             notes.append("GitHub left part of this answer out.")
         }
         note = notes.isEmpty ? nil : notes.joined(separator: " ")
-        showsPermissionsButton = inspection.access == .denied
+        showsPermissionsButton = canReviewPermissions
         canLoadMoreSuites = inspection.snapshot.suites.nextCursor != nil
     }
 
@@ -113,7 +127,10 @@ final class ForgeWorkflowChecksView: NSView, NSOutlineViewDataSource, NSOutlineV
     private(set) var inspection: ForgeWorkflowInspection?
     private(set) var roots: [ForgeWorkflowOutlineNode] = []
     private var loadToken = 0
+    private var isLoadingChecks = false
     private var rateLimitedUntil: Date?
+    private var rateLimitRecovery: Task<Void, Never>?
+    var onChecksAvailability: ((Bool) -> Void)?
 
     let noteLabel = NSTextField(wrappingLabelWithString: "")
     let statusLabel = NSTextField(labelWithString: "")
@@ -138,12 +155,14 @@ final class ForgeWorkflowChecksView: NSView, NSOutlineViewDataSource, NSOutlineV
     }
 
     /// Shows the cached answer at once, if any, and reads it otherwise.
-    func start() {
+    func start(refresh: Bool = false) {
         if let cached = service.cachedInspection(for: pullRequest) {
             apply(cached)
-        } else {
-            load(refresh: false)
+            if !refresh {
+                return
+            }
         }
+        load(refresh: refresh)
     }
 
     func load(refresh: Bool) {
@@ -156,6 +175,7 @@ final class ForgeWorkflowChecksView: NSView, NSOutlineViewDataSource, NSOutlineV
                 let inspection = try await service.inspect(pullRequest, refresh: refresh)
                 guard let self, token == loadToken else { return }
                 rateLimitedUntil = nil
+                rateLimitRecovery?.cancel()
                 apply(inspection)
             } catch {
                 guard let self, token == loadToken else { return }
@@ -183,7 +203,7 @@ final class ForgeWorkflowChecksView: NSView, NSOutlineViewDataSource, NSOutlineV
         }
         showStatus(nil, busy: false)
         refreshButton.isEnabled = rateLimitedUntil == nil
-        updateButtons()
+        onChecksAvailability?(!roots.isEmpty && !inspection.isPartial)
         // Swift's logger interpolation captures these values in an escaping autoclosure.
         // swiftformat:disable:next redundantSelf
         Self.logger.info("Showing workflow checks suites=\(self.roots.count)")
@@ -271,12 +291,12 @@ final class ForgeWorkflowChecksView: NSView, NSOutlineViewDataSource, NSOutlineV
     }
 
     private var selectedSuite: ForgeWorkflowRun? {
-        guard let node = selectedNode else { return nil }
-        if case let .suite(suite) = node.kind {
-            return suite
-        }
-        if let parent = outlineView.parent(forItem: node) as? ForgeWorkflowOutlineNode, case let .suite(suite) = parent.kind {
-            return suite
+        var ancestor = selectedNode
+        while let node = ancestor {
+            if case let .suite(suite) = node.kind {
+                return suite
+            }
+            ancestor = outlineView.parent(forItem: node) as? ForgeWorkflowOutlineNode
         }
         return nil
     }
@@ -293,7 +313,7 @@ final class ForgeWorkflowChecksView: NSView, NSOutlineViewDataSource, NSOutlineV
     }
 
     func updateButtons() {
-        guard let inspection else {
+        guard !isLoadingChecks, let inspection else {
             [rerunButton, viewJobButton, loadMoreButton].forEach { $0.isEnabled = false }
             return
         }
@@ -305,7 +325,7 @@ final class ForgeWorkflowChecksView: NSView, NSOutlineViewDataSource, NSOutlineV
     }
 
     @objc func rerunFailedJobs(_: Any?) {
-        guard let inspection,
+        guard !isLoadingChecks, let inspection,
               let destination = ForgeWorkflowChecksPresentation.rerunDestination(selected: selectedSuite, in: inspection)
         else { return }
         Self.logger.notice("Opening workflow run on GitHub to rerun failed jobs")
@@ -322,6 +342,7 @@ final class ForgeWorkflowChecksView: NSView, NSOutlineViewDataSource, NSOutlineV
         let url = inspection?.permissionsURL ?? ForgeWorkflowChecksPresentation.fallbackPermissionsURL
         Self.logger.notice("Opening GitHub App permissions")
         openTarget?(.url(url))
+        Task { await service.allowActionsRetry() }
     }
 
     @objc func refresh(_: Any?) {
@@ -329,7 +350,7 @@ final class ForgeWorkflowChecksView: NSView, NSOutlineViewDataSource, NSOutlineV
     }
 
     @objc func loadMore(_: Any?) {
-        guard let inspection else { return }
+        guard !isLoadingChecks, let inspection else { return }
         loadToken += 1
         let token = loadToken
         let suite = selectedSuite.flatMap { $0.jobs.nextCursor == nil ? nil : $0 }
@@ -357,20 +378,31 @@ final class ForgeWorkflowChecksView: NSView, NSOutlineViewDataSource, NSOutlineV
     // MARK: Layout
 
     private func fail(_ error: Error) {
+        onChecksAvailability?(false)
         if case let ForgeWorkflowInspectionError.rateLimited(until) = error {
-            rateLimitedUntil = until ?? Date.distantFuture
+            let deadline = until ?? Date().addingTimeInterval(60)
+            rateLimitedUntil = deadline
             refreshButton.isEnabled = false
             let time = until.map { $0.formatted(date: .omitted, time: .shortened) }
             showStatus(time.map { "Rate limited until \($0)" } ?? "Rate limited by GitHub", busy: false)
             refreshButton.toolTip = statusLabel.stringValue
+            rateLimitRecovery?.cancel()
+            rateLimitRecovery = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow))) } catch { return }
+                guard let self, self.rateLimitedUntil == deadline else { return }
+                self.rateLimitedUntil = nil
+                self.refreshButton.isEnabled = true
+                self.refreshButton.toolTip = nil
+            }
             return
         }
         refreshButton.isEnabled = true
         showStatus("Couldn’t load checks: \(error.localizedDescription)", busy: false)
-        updateButtons()
     }
 
     private func showStatus(_ message: String?, busy: Bool) {
+        isLoadingChecks = busy
+        updateButtons()
         statusLabel.stringValue = message ?? ""
         statusLabel.isHidden = message == nil
         if busy {

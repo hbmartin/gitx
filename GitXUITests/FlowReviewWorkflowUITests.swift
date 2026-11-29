@@ -6,6 +6,7 @@ import XCTest
 final class FlowReviewWorkflowUITests: XCTestCase, @unchecked Sendable {
     private static let subject = "Review shipping totals"
     private let workspace = GitXUITestFixtureWorkspace(prefix: "gitx-flow-review")
+    private let preferenceSuite = "gitx.uitest.\(UUID().uuidString)"
     private var application: XCUIApplication?
 
     override nonisolated func tearDown() {
@@ -17,6 +18,7 @@ final class FlowReviewWorkflowUITests: XCTestCase, @unchecked Sendable {
             }
             application?.terminate()
             application = nil
+            UserDefaults(suiteName: preferenceSuite)?.removePersistentDomain(forName: preferenceSuite)
             workspace.removeAll()
         }
         super.tearDown()
@@ -29,21 +31,21 @@ final class FlowReviewWorkflowUITests: XCTestCase, @unchecked Sendable {
         try showFlow(in: app)
 
         let noise = app.popUpButtons["FlowDelta.Review.Noise"]
-        XCTAssertEqual(
-            noise.value as? String,
-            "Hide Cosmetic Changes",
-            "Cosmetic noise is hidden by default; a failed run can leave its choices in the shared preferences"
-        )
+        XCTAssertEqual(noise.value as? String, "Hide Cosmetic Changes")
         XCTAssertTrue(app.buttons["FlowDelta.Review.HiddenNoise"].waitForExistence(timeout: 5))
         screenshot("FlowReview-Default-Hides-Cosmetic-Noise")
 
-        // macOS 26 and later expose the presentation control as radio buttons whose value is 1 when selected.
-        let presentation = app.radioGroups["FlowDelta.Review.Presentation"]
+        let identifier = "FlowDelta.Review.Presentation"
+        let radioGroup = app.radioGroups[identifier]
+        let segments = app.segmentedControls[identifier]
+        func presentationControl(_ title: String) -> XCUIElement {
+            radioGroup.exists ? radioGroup.radioButtons[title] : segments.buttons[title]
+        }
         choose("GitX.FlowReview.Calls", in: app)
-        wait(for: presentation.radioButtons["Calls"], "value == 1")
+        wait(for: presentationControl("Calls"), "value == 1 OR selected == true")
         screenshot("FlowReview-Calls-From-Menu")
         app.typeKey("1", modifierFlags: [.control, .command])
-        wait(for: presentation.radioButtons["Delta"], "value == 1")
+        wait(for: presentationControl("Delta"), "value == 1 OR selected == true")
 
         choose("GitX.FlowReview.ShowAllChanges", in: app)
         wait(for: noise, "value == 'Show All Changes'")
@@ -60,6 +62,11 @@ final class FlowReviewWorkflowUITests: XCTestCase, @unchecked Sendable {
         screenshot("FlowReview-Walkthrough-Next-Step")
         app.typeKey("[", modifierFlags: [.control, .command])
         wait(for: step, "value BEGINSWITH 'Step 1 of'")
+        let done = app.buttons["FlowDelta.Review.Walkthrough.Done"]
+        XCTAssertTrue(done.waitForExistence(timeout: 5))
+        XCTAssertTrue(done.isHittable, "The walkthrough’s Done button fits in the window")
+        done.click()
+        wait(for: step, "exists == false")
 
         app.typeKey("e", modifierFlags: [.shift, .command])
         let format = app.popUpButtons["History.Flow.ExportFormat"]
@@ -77,15 +84,6 @@ final class FlowReviewWorkflowUITests: XCTestCase, @unchecked Sendable {
         wait(for: app.checkBoxes["FlowDelta.Review.GroupByConcern"], "value == 1")
         screenshot("FlowReview-Choices-Restored-After-Relaunch")
 
-        // On macOS 26 and later CFFIXED_USER_HOME no longer redirects preferences, so UI tests share the app's real
-        // domain, and app-hosted unit tests read it too. Put the Flow choices and History's Detail View back so the
-        // next run starts from the defaults.
-        choose("GitX.FlowReview.HideCosmeticChanges", in: app)
-        wait(for: app.popUpButtons["FlowDelta.Review.Noise"], "value == 'Hide Cosmetic Changes'")
-        choose("GitX.FlowReview.GroupByConcern", in: app)
-        wait(for: app.checkBoxes["FlowDelta.Review.GroupByConcern"], "value == 0")
-        app.typeKey("1", modifierFlags: [.option, .command])
-        wait(for: app.textViews["NativeContentText"], "exists == true")
         quit(app)
     }
 
@@ -204,6 +202,7 @@ final class FlowReviewWorkflowUITests: XCTestCase, @unchecked Sendable {
         ]
         app.launchEnvironment = GitXTestGitEnvironment.isolated(app.launchEnvironment).merging([
             "CFFIXED_USER_HOME": home.path, "CFPREFERENCES_AVOID_DAEMON": "1", "GITX_UITEST_REPO": repository.path,
+            "GITX_UITEST_PREFERENCES_SUITE": preferenceSuite,
             "GITX_UITEST_FORGE_STORAGE_ROOT": home.appendingPathComponent("Library/Application Support/GitX/Forge").path,
         ]) { _, value in value }
         application = app

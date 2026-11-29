@@ -1678,7 +1678,7 @@ final class RepositoryDocumentScriptingCharacterizationTests: XCTestCase {
         command.arguments = ["searchString": "needle", "savedSearchName": "Missing"]
         document.find(inModeScriptCommand: command)
         XCTAssertTrue(window.actions.isEmpty)
-        XCTAssertEqual(command.scriptErrorNumber, -1728)
+        XCTAssertEqual(command.scriptErrorNumber, Int(GitXUnknownSavedSearchScriptingError))
         XCTAssertEqual(command.scriptErrorString, "There is no saved search named “Missing”.")
     }
 

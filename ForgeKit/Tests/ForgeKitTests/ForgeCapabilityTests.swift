@@ -273,6 +273,32 @@ final class ForgeCapabilityTests: XCTestCase {
         )
     }
 
+    func testWorkflowReadRetryOnlyClearsTheSelectedAccountAndRepository() throws {
+        let context = try makeContext()
+        let differentAccount = try makeContext(accountValue: "different-account")
+        let selected = key(context, .readWorkflowRuns)
+        let otherAccount = key(differentAccount, .readWorkflowRuns)
+        let otherRepository = try ForgeCapabilityKey(
+            credential: context.credential, repository: TestSupport.repository(name: "other"), operation: .readWorkflowRuns
+        )
+        let otherOperation = key(context, .readPullRequests)
+        var ledger = ForgeCapabilityPromotionLedger()
+        for candidate in [selected, otherAccount, otherRepository, otherOperation] {
+            ledger.record(.authorizationDenied, for: ForgeUnverifiedReadAttempt(key: candidate))
+        }
+
+        ledger.allowWorkflowReadRetry(accountID: context.credential.accountID, repository: context.repository)
+
+        XCTAssertFalse(ledger.deniesRead(selected))
+        for candidate in [otherAccount, otherRepository, otherOperation] {
+            XCTAssertTrue(ledger.deniesRead(candidate))
+        }
+        XCTAssertEqual(
+            try capability(context: context, operation: .readWorkflowRuns, promotions: ledger),
+            .unverifiedRead(ForgeUnverifiedReadAttempt(key: selected))
+        )
+    }
+
     func testCredentialAvailabilityAndExpiryAreMandatoryAndDeterministic() throws {
         let expiring = try makeContext(expiresAt: Date(timeIntervalSince1970: 100))
         XCTAssertEqual(

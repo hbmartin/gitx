@@ -17,6 +17,9 @@ NSArray<NSString *> *GitXCommandLineSearchPrefixes(void);
 /// The history search mode a leading CLI argument selects, or 0 when it is not a search flag.
 PBHistorySearchMode GitXCommandLineSearchModeForArgument(NSString *argument);
 
+/// The number of leading arguments to examine for a repository directory before reaching operands.
+NSUInteger GitXCommandLineRepositoryScanLimit(NSArray<NSString *> *arguments);
+
 /// The saved search name a `--saved-search=` invocation asks for: the rest of the first argument and any
 /// further arguments, joined by spaces and trimmed. Nil when the first argument is not `--saved-search=`.
 NSString *_Nullable GitXCommandLineSavedSearchName(NSArray<NSString *> *arguments);
@@ -30,5 +33,8 @@ NSString *GitXCommandLineSearchQuotedArgument(NSString *argument);
 /// tokenizer recovers the exact arguments the shell passed; other modes search for the
 /// arguments joined by spaces.
 NSString *GitXCommandLineSearchQuery(NSArray<NSString *> *arguments, PBHistorySearchMode mode);
+
+/// A path-mode query after a -- delimiter. Every nonempty argument is an operand.
+NSString *GitXCommandLineLiteralPathQuery(NSArray<NSString *> *paths);
 
 NS_ASSUME_NONNULL_END

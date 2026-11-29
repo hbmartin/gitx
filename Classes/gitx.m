@@ -219,10 +219,8 @@ GitXDocument *documentForURL(SBElementArray *documents, NSURL *theURL)
 	return nil;
 }
 
-void handleGitXSearch(NSURL *repositoryURL, PBHistorySearchMode mode, NSMutableArray *arguments)
+void handleGitXSearch(NSURL *repositoryURL, PBHistorySearchMode mode, NSString *searchString)
 {
-	NSString *searchString = GitXCommandLineSearchQuery(arguments, mode);
-
 	if ([searchString isEqualToString:@""])
 		exit(0);
 
@@ -231,7 +229,15 @@ void handleGitXSearch(NSURL *repositoryURL, PBHistorySearchMode mode, NSMutableA
 
 	// need to find the document after opening it
 	GitXDocument *repositoryDocument = documentForURL([gitXApp documents], repositoryURL);
+	if (!repositoryDocument) {
+		fprintf(stderr, "gitx: could not find the opened repository document.\n");
+		exit(3);
+	}
 	[repositoryDocument searchString:searchString inMode:mode named:nil];
+	if ([gitXApp lastError]) {
+		fprintf(stderr, "gitx: could not run the search in Half Dark: %s\n", [gitXApp lastError].localizedDescription.UTF8String);
+		exit(3);
+	}
 
 	exit(0);
 }
@@ -247,9 +253,13 @@ void handleGitXSavedSearch(NSURL *repositoryURL, NSString *name)
 	[gitXApp open:[NSArray arrayWithObject:repositoryURL]];
 
 	GitXDocument *repositoryDocument = documentForURL([gitXApp documents], repositoryURL);
+	if (!repositoryDocument) {
+		fprintf(stderr, "gitx: could not find the opened repository document.\n");
+		exit(3);
+	}
 	[repositoryDocument searchString:nil inMode:0 named:name];
 	NSError *deliveryError = [gitXApp lastError];
-	if (deliveryError.code == errAENoSuchObject) {
+	if (deliveryError.code == GitXUnknownSavedSearchScriptingError) {
 		fprintf(stderr, "gitx: there is no saved search named \"%s\".\n", name.UTF8String);
 		exit(1);
 	}
@@ -290,13 +300,14 @@ NSURL *checkWorkingDirectoryPath(NSString *path)
 NSURL *workingDirectoryURL(NSMutableArray *arguments)
 {
 	NSString *workingDirectory = [[[NSProcessInfo processInfo] environment] objectForKey:@"PWD"];
+	NSUInteger repositoryScanLimit = GitXCommandLineRepositoryScanLimit(arguments);
 
 	// First check our arguments for a --git-dir option
-	for (NSUInteger i = 0; i < [arguments count]; i++) {
+	for (NSUInteger i = 0; i < repositoryScanLimit; i++) {
 		NSString *argument = [arguments objectAtIndex:i];
 		NSString *path = nil;
 
-		if (![argument hasPrefix:kGitDirPrefix]) {
+		if (![argument isEqualToString:kGitDirPrefix] && ![argument hasPrefix:kGitDirPrefix @"="]) {
 			// That's not a --git-dir argument, don't bother
 			continue;
 		}
@@ -308,6 +319,10 @@ NSURL *workingDirectoryURL(NSMutableArray *arguments)
 			isInlinePath = YES;
 		} else {
 			// We're looking at a --git-dir [arg], next argument is our path
+			if (i + 1 == arguments.count) {
+				fprintf(stderr, "gitx: --git-dir needs a directory.\n");
+				exit(2);
+			}
 			path = [arguments objectAtIndex:i + 1];
 		}
 
@@ -330,12 +345,8 @@ NSURL *workingDirectoryURL(NSMutableArray *arguments)
 	}
 
 	// No --git-dir option, let's use the first thing that looks like a path
-	for (NSUInteger i = 0; i < [arguments count]; i++) {
+	for (NSUInteger i = 0; i < repositoryScanLimit; i++) {
 		NSString *path = [arguments objectAtIndex:i];
-
-		// Stop processing arguments willy-nilly, we'll just give the CWD a spin.
-		// The user might be trying todo a `gitx log -- path` or something.
-		if ([path isEqualToString:@"--"]) break;
 
 		// Prefer the closest repository, but preserve an existing plain folder
 		// so the app can offer to initialize it.
@@ -407,12 +418,12 @@ int main(int argc, const char **argv)
 
 			PBHistorySearchMode mode;
 			if ((mode = GitXCommandLineSearchModeForArgument(firstArgument))) {
-				handleGitXSearch(wdURL, mode, arguments);
+				handleGitXSearch(wdURL, mode, GitXCommandLineSearchQuery(arguments, mode));
 			}
 
 			if ([firstArgument isEqualToString:@"--"]) {
 				[arguments removeObjectAtIndex:0];
-				handleGitXSearch(wdURL, PBHistorySearchModePath, arguments);
+				handleGitXSearch(wdURL, PBHistorySearchModePath, GitXCommandLineLiteralPathQuery(arguments));
 			}
 		}
 

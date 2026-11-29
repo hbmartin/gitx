@@ -539,15 +539,19 @@ final nonisolated class QuickLookFilePromiseExporter: @unchecked Sendable {
                 }
             }
             let lfsTracked = try lfsTrackedPaths(targets.filter { $0.mode != "120000" }.map(\.path), repository: repository)
+            let candidates = targets.filter { $0.mode != "120000" && lfsTracked.contains($0.path) }
+            let pointerSized = try pointerSizedBlobs(candidates, repository: repository, path: path)
             var regular: [GitBatchBlobWriter.Target] = []
             for target in targets where target.mode != "120000" {
-                guard lfsTracked.contains(target.path) else {
+                guard lfsTracked.contains(target.path), pointerSized.contains(target.objectIdentifier) else {
                     regular.append(target)
                     continue
                 }
                 let data = try runGit(repository: repository, arguments: ["cat-file", "blob", target.objectIdentifier], path: target.path)
-                let content = try lfsContent(data, path: target.path, repository: repository, trackedByLFS: true)
-                try writer.write(content, to: target.outputPath, permissions: target.mode == "100755" ? 0o755 : 0o644)
+                try writeLFSContent(
+                    data, path: target.path, repository: repository, trackedByLFS: true,
+                    writer: writer, outputPath: target.outputPath, permissions: target.mode == "100755" ? 0o755 : 0o644
+                )
             }
             let links = targets.filter { $0.mode == "120000" }
             try exportCommittedBlobs(regular + links, repository: repository, path: path, writer: writer)
@@ -629,10 +633,12 @@ final nonisolated class QuickLookFilePromiseExporter: @unchecked Sendable {
                let data = try? Data(contentsOf: entry.fileURL),
                LFSPointer.parse(data) != nil
             {
-                let content = try lfsContent(data, path: entry.repositoryPath, repository: repository)
                 let executable = (try? fileManager.attributesOfItem(atPath: entry.fileURL.path)[.posixPermissions] as? NSNumber)
                     .map { $0.uint16Value & 0o111 != 0 } ?? false
-                try writer.write(content, to: outputPath, permissions: executable ? 0o755 : 0o644)
+                try writeLFSContent(
+                    data, path: entry.repositoryPath, repository: repository, writer: writer,
+                    outputPath: outputPath, permissions: executable ? 0o755 : 0o644
+                )
                 return
             }
             try copyWorkingItem(at: entry.fileURL, kind: existingType, writer: writer, outputPath: outputPath)
@@ -657,21 +663,25 @@ final nonisolated class QuickLookFilePromiseExporter: @unchecked Sendable {
             try writer.createSymbolicLink(outputPath, destination: destination)
             return
         }
-        let content = try lfsContent(data, path: entry.repositoryPath, repository: repository)
-        try writer.write(content, to: outputPath, permissions: indexEntry.mode == "100755" ? 0o755 : 0o644)
+        try writeLFSContent(
+            data, path: entry.repositoryPath, repository: repository, writer: writer,
+            outputPath: outputPath, permissions: indexEntry.mode == "100755" ? 0o755 : 0o644
+        )
     }
 
     // MARK: Git LFS
 
     /// The bytes to export for a blob: itself, or its stored LFS object. A pointer whose object is not downloaded
     /// would export as pointer text, so the export fails instead.
-    private func lfsContent(
+    private func writeLFSContent(
         _ data: Data,
         path: String,
         repository: QuickLookGitRepositoryDescriptor,
-        trackedByLFS: Bool? = nil
-    ) throws -> Data {
-        guard data.count < LFSPointer.maximumSize, LFSPointer.parse(data) != nil else { return data }
+        trackedByLFS: Bool? = nil,
+        writer: StagedFileWriter,
+        outputPath: String,
+        permissions: mode_t
+    ) throws {
         let inspector = LFSPointerInspector(
             executablePath: repository.executablePath,
             gitDirectoryPath: repository.gitDirectoryPath,
@@ -679,14 +689,41 @@ final nonisolated class QuickLookFilePromiseExporter: @unchecked Sendable {
         )
         switch inspector.resolve(data, path: path, trackedByLFS: trackedByLFS) {
         case .ordinary:
-            return data
+            try writer.write(data, to: outputPath, permissions: permissions)
         case let .stored(pointer, url):
             quickLookExportLogger.info("Exporting stored Git LFS object \(pointer.abbreviatedOID, privacy: .public) for \(path, privacy: .public)")
-            return try Data(contentsOf: url, options: .mappedIfSafe)
+            try copyRegularFile(at: url, writer: writer, outputPath: outputPath, permissions: permissions)
         case let .pointer(pointer, _):
             quickLookExportLogger.error("Refused to export \(path, privacy: .public): its Git LFS object is not downloaded")
             throw QuickLookExportError.lfsObjectNotDownloaded(path: path, size: pointer.size)
         }
+    }
+
+    private func pointerSizedBlobs(
+        _ targets: [GitBatchBlobWriter.Target], repository: QuickLookGitRepositoryDescriptor, path: String
+    ) throws -> Set<String> {
+        let identifiers = Set(targets.map(\.objectIdentifier))
+        guard !identifiers.isEmpty else { return [] }
+        let task = makeGitTask(repository: repository, arguments: ["cat-file", "--batch-check=%(objectname) %(objectsize)"])
+        task.standardInputData = Data((identifiers.sorted().joined(separator: "\n") + "\n").utf8)
+        do {
+            try task.launch()
+        } catch {
+            throw QuickLookExportError.commandFailed(path: path, detail: commandFailureDetail(task, error: error))
+        }
+        var unseen = identifiers
+        var small: Set<String> = []
+        for line in String(decoding: task.standardOutputData, as: UTF8.self).split(separator: "\n") {
+            let fields = line.split(separator: " ")
+            guard fields.count == 2, unseen.remove(String(fields[0])) != nil,
+                  let size = Int64(fields[1]), size >= 0
+            else { throw QuickLookExportError.malformedBlobResponse(path) }
+            if size < LFSPointer.maximumSize {
+                small.insert(String(fields[0]))
+            }
+        }
+        guard unseen.isEmpty else { throw QuickLookExportError.malformedBlobResponse(path) }
+        return small
     }
 
     /// The paths Git LFS tracks, from one `check-attr` for the whole set.
@@ -839,17 +876,17 @@ final nonisolated class QuickLookFilePromiseExporter: @unchecked Sendable {
         guard entry.type == "blob", ["100644", "100755", "120000"].contains(entry.mode),
               validObjectIdentifier(entry.objectIdentifier.utf8)
         else { throw QuickLookExportError.malformedTreeEntry }
-        var data = try runGit(repository: repository, arguments: ["cat-file", "blob", entry.objectIdentifier], path: entry.path)
-        if entry.mode != "120000" {
-            data = try lfsContent(data, path: entry.path, repository: repository)
-        }
+        let data = try runGit(repository: repository, arguments: ["cat-file", "blob", entry.objectIdentifier], path: entry.path)
         if entry.mode == "120000" {
             guard !data.isEmpty, data.count <= 4096, !data.contains(0),
                   let destination = String(data: data, encoding: .utf8)
             else { throw QuickLookExportError.invalidSymbolicLink(entry.path) }
             try writer.createSymbolicLink(outputPath, destination: destination)
         } else {
-            try writer.write(data, to: outputPath, permissions: entry.mode == "100755" ? 0o755 : 0o644)
+            try writeLFSContent(
+                data, path: entry.path, repository: repository, writer: writer, outputPath: outputPath,
+                permissions: entry.mode == "100755" ? 0o755 : 0o644
+            )
         }
     }
 
@@ -871,27 +908,30 @@ final nonisolated class QuickLookFilePromiseExporter: @unchecked Sendable {
             let destination = try fileManager.destinationOfSymbolicLink(atPath: source.path)
             try writer.createSymbolicLink(outputPath, destination: destination)
         case mode_t(S_IFREG):
-            let descriptor = open(source.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-            if descriptor < 0 {
-                throw QuickLookExportError.filesystem(path: source.path, code: errno)
-            }
-            let input = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-            defer { try? input.close() }
-            var status = stat()
-            guard fstat(descriptor, &status) == 0 else {
-                throw QuickLookExportError.filesystem(path: source.path, code: errno)
-            }
-            guard status.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else {
-                throw QuickLookExportError.filesystem(path: source.path, code: EAGAIN)
-            }
-            let output = try writer.openFile(outputPath, permissions: status.st_mode & 0o777)
-            while let chunk = try input.read(upToCount: 65536), !chunk.isEmpty {
-                try output.write(contentsOf: chunk)
-            }
-            try output.close()
+            try copyRegularFile(at: source, writer: writer, outputPath: outputPath)
         default:
             throw QuickLookExportError.filesystem(path: source.path, code: EINVAL)
         }
+    }
+
+    private func copyRegularFile(
+        at source: URL, writer: StagedFileWriter, outputPath: String, permissions: mode_t? = nil
+    ) throws {
+        let descriptor = open(source.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else { throw QuickLookExportError.filesystem(path: source.path, code: errno) }
+        let input = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? input.close() }
+        var status = stat()
+        guard fstat(descriptor, &status) == 0 else { throw QuickLookExportError.filesystem(path: source.path, code: errno) }
+        guard status.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else {
+            throw QuickLookExportError.filesystem(path: source.path, code: EAGAIN)
+        }
+        let output = try writer.openFile(outputPath, permissions: permissions ?? (status.st_mode & 0o777))
+        defer { try? output.close() }
+        while let chunk = try input.read(upToCount: 65536), !chunk.isEmpty {
+            try output.write(contentsOf: chunk)
+        }
+        try output.close()
     }
 
     private func runGit(

@@ -25,8 +25,9 @@ final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
     private(set) var displayedReport: RevisionFlowDeltaReport?
     /// Where Copy Flow Report As puts its text. Tests use a private pasteboard.
     var reportPasteboard = NSPasteboard.general
-    /// The copy or export rendering in flight, so a newer one supersedes it.
     var exportTask: Task<Void, Never>?
+    var copyTask: Task<Void, Never>?
+    private var slicePreference = HistoryFlowSlicePreference()
     private let diagnosticsBanner = NSStackView()
     private let diagnosticsLabel = NSTextField(wrappingLabelWithString: "")
     private let statusOverlay = NSVisualEffectView()
@@ -61,6 +62,7 @@ final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
     deinit {
         analysisTask?.cancel()
         exportTask?.cancel()
+        copyTask?.cancel()
     }
 
     override func layout() {
@@ -215,9 +217,9 @@ final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
         analysisTask = Task { [weak self] in
             do {
                 try await Task.sleep(for: Self.selectionDebounce)
-                let report = try await Self.analyze(request, gitExecutableURL: gitExecutableURL)
+                let (report, diagnostics) = try await Self.analyze(request, gitExecutableURL: gitExecutableURL)
                 try Task.checkCancellation()
-                self?.display(report)
+                self?.display(report, omitting: diagnostics)
             } catch is CancellationError {
                 Self.logger.debug("Cancelled stale History flow analysis")
             } catch {
@@ -235,37 +237,39 @@ final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
     private nonisolated static func analyze(
         _ request: HistoryFlowRevisionRequest,
         gitExecutableURL: URL
-    ) async throws -> RevisionFlowDeltaReport {
-        let comparison = try await HistoryFlowRevisionProvider(gitExecutableURL: gitExecutableURL).comparison(
+    ) async throws -> (RevisionFlowDeltaReport, [HistoryFlowDiagnosticInput]) {
+        let (comparison, diagnostics) = try await HistoryFlowRevisionProvider(gitExecutableURL: gitExecutableURL).comparisonWithDiagnostics(
             repositoryURL: request.repositoryURL,
             base: request.base,
             target: request.target
         )
         try Task.checkCancellation()
-        return try FlowDeltaAnalyzer().analyze(comparison)
+        return try (FlowDeltaAnalyzer().analyze(comparison), diagnostics)
     }
 
     /// Shows `report` with the saved Flow review preferences. Tests display reports directly.
-    func display(_ report: RevisionFlowDeltaReport) {
+    func display(_ report: RevisionFlowDeltaReport, omitting diagnostics: [HistoryFlowDiagnosticInput] = []) {
         guard !report.files.isEmpty else {
             Self.logger.notice("History flow delta has no analyzable files")
             showMessage(Self.noAnalyzableFilesMessage)
+            showDiagnostics(HistoryFlowDiagnosticsSummary.make(from: diagnostics))
             return
         }
         let preferences = ApplicationSettings.historyFlowReviewPreferences
+        slicePreference.direction = nil
         applyPreferences(preferences)
         reviewView.display(report)
         // Showing a function turns Slice off, so the saved slice applies after the report is on screen.
         applySavedSlice(preferences)
         displayedReport = report
-        showDiagnostics(Self.diagnosticsSummary(for: report))
+        showDiagnostics(Self.diagnosticsSummary(for: report, omitting: diagnostics))
         reviewView.isHidden = false
         statusOverlay.isHidden = true
         progressIndicator.stopAnimation(nil)
         Self.logger.notice("Displayed History flow delta with \(report.functionDeltas.count) functions")
     }
 
-    private static func diagnosticsSummary(for report: RevisionFlowDeltaReport) -> HistoryFlowDiagnosticsSummary? {
+    private static func diagnosticsSummary(for report: RevisionFlowDeltaReport, omitting diagnostics: [HistoryFlowDiagnosticInput]) -> HistoryFlowDiagnosticsSummary? {
         let inputs = report.files.flatMap(\.diagnostics).map { diagnostic in
             let severity: HistoryFlowDiagnosticInput.Severity = switch diagnostic.severity {
             case .information: .information
@@ -285,7 +289,7 @@ final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
                 code: code
             )
         }
-        return HistoryFlowDiagnosticsSummary.make(from: inputs)
+        return HistoryFlowDiagnosticsSummary.make(from: inputs + diagnostics)
     }
 
     private func showDiagnostics(_ summary: HistoryFlowDiagnosticsSummary?) {
@@ -346,37 +350,44 @@ final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
 
     /// Turns on the saved slice, which FlowDelta draws from the next node the user selects in the delta graph.
     func applySavedSlice(_ preferences: HistoryFlowReviewPreferences) {
+        slicePreference.direction = preferences.slice
         guard let slice = preferences.slice.map(Self.flowSlice), reviewView.state.presentation == .delta else { return }
         reviewView.setSlice(slice)
         Self.logger.debug("Applied the saved \(preferences.slice?.rawValue ?? "none", privacy: .public) slice")
     }
 
-    func flowDeltaReviewView(_: FlowDeltaReviewView, didChange _: FlowReviewState, cause: FlowReviewChangeCause) {
-        guard cause == .user else { return }
-        rememberReviewPreferences()
+    func flowDeltaReviewView(_: FlowDeltaReviewView, didChange state: FlowReviewState, cause _: FlowReviewChangeCause) {
+        let context = HistoryFlowSlicePreference.ReviewContext(
+            isShowingDelta: state.presentation == .delta,
+            isInWalkthrough: state.walkthroughStep != nil,
+            hasVisibleSlice: state.slice != nil,
+            function: state.selectedFunctionName,
+            node: state.selectedNodeStableID
+        )
+        guard let desiredSlice = slicePreference.sliceToRestore(in: context) else { return }
+        reviewView.setSlice(Self.flowSlice(desiredSlice))
     }
 
-    /// Saves the review's presentation, slice, noise and grouping as the app-wide Flow review preferences.
-    func rememberReviewPreferences() {
-        let state = reviewView.state
-        var preferences = ApplicationSettings.historyFlowReviewPreferences
-        preferences.presentation = Self.presentation(state.presentation)
-        // FlowDelta draws a slice only from a node selected in the delta graph, and reports none otherwise. The saved
-        // slice changes only while one could be drawn, so other choices keep it for the next selection.
-        if state.presentation == .delta, state.selectedNodeStableID != nil {
-            preferences.slice = state.slice.map(Self.slice)
+    func flowDeltaReviewView(_: FlowDeltaReviewView, didChoose preference: FlowReviewPreferenceChange) {
+        switch preference {
+        case let .presentation(presentation):
+            rememberPreference(.presentation(Self.presentation(presentation)))
+        case let .slice(direction):
+            rememberPreference(.slice(direction.map(Self.slice)))
+        case let .noise(policy):
+            if let noise = HistoryFlowNoiseLevel(rawValue: policy.rawValue) {
+                rememberPreference(.noise(noise))
+            }
+        case let .groupByConcern(grouped):
+            rememberPreference(.groupByConcern(grouped))
         }
-        preferences.noise = HistoryFlowNoiseLevel(rawValue: state.noise.rawValue) ?? preferences.noise
-        preferences.groupsByConcern = state.groupsByConcern
-        guard preferences != ApplicationSettings.historyFlowReviewPreferences else { return }
-        ApplicationSettings.historyFlowReviewPreferences = preferences
-        Self.logger.notice(
-            """
-            Saved Flow review preferences: \(preferences.presentation.rawValue, privacy: .public), \
-            slice \(preferences.slice?.rawValue ?? "none", privacy: .public), \
-            noise \(preferences.noise.rawValue, privacy: .public), \
-            grouped \(preferences.groupsByConcern, privacy: .public)
-            """
-        )
+    }
+
+    func rememberPreference(_ choice: HistoryFlowPreferenceChange) {
+        if case let .slice(direction) = choice {
+            slicePreference.direction = direction
+        }
+        ApplicationSettings.saveHistoryFlowPreference(choice)
+        Self.logger.debug("Saved Flow preference \(choice.storedValue.key.rawValue, privacy: .public)")
     }
 }

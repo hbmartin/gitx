@@ -1,5 +1,4 @@
 import AppKit
-import CoreServices
 import GitXCore
 
 // SwiftLint analyze misclassifies this import; Logger requires it at compile time.
@@ -33,7 +32,7 @@ extension PBGitRepositoryDocument {
             Self.historySearchScriptingLogger.error(
                 "Script asked for an unknown saved history search \(name ?? "", privacy: .private)"
             )
-            command.scriptErrorNumber = Int(errAENoSuchObject)
+            command.scriptErrorNumber = Int(GitXUnknownSavedSearchScriptingError)
             command.scriptErrorString = issue.message
         case let .success(query):
             // An empty string still shows the history view, as the search command always has.

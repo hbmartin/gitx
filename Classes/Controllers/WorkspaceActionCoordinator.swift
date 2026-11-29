@@ -105,11 +105,10 @@ final class WorkspaceActionCoordinator: NSObject {
         usableWorkingDirectoryURL != nil || repository.gitURL() != nil
     }
 
-    @objc(openRepositoryInTerminal)
-    func openRepositoryInTerminal() {
+    func openRepositoryInTerminal(presenting window: NSWindow?) {
         guard let workingDirectoryURL = usableWorkingDirectoryURL else { return }
         logger.debug("Opening repository in terminal")
-        TerminalLauncher.shared.open(directory: workingDirectoryURL, presenting: NSApp.keyWindow)
+        TerminalLauncher.shared.open(directory: workingDirectoryURL, presenting: window)
     }
 }
 

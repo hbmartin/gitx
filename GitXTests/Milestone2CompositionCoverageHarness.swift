@@ -461,11 +461,7 @@
                 operations: [.createPullRequest]
             )
             try await environment.services.accountStore.removeAccount(accountID)
-            guard let capability = capabilities[.createPullRequest] else { return false }
-            if case .unavailable = capability {
-                return false
-            }
-            return true
+            return capabilities[.createPullRequest] == .verified(.knownAuthority)
         }
 
         // swiftlint:disable:next function_body_length

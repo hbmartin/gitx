@@ -93,9 +93,8 @@ final class RepositoryConfigurationPolicyTests: XCTestCase {
         let text = "a\nb\r\nc"
         XCTAssertEqual(RepositoryConfigurationTextLines.characterRange(ofLine: 1, in: text), NSRange(location: 0, length: 1))
         XCTAssertEqual(RepositoryConfigurationTextLines.characterRange(ofLine: 2, in: text), NSRange(location: 2, length: 1))
-        XCTAssertEqual(RepositoryConfigurationTextLines.characterRange(ofLine: 3, in: text), NSRange(location: 4, length: 0))
-        XCTAssertEqual(RepositoryConfigurationTextLines.characterRange(ofLine: 4, in: text), NSRange(location: 5, length: 1))
-        XCTAssertNil(RepositoryConfigurationTextLines.characterRange(ofLine: 5, in: text))
+        XCTAssertEqual(RepositoryConfigurationTextLines.characterRange(ofLine: 3, in: text), NSRange(location: 5, length: 1))
+        XCTAssertNil(RepositoryConfigurationTextLines.characterRange(ofLine: 4, in: text))
         XCTAssertNil(RepositoryConfigurationTextLines.characterRange(ofLine: 0, in: text))
         XCTAssertEqual(RepositoryConfigurationTextLines.characterRange(ofLine: 1, in: ""), NSRange(location: 0, length: 0))
 
@@ -108,10 +107,10 @@ final class RepositoryConfigurationPolicyTests: XCTestCase {
         let crlf = "a => b\r\nbad("
         XCTAssertEqual(
             RepositoryConfigurationPolicy.validate(webURLTemplate: "", commitRules: crlf, diffSuppressionPatterns: ""),
-            .commitRuleMissingSeparator(line: 3)
+            .commitRuleMissingSeparator(line: 2)
         )
         XCTAssertEqual(
-            (crlf as NSString).substring(with: RepositoryConfigurationTextLines.characterRange(ofLine: 3, in: crlf) ?? NSRange()),
+            (crlf as NSString).substring(with: RepositoryConfigurationTextLines.characterRange(ofLine: 2, in: crlf) ?? NSRange()),
             "bad("
         )
     }

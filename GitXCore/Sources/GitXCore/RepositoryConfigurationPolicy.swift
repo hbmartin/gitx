@@ -44,27 +44,39 @@ public extension RepositoryConfigurationValidationIssue {
 }
 
 public enum RepositoryConfigurationTextLines {
-    /// The UTF-16 characters `CharacterSet.newlines` contains; validation numbers lines by splitting on each.
+    /// The UTF-16 characters in CharacterSet.newlines.
     private static let newlineUnits: Set<UInt16> = [0x0A, 0x0B, 0x0C, 0x0D, 0x85, 0x2028, 0x2029]
 
-    /// The UTF-16 range of `line` (1-based) numbered exactly as validation numbers lines, so each half
-    /// of a CRLF pair starts a line. Returns nil when the text has fewer lines.
+    /// The UTF-16 range of the 1-based line as it appears in the text editor.
     public static func characterRange(ofLine line: Int, in text: String) -> NSRange? {
         guard line >= 1 else { return nil }
-        var current = 1
+        let ranges = ranges(in: text)
+        return ranges.indices.contains(line - 1) ? ranges[line - 1] : nil
+    }
+
+    static func lines(in text: String) -> [String] {
+        let source = text as NSString
+        return ranges(in: text).map { source.substring(with: $0) }
+    }
+
+    private static func ranges(in text: String) -> [NSRange] {
+        let units = Array(text.utf16)
+        var ranges: [NSRange] = []
         var start = 0
         var offset = 0
-        for unit in text.utf16 {
+        while offset < units.count {
+            let unit = units[offset]
             if newlineUnits.contains(unit) {
-                if current == line {
-                    return NSRange(location: start, length: offset - start)
+                ranges.append(NSRange(location: start, length: offset - start))
+                if unit == 0x0D, offset + 1 < units.count, units[offset + 1] == 0x0A {
+                    offset += 1
                 }
-                current += 1
                 start = offset + 1
             }
             offset += 1
         }
-        return current == line ? NSRange(location: start, length: offset - start) : nil
+        ranges.append(NSRange(location: start, length: offset - start))
+        return ranges
     }
 }
 
@@ -79,7 +91,7 @@ public enum RepositoryConfigurationPolicy {
             return .webURLTemplateMustUseHTTPS
         }
 
-        for (offset, line) in commitRules.components(separatedBy: .newlines).enumerated() {
+        for (offset, line) in RepositoryConfigurationTextLines.lines(in: commitRules).enumerated() {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             guard !trimmed.isEmpty, !trimmed.hasPrefix("#") else { continue }
             let parts = trimmed.components(separatedBy: "=>")
@@ -93,7 +105,7 @@ public enum RepositoryConfigurationPolicy {
             }
         }
 
-        for (offset, line) in diffSuppressionPatterns.components(separatedBy: .newlines).enumerated() {
+        for (offset, line) in RepositoryConfigurationTextLines.lines(in: diffSuppressionPatterns).enumerated() {
             let pattern = line.trimmingCharacters(in: .whitespaces)
             guard !pattern.isEmpty, !pattern.hasPrefix("#") else { continue }
             do {
@@ -110,7 +122,7 @@ public enum RepositoryConfigurationPolicy {
         configuredRules: String
     ) throws -> String {
         var result = message
-        for (offset, line) in configuredRules.components(separatedBy: .newlines).enumerated() {
+        for (offset, line) in RepositoryConfigurationTextLines.lines(in: configuredRules).enumerated() {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             guard !trimmed.isEmpty, !trimmed.hasPrefix("#") else { continue }
             guard let separator = trimmed.range(of: "=>") else {

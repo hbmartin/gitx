@@ -29,6 +29,7 @@ class FlowDeltaBoundaryTests(unittest.TestCase):
             "FlowDeltaCore", "FlowDeltaAnalysis", "FlowDeltaGit", "FlowDeltaUI", "FlowDeltaExport",
         ),
         resolved_version: str | None = "0.3.0",
+        resolved_revision: str | None = None,
         extra_project: str = "",
         workspace_references: tuple[str, ...] = ("group:GitX.xcodeproj",),
     ) -> None:
@@ -68,8 +69,11 @@ class FlowDeltaBoundaryTests(unittest.TestCase):
             + "</Workspace>\n"
         )
         pins = [{"identity": "highlightkit", "state": {"revision": "a", "version": "0.3.0"}}]
-        if resolved_version is not None:
-            pins.append({"identity": "flowdelta", "state": {"revision": "b", "version": resolved_version}})
+        if resolved_version is not None or resolved_revision is not None:
+            state = {"revision": resolved_revision or "b"}
+            if resolved_version is not None:
+                state["version"] = resolved_version
+            pins.append({"identity": "flowdelta", "state": state})
         (workspace / "xcshareddata" / "swiftpm" / "Package.resolved").write_text(
             json.dumps({"pins": pins, "version": 3})
         )
@@ -89,10 +93,39 @@ class FlowDeltaBoundaryTests(unittest.TestCase):
             self.assertEqual(
                 self.module.dependency_failures(root),
                 [
-                    "FlowDelta must be pinned with exactVersion, not upToNextMajorVersion",
-                    "Package.resolved pins FlowDelta 0.3.0 but the project has no exact version",
+                    "FlowDelta must use an exact version or full revision, not upToNextMajorVersion",
+                    "Package.resolved pins FlowDelta but the project has no exact requirement",
                 ],
             )
+
+    def test_full_revision_requires_a_matching_revision_lock(self) -> None:
+        revision = "abcde01234" * 4
+        requirement = f"kind = revision;\n\t\t\t\trevision = {revision};"
+        for resolved, expected in [
+            (revision, []),
+            ("b" * 40, [f"Package.resolved pins FlowDelta {'b' * 40} but the project requires exactly {revision}"]),
+        ]:
+            with self.subTest(resolved=resolved), tempfile.TemporaryDirectory() as directory:
+                root = pathlib.Path(directory)
+                self.make_repository(root, requirement=requirement, resolved_version=None, resolved_revision=resolved)
+                self.assertEqual(self.module.dependency_failures(root), expected)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            self.make_repository(root, requirement=requirement, resolved_revision=revision)
+            self.assertEqual(
+                self.module.dependency_failures(root),
+                ["Package.resolved records a FlowDelta version for a revision requirement"],
+            )
+
+    def test_revision_requirement_rejects_an_abbreviated_sha(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            self.make_repository(root, requirement="kind = revision; revision = abcde01;")
+            self.assertEqual(self.module.dependency_failures(root), [
+                "FlowDelta's revision requirement must use a full commit SHA",
+                "Package.resolved pins FlowDelta but the project has no exact requirement",
+            ])
 
     def test_the_resolution_must_match_the_pin(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -159,7 +192,7 @@ class FlowDeltaBoundaryTests(unittest.TestCase):
                 self.module.dependency_failures(root),
                 [
                     "GitX.xcodeproj has no remote FlowDelta package reference",
-                    "Package.resolved pins FlowDelta 0.3.0 but the project has no exact version",
+                    "Package.resolved pins FlowDelta but the project has no exact requirement",
                 ],
             )
 

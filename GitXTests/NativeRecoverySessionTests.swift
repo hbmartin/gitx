@@ -160,6 +160,7 @@ final class NativeRecoverySessionTests: XCTestCase {
             }, terminate: { XCTFail("Quit cannot advance during recovery persistence") },
             reply: { _ in XCTFail("There is no AppKit reply pending") }
         )
+        defer { coordinator.cancelPendingQuit() }
         coordinator.requestTermination()
         await fulfillment(of: [waiting], timeout: 5)
         XCTAssertTrue(editor.attachedSheet === nested.window)

@@ -1,4 +1,5 @@
 import AppKit
+import ObjectiveC.runtime
 import XCTest
 
 @MainActor
@@ -135,6 +136,14 @@ final class GitXSwiftFeatureTests: XCTestCase {
         )
     }
 
+    func testCommandLineRepositoryScanStopsBeforeSearchTermsAndDiffPaths() {
+        XCTAssertEqual(GitXCommandLineRepositoryScanLimit(["--diff", "-p", "/repo/B"]), 3)
+        XCTAssertEqual(GitXCommandLineRepositoryScanLimit(["/repo/B", "-d", "-p", "--", "file"]), 3)
+        XCTAssertEqual(GitXCommandLineRepositoryScanLimit(["-p", "/repo/B"]), 0)
+        XCTAssertEqual(GitXCommandLineRepositoryScanLimit(["/repo/B", "--saved-search=Release", "notes"]), 1)
+        XCTAssertEqual(GitXCommandLineRepositoryScanLimit(["--raw-search=--since=1.week", "src"]), 0)
+    }
+
     func testCommandLineSearchFlagsSelectModesAndQuotePathAndRawArguments() {
         XCTAssertEqual(
             GitXCommandLineSearchPrefixes(),
@@ -174,7 +183,9 @@ final class GitXSwiftFeatureTests: XCTestCase {
         XCTAssertEqual(GitXCommandLineSearchQuery(["--path=dir name/a.txt"], .path), "'dir name/a.txt'")
         XCTAssertEqual(GitXCommandLineSearchQuery(["--grep=two words"], .raw), "'--grep=two words'")
         XCTAssertEqual(GitXCommandLineSearchQuery([], .path), "")
-        XCTAssertEqual(GitXCommandLineSearchQuery(["-s", "two", "words"], .basic), " two words")
+        XCTAssertEqual(GitXCommandLineSearchQuery(["-s", "two", "words"], .basic), "two words")
+        XCTAssertEqual(GitXCommandLineLiteralPathQuery(["-setup.sh", "", "two words"]), "-setup.sh 'two words'")
+        XCTAssertEqual(GitXCommandLineSearchQuery(["--raw-search=--grep", ""], .raw), "--grep ''")
         XCTAssertEqual(GitXCommandLineSearchQuery(["--Search=needle"], .pickaxe), "needle")
 
         let roundTrip = PBHistorySearchPolicy.plan(
@@ -337,6 +348,32 @@ final class GitXSwiftFeatureTests: XCTestCase {
         XCTAssertEqual(PBRecentRepositoryKeyNavigation.nextRow(fromRow: -1, rowCount: 5, movingDown: true), 1)
     }
 
+    func testUnavailableITermFallsBackToTerminalWithoutSendingACommand() throws {
+        let scriptingApplication: AnyClass = try XCTUnwrap(NSClassFromString("SBApplication"))
+        let factory = try XCTUnwrap(class_getClassMethod(scriptingApplication, NSSelectorFromString("applicationWithBundleIdentifier:")))
+        let handler = try XCTUnwrap(class_getClassMethod(PBGitDefaults.self, NSSelectorFromString("terminalHandler")))
+        var lookedUp: [String] = []
+        let lookup: @convention(block) (AnyObject, NSString) -> AnyObject? = { _, bundle in
+            lookedUp.append(bundle as String)
+            return nil
+        }
+        let chooseITerm: @convention(block) (AnyObject) -> NSString = { _ in "com.googlecode.iterm2" }
+        let replacementFactory = imp_implementationWithBlock(lookup)
+        let replacementHandler = imp_implementationWithBlock(chooseITerm)
+        let originalFactory = method_setImplementation(factory, replacementFactory)
+        let originalHandler = method_setImplementation(handler, replacementHandler)
+        defer {
+            method_setImplementation(handler, originalHandler)
+            method_setImplementation(factory, originalFactory)
+            imp_removeBlock(replacementHandler)
+            imp_removeBlock(replacementFactory)
+        }
+
+        PBTerminalUtil.runCommand("", inDirectory: FileManager.default.temporaryDirectory)
+
+        XCTAssertEqual(lookedUp, ["com.googlecode.iterm2", "com.apple.Terminal"])
+    }
+
     func testTerminalShellQuoteNeutralizesCommandSubstitution() {
         // A repository path containing $(...) or backticks must be fully literal inside single quotes so it
         // cannot execute arbitrary shell when the repo is opened in Terminal/iTerm.
@@ -345,6 +382,13 @@ final class GitXSwiftFeatureTests: XCTestCase {
         XCTAssertEqual(PBTerminalUtil.shellQuote("/repo/`id`"), "'/repo/`id`'")
         // An embedded single quote is escaped so it cannot terminate the quoting and break out.
         XCTAssertEqual(PBTerminalUtil.shellQuote("/repo/it's mine"), "'/repo/it'\\''s mine'")
+    }
+
+    func testTerminalAndRaycastQuoteEveryLiteralApostrophe() {
+        let path = "/Volumes/Editors'\u{0301} Disk/Half Dark.app"
+        let quoted = "'/Volumes/Editors'\\''\u{0301} Disk/Half Dark.app'"
+        XCTAssertEqual(Array(PBTerminalUtil.shellQuote(path).utf8), Array(quoted.utf8))
+        XCTAssertEqual(Array(PBRaycastScriptCatalog.shellQuoted(path).utf8), Array(quoted.utf8))
     }
 
     func testRecentRepositoryKeyNavigationReportsNoSelectableRowWhenEmpty() {
@@ -1813,6 +1857,12 @@ final class GitXSwiftFeatureTests: XCTestCase {
         XCTAssertTrue(openRepository.contains("APP='/Volumes/Ben'\\''s Disk/Git X.app'"))
         XCTAssertEqual(PBRaycastScriptCatalog.shellQuoted("$(rm -rf ~)"), "'$(rm -rf ~)'")
         XCTAssertEqual(PBRaycastScriptCatalog.shellQuoted("it's"), "'it'\\''s'")
+    }
+
+    func testManagedRaycastScriptPreservesCarriageReturnInTheApplicationPath() throws {
+        let scripts = PBRaycastScriptCatalog.scriptContents(forApplicationPath: "/Applications/Half\rDark.app")
+        let script = try XCTUnwrap(scripts["open-repository.sh"])
+        XCTAssertTrue(script.contains(#"APP='/Applications/Half'$'\r''Dark.app'"#))
     }
 
     func testRaycastScriptsAreValidZshPrograms() throws {

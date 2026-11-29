@@ -4357,7 +4357,7 @@
     {
       "id": "CLOSE-001",
       "family": "Repository close consent before teardown",
-      "invariant": "Window close, direct document close, document preflight, Close All and file-presenter deletion share a coalesced decision against the original document. Declining preserves registration, index ownership and the file presenter. Accepted closure runs once; stale callbacks cannot close a replacement. Recovery writes retain their result across Keep Editing, and accepted closure suppresses late UI without cancelling admitted writes. Preflight consent is borrowed only during synchronous callback forwarding and actual teardown; abandoned preflight preserves recovery and cannot authorize later closure. Repository moves transfer exact recovered content, original draft identity and admitted persistence to standalone recovery before obsolete-document teardown. Native Quit waits for started local mutations, seals new admission, composes existing remote choices and revalidates every attached or detached recovery before its one final reply. Cancel Quit and Keep Editing preserve work and text; preflight never discards text. Menu Quit may suspend presentations before AppKit takes over. Recovery survives if AppKit delays or never calls back, and cancelling restores editor ownership. Only the affirmative AppKit decision discards approved recovery. A revoked native handoff refuses its delayed callback before a later menu attempt asks for fresh consent. Late local work forces a new native handoff after it drains. Unrelated sheets and recovery saves leave attached editors visible. A reserved Sync Fork fetch remains eligible until the final Quit Anyway decision and started fetches drain even when admission is sealed.",
+      "invariant": "Window close, direct document close, document preflight, Close All and file-presenter deletion share a coalesced decision against the original document. Declining preserves registration, index ownership and the file presenter. Accepted closure runs once; stale callbacks cannot close a replacement. Recovery writes retain their result across Keep Editing, and accepted closure suppresses late UI without cancelling admitted writes. Preflight consent is borrowed only during synchronous callback forwarding and actual teardown; abandoned preflight preserves recovery and cannot authorize later closure. Repository moves transfer exact recovered content, original draft identity and admitted persistence to standalone recovery before obsolete-document teardown. Native Quit waits for started local mutations, seals new admission, composes existing remote choices and revalidates every attached or detached recovery before its one final reply. Cancel Quit and Keep Editing preserve work and text; preflight never discards text. Menu Quit may suspend presentations before AppKit takes over. Recovery survives if AppKit delays or never calls back, and cancelling restores editor ownership. Only the affirmative AppKit decision discards approved recovery. A callback inside the revoked native invocation is refused. An unattributed callback after cancellation and a new menu Quit each request fresh consent. Late local work forces a new native handoff after it drains. Unrelated sheets and recovery saves leave attached editors visible. A reserved Sync Fork fetch remains eligible until the final Quit Anyway decision and started fetches drain even when admission is sealed.",
       "rootCause": "A window-only close guard runs after NSDocument has already torn down its document, while independent entry points duplicate consent and repeated window close can release AppKit state twice.",
       "sourcePaths": [
         "Classes/Controllers/PBGitRepositoryDocument.h",
@@ -4394,24 +4394,31 @@
         },
         {
           "source": "GitXTests/RepositoryTerminationTests.swift",
-          "identifier": "GitXTests/RepositoryTerminationTests/testCancelledMenuHandoffRejectsItsDelayedDelegate",
+          "identifier": "GitXTests/RepositoryTerminationTests/testAnUnattributedDelegateAfterCancellationRequestsFreshRecoveryConsent",
           "role": "failure",
           "check": "correctness",
-          "oracle": "Cancel an unanswered menu handoff and require its delayed delegate call to reject without discarding exact recovery."
+          "oracle": "Cancel an unanswered menu handoff, deliver an unattributed delegate call, and require fresh recovery consent. Declining preserves exact recovery."
         },
         {
           "source": "GitXTests/RepositoryTerminationTests.swift",
-          "identifier": "GitXTests/RepositoryTerminationTests/testFreshQuitRefusesTheCancelledHandoffBeforeSeekingNewConsent",
+          "identifier": "GitXTests/RepositoryTerminationTests/testFreshMenuQuitSeeksNewConsentWithoutProbingTheRevokedHandoff",
           "role": "boundary",
           "check": "correctness",
-          "oracle": "Drive a cancellation-only delegate callback before requesting fresh recovery consent exactly once for another menu Quit."
+          "oracle": "Repeat menu Quit after cancellation and require one fresh recovery prompt before the next native handoff."
         },
         {
           "source": "GitXTests/RepositoryTerminationTests.swift",
-          "identifier": "GitXTests/RepositoryTerminationTests/testCancelQuitWhileARevokedHandoffProbeIsStillWaiting",
+          "identifier": "GitXTests/RepositoryTerminationTests/testUnattributedQuitAfterRevocationAsksBeforeQuittingWithoutProtectedEdits",
           "role": "boundary",
           "check": "correctness",
-          "oracle": "Invalidate repeated menu Quit during an outstanding cancellation-only probe and require its delayed callback to refuse termination."
+          "oracle": "Deliver an unattributed delegate call after revocation without protected edits. Declining fresh consent reopens mutation admission."
+        },
+        {
+          "source": "GitXTests/RepositoryTerminationTests.swift",
+          "identifier": "GitXTests/RepositoryTerminationTests/testDelegateInsideTheRevokedNativeInvocationIsRefused",
+          "role": "failure",
+          "check": "correctness",
+          "oracle": "Cancel inside the native invocation, then deliver its delegate callback and require a synchronous veto."
         },
         {
           "source": "GitXTests/RepositoryTerminationTests.swift",

@@ -44,12 +44,7 @@ public enum RelativeDatePolicy {
             return .hours(1)
         }
 
-        // Every requested unit is present, so the bridged non-optional accessors are exact.
-        let components = calendar.dateComponents(
-            [.year, .month, .day],
-            from: calendar.startOfDay(for: date),
-            to: calendar.startOfDay(for: now)
-        ) as NSDateComponents
+        let components = civilDistance(from: date, to: now, calendar: calendar) as NSDateComponents
         let yearsAgo = components.year
         let monthsAgo = components.month
         let daysAgo = components.day
@@ -73,6 +68,20 @@ public enum RelativeDatePolicy {
             return .years(1, months: monthsAgo)
         }
         return .years(yearsAgo, months: 0)
+    }
+
+    private static func civilDistance(from date: Date, to now: Date, calendar: Calendar) -> DateComponents {
+        // Compare the same local dates in a fixed-offset copy of the calendar. A
+        // transition at midnight can otherwise give consecutive day starts different wall times.
+        var civil = calendar
+        civil.timeZone = .gmt
+        let localFrom = date.addingTimeInterval(TimeInterval(calendar.timeZone.secondsFromGMT(for: date)))
+        let localTo = now.addingTimeInterval(TimeInterval(calendar.timeZone.secondsFromGMT(for: now)))
+        return civil.dateComponents(
+            [.year, .month, .day],
+            from: civil.startOfDay(for: localFrom),
+            to: civil.startOfDay(for: localTo)
+        )
     }
 
     public static func englishDescription(_ value: RelativeDate) -> String {

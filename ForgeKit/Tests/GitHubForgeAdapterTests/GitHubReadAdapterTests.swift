@@ -3136,7 +3136,7 @@ extension GitHubReadAdapterTests {
             "path": ["repository", "object", "checkSuites", "nodes", 0, "workflowRun"],
         ]])
         let result = try await readWorkflows()
-        XCTAssertEqual(result.completeness, .partial)
+        XCTAssertEqual(result.completeness, .complete)
         XCTAssertEqual(result.problems.first?.classification, "FORBIDDEN", "GitHub reports type beside message")
         XCTAssertTrue(result.value.actionsUnavailable)
         let suite = try XCTUnwrap(result.value.suites.items.first)
@@ -3177,9 +3177,10 @@ extension GitHubReadAdapterTests {
         XCTAssertEqual(variables["jobFirst"] as? Int, 50)
     }
 
-    func testEmptySuitesAreSkippedAndMalformedNodesMakeTheReadPartial() async throws {
+    func testWaitingActionsSuitesSurviveAndMalformedNodesMakeTheReadPartial() async throws {
         let suites = Self.connection("CheckSuiteConnection", nodes: [
-            Self.workflowSuite(id: "empty", workflowRun: nil, jobs: Self.emptyConnection("CheckRunConnection")),
+            Self.workflowSuite(id: "empty", status: "WAITING", workflowRun: nil, jobs: Self.emptyConnection("CheckRunConnection")),
+            Self.workflowSuite(id: "empty-lint", slug: "lint-app", workflowRun: nil, jobs: Self.emptyConnection("CheckRunConnection")),
             Self.workflowSuite(id: "no-run-id", workflowRun: Self.workflowRunObject(databaseID: nil)),
             Self.workflowSuite(id: "unknown", status: "FROBNICATING"),
             Self.workflowSuite(id: "no-jobs", jobs: nil),
@@ -3191,8 +3192,11 @@ extension GitHubReadAdapterTests {
         try installGraphQLData(Self.commitWorkflowRunsData(suites: suites))
         let result = try await readWorkflows()
         XCTAssertEqual(result.completeness, .partial)
-        XCTAssertEqual(result.value.suites.items.map(\.id.value), ["ok"])
-        let job = try XCTUnwrap(result.value.suites.items.first?.jobs.items.first)
+        XCTAssertEqual(result.value.suites.items.map(\.id.value), ["empty", "no-run-id", "no-jobs", "ok"])
+        XCTAssertEqual(result.value.suites.items.first?.outcome, .waiting)
+        XCTAssertEqual(result.value.suites.items.first?.jobs.items, [])
+        XCTAssertEqual(result.value.suites.items.first { $0.id.value == "no-run-id" }?.run, .notRequested)
+        let job = try XCTUnwrap(result.value.suites.items.last?.jobs.items.first)
         XCTAssertEqual(job.id.value, "insecure")
         XCTAssertNotNil(job.destination)
 

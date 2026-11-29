@@ -17,7 +17,7 @@ final class SavedHistorySearchSavePrompt: NSObject, NSTextFieldDelegate {
     let nameField = NSTextField()
     let messageField = NSTextField(wrappingLabelWithString: "")
     private var window: NSWindow?
-    private var completion: (SavedHistorySearch?) -> Void = { _ in }
+    private var completion: ((SavedHistorySearch?) -> Void)?
     /// Keeps the prompt alive while its sheets are open.
     private var presentedSelf: SavedHistorySearchSavePrompt?
 
@@ -56,6 +56,9 @@ final class SavedHistorySearchSavePrompt: NSObject, NSTextFieldDelegate {
             .setAccessibilityIdentifier("GitX.SavedSearches.Cancel")
         alert.accessoryView = makeAccessoryView()
         alert.window.initialFirstResponder = nameField
+        store.notificationCenter.addObserver(
+            self, selector: #selector(savedSearchesDidChange(_:)), name: .savedHistorySearchesDidChange, object: nil
+        )
         updateFeedback()
         let text = query.text
         Self.logger.info("Asking for a name for history search \(text, privacy: .private)")
@@ -78,7 +81,7 @@ final class SavedHistorySearchSavePrompt: NSObject, NSTextFieldDelegate {
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 6
-        stack.frame = NSRect(x: 0, y: 0, width: 300, height: 52)
+        stack.frame = NSRect(x: 0, y: 0, width: 300, height: nameField.intrinsicContentSize.height)
         nameField.widthAnchor.constraint(equalToConstant: 300).isActive = true
         messageField.widthAnchor.constraint(equalToConstant: 300).isActive = true
         return stack
@@ -88,14 +91,27 @@ final class SavedHistorySearchSavePrompt: NSObject, NSTextFieldDelegate {
         updateFeedback()
     }
 
+    @objc private func savedSearchesDidChange(_: Notification) {
+        updateFeedback()
+    }
+
     private func updateFeedback() {
         let feedback = store.library.nameFeedback(for: nameField.stringValue)
-        messageField.stringValue = feedback.message ?? ""
-        messageField.isHidden = feedback.message == nil
-        saveButton.isEnabled = feedback.canSave
+        let issue = store.libraryIssue
+        let message = issue?.message ?? feedback.message
+        messageField.stringValue = message ?? ""
+        messageField.isHidden = message == nil
+        saveButton.isEnabled = issue == nil && feedback.canSave
+        if let accessory = alert.accessoryView {
+            let bounds = NSRect(x: 0, y: 0, width: accessory.frame.width, height: 1000)
+            let messageHeight = messageField.isHidden ? 0 : (messageField.cell?.cellSize(forBounds: bounds).height ?? 0) + 6
+            accessory.setFrameSize(NSSize(width: bounds.width, height: nameField.intrinsicContentSize.height + messageHeight))
+            alert.layout()
+        }
     }
 
     private func finishNaming(_ response: NSApplication.ModalResponse) {
+        store.notificationCenter.removeObserver(self, name: .savedHistorySearchesDidChange, object: nil)
         guard response == .alertFirstButtonReturn else {
             Self.logger.info("Cancelled saving a history search")
             finish(nil)
@@ -155,8 +171,8 @@ final class SavedHistorySearchSavePrompt: NSObject, NSTextFieldDelegate {
 
     private func finish(_ search: SavedHistorySearch?) {
         let completion = completion
-        self.completion = { _ in }
+        self.completion = nil
         presentedSelf = nil
-        completion(search)
+        completion?(search)
     }
 }

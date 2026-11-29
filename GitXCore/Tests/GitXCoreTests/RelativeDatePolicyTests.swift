@@ -118,6 +118,15 @@ final class RelativeDatePolicyTests: XCTestCase {
         XCTAssertEqual(try RelativeDatePolicy.classify(date(havana, 2024, 3, 10, 1, 30), now: now, calendar: havana), .hours(10))
     }
 
+    func testDaysSinceACommitOnADayWithNoMidnight() throws {
+        let havana = try calendar("America/Havana")
+        let commit = try date(havana, 2024, 3, 10)
+        let nextDay = try date(havana, 2024, 3, 11)
+        let twoDaysLater = try date(havana, 2024, 3, 12)
+        XCTAssertEqual(RelativeDatePolicy.classify(commit, now: nextDay, calendar: havana), .yesterday)
+        XCTAssertEqual(RelativeDatePolicy.classify(commit, now: twoDaysLater, calendar: havana), .days(2))
+    }
+
     func testUnrepresentableIntervalsDoNotTrap() throws {
         let utc = try calendar("UTC")
         let now = try date(utc, 2024, 6, 15)

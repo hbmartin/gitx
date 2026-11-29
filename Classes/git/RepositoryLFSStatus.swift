@@ -9,6 +9,15 @@ import OSLog
 nonisolated struct RepositoryLFSStatusSnapshot: Equatable, Sendable {
     let tool: LFSToolStatus
     let summary: LFSWorktreeSummary
+    let indexObjects: [Data: String]
+    let materializedPaths: Set<Data>
+
+    init(tool: LFSToolStatus, summary: LFSWorktreeSummary, indexObjects: [Data: String] = [:], materializedPaths: Set<Data> = []) {
+        self.tool = tool
+        self.summary = summary
+        self.indexObjects = indexObjects
+        self.materializedPaths = materializedPaths
+    }
 
     static let none = RepositoryLFSStatusSnapshot(tool: .missing, summary: .empty)
 
@@ -48,7 +57,7 @@ final nonisolated class RepositoryLFSStatusScan: @unchecked Sendable {
     }
 
     /// Nil when the scan was cancelled or Git could not list the index.
-    func run() -> RepositoryLFSStatusSnapshot? {
+    func run(verifying requestedPaths: Set<Data> = []) -> RepositoryLFSStatusSnapshot? {
         guard let listing = git(["ls-files", "-z", "-s", "--", ":(attr:filter=lfs)"]) else { return nil }
         let entries = Self.indexEntries(in: listing)
         guard !entries.isEmpty else { return RepositoryLFSStatusSnapshot(tool: knownTool ?? .missing, summary: .empty) }
@@ -63,7 +72,19 @@ final nonisolated class RepositoryLFSStatusScan: @unchecked Sendable {
         Self.logger.info(
             "Scanned \(scanned.count) Git LFS paths: \(summary.pointerCount) pointers, \(summary.notDownloadedPaths.count) not downloaded, truncated \(truncated, privacy: .public)"
         )
-        return RepositoryLFSStatusSnapshot(tool: tool, summary: summary)
+        var indexObjects: [Data: String] = [:]
+        var materialized: Set<Data> = []
+        for (entry, observation) in zip(scanned, observations) {
+            guard let pointer = observation.pointer else { continue }
+            let path = Data(entry.path.utf8)
+            indexObjects[path] = entry.objectID
+            if requestedPaths.contains(path), LFSWorktreeClassifier.state(of: observation) == .downloaded,
+               LFSPointerInspector.digest(of: worktreeURL(for: entry.path)) == pointer.oid
+            {
+                materialized.insert(path)
+            }
+        }
+        return RepositoryLFSStatusSnapshot(tool: tool, summary: summary, indexObjects: indexObjects, materializedPaths: materialized)
     }
 
     // MARK: Steps
@@ -125,7 +146,7 @@ final nonisolated class RepositoryLFSStatusScan: @unchecked Sendable {
     }
 
     private func worktreeState(of path: String) -> LFSWorktreeObservation.Worktree {
-        let url = URL(fileURLWithPath: workingDirectory).appendingPathComponent(path)
+        let url = worktreeURL(for: path)
         var info = stat()
         guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return .missing }
         let size = Int64(info.st_size)
@@ -133,6 +154,10 @@ final nonisolated class RepositoryLFSStatusScan: @unchecked Sendable {
             return .file(size: size, pointer: nil)
         }
         return .file(size: size, pointer: LFSPointer.parse(data))
+    }
+
+    private func worktreeURL(for path: String) -> URL {
+        URL(fileURLWithPath: workingDirectory).appendingPathComponent(path)
     }
 
     private func toolStatus() -> LFSToolStatus {

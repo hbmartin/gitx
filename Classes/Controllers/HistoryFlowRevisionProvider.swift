@@ -16,6 +16,7 @@ nonisolated enum HistoryFlowRevisionProviderError: Error, Equatable, Sendable, C
     case unsupportedSourcePath(String)
     /// The file stores a Git LFS pointer whose object is not in the local store.
     case lfsObjectNotDownloaded(String)
+    case lfsObjectExceedsBlobLimit(path: String, limit: Int, size: Int64)
 
     var description: String {
         switch self {
@@ -33,7 +34,13 @@ nonisolated enum HistoryFlowRevisionProviderError: Error, Equatable, Sendable, C
             "\(path) is not in a language Flow can analyze."
         case let .lfsObjectNotDownloaded(path):
             "\(path): \(LFSPresentation.flowSkipReason)."
+        case let .lfsObjectExceedsBlobLimit(path, limit, size):
+            "\(path): \(Self.lfsBlobLimitMessage(limit: limit, size: size))"
         }
+    }
+
+    static func lfsBlobLimitMessage(limit: Int, size: Int64) -> String {
+        "The \(size)-byte Git LFS object exceeds Flow’s \(limit)-byte source limit."
     }
 }
 
@@ -60,6 +67,15 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         target: String,
         limits: AnalysisLimits
     ) async throws -> RevisionComparison {
+        try await comparisonWithDiagnostics(repositoryURL: repositoryURL, base: base, target: target, limits: limits).comparison
+    }
+
+    func comparisonWithDiagnostics(
+        repositoryURL: URL,
+        base: String,
+        target: String,
+        limits: AnalysisLimits = .default
+    ) async throws -> (comparison: RevisionComparison, diagnostics: [HistoryFlowDiagnosticInput]) {
         let repositoryURL = repositoryURL.standardizedFileURL
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: repositoryURL.path, isDirectory: &isDirectory),
@@ -100,6 +116,7 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         // it, so the per-file `git diff` its own provider runs is skipped here.
         var files: [FileComparison] = []
         files.reserveCapacity(changedFiles.count)
+        var diagnostics: [HistoryFlowDiagnosticInput] = []
         for file in changedFiles {
             do {
                 var oldSnapshot: SourceSnapshot?
@@ -114,17 +131,26 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             } catch let HistoryFlowRevisionProviderError.lfsObjectNotDownloaded(path) {
                 // Pointer text is not source; analyzing it would report a meaningless change.
                 Self.logger.notice("Skipping \(path, privacy: .private): \(LFSPresentation.flowSkipReason, privacy: .public)")
+                diagnostics.append(.init(severity: .warning, path: path, message: LFSPresentation.flowSkipReason))
+            } catch let HistoryFlowRevisionProviderError.lfsObjectExceedsBlobLimit(path, limit, size) {
+                Self.logger.notice("Skipping \(path, privacy: .private): LFS size \(size) exceeds the Flow blob limit \(limit)")
+                diagnostics.append(.init(
+                    severity: .warning, path: path,
+                    message: HistoryFlowRevisionProviderError.lfsBlobLimitMessage(limit: limit, size: size),
+                    code: .resourceLimit
+                ))
             }
         }
 
         Self.logger.notice(
             "Loaded \(files.count) changed source files from \(canonicalBase, privacy: .public) to \(canonicalTarget, privacy: .public)"
         )
-        return RevisionComparison(
+        let comparison = RevisionComparison(
             base: RevisionIdentity(canonicalBase),
             target: RevisionIdentity(canonicalTarget),
             files: files
         )
+        return (comparison, diagnostics)
     }
 
     private func canonicalRevision(_ revision: String, context: String, in repositoryURL: URL) async throws -> String {
@@ -205,19 +231,14 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             gitDirectoryPath: nil,
             workingDirectoryPath: repositoryURL.path
         )
-        switch inspector.resolve(data, path: path) {
+        switch inspector.resolve(data, path: path, maximumObjectBytes: Int64(limits.maximumBlobBytes)) {
         case .ordinary:
             return data
-        case let .stored(pointer, url):
-            guard pointer.size <= Int64(limits.maximumBlobBytes) else {
-                throw GitRevisionProviderError.blobLimitExceeded(
-                    path: path,
-                    limit: limits.maximumBlobBytes,
-                    actual: Int(clamping: pointer.size)
-                )
-            }
+        case let .stored(_, url):
             Self.logger.info("Analyzing the stored Git LFS object for \(path, privacy: .private)")
             return try Data(contentsOf: url)
+        case let .pointer(pointer, .tooLargeToPreview):
+            throw HistoryFlowRevisionProviderError.lfsObjectExceedsBlobLimit(path: path, limit: limits.maximumBlobBytes, size: pointer.size)
         case .pointer:
             throw HistoryFlowRevisionProviderError.lfsObjectNotDownloaded(path)
         }

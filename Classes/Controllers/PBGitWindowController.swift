@@ -324,6 +324,11 @@ open class PBGitWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         RepositoryLFSDownloadOperation(repository: repository, plan: plan, update: update)
     }
 
+    final var refreshLFSCheckout: (PBGitWindowController) -> Void = { owner in
+        owner.repository?.index.refresh()
+        owner.refreshLocalRepositoryContent()
+    }
+
     /// A download changed the working tree and index; reload them and every status that reads them.
     final func refreshAfterLFSDownload() {
         guard !ownership.closed else {
@@ -331,8 +336,7 @@ open class PBGitWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             return
         }
         NSLog("[GitX] Refreshing after a Git LFS download")
-        repository?.index.refresh()
-        refreshLocalRepositoryContent()
+        refreshLFSCheckout(self)
     }
 
     private var repositoryLocalStatusSnapshot = RepositoryLocalStatusSnapshot.unavailable
@@ -602,6 +606,7 @@ open class PBGitWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         focusRefreshCoordinator = nil
         repositoryLocalStatusLoader = nil
         repositoryLFSStatusLoader = nil
+        repositoryStatusBarController?.updateLFS(.none)
         repositoryLocalStatusSnapshot = .unavailable
         gitLoaderSelection = nil
         if isWindowLoaded {
@@ -2129,7 +2134,7 @@ open class PBGitWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
 
     @IBAction dynamic func openInTerminal(_ sender: Any?) {
         withActionContext(requiresGit: false) { context in
-            WorkspaceActionCoordinator(repository: context.repository).openRepositoryInTerminal()
+            WorkspaceActionCoordinator(repository: context.repository).openRepositoryInTerminal(presenting: context.window)
         }
     }
 

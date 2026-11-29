@@ -59,7 +59,7 @@ nonisolated struct LFSPointerInspector: Sendable {
 
     /// Classifies blob bytes stored at a repository-relative path. Pass `trackedByLFS` when a batch query already
     /// read the path's `filter` attribute.
-    func resolve(_ data: Data, path: String, trackedByLFS: Bool? = nil) -> Resolution {
+    func resolve(_ data: Data, path: String, trackedByLFS: Bool? = nil, maximumObjectBytes: Int64? = nil) -> Resolution {
         guard data.count < LFSPointer.maximumSize, let pointer = LFSPointer.parse(data) else { return .ordinary }
         guard trackedByLFS ?? isTrackedByLFS(path) else {
             Self.logger.info("\(path, privacy: .private) holds pointer text but is not tracked by Git LFS")
@@ -71,11 +71,14 @@ nonisolated struct LFSPointerInspector: Sendable {
         }
         let storedSize = (try? FileManager.default.attributesOfItem(atPath: object.path)[.size] as? NSNumber)?.int64Value
         let decision = LFSObjectStore.decision(for: pointer, storedSize: storedSize)
-        guard decision == .verify else {
+        guard decision == .verify || decision == .tooLargeToPreview else {
             Self.logger.info(
                 "Git LFS object \(pointer.abbreviatedOID, privacy: .public) for \(path, privacy: .private) is \(String(describing: decision), privacy: .public)"
             )
             return .pointer(pointer, decision)
+        }
+        if let maximumObjectBytes, pointer.size > maximumObjectBytes {
+            return .pointer(pointer, .tooLargeToPreview)
         }
         guard Self.digest(of: object) == pointer.oid else {
             Self.logger.error("Git LFS object \(pointer.abbreviatedOID, privacy: .public) failed digest verification")
@@ -87,13 +90,13 @@ nonisolated struct LFSPointerInspector: Sendable {
 
     /// The bytes to show for a blob: the blob itself, its stored object, or nil when only a placeholder fits.
     func displayData(for data: Data, path: String) -> Data? {
-        switch resolve(data, path: path) {
+        switch resolve(data, path: path, maximumObjectBytes: LFSObjectStore.previewByteLimit) {
         case .ordinary:
-            data
+            return data
         case let .stored(_, url):
-            try? Data(contentsOf: url, options: .mappedIfSafe)
+            return try? Data(contentsOf: url, options: .mappedIfSafe)
         case .pointer:
-            nil
+            return nil
         }
     }
 

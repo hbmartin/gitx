@@ -165,6 +165,28 @@ final nonisolated class RepositoryUISettings: NSObject, @unchecked Sendable, Rep
         preferences.repositoryBindingSnapshots.binding(for: repositoryKey)
     }
 
+    var forgeBindingPayload: Data? {
+        value(for: Self.forgeRepositoryBindingKey) as? Data
+    }
+
+    func saveForgeBinding(_ binding: ForgeRepositoryBinding, replacing expected: Data?) throws -> Bool {
+        let payload = try JSONEncoder().encode(binding)
+        RepositoryViewStatePreferencesSynchronization.lock.lock()
+        var all = preferences.dictionary(forKey: Self.defaultsKey) ?? [:]
+        var repository = all[repositoryKey] as? [String: Any] ?? [:]
+        guard (repository[Self.forgeRepositoryBindingKey] as? Data) == expected else {
+            RepositoryViewStatePreferencesSynchronization.lock.unlock()
+            return false
+        }
+        repository[Self.forgeRepositoryBindingKey] = payload
+        all[repositoryKey] = repository
+        preferences.set(all, forKey: Self.defaultsKey)
+        RepositoryViewStatePreferencesSynchronization.bindingDidMutate(in: preferences.userDefaults)
+        RepositoryViewStatePreferencesSynchronization.lock.unlock()
+        preferences.repositoryBindingSnapshots.invalidate()
+        return true
+    }
+
     func invalidatePassiveForgeBinding() {
         preferences.repositoryBindingSnapshots.invalidate()
     }

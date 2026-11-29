@@ -19,7 +19,14 @@ extension PBGitWindowController {
         sheet.present(for: window) { [weak self] downloadAll in
             guard downloadAll else { return }
             // The details sheet is still closing; the confirmation follows it.
-            DispatchQueue.main.async { self?.downloadLFS(.all) }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard self.lfsStatusSnapshot == snapshot else {
+                    self.showLFSStatusChanged()
+                    return
+                }
+                self.downloadLFS(.all)
+            }
         }
     }
 
@@ -51,13 +58,23 @@ extension PBGitWindowController {
             lfsWindowLogger.notice("Ignored a Git LFS download request while one is running")
             return
         }
+        let snapshot = lfsStatusSnapshot
+        let selection = switch scope {
+        case .all where !snapshot.summary.notDownloadedPaths.isEmpty:
+            LFSDownloadPlan.confirmedAll(snapshot.summary.notDownloadedPaths)
+        default:
+            LFSDownloadPlan.make(scope)
+        }
         let plan: LFSDownloadPlan
-        switch LFSDownloadPlan.make(scope) {
+        switch selection {
         case let .success(made):
             plan = made
         case let .failure(issue):
-            lfsWindowLogger.notice("Refused a Git LFS download: \(issue.message, privacy: .public)")
-            let offersAll = issue != .noPaths
+            lfsWindowLogger.notice("Refused a Git LFS download: \(issue.message, privacy: .private)")
+            let offersAll = switch issue {
+            case .inexpressiblePath, .tooManyPaths: true
+            case .noPaths, .tooManyConfirmedPaths: false
+            }
             presentLFSAlert(
                 title: NSLocalizedString("The Git LFS content cannot be downloaded", comment: "Git LFS download refused"),
                 message: issue.message,
@@ -68,11 +85,18 @@ extension PBGitWindowController {
             }
             return
         }
-        let confirmation = RepositoryLFSDownloadConfirmation.alert(for: plan, summary: lfsStatusSnapshot.summary)
+        let confirmation = RepositoryLFSDownloadConfirmation.alert(for: plan, summary: snapshot.summary)
         let start: (NSApplication.ModalResponse) -> Void = { [weak self] response in
             guard response == .alertFirstButtonReturn else { return }
             // The confirmation sheet is still closing; the progress sheet follows it.
-            DispatchQueue.main.async { self?.runLFSDownload(plan, repository: repository) }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard self.repository === repository, self.lfsStatusSnapshot == snapshot else {
+                    self.showLFSStatusChanged()
+                    return
+                }
+                self.runLFSDownload(plan, repository: repository, snapshot: snapshot)
+            }
         }
         if let window {
             confirmation.beginSheetModal(for: window, completionHandler: start)
@@ -81,9 +105,24 @@ extension PBGitWindowController {
         }
     }
 
-    private func runLFSDownload(_ plan: LFSDownloadPlan, repository: PBGitRepository) {
+    private func showLFSStatusChanged() {
+        presentLFSAlert(title: "Git LFS Status Changed", message: "Review Details again before downloading files.")
+    }
+
+    private func runLFSDownload(_ plan: LFSDownloadPlan, repository: PBGitRepository, snapshot: RepositoryLFSStatusSnapshot) {
+        let paths = (plan.paths ?? snapshot.summary.notDownloadedPaths).map { Data($0.utf8) }
+        let verification: RepositoryLFSCheckoutVerification?
+        if !snapshot.indexObjects.isEmpty, let executable = PBGitBinary.path(), let workDirectory = repository.workingDirectory() {
+            verification = RepositoryLFSCheckoutVerification(
+                executablePath: executable, workingDirectory: workDirectory, snapshot: snapshot,
+                paths: paths, verifiesEntireIndex: plan.paths == nil
+            )
+        } else {
+            verification = nil
+        }
         RepositoryLFSDownloadSheet().run(for: window, operation: { [weak self, makeOperation = makeLFSDownloadOperation] update in
             let operation = makeOperation(repository, plan, update)
+            operation.checkoutVerification = verification
             self?.activeLFSDownload = operation
             return operation
         }) { [weak self] phase in

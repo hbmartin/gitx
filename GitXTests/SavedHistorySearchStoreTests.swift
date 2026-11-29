@@ -60,6 +60,22 @@ final class SavedHistorySearchStoreTests: XCTestCase, @unchecked Sendable {
 
     // MARK: Saved searches
 
+    func testUITestLaunchPreferencesUseAnIsolatedDomainAndRejectAnUnsafeSuite() throws {
+        let suite = "gitx.uitest.\(UUID().uuidString)"
+        let environment = ["GITX_UITEST_REPO": "/tmp/gitx-fixture", "GITX_UITEST_PREFERENCES_SUITE": suite]
+        let launchDefaults = try GitX.ApplicationComposition.startupUserDefaults(environment: environment)
+        defer { launchDefaults.removePersistentDomain(forName: suite) }
+        let key = "GitXTests.LaunchPreference.\(UUID().uuidString)"
+        launchDefaults.set("fixture-only", forKey: key)
+        XCTAssertEqual(UserDefaults(suiteName: suite)?.string(forKey: key), "fixture-only")
+        XCTAssertNil(UserDefaults.standard.object(forKey: key))
+        XCTAssertTrue(try GitX.ApplicationComposition.startupUserDefaults(environment: [:]) === UserDefaults.standard)
+        XCTAssertThrowsError(try GitX.ApplicationComposition.startupUserDefaults(environment: ["GITX_UITEST_PREFERENCES_SUITE": suite]))
+        XCTAssertThrowsError(try GitX.ApplicationComposition.startupUserDefaults(environment: [
+            "GITX_UITEST_REPO": "/tmp/gitx-fixture", "GITX_UITEST_PREFERENCES_SUITE": "gitx.uitest.not-a-uuid",
+        ]))
+    }
+
     func testSavingPersistsTheLibraryForEveryStoreAndAnnouncesEachChange() throws {
         let posted = try notificationCount(.savedHistorySearchesDidChange) {
             let saved = try store.save(name: " Ada ", query: raw).get()
@@ -121,7 +137,7 @@ final class SavedHistorySearchStoreTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(defaults.data(forKey: "PBSavedHistorySearches"), newer)
         XCTAssertEqual(
             GitX.SavedHistorySearchStoreIssue.unsupportedLibrary.message,
-            "A newer version of Half Dark saved these searches, so they can’t be changed in this version."
+            "These searches use a format this version of Half Dark can’t change."
         )
         XCTAssertEqual(
             GitX.SavedHistorySearchStoreIssue.library(.emptyName).message,
@@ -143,6 +159,31 @@ final class SavedHistorySearchStoreTests: XCTestCase, @unchecked Sendable {
         let stored = SavedHistorySearchLibrary.decoded(from: defaults.data(forKey: "PBSavedHistorySearches"))
         XCTAssertEqual(stored.droppedEntryCount, 0)
         XCTAssertEqual(stored.library.searches.map(\.name), ["Ada", "Kept"])
+    }
+
+    func testCorruptLibraryIsOnlyResetAfterBackingUpTheOriginalBytes() throws {
+        let corrupt = Data([0xFF, 0x7B, 0x00])
+        defaults.set(corrupt, forKey: "PBSavedHistorySearches")
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let backup = directory.appendingPathComponent("Saved Searches Backup.json")
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        XCTAssertEqual(store.libraryIssue, .corruptLibrary)
+        XCTAssertEqual(store.save(name: "Ada", query: raw), .failure(.corruptLibrary))
+        guard case let .failure(issue) = store.backUpAndResetCorruptLibrary(to: backup), case .backupFailed = issue else {
+            return XCTFail("A failed backup must fail the reset")
+        }
+        XCTAssertTrue(issue.message.hasPrefix("The original saved searches could not be backed up."))
+        XCTAssertEqual(defaults.data(forKey: "PBSavedHistorySearches"), corrupt)
+
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let posted = try notificationCount(.savedHistorySearchesDidChange) {
+            try store.backUpAndResetCorruptLibrary(to: backup).get()
+        }
+        XCTAssertEqual(posted, 1)
+        XCTAssertEqual(try Data(contentsOf: backup), corrupt)
+        XCTAssertNil(store.libraryIssue)
+        XCTAssertEqual(try store.save(name: "Ada", query: raw).get().query, raw)
     }
 
     // MARK: Recent searches

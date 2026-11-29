@@ -59,23 +59,30 @@ def boundary_failures(source_root: pathlib.Path) -> list[str]:
 
 
 def dependency_failures(repository_root: pathlib.Path) -> list[str]:
-    """Checks that GitX consumes one exact, remote FlowDelta release and links only the approved products."""
+    """Checks the exact remote FlowDelta version or revision and the approved linked products."""
     failures: list[str] = []
     project = (repository_root / PROJECT).read_text()
 
-    pinned_version: str | None = None
+    exact_pin: tuple[str, str] | None = None
     reference = REMOTE_REFERENCE.search(project)
     if reference is None:
         failures.append("GitX.xcodeproj has no remote FlowDelta package reference")
     else:
         kind = re.search(r"kind = (\w+);", reference["body"])
         version = re.search(r"\bversion = ([^;]+);", reference["body"])
-        if kind is None or kind[1] != "exactVersion":
-            failures.append(f"FlowDelta must be pinned with exactVersion, not {kind[1] if kind else 'no requirement'}")
-        elif version is None:
-            failures.append("FlowDelta's exactVersion requirement has no version")
+        revision = re.search(r'\brevision = "?([a-f0-9]{40})"?;', reference["body"])
+        if kind and kind[1] == "exactVersion":
+            if version is None:
+                failures.append("FlowDelta's exactVersion requirement has no version")
+            else:
+                exact_pin = ("version", version[1].strip().strip('"'))
+        elif kind and kind[1] == "revision":
+            if revision is None:
+                failures.append("FlowDelta's revision requirement must use a full commit SHA")
+            else:
+                exact_pin = ("revision", revision[1])
         else:
-            pinned_version = version[1].strip().strip('"')
+            failures.append(f"FlowDelta must use an exact version or full revision, not {kind[1] if kind else 'no requirement'}")
 
     for local in LOCAL_REFERENCE.finditer(project):
         if pathlib.PurePosixPath(local["path"]).name == "FlowDelta":
@@ -105,13 +112,16 @@ def dependency_failures(repository_root: pathlib.Path) -> list[str]:
             if index == 0:
                 failures.append(f"{relative} does not pin FlowDelta")
             continue
-        resolved = pin.get("state", {}).get("version")
-        if pinned_version is None:
-            failures.append(f"Package.resolved pins FlowDelta {resolved} but the project has no exact version")
-        elif resolved != pinned_version:
-            failures.append(
-                f"Package.resolved pins FlowDelta {resolved} but the project requires exactly {pinned_version}"
-            )
+        state = pin.get("state", {})
+        if exact_pin is None:
+            failures.append("Package.resolved pins FlowDelta but the project has no exact requirement")
+            continue
+        field, expected = exact_pin
+        resolved = state.get(field)
+        if resolved != expected:
+            failures.append(f"Package.resolved pins FlowDelta {resolved} but the project requires exactly {expected}")
+        if field == "revision" and state.get("version") is not None:
+            failures.append("Package.resolved records a FlowDelta version for a revision requirement")
     return failures
 
 

@@ -1,9 +1,67 @@
 import AppKit
+import Carbon
 import CryptoKit
 
 // SwiftLint analyze misclassifies this import; Logger requires it at compile time.
 // swiftlint:disable:next unused_import
 import OSLog
+
+@objc(PBShellPathQuoting)
+final nonisolated class ShellPathQuoting: NSObject {
+    @objc(quote:)
+    static func quote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''", options: .literal) + "'"
+    }
+}
+
+@objc(PBCommandLineToolInstallation)
+final class CommandLineToolInstallation: NSObject {
+    private static let logger = Logger(subsystem: "com.gitx.gitx", category: "CommandLineToolInstallation")
+
+    static func makeInstallationScript() -> NSAppleScript? {
+        NSAppleScript(source: """
+        on installgitx(toolPath, installPath, destinationPath)
+            set createDirectory to "/bin/mkdir -p " & quoted form of installPath
+            set createLink to "/bin/ln -fs " & quoted form of toolPath & " " & quoted form of destinationPath
+            do shell script (createDirectory & " && " & createLink) with administrator privileges
+        end installgitx
+        """)
+    }
+
+    static func installationEvent(
+        toolPath: String,
+        installPath: String,
+        destinationPath: String
+    ) -> NSAppleEventDescriptor {
+        let event = NSAppleEventDescriptor(
+            eventClass: AEEventClass(kASAppleScriptSuite),
+            eventID: AEEventID(kASSubroutineEvent),
+            targetDescriptor: .currentProcess(),
+            returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID)
+        )
+        event.setParam(NSAppleEventDescriptor(string: "installgitx"), forKeyword: AEKeyword(keyASSubroutineName))
+        let arguments = NSAppleEventDescriptor.list()
+        for (offset, path) in [toolPath, installPath, destinationPath].enumerated() {
+            arguments.insert(NSAppleEventDescriptor(string: path), at: offset + 1)
+        }
+        event.setParam(arguments, forKeyword: AEKeyword(keyDirectObject))
+        return event
+    }
+
+    @objc(installToolPath:inDirectory:destinationPath:)
+    static func install(toolPath: String, inDirectory installPath: String, destinationPath: String) -> Bool {
+        let event = installationEvent(toolPath: toolPath, installPath: installPath, destinationPath: destinationPath)
+        var error: NSDictionary?
+        let result = makeInstallationScript()?.executeAppleEvent(event, error: &error)
+        guard result != nil, error == nil else {
+            logger.error("Command-line tool installation failed: \(String(describing: error), privacy: .private)")
+            return false
+        }
+        logger.notice("Installed the command-line tool")
+        return true
+    }
+}
 
 struct TerminalApplication {
     let name: String
@@ -346,7 +404,7 @@ final nonisolated class RaycastScriptCatalog: NSObject {
     /// many spaces, quotes, or expansions it contains.
     @objc(shellQuotedValue:)
     static func shellQuoted(_ value: String) -> String {
-        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        ShellPathQuoting.quote(value)
     }
 
     private static func script(
@@ -366,8 +424,11 @@ final nonisolated class RaycastScriptCatalog: NSObject {
     }
 
     private static func resolveApplication(path: String) -> String {
-        """
-        APP=\(shellQuoted(path))
+        // The managed-script checksum normalizes line endings in the script body.
+        // Encode carriage returns inside the path so that normalization preserves it.
+        let assignment = path.components(separatedBy: "\r").map(shellQuoted).joined(separator: #"$'\r'"#)
+        return """
+        APP=\(assignment)
         if [ ! -x "$APP/\(toolSubpath)" ]; then
           APP=$(mdfind "kMDItemCFBundleIdentifier == '\(bundleIdentifier)'" | while IFS= read -r candidate; do
             [ -x "$candidate/\(toolSubpath)" ] || continue

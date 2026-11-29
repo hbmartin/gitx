@@ -4,6 +4,7 @@ import XCTest
 // swift6-safety-justification: XCTest owns the case; UI and fixture state are confined to the main actor.
 final class HistorySearchWorkflowUITests: XCTestCase, @unchecked Sendable {
     private let workspace = GitXUITestFixtureWorkspace(prefix: "gitx-history-search")
+    private let preferenceSuite = "gitx.uitest.\(UUID().uuidString)"
     private var application: XCUIApplication?
 
     override nonisolated func tearDown() {
@@ -14,6 +15,7 @@ final class HistorySearchWorkflowUITests: XCTestCase, @unchecked Sendable {
             }
             application?.terminate()
             application = nil
+            UserDefaults(suiteName: preferenceSuite)?.removePersistentDomain(forName: preferenceSuite)
             workspace.removeAll()
         }
         super.tearDown()
@@ -71,20 +73,8 @@ final class HistorySearchWorkflowUITests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(table.staticTexts["File path"].exists || table.textFields["File path"].exists)
         screenshot("History-Search-Saved-Searches-Sheet")
 
-        // On macOS 26 and later CFFIXED_USER_HOME no longer redirects preferences, so UI tests share the app's real
-        // domain. Remove the saved search, clear the recents and restore the default mode, so the next run's Save
-        // doesn't stop at a replace confirmation.
-        table.tableRows.firstMatch.click()
-        app.sheets.buttons["GitX.SavedSearches.Remove"].click()
-        let emptied = XCTNSPredicateExpectation(predicate: NSPredicate(format: "count == 0"), object: table.tableRows)
-        XCTAssertEqual(XCTWaiter.wait(for: [emptied], timeout: 5), .completed, "The saved search was not removed")
         app.sheets.buttons["GitX.SavedSearches.Done"].click()
         XCTAssertTrue(app.sheets.firstMatch.waitForNonExistence(timeout: 5))
-        openSearchMenu(of: field, in: app)
-        app.menuItems["GitX.History.Search.ClearRecents"].click()
-        mode.click()
-        app.menuItems["Subject, Author, SHA"].click()
-        waitForValue(of: mode, toBe: "Subject, Author, SHA")
     }
 
     // MARK: Fixture
@@ -115,6 +105,7 @@ final class HistorySearchWorkflowUITests: XCTestCase, @unchecked Sendable {
         ]
         app.launchEnvironment = GitXTestGitEnvironment.isolated(app.launchEnvironment).merging([
             "CFFIXED_USER_HOME": home.path, "CFPREFERENCES_AVOID_DAEMON": "1", "GITX_UITEST_REPO": repository.path,
+            "GITX_UITEST_PREFERENCES_SUITE": preferenceSuite,
             "GITX_UITEST_FORGE_STORAGE_ROOT": home.appendingPathComponent("Library/Application Support/GitX/Forge").path,
         ]) { _, value in value }
         application = app

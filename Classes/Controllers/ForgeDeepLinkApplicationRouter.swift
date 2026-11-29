@@ -277,7 +277,14 @@ final class ForgeDeepLinkApplicationRouter: NSObject {
     }
 
     private func openInBrowser(_ destination: ForgeDestination) {
-        guard let url = try? ForgeDestinationURLCodec.url(for: destination) else { return }
+        let url: URL
+        do {
+            url = try ForgeDestinationURLCodec.url(for: destination)
+        } catch {
+            logger.error("Could not prepare browser fallback for deep link: \(error.localizedDescription, privacy: .private)")
+            presentError(error)
+            return
+        }
         #if DEBUG
             if let productProofOpenURL {
                 productProofOpenURL(url)
@@ -285,7 +292,15 @@ final class ForgeDeepLinkApplicationRouter: NSObject {
                 return
             }
         #endif
-        NSWorkspace.shared.open(url)
+        guard NSWorkspace.shared.open(url) else {
+            logger.error("The workspace refused the validated deep-link browser fallback")
+            let alert = NSAlert()
+            alert.messageText = "Could Not Open the Browser"
+            alert.informativeText = "Half Dark could not open this link in the default browser."
+            alert.addButton(withTitle: "OK")
+            present(alert, parent: NSApp.keyWindow, completion: nil)
+            return
+        }
         logger.info("Opened validated deep-link browser fallback")
     }
 

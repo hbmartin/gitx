@@ -135,6 +135,26 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         try attachScreenshot(of: adapter, named: "Flow review defaults hide cosmetic noise")
     }
 
+    func testEmbeddedChoicesPersistAndSavedSliceIsRestoredAfterReturningToDelta() throws {
+        let adapter = try makeAdapter()
+        try adapter.display(Self.report())
+        try selectSourceNode(in: adapter)
+        let slice = try XCTUnwrap(control(NSButton.self, "FlowDelta.Review.Slice", in: adapter))
+        slice.performClick(nil)
+        let direction = try XCTUnwrap(adapter.reviewView.state.slice)
+        XCTAssertEqual(defaults.string(forKey: "PBHistoryFlowSliceDirection"), direction == .forward ? "forward" : "backward")
+
+        let group = try XCTUnwrap(control(NSButton.self, "FlowDelta.Review.GroupByConcern", in: adapter))
+        group.performClick(nil)
+        XCTAssertTrue(defaults.bool(forKey: "PBHistoryFlowGroupsByConcern"))
+        adapter.reviewView.setPresentation(.calls)
+        XCTAssertNil(adapter.reviewView.state.slice)
+        adapter.reviewView.setPresentation(.delta)
+        try selectSourceNode(in: adapter)
+        XCTAssertEqual(adapter.reviewView.state.slice, direction)
+        XCTAssertEqual(defaults.string(forKey: "PBHistoryFlowSliceDirection"), direction == .forward ? "forward" : "backward")
+    }
+
     func testUserChangesInTheReviewAreRemembered() throws {
         let adapter = try makeAdapter()
         try adapter.display(Self.report())
@@ -149,6 +169,24 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(presentation.sendAction(presentation.action, to: presentation.target))
         XCTAssertEqual(adapter.reviewView.state.presentation, .beforeAfter)
         XCTAssertEqual(GitX.ApplicationSettings.historyFlowReviewPreferences.presentation, .beforeAfter)
+    }
+
+    func testNavigationInAnOlderWindowPreservesTheOtherWindowsChoices() throws {
+        let first = try makeAdapter()
+        let firstWindow = try XCTUnwrap(window)
+        defer { firstWindow.close() }
+        let second = try makeAdapter()
+        let report = try Self.report()
+        first.display(report)
+        second.display(report)
+        first.performHistoryFlowCommand(menuItem(for: .presentation(.calls)))
+
+        try selectSourceNode(in: second)
+        second.performHistoryFlowCommand(menuItem(for: .noise(.showAll)))
+
+        XCTAssertEqual(second.reviewView.state.presentation, .delta)
+        XCTAssertEqual(GitX.ApplicationSettings.historyFlowReviewPreferences.presentation, .calls)
+        XCTAssertEqual(GitX.ApplicationSettings.historyFlowReviewPreferences.noise, .showAll)
     }
 
     // MARK: Menu commands
@@ -277,6 +315,7 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
                 return
             }
             XCTAssertEqual(formats.itemTitles, ["Markdown", "JSON", "Mermaid"])
+            panel.nameFieldStringValue = "Sprint Review.md"
             formats.selectItem(withTitle: "Mermaid")
             XCTAssertTrue(formats.sendAction(formats.action, to: formats.target))
             completion(directory.appendingPathComponent(panel.nameFieldStringValue))
@@ -285,7 +324,7 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         adapter.performHistoryFlowCommand(menuItem(for: .exportReport))
 
         XCTAssertEqual(offeredName, "Flow 58b96658..39d18d4b.md")
-        let exported = directory.appendingPathComponent("Flow 58b96658..39d18d4b.mmd")
+        let exported = directory.appendingPathComponent("Sprint Review.mmd")
         XCTAssertTrue(waitUntil { FileManager.default.fileExists(atPath: exported.path) }, "No exported file")
         XCTAssertTrue(try String(contentsOf: exported, encoding: .utf8).hasPrefix("flowchart"))
         XCTAssertEqual(GitX.ApplicationSettings.historyFlowReviewPreferences.exportFormat, .mermaid)
