@@ -182,7 +182,7 @@ final class Milestone2WorkflowUITests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(app.state, .runningForeground)
         XCTAssertEqual(recovered.count, 2, "Preflight approval must not discard either document's text")
         retainDiagnosticScreenshot(named: "Cancel Quit preserves both recovered documents", of: app.windows.firstMatch, in: app)
-        try quitFromApplicationMenu(in: app)
+        try retryQuitAfterKeepingEditing(in: app)
         try click(app.buttons["Close Without Saving"], timeout: 10)
         try click(app.buttons["Close Without Saving"], timeout: 10)
         let ended = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in app.state == .notRunning }, object: nil)
@@ -220,7 +220,7 @@ final class Milestone2WorkflowUITests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(app.state, .runningForeground)
         XCTAssertTrue(standalone.exists)
         XCTAssertEqual(standalone.textViews["GitX.PullRequest.Body"].value as? String, "Exact unsaved recovery body")
-        try quitFromApplicationMenu(in: app)
+        try retryQuitAfterKeepingEditing(in: app)
         try click(app.buttons["Close Without Saving"], timeout: 10)
         let ended = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in app.state == .notRunning }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [ended], timeout: 10), .completed)
@@ -280,7 +280,7 @@ final class Milestone2WorkflowUITests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(app.state, .runningForeground)
         XCTAssertEqual(app.textFields["GitX.PullRequest.Title"].value as? String, "Recovery Quit title")
         XCTAssertEqual(app.textViews["GitX.PullRequest.Body"].value as? String, "Exact unsaved recovery body")
-        try quitFromApplicationMenu(in: app)
+        try retryQuitAfterKeepingEditing(in: app)
         try click(app.buttons["Close Without Saving"], timeout: 10)
         let ended = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in app.state == .notRunning }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [ended], timeout: 10), .completed)
@@ -842,6 +842,17 @@ final class Milestone2WorkflowUITests: XCTestCase, @unchecked Sendable {
         try activateForQuitInteraction(app)
         app.menuBars.menuBarItems["Half Dark"].click()
         app.menuBars.menuItems["Quit Half Dark"].click()
+    }
+
+    private func retryQuitAfterKeepingEditing(in app: XCUIApplication) throws {
+        let choice = app.buttons["Keep Editing"]
+        guard choice.waitForNonExistence(timeout: 10) else {
+            XCTFail("The prior Quit consent sheet did not dismiss")
+            throw Milestone2UIError.elementUnavailable
+        }
+        try activateForQuitInteraction(app)
+        // The menu command's key equivalent avoids moving the pointer while the sheet closes.
+        app.typeKey("q", modifierFlags: .command)
     }
 
     private func requireExists(
