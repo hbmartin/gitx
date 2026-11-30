@@ -178,6 +178,65 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(controller.numberOfPreviewItems(inPreviewPanel: panel), 0)
     }
 
+    func testVisibleHistoryQuickLookReloadsAndClosesWithItsOwner() async throws {
+        let previous = PBApplicationSettings.changedFilesOnly
+        PBApplicationSettings.changedFilesOnly = true
+        defer { PBApplicationSettings.changedFilesOnly = previous }
+        let controller = try XCTUnwrap(PBGitHistoryController(repository: repository, superController: nil))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
+            styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentViewController = controller
+        let fileView = try XCTUnwrap(controller.value(forKey: "fileView") as? NSObject)
+        let fileLoadQueue = try XCTUnwrap(fileView.value(forKey: "fileLoadQueue") as? DispatchQueue)
+        let panel = try XCTUnwrap(QLPreviewPanel.shared())
+        var closedController = false
+        defer {
+            if !closedController {
+                controller.closeView()
+            }
+            if panel.currentController as? PBGitHistoryController === controller {
+                panel.close()
+            }
+            window.close()
+            fileLoadQueue.sync(flags: .barrier) {}
+        }
+        XCTAssertFalse(panel.isVisible)
+        controller.treeController.content = try [committedNode("stored/content.bin")]
+        controller.treeController.setSelectionIndexPath(IndexPath(index: 0))
+
+        await activateWorktreeTestApplication()
+        window.makeKeyAndOrderFront(nil)
+        XCTAssertTrue(window.makeFirstResponder(controller.commitList))
+        await waitForPanel { NSApp.isActive && window.isKeyWindow }
+        controller.toggleQLPreviewPanel(self)
+        await waitForPanel { panel.isVisible && panel.currentController as? PBGitHistoryController === controller }
+        await waitForPanel { panel.currentPreviewItem?.previewItemURL?.lastPathComponent == "content.bin" }
+        let verified = try XCTUnwrap(panel.currentPreviewItem?.previewItemURL)
+        XCTAssertEqual(try Data(contentsOf: verified), Data(Self.storedText.utf8))
+
+        controller.toggleQLPreviewPanel(self)
+        await waitForPanel { !panel.isVisible }
+
+        window.makeKeyAndOrderFront(nil)
+        controller.toggleQLPreviewPanel(self)
+        await waitForPanel { panel.isVisible && panel.currentController as? PBGitHistoryController === controller }
+        controller.closeView()
+        closedController = true
+        await waitForPanel { !panel.isVisible }
+        XCTAssertEqual(controller.numberOfPreviewItems(inPreviewPanel: panel), 0)
+    }
+
+    private func waitForPanel(_ condition: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !condition(), ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(condition(), file: file, line: line)
+    }
+
     func testHistoryFileReaderHandlesAReleasedRepository() throws {
         let node = try committedNode("stored/content.bin")
         node.repository = nil
