@@ -341,6 +341,7 @@
 		C0DEC4000000000000000001 /* RepositoryOpeningCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0DEC4000000000000000011 /* RepositoryOpeningCoordinator.swift */; };
 		C0DEC5000000000000000001 /* CommitPatchExportCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0DEC5000000000000000011 /* CommitPatchExportCoordinator.swift */; };
 		C0DEC6000000000000000001 /* HistoryTreePresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0DEC6000000000000000011 /* HistoryTreePresentation.swift */; };
+		C0DEC6000000000000000021 /* HistoryExternalPreviews.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0DEC6000000000000000022 /* HistoryExternalPreviews.swift */; };
 		C0DEC7000000000000000001 /* PBGitWindowController+ToolbarActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0DEC7000000000000000011 /* PBGitWindowController+ToolbarActions.swift */; };
 		C0DF30000000000000000001 /* RepositoryForgeLinkUseCase.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0DF30000000000000000011 /* RepositoryForgeLinkUseCase.swift */; };
 		C0DEC8000000000000000001 /* CommitMessageEditCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0DEC8000000000000000011 /* CommitMessageEditCoordinator.swift */; };
@@ -842,6 +843,7 @@
 		C0DEB0000000000000000014 /* PBGitHistoryController+UI.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "PBGitHistoryController+UI.m"; sourceTree = "<group>"; };
 		C0DEC5000000000000000011 /* CommitPatchExportCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommitPatchExportCoordinator.swift; sourceTree = "<group>"; };
 		C0DEC6000000000000000011 /* HistoryTreePresentation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HistoryTreePresentation.swift; sourceTree = "<group>"; };
+		C0DEC6000000000000000022 /* HistoryExternalPreviews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HistoryExternalPreviews.swift; sourceTree = "<group>"; };
 		C0DEC7000000000000000011 /* PBGitWindowController+ToolbarActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PBGitWindowController+ToolbarActions.swift"; sourceTree = "<group>"; };
 		C0DF30000000000000000011 /* RepositoryForgeLinkUseCase.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RepositoryForgeLinkUseCase.swift; sourceTree = "<group>"; };
 		C0DEC8000000000000000011 /* CommitMessageEditCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommitMessageEditCoordinator.swift; sourceTree = "<group>"; };
@@ -1668,6 +1670,7 @@
 				68A260D519D8CA41046E4B92 /* RepositoryLFSSheets.swift */,
 				C0DEC5000000000000000011 /* CommitPatchExportCoordinator.swift */,
 				C0DEC6000000000000000011 /* HistoryTreePresentation.swift */,
+				C0DEC6000000000000000022 /* HistoryExternalPreviews.swift */,
 				C0DEC8000000000000000011 /* CommitMessageEditCoordinator.swift */,
 				C0DEB0000000000000000013 /* HistoryTableInteractionCoordinator.swift */,
 				C0D5D0000000000000000011 /* HistoryForgeOverlayPresentation.swift */,
@@ -2667,6 +2670,7 @@
 				C0DEC4000000000000000001 /* RepositoryOpeningCoordinator.swift in Sources */,
 				C0DEC5000000000000000001 /* CommitPatchExportCoordinator.swift in Sources */,
 				C0DEC6000000000000000001 /* HistoryTreePresentation.swift in Sources */,
+				C0DEC6000000000000000021 /* HistoryExternalPreviews.swift in Sources */,
 				C0DEC7000000000000000001 /* PBGitWindowController+ToolbarActions.swift in Sources */,
 				C0DF30000000000000000001 /* RepositoryForgeLinkUseCase.swift in Sources */,
 				C0DEC8000000000000000001 /* CommitMessageEditCoordinator.swift in Sources */,

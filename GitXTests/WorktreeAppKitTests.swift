@@ -805,6 +805,8 @@ final class WorktreeAppKitTests: XCTestCase {
     }
 
     func testReturnToHistoryAdoptsLatestCapturedCheckoutWhileDeepLinksKeepTheirTarget() async throws {
+        let restoreHistoryMode = useHistoryDetailsForFixture()
+        defer { restoreHistoryMode() }
         let fixture = try Fixture()
         defer { fixture.cleanup() }
         let refName = "refs/gitx/return-history"
@@ -1304,6 +1306,8 @@ final class WorktreeAppKitTests: XCTestCase {
     }
 
     func testNonlocalSymbolicWorktreeBrowsesCapturedHistoryWithLifecycleMenus() async throws {
+        let restoreHistoryMode = useHistoryDetailsForFixture()
+        defer { restoreHistoryMode() }
         let fixture = try Fixture()
         defer { fixture.cleanup() }
         let refName = "refs/gitx/ui-symbolic"
@@ -2597,6 +2601,8 @@ final class WorktreeAppKitTests: XCTestCase {
     }
 
     func testDetachedWorktreeSelectionLoadsCapturedHistoryWithoutCheckout() async throws {
+        let restoreHistoryMode = useHistoryDetailsForFixture()
+        defer { restoreHistoryMode() }
         let fixture = try Fixture()
         defer { fixture.cleanup() }
         let mainHead = try fixture.git(["rev-parse", "HEAD"])
@@ -3377,6 +3383,24 @@ final class WorktreeAppKitTests: XCTestCase {
         // NSPopUpButton installs its own action on icon and separator items.
         // Their public presentation distinguishes them from application actions.
         menu.items.filter { !$0.isSeparatorItem && !$0.title.isEmpty }
+    }
+
+    /// These fixtures assert rendered commit details. Override the view mode in this process only.
+    private func useHistoryDetailsForFixture() -> () -> Void {
+        let defaults = UserDefaults.standard
+        let domain = UserDefaults.argumentDomain
+        let hadDomain = defaults.volatileDomainNames.contains(domain)
+        let previous = defaults.volatileDomain(forName: domain)
+        var fixture = previous
+        fixture["PBHistorySelectedDetailIndex"] = 0
+        defaults.removeVolatileDomain(forName: domain)
+        defaults.setVolatileDomain(fixture, forName: domain)
+        return {
+            defaults.removeVolatileDomain(forName: domain)
+            if hadDomain {
+                defaults.setVolatileDomain(previous, forName: domain)
+            }
+        }
     }
 
     private func showForegroundWindow(_ controller: PBGitWindowController, repairOfferAlreadyHandled: Bool = false, file: StaticString = #filePath, line: UInt = #line) async {

@@ -31,6 +31,9 @@ final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
     private let diagnosticsLabel = NSTextField(wrappingLabelWithString: "")
     private let statusOverlay = NSVisualEffectView()
     private let statusLabel = NSTextField(labelWithString: "Select a commit to review its flow delta.")
+    private let emptyDiagnosticsScroll = NSTextView.scrollableTextView()
+    private var centeredStatus: NSLayoutConstraint!
+    private var topStatus: NSLayoutConstraint!
     private let progressIndicator = NSProgressIndicator()
     private var selectionObservation: NSKeyValueObservation?
     private var tabObservation: NSKeyValueObservation?
@@ -125,6 +128,9 @@ final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
         statusLabel.textColor = .secondaryLabelColor
         statusOverlay.addSubview(statusLabel)
 
+        configureEmptyDiagnostics()
+        centeredStatus = statusLabel.centerYAnchor.constraint(equalTo: statusOverlay.centerYAnchor, constant: 18)
+        topStatus = statusLabel.topAnchor.constraint(equalTo: statusOverlay.topAnchor, constant: 16)
         NSLayoutConstraint.activate([
             contentStack.topAnchor.constraint(equalTo: topAnchor),
             contentStack.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -137,8 +143,31 @@ final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
             progressIndicator.centerXAnchor.constraint(equalTo: statusOverlay.centerXAnchor),
             progressIndicator.bottomAnchor.constraint(equalTo: statusLabel.topAnchor, constant: -10),
             statusLabel.centerXAnchor.constraint(equalTo: statusOverlay.centerXAnchor),
-            statusLabel.centerYAnchor.constraint(equalTo: statusOverlay.centerYAnchor, constant: 18),
+            statusLabel.leadingAnchor.constraint(greaterThanOrEqualTo: statusOverlay.leadingAnchor, constant: 12),
+            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: statusOverlay.trailingAnchor, constant: -12),
+            centeredStatus,
             statusLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 420),
+        ])
+    }
+
+    private func configureEmptyDiagnostics() {
+        emptyDiagnosticsScroll.translatesAutoresizingMaskIntoConstraints = false
+        emptyDiagnosticsScroll.drawsBackground = false
+        emptyDiagnosticsScroll.autohidesScrollers = true
+        emptyDiagnosticsScroll.isHidden = true
+        if let text = emptyDiagnosticsScroll.documentView as? NSTextView {
+            text.drawsBackground = false
+            text.isEditable = false
+            text.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+            text.textColor = .secondaryLabelColor
+            text.setAccessibilityIdentifier("History.Flow.EmptyDiagnostics")
+        }
+        statusOverlay.addSubview(emptyDiagnosticsScroll)
+        NSLayoutConstraint.activate([
+            emptyDiagnosticsScroll.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 8),
+            emptyDiagnosticsScroll.leadingAnchor.constraint(equalTo: statusOverlay.leadingAnchor, constant: 16),
+            emptyDiagnosticsScroll.trailingAnchor.constraint(equalTo: statusOverlay.trailingAnchor, constant: -16),
+            emptyDiagnosticsScroll.bottomAnchor.constraint(equalTo: statusOverlay.bottomAnchor, constant: -12),
         ])
     }
 
@@ -250,8 +279,7 @@ final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
     func display(_ report: RevisionFlowDeltaReport, omitting diagnostics: [HistoryFlowDiagnosticInput] = []) {
         guard !report.files.isEmpty else {
             Self.logger.notice("History flow delta has no analyzable files")
-            showMessage(Self.noAnalyzableFilesMessage)
-            showDiagnostics(HistoryFlowDiagnosticsSummary.make(from: diagnostics))
+            showOverlay(Self.noAnalyzableFilesMessage, loading: false, diagnostics: HistoryFlowDiagnosticsSummary.make(from: diagnostics))
             return
         }
         let preferences = ApplicationSettings.historyFlowReviewPreferences
@@ -261,6 +289,7 @@ final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
         // Showing a function turns Slice off, so the saved slice applies after the report is on screen.
         applySavedSlice(preferences)
         displayedReport = report
+        showEmptyDiagnostics(nil)
         showDiagnostics(Self.diagnosticsSummary(for: report, omitting: diagnostics))
         reviewView.isHidden = false
         statusOverlay.isHidden = true
@@ -298,30 +327,46 @@ final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
             diagnosticsLabel.toolTip = nil
             return
         }
+        let text = Self.diagnosticsText(summary)
+        diagnosticsLabel.stringValue = text
+        diagnosticsLabel.toolTip = text
+        diagnosticsLabel.setAccessibilityLabel(text)
+        diagnosticsBanner.isHidden = false
+    }
+
+    private static func diagnosticsText(_ summary: HistoryFlowDiagnosticsSummary) -> String {
         var lines = [summary.headline] + summary.details
         if summary.omittedCount > 0 {
             lines.append("… and \(summary.omittedCount) more.")
         }
         lines += summary.notes
-        let text = lines.joined(separator: "\n")
-        diagnosticsLabel.stringValue = text
-        diagnosticsLabel.toolTip = text
-        diagnosticsLabel.setAccessibilityLabel(text)
-        diagnosticsBanner.isHidden = false
         Self.logger.notice("History flow delta finished with diagnostics: \(summary.headline, privacy: .public)")
+        return lines.joined(separator: "\n")
+    }
+
+    private func showEmptyDiagnostics(_ summary: HistoryFlowDiagnosticsSummary?) {
+        let text = emptyDiagnosticsScroll.documentView as? NSTextView
+        let value = summary.map(Self.diagnosticsText) ?? ""
+        text?.string = value
+        text?.setAccessibilityLabel(value)
+        text?.scrollRangeToVisible(NSRange(location: 0, length: 0))
+        emptyDiagnosticsScroll.isHidden = summary == nil
+        centeredStatus.isActive = summary == nil
+        topStatus.isActive = summary != nil
     }
 
     private func showMessage(_ message: String) {
         showOverlay(message, loading: false)
     }
 
-    private func showOverlay(_ message: String, loading: Bool) {
+    private func showOverlay(_ message: String, loading: Bool, diagnostics: HistoryFlowDiagnosticsSummary? = nil) {
         displayedReport = nil
         reviewView.isHidden = true
-        diagnosticsBanner.isHidden = true
+        showDiagnostics(nil)
         statusOverlay.isHidden = false
         statusLabel.stringValue = message
         statusLabel.setAccessibilityLabel(message)
+        showEmptyDiagnostics(diagnostics)
         if loading {
             progressIndicator.startAnimation(nil)
         } else {

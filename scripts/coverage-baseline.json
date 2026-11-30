@@ -27,6 +27,7 @@
     "Classes/Controllers/GitHubPullRequestComposition.swift": 0.858,
     "Classes/Controllers/GitHubReadComposition.swift": 0.9973,
     "Classes/Controllers/GitXCoreAdapters.swift": 1.0,
+    "Classes/Controllers/HistoryExternalPreviews.swift": 0.9385,
     "Classes/Controllers/HistoryFlowRevisionProvider.swift": 0.9841,
     "Classes/Controllers/HistoryForgeOverlayPresentation.swift": 0.9867,
     "Classes/Controllers/HistoryMenuBuilder.swift": 0.9687,

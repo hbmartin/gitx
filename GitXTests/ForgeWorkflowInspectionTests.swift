@@ -27,7 +27,7 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
             try! ForgeObjectID(forge: repository.forge, value: value)
         }
 
-        static func pullRequest(repository: ForgeRepositoryIdentity = repository, head: Bool = true) throws -> ForgePullRequestSummary {
+        static func pullRequest(repository: ForgeRepositoryIdentity = repository, head: Bool = true, commit: ForgeCommitID = commit) throws -> ForgePullRequestSummary {
             let date = Date(timeIntervalSince1970: 1_700_000_000)
             let headReference = try ForgeBranchReference(repository: repository, name: ForgeRefName("feature"), commit: commit)
             let baseReference = try ForgeBranchReference(repository: repository, name: ForgeRefName("main"), commit: ForgeCommitID(String(repeating: "b", count: 40)))
@@ -76,7 +76,9 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
             )
         }
 
-        static func snapshot(_ suites: [ForgeWorkflowRun], next: ForgePageCursor? = nil, denied: Bool = false) throws -> ForgeCommitWorkflowSnapshot {
+        static func snapshot(
+            _ suites: [ForgeWorkflowRun], next: ForgePageCursor? = nil, denied: Bool = false, commit: ForgeCommitID = commit
+        ) throws -> ForgeCommitWorkflowSnapshot {
             try ForgeCommitWorkflowSnapshot(
                 repository: repository,
                 commit: commit,
@@ -140,7 +142,9 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
         var snapshots: [Result<ForgeCommitWorkflowSnapshot, Error>] = []
         var jobPages: [ForgeWorkflowPage<ForgeWorkflowJob>] = []
         var stepPage = try! ForgeWorkflowPage<ForgeWorkflowStep>(items: [])
+        var stepPageIsPartial = false
         var moreStepPages: [ForgeWorkflowPage<ForgeWorkflowStep>] = []
+        var lastStepPageIsPartial = false
         var recorded: [ForgeCapabilityAttemptOutcome] = []
         var reads: [(includeWorkflowRuns: Bool, after: ForgePageCursor?)] = []
         var stepReads = 0
@@ -168,11 +172,11 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
 
         func steps(of _: ForgeWorkflowJob) async throws -> ForgeWorkflowReadPage<ForgeWorkflowPage<ForgeWorkflowStep>> {
             stepReads += 1
-            return ForgeWorkflowReadPage(value: stepPage, isPartial: false, permissionsURL: nil)
+            return ForgeWorkflowReadPage(value: stepPage, isPartial: stepPageIsPartial, permissionsURL: nil)
         }
 
         func steps(of _: ForgeWorkflowJob, after _: ForgePageCursor) async throws -> ForgeWorkflowReadPage<ForgeWorkflowPage<ForgeWorkflowStep>> {
-            ForgeWorkflowReadPage(value: moreStepPages.removeFirst(), isPartial: false, permissionsURL: nil)
+            ForgeWorkflowReadPage(value: moreStepPages.removeFirst(), isPartial: lastStepPageIsPartial && moreStepPages.isEmpty, permissionsURL: nil)
         }
     }
 
@@ -320,6 +324,38 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
         let refreshed = try await service.inspect(pullRequest, refresh: true)
         XCTAssertEqual(refreshed.access, .granted)
         XCTAssertEqual(reader.reads.map(\.includeWorkflowRuns), [true, true, true])
+    }
+
+    func testInconclusiveInspectionCannotOverwriteANewerActionsDenial() async throws {
+        let reader = FakeReader()
+        reader.capability = WorkflowFixture.unverified
+        let otherCommit = try ForgeCommitID(String(repeating: "c", count: 40))
+        let otherRequest = try WorkflowFixture.pullRequest(commit: otherCommit)
+        let service = ForgeWorkflowInspectionService(reader: reader)
+        reader.snapshots = try [
+            .success(WorkflowFixture.snapshot([], denied: true, commit: otherCommit)),
+            .success(WorkflowFixture.snapshot([])),
+            .success(WorkflowFixture.snapshot([])),
+            .success(WorkflowFixture.snapshot([WorkflowFixture.suite("ci", .succeeded)])),
+        ]
+        reader.beforeReturning = { [weak reader] in
+            reader?.beforeReturning = nil
+            do {
+                let denied = try await service.inspect(otherRequest)
+                XCTAssertEqual(denied.access, .denied)
+            } catch {
+                XCTFail("Concurrent denial failed: \(error)")
+            }
+        }
+        let request = try WorkflowFixture.pullRequest()
+        _ = try await service.inspect(request)
+        _ = try await service.inspect(request, refresh: true)
+        XCTAssertEqual(reader.reads.map(\.includeWorkflowRuns), [true, true, false])
+
+        await service.allowActionsRetry()
+        let retry = try await service.inspect(request)
+        XCTAssertEqual(retry.access, .granted)
+        XCTAssertEqual(reader.reads.last?.includeWorkflowRuns, true)
     }
 
     func testLaterSuitePagePromotesActionsReadWithoutRecordingAlreadyProvedAccessAgain() async throws {
@@ -480,7 +516,8 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
         let job = try WorkflowFixture.job("build", .failed)
         let steps = try await service.steps(of: job)
         let again = try await service.steps(of: job)
-        XCTAssertEqual(steps.map(\.name), ["Set up job", "Check build"])
+        XCTAssertTrue(steps.isComplete)
+        XCTAssertEqual(steps.steps.map(\.name), ["Set up job", "Check build"])
         XCTAssertEqual(again, steps)
         XCTAssertEqual(reader.stepReads, 1)
 
@@ -488,7 +525,7 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
         _ = try await service.inspect(WorkflowFixture.pullRequest(), refresh: true)
         reader.moreStepPages = try [.init(items: [ForgeWorkflowStep(number: 101, name: "Check build", outcome: .failed)])]
         let refreshedSteps = try await service.steps(of: job)
-        XCTAssertEqual(refreshedSteps.last?.outcome, .failed)
+        XCTAssertEqual(refreshedSteps.steps.last?.outcome, .failed)
         XCTAssertEqual(reader.stepReads, 2)
 
         service.invalidate()
@@ -498,6 +535,31 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
             XCTFail("A forgotten inspection is not extended")
         } catch {
             XCTAssertEqual(error as? ForgeWorkflowInspectionError, .superseded)
+        }
+    }
+
+    func testIncompleteStepsCanBeRetriedAndThenCached() async throws {
+        for reason in ["partial first page", "partial final page", "repeated cursor"] {
+            let reader = FakeReader()
+            let service = ForgeWorkflowInspectionService(reader: reader)
+            let job = try WorkflowFixture.job("build", .failed)
+            let cursor = try ForgePageCursor("next")
+            let build = try ForgeWorkflowStep(number: 1, name: "Build", outcome: .succeeded)
+            let tests = try ForgeWorkflowStep(number: 2, name: "Run tests", outcome: .failed)
+            reader.stepPage = try ForgeWorkflowPage(items: [build], nextCursor: cursor)
+            reader.stepPageIsPartial = reason == "partial first page"
+            reader.lastStepPageIsPartial = reason == "partial final page"
+            reader.moreStepPages = try [.init(items: [build, tests], nextCursor: reason == "repeated cursor" ? cursor : nil)]
+            let partial = try await service.steps(of: job)
+            XCTAssertFalse(partial.isComplete, reason)
+            XCTAssertEqual(partial.steps, [build, tests], reason)
+            reader.stepPage = try ForgeWorkflowPage(items: [build, tests])
+            reader.stepPageIsPartial = false
+            let retry = try await service.steps(of: job)
+            let cached = try await service.steps(of: job)
+            XCTAssertTrue(retry.isComplete, reason)
+            XCTAssertEqual(retry, cached, reason)
+            XCTAssertEqual(reader.stepReads, 2, reason)
         }
     }
 
@@ -653,7 +715,9 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
     func testChecksViewDegradesWithoutActionsAccessAndDisablesRefreshWhileRateLimited() throws {
         let reader = FakeReader()
         reader.snapshots = try [
-            .success(WorkflowFixture.snapshot([WorkflowFixture.suite("ci", .failed, run: .permissionDenied, jobs: [WorkflowFixture.job("build", .failed)])], denied: true)),
+            .success(WorkflowFixture.snapshot([
+                WorkflowFixture.suite("ci", .failed, run: .permissionDenied, jobs: [WorkflowFixture.job("build", .failed)], nextJobs: ForgePageCursor("jobs")),
+            ], next: ForgePageCursor("suites"), denied: true)),
             .failure(GitHubReadError.rateLimited(GitHubResponseMetadata(
                 statusCode: 403,
                 rateLimit: GitHubRateLimitParser.parse(
@@ -682,8 +746,92 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
         waitUntil { view.statusLabel.stringValue.hasPrefix("Rate limited until") }
         XCTAssertFalse(view.refreshButton.isEnabled)
         XCTAssertEqual(view.refreshButton.toolTip, view.statusLabel.stringValue)
+        XCTAssertFalse(view.loadMoreButton.isEnabled)
+        let suiteRow = try view.outlineView.row(forItem: XCTUnwrap(view.roots.first))
+        view.outlineView.selectRowIndexes(IndexSet(integer: suiteRow), byExtendingSelection: false)
+        XCTAssertEqual(view.loadMoreButton.title, "Load More Jobs")
+        XCTAssertFalse(view.loadMoreButton.isEnabled)
+        view.loadMore(nil)
+        XCTAssertTrue(view.statusLabel.stringValue.hasPrefix("Rate limited until"))
         try attachScreenshot(of: view, named: "Workflow Checks - Rate Limited")
         window.close()
+    }
+
+    func testChecksViewShowsPartialStepsAndRetriesWhenReopened() throws {
+        let reader = FakeReader()
+        reader.stepPage = try ForgeWorkflowPage(items: [ForgeWorkflowStep(number: 1, name: "Build", outcome: .succeeded)])
+        reader.stepPageIsPartial = true
+        let suite = try WorkflowFixture.suite("ci", .failed, jobs: [WorkflowFixture.job("build", .failed)])
+        reader.snapshots = try [.success(WorkflowFixture.snapshot([suite]))]
+        let service = ForgeWorkflowInspectionService(reader: reader)
+        let view = try ForgeWorkflowChecksView(service: service, pullRequest: WorkflowFixture.pullRequest())
+        let window = host(view)
+        defer { window.close() }
+        view.start()
+        waitUntil { view.inspection != nil }
+        let job = try XCTUnwrap(view.roots.first?.children.first)
+        view.outlineView.expandItem(job)
+        waitUntil {
+            guard case let .message(message) = job.children.last?.kind else { return false }
+            return message == "Some steps could not be loaded."
+        }
+        XCTAssertEqual(job.children.count, 2)
+        XCTAssertEqual(reader.stepReads, 1)
+        try attachScreenshot(of: view, named: "Workflow Checks - Partial Job Steps")
+        reader.stepPageIsPartial = false
+        view.outlineView.collapseItem(job)
+        view.outlineView.expandItem(job)
+        waitUntil { job.children.count == 1 }
+        XCTAssertEqual(reader.stepReads, 2)
+    }
+
+    func testPaginationAndRefreshRecoverAfterTheFallbackCooldown() throws {
+        let reader = FakeReader()
+        let suite = try WorkflowFixture.suite("ci", .running, nextJobs: ForgePageCursor("jobs"))
+        reader.snapshots = try [
+            .success(WorkflowFixture.snapshot([suite], next: ForgePageCursor("suites"))),
+            .failure(GitHubReadError.rateLimited(GitHubResponseMetadata(
+                statusCode: 403,
+                rateLimit: GitHubRateLimitParser.parse(statusCode: 403, headers: [:], receivedAt: Date(timeIntervalSince1970: 1_800_000_000))
+            ))),
+        ]
+        let service = ForgeWorkflowInspectionService(reader: reader)
+        var now = Date(timeIntervalSince1970: 1_800_000_000)
+        var sleep: CheckedContinuation<Void, Never>?
+        let view = try ForgeWorkflowChecksView(
+            service: service,
+            pullRequest: WorkflowFixture.pullRequest(),
+            now: { now },
+            waitForCooldown: { duration in
+                XCTAssertEqual(duration, .seconds(60))
+                await withCheckedContinuation { sleep = $0 }
+            }
+        )
+        let window = host(view)
+        defer {
+            sleep?.resume()
+            window.close()
+        }
+        view.start()
+        waitUntil { view.inspection != nil }
+        XCTAssertTrue(view.loadMoreButton.isEnabled)
+        view.loadMore(nil)
+        waitUntil { sleep != nil }
+        XCTAssertFalse(view.loadMoreButton.isEnabled)
+        XCTAssertFalse(view.refreshButton.isEnabled)
+        view.refresh(nil)
+        view.loadMore(nil)
+        XCTAssertEqual(view.statusLabel.stringValue, "Rate limited by GitHub")
+        XCTAssertEqual(reader.reads.count, 2)
+
+        now = now.addingTimeInterval(60)
+        sleep?.resume()
+        sleep = nil
+        waitUntil { view.loadMoreButton.isEnabled && view.refreshButton.isEnabled }
+        let suiteRow = try view.outlineView.row(forItem: XCTUnwrap(view.roots.first))
+        view.outlineView.selectRowIndexes(IndexSet(integer: suiteRow), byExtendingSelection: false)
+        XCTAssertEqual(view.loadMoreButton.title, "Load More Jobs")
+        XCTAssertTrue(view.loadMoreButton.isEnabled)
     }
 
     func testChecksViewLoadsMoreSuitesAndJobsAndReportsFailures() throws {
