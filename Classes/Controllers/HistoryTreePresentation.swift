@@ -288,14 +288,14 @@ private final nonisolated class HistoryCommittedTreeNode: PBGitTree {
         return modificationDate == previewModificationDate
     }
 
-    private func task(_ arguments: [String]) -> PBTask {
+    private func task(_ arguments: [String]) -> PBTask? {
         // Git on macOS can precompose argv even when the committed tree keeps
         // both spellings. This leaf's immutable bytes must select its own blob.
-        repository.task(withArguments: ["-c", "core.precomposeUnicode=false"] + arguments)
+        repository?.task(withArguments: ["-c", "core.precomposeUnicode=false"] + arguments)
     }
 
     private func output(_ arguments: [String], diagnosticOnFailure: Bool = true) -> String? {
-        let command = task(arguments)
+        guard let command = task(arguments) else { return nil }
         command.separatesStandardError = true
         do { try command.launch() } catch { return diagnosticOnFailure ? String(data: command.standardErrorData, encoding: .utf8) : nil }
         guard var text = command.standardOutputString() else { return nil }
@@ -307,6 +307,7 @@ private final nonisolated class HistoryCommittedTreeNode: PBGitTree {
     }
 
     private func pathOutput(_ arguments: [String], diagnosticOnFailure: Bool = true) -> String? {
+        guard let repository else { return nil }
         var error: NSError?
         guard let command = repository.index.literalArguments(forRawPath: rawPath, commandArguments: arguments, error: &error) else {
             NSLog("[GitX] History path operation unavailable: %@", error?.localizedDescription ?? "Unsupported filename")
@@ -342,8 +343,9 @@ private final nonisolated class HistoryCommittedTreeNode: PBGitTree {
         }
         let size = output(["cat-file", "-s", objectSpec]).flatMap(Int64.init) ?? -1
         var resolution = LFSPointerInspector.Resolution.ordinary
-        if size >= 0, size < LFSPointer.maximumSize, let inspector = LFSPointerInspector(repository: repository) {
-            let command = task(["cat-file", "blob", objectSpec])
+        if size >= 0, size < LFSPointer.maximumSize, let repository,
+           let inspector = LFSPointerInspector(repository: repository), let command = task(["cat-file", "blob", objectSpec])
+        {
             command.separatesStandardError = true
             if (try? command.launch()) != nil {
                 resolution = inspector.resolve(command.standardOutputData, path: fullPath ?? "", maximumObjectBytes: limit)
@@ -417,7 +419,7 @@ private final nonisolated class HistoryCommittedTreeNode: PBGitTree {
     }
 
     override func tmpFileNameForContents() -> String! {
-        guard canPreview else { return nil }
+        guard canPreview, repository != nil else { return nil }
         if hasCurrentPreview, let previewPath {
             return previewPath
         }
@@ -446,7 +448,7 @@ private final nonisolated class HistoryCommittedTreeNode: PBGitTree {
                     try manager.moveItem(at: temporary, to: destination)
                 }
             } else {
-                let command = task(["show", objectSpec])
+                guard let command = task(["show", objectSpec]) else { return nil }
                 command.separatesStandardError = true
                 try command.launch()
                 try command.standardOutputData.write(to: destination, options: .atomic)

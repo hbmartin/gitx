@@ -149,18 +149,44 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
         }
         controller.treeController.content = try [committedNode("stored/content.bin")]
         controller.treeController.setSelectionIndexPath(IndexPath(index: 0))
+        let panel = try XCTUnwrap(QLPreviewPanel.shared())
+        let previousSource = panel.dataSource
+        let previousDelegate = panel.delegate
+        controller.perform(NSSelectorFromString("beginPreviewPanelControl:"), with: panel)
+        defer {
+            controller.perform(NSSelectorFromString("endPreviewPanelControl:"), with: panel)
+            panel.dataSource = previousSource
+            panel.delegate = previousDelegate
+        }
         XCTAssertEqual(controller.treeController.selectedObjects.count, 1)
-        let loading = try XCTUnwrap(controller.previewPanel(nil, previewItemAt: 0))
+        XCTAssertEqual(controller.numberOfPreviewItems(inPreviewPanel: panel), 1)
+        let loading = try XCTUnwrap(controller.previewPanel(panel, previewItemAt: 0))
         XCTAssertEqual(loading.previewItemTitle, "Loading content.bin…")
         let deadline = Date().addingTimeInterval(5)
         var item = loading
         while item.previewItemTitle == "Loading content.bin…", Date() < deadline {
             RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-            item = try XCTUnwrap(controller.previewPanel(nil, previewItemAt: 0))
+            item = try XCTUnwrap(controller.previewPanel(panel, previewItemAt: 0))
         }
         let verified = try XCTUnwrap(item.previewItemURL)
         XCTAssertEqual(verified.lastPathComponent, "content.bin")
         XCTAssertEqual(try Data(contentsOf: verified), Data(Self.storedText.utf8))
+        controller.perform(
+            NSSelectorFromString("windowWillClose:"),
+            with: Notification(name: NSWindow.willCloseNotification, object: panel)
+        )
+        XCTAssertEqual(controller.numberOfPreviewItems(inPreviewPanel: panel), 0)
+    }
+
+    func testHistoryFileReaderHandlesAReleasedRepository() throws {
+        let node = try committedNode("stored/content.bin")
+        node.repository = nil
+        XCTAssertNil(node.contents)
+        XCTAssertNil(node.textContents())
+        XCTAssertNil(node.blame())
+        XCTAssertNil(node.log("%s"))
+        XCTAssertNil(node.tmpFileNameForContents())
+        XCTAssertEqual(node.fileSize(), -1)
     }
 
     func testHistoryTreeShowsThePointerWhenItsStoredObjectDisappears() throws {
