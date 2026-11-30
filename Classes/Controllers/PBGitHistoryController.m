@@ -30,6 +30,10 @@
 
 #define kHistorySelectedDetailIndexKey @"PBHistorySelectedDetailIndex"
 
+@interface PBGitHistoryController (PBPreviewLifecycle)
+- (void)closeExternalPreviews;
+@end
+
 @interface PBGitHistoryController () {
 	IBOutlet NSArrayController *commitController;
 	IBOutlet NSTreeController *treeController;
@@ -56,6 +60,7 @@
 	PBUncommittedChanges *uncommittedChanges;
 	PBHistoryStateCoordinator *stateCoordinator;
 	PBHistoryTreePresentation *treePresentation;
+	PBHistoryExternalPreviews *externalPreviews;
 	PBHistoryMenuBuilder *menuBuilder;
 	PBHistoryTableInteractionCoordinator *tableInteractionCoordinator;
 	PBStagingViewController *stagingViewController;
@@ -99,6 +104,7 @@
 
 	PBGitRepository *repository = self.repository;
 	stateCoordinator = [PBHistoryStateCoordinator new];
+	externalPreviews = [PBHistoryExternalPreviews new];
 	PBApplicationPreferences *preferences = [PBApplicationComposition sharedComposition].applicationPreferences;
 	self.selectedCommitDetailsIndex = [stateCoordinator detailModeForPersistedIndex:[preferences integerForKey:kHistorySelectedDetailIndexKey]];
 	treePresentation = [[PBHistoryTreePresentation alloc] initWithRepository:repository];
@@ -660,6 +666,7 @@
 {
 	[[NSNotificationCenter defaultCenter] removeObserver:self];
 
+	[self closeExternalPreviews];
 	[searchController closeSearch];
 	[webHistoryController closeView];
 	[fileView closeView];
@@ -667,6 +674,11 @@
 	stagingViewController = nil;
 
 	[super closeView];
+}
+
+- (PBHistoryExternalPreviews *)externalPreviews
+{
+	return externalPreviews;
 }
 
 #pragma mark Table Column Methods

@@ -13,6 +13,7 @@
 - (void)updateKeys;
 - (PBGitCommit *)firstCommit;
 - (PBHistoryDetailMode)detailMode;
+- (PBHistoryExternalPreviews *)externalPreviews;
 @end
 
 #pragma clang diagnostic push
@@ -33,12 +34,16 @@
 		item = [outline itemAtRow:outline.clickedRow];
 		if ([item isKindOfClass:NSTreeNode.class]) tree = ((NSTreeNode *)item).representedObject;
 	}
-	(void)[PBHistoryFileOpening openTree:tree
-								 outline:outline
-									item:item
-								  opener:^BOOL(NSURL *url) {
-									  return [[NSWorkspace sharedWorkspace] openURL:url];
-								  }];
+	BOOL (^opener)(NSURL *) = ^BOOL(NSURL *url) {
+		return [[NSWorkspace sharedWorkspace] openURL:url];
+	};
+	__weak PBGitHistoryController *owner = self;
+	if ([self.externalPreviews openTree:tree
+								 opener:opener
+								onError:^(NSError *error) {
+									[owner.windowController showErrorSheet:error];
+								}]) return;
+	(void)[PBHistoryFileOpening openTree:tree outline:outline item:item opener:opener];
 }
 
 - (BOOL)validateMenuItem:(NSMenuItem *)menuItem
@@ -149,18 +154,36 @@
 
 - (IBAction)toggleQLPreviewPanel:(id)sender
 {
-	if ([QLPreviewPanel sharedPreviewPanelExists] && [[QLPreviewPanel sharedPreviewPanel] isVisible])
-		[[QLPreviewPanel sharedPreviewPanel] orderOut:nil];
-	else
-		[[QLPreviewPanel sharedPreviewPanel] makeKeyAndOrderFront:nil];
+	QLPreviewPanel *panel = [QLPreviewPanel sharedPreviewPanel];
+	if (panel.isVisible) {
+		[panel close];
+	} else {
+		[panel updateController];
+		[panel makeKeyAndOrderFront:nil];
+		[self updateQuicklookForce:YES];
+	}
 }
 
 - (void)updateQuicklookForce:(BOOL)force
 {
-	if (!force && (![QLPreviewPanel sharedPreviewPanelExists] || ![[QLPreviewPanel sharedPreviewPanel] isVisible]))
-		return;
+	if (![QLPreviewPanel sharedPreviewPanelExists]) return;
+	QLPreviewPanel *panel = [QLPreviewPanel sharedPreviewPanel];
+	if (panel.currentController != self || (!force && !panel.isVisible)) return;
+	[self updateExternalPreviewSelection:panel];
+	[panel reloadData];
+}
 
-	[[QLPreviewPanel sharedPreviewPanel] reloadData];
+- (void)updateExternalPreviewSelection:(QLPreviewPanel *)panel
+{
+	__weak PBGitHistoryController *owner = self;
+	__weak QLPreviewPanel *weakPanel = panel;
+	[self.externalPreviews updateSelection:self.treeController.selectedObjects
+									reload:^{
+										QLPreviewPanel *currentPanel = weakPanel;
+										PBGitHistoryController *currentOwner = owner;
+										if (!currentOwner || !currentPanel.isVisible || currentPanel.currentController != currentOwner) return;
+										[currentPanel reloadData];
+									}];
 }
 
 - (IBAction)refresh:(id)sender
@@ -248,19 +271,57 @@
 #pragma mark -
 #pragma mark Quick Look
 
+- (BOOL)acceptsPreviewPanelControl:(QLPreviewPanel *)panel
+{
+	return self.isViewLoaded && self.view.window != nil;
+}
+
+- (void)beginPreviewPanelControl:(QLPreviewPanel *)panel
+{
+	[self updateExternalPreviewSelection:panel];
+	panel.dataSource = (id<QLPreviewPanelDataSource>)self;
+	panel.delegate = (id<QLPreviewPanelDelegate>)self;
+	NSLog(@"[GitX] Quick Look began History control with %ld items", (long)self.externalPreviews.itemCount);
+}
+
+- (void)endPreviewPanelControl:(QLPreviewPanel *)panel
+{
+	[self.externalPreviews endPreviewing];
+	panel.dataSource = nil;
+	panel.delegate = nil;
+	NSLog(@"[GitX] Quick Look ended History control");
+}
+
+- (void)windowWillClose:(NSNotification *)notification
+{
+	if (notification.object == ([QLPreviewPanel sharedPreviewPanelExists] ? [QLPreviewPanel sharedPreviewPanel] : nil))
+		[self.externalPreviews endPreviewing];
+}
+
+- (void)closeExternalPreviews
+{
+	[self.externalPreviews close];
+	if (![QLPreviewPanel sharedPreviewPanelExists]) return;
+	QLPreviewPanel *panel = [QLPreviewPanel sharedPreviewPanel];
+	if (panel.currentController != self) return;
+	[panel close];
+	if (panel.currentController == self) {
+		panel.dataSource = nil;
+		panel.delegate = nil;
+	}
+}
+
 #pragma mark <QLPreviewPanelDataSource>
 
 - (NSInteger)numberOfPreviewItemsInPreviewPanel:(id)panel
 {
-	return [[(NSOutlineView *)[self valueForKey:@"fileBrowser"] selectedRowIndexes] count];
+	return panel ? self.externalPreviews.itemCount : self.treeController.selectedObjects.count;
 }
 
 - (id<QLPreviewItem>)previewPanel:(id)panel previewItemAtIndex:(NSInteger)index
 {
-	PBGitTree *treeItem = (PBGitTree *)[[self.treeController selectedObjects] objectAtIndex:index];
-	NSURL *previewURL = [PBHistoryFilePreview urlForTree:treeItem];
-
-	return (id<QLPreviewItem>)previewURL;
+	if (!panel) [self.externalPreviews updateSelection:self.treeController.selectedObjects reload:nil];
+	return [self.externalPreviews previewItemAtIndex:index];
 }
 
 #pragma mark <QLPreviewPanelDelegate>
@@ -281,8 +342,9 @@
 - (NSRect)previewPanel:(id)panel sourceFrameOnScreenForPreviewItem:(id<QLPreviewItem>)item
 {
 	NSOutlineView *browser = [self valueForKey:@"fileBrowser"];
-	NSInteger index = [browser rowForItem:[[self.treeController selectedNodes] objectAtIndex:0]];
-	if (index == NSNotFound) {
+	NSTreeNode *first = self.treeController.selectedNodes.firstObject;
+	NSInteger index = first ? [browser rowForItem:first] : -1;
+	if (index < 0) {
 		return NSZeroRect;
 	}
 

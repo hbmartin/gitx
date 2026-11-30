@@ -134,6 +134,35 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(try String(contentsOfFile: preview, encoding: .utf8), Self.storedText)
     }
 
+    func testHistoryQuickLookShowsALoadingItemBeforeAStoredFile() throws {
+        let previous = PBApplicationSettings.changedFilesOnly
+        PBApplicationSettings.changedFilesOnly = true
+        defer { PBApplicationSettings.changedFilesOnly = previous }
+        let controller = try XCTUnwrap(PBGitHistoryController(repository: repository, superController: nil))
+        _ = controller.view
+        let fileView = try XCTUnwrap(controller.value(forKey: "fileView") as? NSObject)
+        let fileLoadQueue = try XCTUnwrap(fileView.value(forKey: "fileLoadQueue") as? DispatchQueue)
+        defer {
+            controller.closeView()
+            // The inline view also responds to selection. Drain its readers while the fixture still owns the repository.
+            fileLoadQueue.sync(flags: .barrier) {}
+        }
+        controller.treeController.content = try [committedNode("stored/content.bin")]
+        controller.treeController.setSelectionIndexPath(IndexPath(index: 0))
+        XCTAssertEqual(controller.treeController.selectedObjects.count, 1)
+        let loading = try XCTUnwrap(controller.previewPanel(nil, previewItemAt: 0))
+        XCTAssertEqual(loading.previewItemTitle, "Loading content.bin…")
+        let deadline = Date().addingTimeInterval(5)
+        var item = loading
+        while item.previewItemTitle == "Loading content.bin…", Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            item = try XCTUnwrap(controller.previewPanel(nil, previewItemAt: 0))
+        }
+        let verified = try XCTUnwrap(item.previewItemURL)
+        XCTAssertEqual(verified.lastPathComponent, "content.bin")
+        XCTAssertEqual(try Data(contentsOf: verified), Data(Self.storedText.utf8))
+    }
+
     func testHistoryTreeShowsThePointerWhenItsStoredObjectDisappears() throws {
         let content = try committedNode("stored/content.bin")
         XCTAssertEqual(content.contents, String(Self.storedText.dropLast()))
@@ -219,7 +248,7 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(try Data(contentsOf: notes), Data(Self.pointerText.utf8))
     }
 
-    func testLargeStoredObjectCanBePreviewedAsAFileAndExportedWithoutInlineLoading() throws {
+    func testLargeStoredObjectCanBePreviewedAsAFileAndExportedWithoutInlineLoading() async throws {
         let size = 64 * 1024 * 1024 + 1
         let pointer = try store(Data(repeating: 0, count: size))
         try "stored/large.bin".write(to: directory, contents: pointer)
@@ -241,6 +270,140 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
             to: destination
         )
         XCTAssertEqual(try destination.resourceValues(forKeys: [.fileSizeKey]).fileSize, size)
+
+        let request = try XCTUnwrap(GitX.HistoryFilePreview.externalRequest(for: node))
+        let worker = GitX.HistoryExternalPreviewWorker()
+        let external = try await worker.prepare(request, cancellation: GitX.StagingReadCancellation())
+        XCTAssertEqual(try external.url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size)
+        let expected = try XCTUnwrap(GitXCore.LFSPointer.parse(Data(pointer.utf8)))
+        XCTAssertEqual(GitX.LFSPointerInspector.digest(of: external.url), expected.oid)
+        let inspector = try XCTUnwrap(GitX.LFSPointerInspector(repository: repository))
+        let object = try FileHandle(forWritingTo: XCTUnwrap(inspector.objectURL(for: expected)))
+        try object.write(contentsOf: Data([0x01]))
+        try object.close()
+        do {
+            _ = try await worker.prepare(request, cancellation: GitX.StagingReadCancellation())
+            XCTFail("Quick Look must not publish a stored file with an incorrect digest")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("incomplete or corrupt"))
+        }
+    }
+
+    @MainActor
+    private final class PreviewGate {
+        struct Pending {
+            let cancellation: GitX.StagingReadCancellation
+            let completion: CheckedContinuation<GitX.HistoryExternalPreviewFile, Error>
+        }
+
+        private(set) var pending: [Pending] = []
+
+        func load(cancellation: GitX.StagingReadCancellation) async throws -> GitX.HistoryExternalPreviewFile {
+            try await withCheckedThrowingContinuation {
+                pending.append(Pending(cancellation: cancellation, completion: $0))
+            }
+        }
+
+        func deliver(url: URL) {
+            pending.removeFirst().completion.resume(returning: GitX.HistoryExternalPreviewFile(url: url))
+        }
+
+        func drain() {
+            for item in pending {
+                item.completion.resume(throwing: CancellationError())
+            }
+            pending.removeAll()
+        }
+    }
+
+    private func waitForPreview(_ condition: () -> Bool) {
+        let deadline = Date().addingTimeInterval(5)
+        while !condition(), Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertTrue(condition())
+    }
+
+    func testPreviewSharesPreparationButAnExplicitOpenKeepsTheOriginalSelection() throws {
+        let first = try committedNode("stored/content.bin")
+        let second = try committedNode("notes.txt")
+        let gate = PreviewGate()
+        let coordinator = GitX.HistoryExternalPreviews { _, cancellation in
+            try await gate.load(cancellation: cancellation)
+        }
+        defer {
+            coordinator.close()
+            gate.drain()
+        }
+        var reloads = 0
+        coordinator.updateSelection([first], reload: { reloads += 1 })
+        let loading = try XCTUnwrap(coordinator.previewItem(at: 0))
+        XCTAssertIdentical(coordinator.previewItem(at: 0), loading)
+        var opened: [URL] = []
+        XCTAssertTrue(coordinator.open(tree: first, opener: { opened.append($0); return true }, onError: { XCTFail($0.localizedDescription) }))
+        waitForPreview { gate.pending.count == 1 }
+
+        coordinator.updateSelection([second], reload: { reloads += 1 })
+        let firstLoad = try XCTUnwrap(gate.pending.first)
+        XCTAssertFalse(firstLoad.cancellation.isCancelled)
+        XCTAssertNotNil(coordinator.previewItem(at: 0))
+        waitForPreview { gate.pending.count == 2 }
+        let firstFile = directory.appendingPathComponent("first.bin")
+        try Data(Self.storedText.utf8).write(to: firstFile)
+        gate.deliver(url: firstFile)
+        waitForPreview { opened == [firstFile] }
+        XCTAssertEqual(reloads, 0)
+
+        let previewOnly = try XCTUnwrap(gate.pending.first)
+        coordinator.endPreviewing()
+        XCTAssertTrue(previewOnly.cancellation.isCancelled)
+        XCTAssertNil(coordinator.previewItem(at: 0))
+        XCTAssertEqual(reloads, 0)
+    }
+
+    func testExternalPreviewStreamsAnOrdinaryBlobAndPreservesUntrackedPointerText() async throws {
+        let ordinary = Data(repeating: 0x62, count: 256 * 1024)
+        try ordinary.write(to: directory.appendingPathComponent("ordinary.txt"))
+        try "more-notes.txt".write(to: directory, contents: Self.pointerText)
+        try git(["add", "--", "ordinary.txt", "more-notes.txt"])
+        try git(["commit", "-q", "-m", "Preview ordinary committed blobs"])
+        let worker = GitX.HistoryExternalPreviewWorker()
+        for (name, expected) in [("ordinary.txt", ordinary), ("more-notes.txt", Data(Self.pointerText.utf8))] {
+            let request = try XCTUnwrap(GitX.HistoryFilePreview.externalRequest(for: committedNode(name)))
+            let file = try await worker.prepare(request, cancellation: GitX.StagingReadCancellation())
+            XCTAssertEqual(try Data(contentsOf: file.url), expected)
+        }
+    }
+
+    func testAnUnavailableObjectReplacesTheLoadingItemAndRefusesOpen() throws {
+        let node = try committedNode("model.bin")
+        let previews = GitX.HistoryExternalPreviews()
+        defer { previews.close() }
+        var reloads = 0
+        previews.updateSelection([node], reload: { reloads += 1 })
+        let loading = try XCTUnwrap(previews.previewItem(at: 0))
+        XCTAssertEqual(loading.previewItemTitle, "Loading model.bin…")
+        var error: Error?
+        XCTAssertTrue(previews.open(tree: node, opener: { _ in
+            XCTFail("An unavailable object must not be opened")
+            return false
+        }, onError: { error = $0 }))
+        waitForPreview { reloads == 1 && error != nil }
+        let failed = try XCTUnwrap(previews.previewItem(at: 0))
+        XCTAssertEqual(failed.previewItemTitle, "Couldn’t preview model.bin")
+        let explanation = try String(contentsOf: XCTUnwrap(failed.previewItemURL), encoding: .utf8)
+        XCTAssertTrue(explanation.contains("Download the Git LFS content"))
+        XCTAssertEqual(error?.localizedDescription, "Download the Git LFS content (12.4 MB), then try again.")
+    }
+
+    func testQuickLookCanReadThePreviewItemOffTheMainActor() async {
+        let item = GitX.HistoryExternalPreviewFile(url: directory).quickLookItem(title: "Loading…")
+        let (url, title) = await Task.detached {
+            let preview: any QLPreviewItem = item
+            return (preview.previewItemURL, preview.previewItemTitle)
+        }.value
+        XCTAssertEqual(url, directory)
+        XCTAssertEqual(title, "Loading…")
     }
 
     func testSizeLimitedLFSReadsSkipDigestButFileReadsStillVerify() throws {

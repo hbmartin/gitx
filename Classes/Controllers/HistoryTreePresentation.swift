@@ -224,6 +224,25 @@ final class HistoryTreePresentation: NSObject {
 /// never construct file URLs from missing temporary paths.
 @objc(PBHistoryFilePreview)
 final class HistoryFilePreview: NSObject {
+    static func externalRequest(for tree: PBGitTree) -> HistoryExternalPreviewRequest? {
+        guard let node = tree as? HistoryCommittedTreeNode,
+              let path = IndexFilePresentation.safePath(rawPath: node.rawPath),
+              let revision = node.sha,
+              let executablePath = PBGitBinary.path(),
+              let gitDirectoryPath = node.repository?.gitURL()?.path
+        else { return nil }
+        return HistoryExternalPreviewRequest(
+            repository: QuickLookGitRepositoryDescriptor(
+                executablePath: executablePath,
+                gitDirectoryPath: gitDirectoryPath,
+                workingDirectoryPath: node.repository?.workingDirectoryURL()?.path
+            ),
+            revision: revision,
+            rawPath: node.rawPath,
+            path: path
+        )
+    }
+
     @objc(urlForTree:)
     static func url(for tree: PBGitTree) -> URL? {
         if let raw = (tree as? HistoryCommittedTreeNode)?.rawPath, IndexFilePresentation.safePath(rawPath: raw) == nil {
