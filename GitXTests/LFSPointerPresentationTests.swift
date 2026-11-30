@@ -134,6 +134,27 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(try String(contentsOfFile: preview, encoding: .utf8), Self.storedText)
     }
 
+    func testFullTreeQuickLookShowsCommittedUntrackedPointerText() throws {
+        let previous = PBApplicationSettings.changedFilesOnly
+        PBApplicationSettings.changedFilesOnly = false
+        defer { PBApplicationSettings.changedFilesOnly = previous }
+
+        let root = try PBHistoryTreePresentation(repository: repository).tree(for: headCommit())
+        let nodes = try XCTUnwrap(root.children as? [PBGitTree])
+        let notes = try XCTUnwrap(nodes.first { $0.path == "notes.txt" })
+        let coordinator = GitX.HistoryExternalPreviews()
+        defer { coordinator.close() }
+        coordinator.updateSelection([notes], reload: nil)
+        var item = coordinator.previewItem(at: 0)
+        waitForPreview {
+            item = coordinator.previewItem(at: 0)
+            return item?.previewItemURL?.lastPathComponent == "notes.txt"
+        }
+        let url = try XCTUnwrap(item?.previewItemURL)
+        XCTAssertEqual(try Data(contentsOf: url), Data(Self.pointerText.utf8))
+        withExtendedLifetime(root) {}
+    }
+
     func testHistoryQuickLookShowsALoadingItemBeforeAStoredFile() throws {
         let previous = PBApplicationSettings.changedFilesOnly
         PBApplicationSettings.changedFilesOnly = true
