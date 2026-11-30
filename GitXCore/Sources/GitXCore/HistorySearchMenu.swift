@@ -1,5 +1,3 @@
-import Foundation
-
 /// One row of the history search field's menu, in display order.
 public enum HistorySearchMenuRow: Equatable, Sendable {
     case mode(HistorySearchMode, isSelected: Bool)
