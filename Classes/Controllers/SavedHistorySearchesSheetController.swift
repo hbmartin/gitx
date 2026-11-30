@@ -339,7 +339,10 @@ extension SavedHistorySearchesSheetController: NSTableViewDataSource, NSTableVie
 
     func control(_: NSControl, textView _: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         guard commandSelector == #selector(NSResponder.insertNewline(_:)) else { return false }
-        panel.makeFirstResponder(nil)
+        if panel.makeFirstResponder(nil), hasUnacknowledgedRenameRejection {
+            hasUnacknowledgedRenameRejection = false
+            Self.logger.info("Displayed the refused Saved Searches rename after Return")
+        }
         return true
     }
 }

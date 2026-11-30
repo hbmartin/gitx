@@ -36,6 +36,7 @@ nonisolated struct HistoryExternalPreviewRequest: Sendable {
 
 private nonisolated enum HistoryExternalPreviewError: LocalizedError {
     case invalidBlob
+    case unavailableFile
     case unavailableLFS(LFSPointer)
     case invalidLFS(LFSPointer)
     case cannotOpen(String)
@@ -44,6 +45,8 @@ private nonisolated enum HistoryExternalPreviewError: LocalizedError {
         switch self {
         case .invalidBlob:
             "Git did not return a complete file for this revision."
+        case .unavailableFile:
+            "The selected file could not be located in this revision."
         case let .unavailableLFS(pointer):
             "Download the Git LFS content (\(LFSPresentation.byteCount(pointer.size))), then try again."
         case let .invalidLFS(pointer):
@@ -277,6 +280,22 @@ final class HistoryExternalPreviews: NSObject {
         }
     }
 
+    private enum SelectionItem {
+        case committed(HistoryExternalPreviewRequest)
+        case unavailable(String)
+        case other(PBGitTree)
+
+        init(tree: PBGitTree) {
+            if let request = HistoryFilePreview.externalRequest(for: tree) {
+                self = .committed(request)
+            } else if HistoryFilePreview.isCommittedFile(tree) {
+                self = .unavailable(tree.displayPath ?? "file")
+            } else {
+                self = .other(tree)
+            }
+        }
+    }
+
     private final class Entry {
         let id = UUID()
         let cancellation = StagingReadCancellation()
@@ -284,10 +303,18 @@ final class HistoryExternalPreviews: NSObject {
         var prepared: HistoryExternalPreviewFile?
         var item: (any QLPreviewItem & Sendable)?
         var open: OpenAction?
+
+        /// A prepared file and its Quick Look item describe the same version of the file.
+        func invalidateEditedFile() -> Bool {
+            guard let prepared, !prepared.isCurrent else { return false }
+            self.prepared = nil
+            item = nil
+            return true
+        }
     }
 
     private let load: Loader
-    private var selection: [PBGitTree] = []
+    private var selection: [SelectionItem] = []
     private var previewKeys: Set<HistoryExternalPreviewRequest.Key> = []
     private var entries: [HistoryExternalPreviewRequest.Key: Entry] = [:]
     private var reload: (() -> Void)?
@@ -310,9 +337,12 @@ final class HistoryExternalPreviews: NSObject {
     @objc(updateSelection:reload:)
     func updateSelection(_ trees: [PBGitTree], reload: (() -> Void)?) {
         guard !isClosed else { return }
-        selection = trees
+        selection = trees.map(SelectionItem.init)
         self.reload = reload
-        previewKeys = Set(trees.compactMap { HistoryFilePreview.externalRequest(for: $0)?.key })
+        previewKeys = Set(selection.compactMap { item in
+            guard case let .committed(request) = item else { return nil }
+            return request.key
+        })
         for (key, entry) in entries where !previewKeys.contains(key) && entry.open == nil {
             entry.cancellation.cancel()
             entries[key] = nil
@@ -335,40 +365,51 @@ final class HistoryExternalPreviews: NSObject {
     @objc(previewItemAtIndex:)
     func previewItem(at index: Int) -> (any QLPreviewItem)? {
         guard selection.indices.contains(index) else { return nil }
-        let tree = selection[index]
-        guard let request = HistoryFilePreview.externalRequest(for: tree) else {
+        switch selection[index] {
+        case let .other(tree):
             return HistoryFilePreview.url(for: tree).map { $0 as NSURL }
-        }
-        let entry = entry(for: request.key)
-        if let prepared = entry.prepared, !prepared.isCurrent {
-            entry.prepared = nil
-            entry.item = nil
-        }
-        if entry.item == nil {
-            if let prepared = entry.prepared {
-                entry.item = prepared.quickLookItem()
-            } else {
-                entry.item = Self.placeholder(title: "Loading \(request.fileName)…", message: "Preparing this revision’s file for Quick Look.")
-                start(request, entry: entry)
+        case let .unavailable(name):
+            return Self.placeholder(title: "Couldn’t preview \(name)", message: HistoryExternalPreviewError.unavailableFile.localizedDescription)
+        case let .committed(request):
+            let entry = entry(for: request.key)
+            _ = entry.invalidateEditedFile()
+            if entry.item == nil {
+                startPreview(request, entry: entry)
             }
+            return entry.item
         }
-        return entry.item
     }
 
     @objc(openTree:opener:onError:)
     func open(tree: PBGitTree, opener: @escaping (URL) -> Bool, onError: @escaping (Error) -> Void) -> Bool {
-        guard let request = HistoryFilePreview.externalRequest(for: tree) else { return false }
+        guard HistoryFilePreview.isCommittedFile(tree) else { return false }
         guard !isClosed else { return true }
+        guard let request = HistoryFilePreview.externalRequest(for: tree) else {
+            Self.logger.debug("Cannot open a committed History file without its path and revision")
+            onError(HistoryExternalPreviewError.unavailableFile)
+            return true
+        }
         let action = OpenAction(open: opener, fail: onError)
         let entry = entry(for: request.key)
-        if let prepared = entry.prepared, prepared.isCurrent {
+        let invalidated = entry.invalidateEditedFile()
+        if let prepared = entry.prepared {
             action.deliver(prepared, fileName: request.fileName)
         } else {
-            entry.prepared = nil
             entry.open = action
-            start(request, entry: entry)
+            if invalidated, previewKeys.contains(request.key) {
+                Self.logger.debug("Refreshing Quick Look after an external edit")
+                startPreview(request, entry: entry)
+                reload?()
+            } else {
+                start(request, entry: entry)
+            }
         }
         return true
+    }
+
+    private func startPreview(_ request: HistoryExternalPreviewRequest, entry: Entry) {
+        entry.item = Self.placeholder(title: "Loading \(request.fileName)…", message: "Preparing this revision’s file for Quick Look.")
+        start(request, entry: entry)
     }
 
     private func entry(for key: HistoryExternalPreviewRequest.Key) -> Entry {

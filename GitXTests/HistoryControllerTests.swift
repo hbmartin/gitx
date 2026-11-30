@@ -5672,6 +5672,7 @@ final class HistoryControllerTests: XCTestCase, @unchecked Sendable {
                 WorkspaceOpenRecorder.openedURLs = []
             }
             historyController.openSelectedFile(self)
+            XCTAssertTrue(waitForCondition { !WorkspaceOpenRecorder.openedURLs.isEmpty }, "Open should deliver the prepared committed file")
             let opened = try XCTUnwrap(WorkspaceOpenRecorder.openedURLs.first)
             XCTAssertTrue(opened.isFileURL)
             XCTAssertTrue(FileManager.default.fileExists(atPath: opened.path))

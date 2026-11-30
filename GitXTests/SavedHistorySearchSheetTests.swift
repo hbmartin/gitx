@@ -298,6 +298,44 @@ final class SavedHistorySearchSheetTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(store.library.search(id: original.id)?.name, "Grace")
     }
 
+    func testDoneAndSearchActOnTheFirstClickAfterAReturnRenameRejection() throws {
+        let original = try store.save(name: "Ada", query: raw).get()
+        _ = try store.save(name: "Needles", query: pickaxe).get()
+        for apply in [false, true] {
+            var applied: [SavedHistorySearch] = []
+            let sheet = makeManageSheet(onApply: { applied.append($0) })
+            window.makeKeyAndOrderFront(nil)
+            sheet.present(for: window)
+            defer {
+                if window.attachedSheet === sheet.panel {
+                    window.endSheet(sheet.panel)
+                    sheet.panel.orderOut(nil)
+                }
+            }
+            sheet.tableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+            let cell = try XCTUnwrap(sheet.tableView.view(atColumn: 0, row: 0, makeIfNecessary: true) as? NSTableCellView)
+            let field = try XCTUnwrap(cell.textField)
+            XCTAssertTrue(sheet.panel.makeFirstResponder(field))
+            let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+            editor.insertText("Needles", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+            XCTAssertTrue(sheet.control(field, textView: editor, doCommandBy: #selector(NSResponder.insertNewline(_:))))
+            XCTAssertIdentical(window.attachedSheet, sheet.panel)
+            XCTAssertTrue(sheet.messageField.stringValue.contains("Needles"))
+            if !apply {
+                try attachScreenshot(of: sheet.panel, named: "Saved Searches - Rename Refused After Return")
+            }
+
+            if apply {
+                sheet.applySelected(nil)
+            } else {
+                sheet.done(nil)
+            }
+            XCTAssertNil(window.attachedSheet)
+            XCTAssertEqual(applied.map(\.name), apply ? ["Ada"] : [])
+            XCTAssertEqual(store.library.search(id: original.id)?.name, "Ada")
+        }
+    }
+
     func testDoneAndSearchHonorARenameRejectedBeforeTheButtonAction() throws {
         let original = try store.save(name: "Ada", query: raw).get()
         _ = try store.save(name: "Needles", query: pickaxe).get()
