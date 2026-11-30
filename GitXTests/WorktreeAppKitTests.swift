@@ -2221,7 +2221,7 @@ final class WorktreeAppKitTests: XCTestCase {
         controller.removeWorktree(item)
         sheet = try await waitForSheet(in: window)
         try clickSheetButton("Remove", in: sheet)
-        sheet = try await waitForSheet(in: window, containing: "Remove Anyway")
+        sheet = try await waitForSheet(in: window, containing: "Remove Anyway", restoreForeground: true)
         try attachScreenshot(of: sheet, named: "Worktrees-Force-Confirmation-Sheet")
         try clickSheetButton("Cancel", in: sheet)
         await waitUntil { window.attachedSheet == nil }
@@ -2229,7 +2229,7 @@ final class WorktreeAppKitTests: XCTestCase {
         controller.removeWorktree(item)
         sheet = try await waitForSheet(in: window)
         try clickSheetButton("Remove", in: sheet)
-        sheet = try await waitForSheet(in: window, containing: "Remove Anyway")
+        sheet = try await waitForSheet(in: window, containing: "Remove Anyway", restoreForeground: true)
         try clickSheetButton("Remove Anyway", in: sheet)
         await waitUntil { service.worktree(forBranch: "refs/heads/topic") == nil }
         XCTAssertFalse(FileManager.default.fileExists(atPath: tree.path))
