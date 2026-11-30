@@ -414,6 +414,15 @@ def execute_parallel(root, path, payload, args, commands, selection, env, prior_
         nonlocal cancelled
         cancelled = signum
 
+    def terminate_interrupted_children():
+        nonlocal sent_interrupt
+        if not cancelled or sent_interrupt:
+            return
+        sent_interrupt = True
+        for process, _ in running.values():
+            if process.poll() is None:
+                process.terminate()
+
     def snapshot():
         nonlocal snapshot_wait
         try:
@@ -444,11 +453,7 @@ def execute_parallel(root, path, payload, args, commands, selection, env, prior_
                 completed[name] = (prepared, status)
                 if status and not observed_failure and not sent_interrupt:
                     observed_failure = (status, {"name": name})
-            if cancelled and not sent_interrupt:
-                sent_interrupt = True
-                for process, _ in running.values():
-                    if process.poll() is None:
-                        process.terminate()
+            terminate_interrupted_children()
 
             if completed:
                 # A child can finish while its peer still holds the build lease.
@@ -456,9 +461,11 @@ def execute_parallel(root, path, payload, args, commands, selection, env, prior_
                 try:
                     after = snapshot()
                 except session.ResourceBusy:
-                    if observed_failure:
-                        return (stopped, last_failure) if stopped else observed_failure
-                    raise
+                    if not cancelled:
+                        if observed_failure:
+                            return (stopped, last_failure) if stopped else observed_failure
+                        raise
+                    after = None
                 if after is not None:
                     for name, (prepared, status) in completed.items():
                         status, step = record_check(root, path, payload, name, *prepared, status, after=after)
@@ -466,6 +473,8 @@ def execute_parallel(root, path, payload, args, commands, selection, env, prior_
                             stopped, last_failure = status, step
                     completed.clear()
             if cancelled:
+                # The signal can arrive while capturing or recording completed results.
+                terminate_interrupted_children()
                 for name, (process, prepared) in running.items():
                     status = process.wait()
                     completed[name] = (prepared, 128 - status if status < 0 else status)

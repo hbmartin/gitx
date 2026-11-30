@@ -259,6 +259,47 @@ class VerificationSchedulingTests(unittest.TestCase):
         self.assertEqual([(check["name"], check["status"]) for check in payload["interruption"]["unrecordedChecks"]],
                          [("static", "passed")])
 
+    def test_interrupt_during_completed_snapshot_terminates_live_peer_before_waiting(self):
+        current = {"head": "candidate"}
+        root = pathlib.Path("/tmp")
+        for snapshot_is_busy in (False, True):
+            with self.subTest(snapshot_is_busy=snapshot_is_busy):
+                completed, peer = mock.Mock(), mock.Mock()
+                completed.poll.return_value = 0
+                peer.poll.return_value = None
+                peer.wait.return_value = -signal.SIGTERM
+
+                def inputs(*_):
+                    if completed.poll.called:
+                        signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+                        if snapshot_is_busy:
+                            raise session.ResourceBusy("/fixture", {"runId": "holder"})
+                    return current
+
+                payload = {"runId": "reader", "inputsBefore": current,
+                           "selectedChecks": ["static", "core", "stage-debug"]}
+                with mock.patch.object(workflow.subprocess, "Popen", side_effect=[completed, peer]), \
+                        mock.patch.object(workflow, "permitted_check", return_value=True), \
+                        mock.patch.object(workflow, "offscreen_environment", return_value={}), \
+                        mock.patch.object(workflow, "parallel_inputs", side_effect=inputs), \
+                        mock.patch.object(workflow, "record_check", return_value=(0, {})) as record, \
+                        mock.patch.object(workflow.time, "sleep"):
+                    status, _ = workflow.execute_parallel(
+                        root, root / "workflow.json", payload, SimpleNamespace(timeout=2, resume=None),
+                        [("static", ["true"]), ("core", ["true"]), ("stage-debug", ["true"])],
+                        {"toolchain": "test"}, {}, {}, None)
+                self.assertEqual(status, 130)
+                self.assertEqual(
+                    [call for call in peer.mock_calls if call in (mock.call.terminate(), mock.call.wait())],
+                    [mock.call.terminate(), mock.call.wait()],
+                )
+                self.assertEqual(record.call_count, 0 if snapshot_is_busy else 1)
+                interruption = payload["interruption"]
+                self.assertEqual(interruption["notStartedChecks"], ["stage-debug"])
+                recorded = [(check["name"], check["status"]) for check in interruption["unrecordedChecks"]]
+                expected = [("static", "passed"), ("core", "interrupted")] if snapshot_is_busy else [("core", "interrupted")]
+                self.assertEqual(recorded, expected)
+
     def test_interruption_during_output_close_is_recorded_before_publication(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
