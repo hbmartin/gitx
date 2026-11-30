@@ -298,6 +298,47 @@ final class SavedHistorySearchSheetTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(store.library.search(id: original.id)?.name, "Grace")
     }
 
+    func testDoneAndSearchHonorARenameRejectedBeforeTheButtonAction() throws {
+        let original = try store.save(name: "Ada", query: raw).get()
+        _ = try store.save(name: "Needles", query: pickaxe).get()
+        for apply in [false, true] {
+            var applied: [SavedHistorySearch] = []
+            let sheet = makeManageSheet(onApply: { applied.append($0) })
+            window.makeKeyAndOrderFront(nil)
+            sheet.present(for: window)
+            sheet.tableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+            let cell = try XCTUnwrap(sheet.tableView.view(atColumn: 0, row: 0, makeIfNecessary: true) as? NSTableCellView)
+            let field = try XCTUnwrap(cell.textField)
+            XCTAssertTrue(sheet.panel.makeFirstResponder(field))
+            let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+            editor.insertText("Needles", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+            XCTAssertTrue(sheet.panel.makeFirstResponder(nil))
+            XCTAssertFalse(sheet.messageField.isHidden)
+
+            if apply {
+                sheet.applySelected(nil)
+            } else {
+                sheet.done(nil)
+            }
+            XCTAssertIdentical(window.attachedSheet, sheet.panel)
+            XCTAssertTrue(applied.isEmpty)
+            XCTAssertEqual(store.library.search(id: original.id)?.name, "Ada")
+            XCTAssertTrue(sheet.messageField.stringValue.contains("Needles"))
+            if window.attachedSheet === sheet.panel {
+                try attachScreenshot(of: sheet.panel, named: "Saved Searches - Refused Rename")
+                if apply {
+                    sheet.applySelected(nil)
+                } else {
+                    sheet.done(nil)
+                }
+            }
+            XCTAssertNil(window.attachedSheet)
+            if apply {
+                XCTAssertEqual(applied.map(\.id), [original.id])
+            }
+        }
+    }
+
     func testCorruptLibraryCanBeBackedUpFromItsOwnSheet() throws {
         let original = Data([0xFF, 0x00, 0x7B])
         defaults.set(original, forKey: "PBSavedHistorySearches")

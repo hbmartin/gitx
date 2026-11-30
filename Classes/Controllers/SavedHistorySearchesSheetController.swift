@@ -28,7 +28,7 @@ final class SavedHistorySearchesSheetController: NSObject {
     private let backupButton = NSButton()
     let messageField = NSTextField(wrappingLabelWithString: "")
     private(set) var searches: [SavedHistorySearch] = []
-    private var renameAccepted = true
+    private var hasUnacknowledgedRenameRejection = false
     private var displayedLibraryIssue: SavedHistorySearchStoreIssue?
     private weak var hostWindow: NSWindow?
     /// Keeps the controller alive while its sheet is open.
@@ -57,6 +57,7 @@ final class SavedHistorySearchesSheetController: NSObject {
     }
 
     func present(for window: NSWindow) {
+        hasUnacknowledgedRenameRejection = false
         hostWindow = window
         presentedSelf = self
         reload()
@@ -223,7 +224,7 @@ final class SavedHistorySearchesSheetController: NSObject {
     }
 
     @objc func applySelected(_: Any?) {
-        guard finishRename() else { return }
+        guard finishRenameForAction() else { return }
         guard let search = selectedSearch else { return }
         Self.logger.info("Running saved history search \(search.name, privacy: .private) from the Saved Searches sheet")
         close()
@@ -231,7 +232,7 @@ final class SavedHistorySearchesSheetController: NSObject {
     }
 
     @objc func done(_: Any?) {
-        guard finishRename() else { return }
+        guard finishRenameForAction() else { return }
         close()
     }
 
@@ -256,9 +257,13 @@ final class SavedHistorySearchesSheetController: NSObject {
         }
     }
 
-    private func finishRename() -> Bool {
-        renameAccepted = true
-        return panel.makeFirstResponder(nil) && renameAccepted
+    private func finishRenameForAction() -> Bool {
+        guard panel.makeFirstResponder(nil) else { return false }
+        // Mouse-down may already have moved focus from the editor before the action arrives.
+        guard hasUnacknowledgedRenameRejection else { return true }
+        hasUnacknowledgedRenameRejection = false
+        Self.logger.info("Kept the Saved Searches sheet open after a refused rename")
+        return false
     }
 
     private func close() {
@@ -273,9 +278,10 @@ final class SavedHistorySearchesSheetController: NSObject {
         guard name != search.name else { return }
         switch store.rename(id: search.id, to: name) {
         case .success:
+            hasUnacknowledgedRenameRejection = false
             show(nil)
         case let .failure(issue):
-            renameAccepted = false
+            hasUnacknowledgedRenameRejection = true
             show(issue.message)
             tableView.reloadData(forRowIndexes: IndexSet(integer: row), columnIndexes: IndexSet(integer: 0))
         }
@@ -322,6 +328,10 @@ extension SavedHistorySearchesSheetController: NSTableViewDataSource, NSTableVie
         updateButtons()
     }
 
+    func controlTextDidBeginEditing(_: Notification) {
+        hasUnacknowledgedRenameRejection = false
+    }
+
     func controlTextDidEndEditing(_ notification: Notification) {
         guard let field = notification.object as? NSTextField else { return }
         rename(row: tableView.row(for: field), to: field.stringValue)
@@ -329,7 +339,7 @@ extension SavedHistorySearchesSheetController: NSTableViewDataSource, NSTableVie
 
     func control(_: NSControl, textView _: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         guard commandSelector == #selector(NSResponder.insertNewline(_:)) else { return false }
-        _ = finishRename()
+        panel.makeFirstResponder(nil)
         return true
     }
 }
