@@ -149,6 +149,7 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
         var reads: [(includeWorkflowRuns: Bool, after: ForgePageCursor?)] = []
         var stepReads = 0
         var beforeReturning: (@Sendable () async -> Void)?
+        var beforeReturningSteps: (@Sendable () async throws -> Void)?
         var permissionsURL: URL?
 
         func readCapability() async throws -> ForgeOperationCapability {
@@ -172,6 +173,7 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
 
         func steps(of _: ForgeWorkflowJob) async throws -> ForgeWorkflowReadPage<ForgeWorkflowPage<ForgeWorkflowStep>> {
             stepReads += 1
+            try await beforeReturningSteps?()
             return ForgeWorkflowReadPage(value: stepPage, isPartial: stepPageIsPartial, permissionsURL: nil)
         }
 
@@ -832,6 +834,176 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
         view.outlineView.selectRowIndexes(IndexSet(integer: suiteRow), byExtendingSelection: false)
         XCTAssertEqual(view.loadMoreButton.title, "Load More Jobs")
         XCTAssertTrue(view.loadMoreButton.isEnabled)
+    }
+
+    func testStepRateLimitPausesAllChecksReadsUntilTheDeadline() throws {
+        let reader = FakeReader()
+        let job = try WorkflowFixture.job("build", .running)
+        let suite = try WorkflowFixture.suite("ci", .failed, jobs: [job])
+        reader.snapshots = try [.success(WorkflowFixture.snapshot([suite], next: ForgePageCursor("suites")))]
+        let service = ForgeWorkflowInspectionService(reader: reader)
+        var now = Date(timeIntervalSince1970: 1_800_000_000)
+        let deadline = now.addingTimeInterval(30)
+        reader.beforeReturningSteps = { throw ForgeWorkflowInspectionError.rateLimited(until: deadline) }
+        var sleep: CheckedContinuation<Void, Never>?
+        let view = try ForgeWorkflowChecksView(
+            service: service,
+            pullRequest: WorkflowFixture.pullRequest(),
+            now: { now },
+            waitForCooldown: { duration in
+                XCTAssertEqual(duration, .seconds(30))
+                await withCheckedContinuation { sleep = $0 }
+            }
+        )
+        let window = host(view)
+        defer {
+            sleep?.resume()
+            window.close()
+        }
+        var availability: [Bool] = []
+        view.onChecksAvailability = { availability.append($0) }
+        view.start()
+        waitUntil { view.inspection != nil }
+        let node = try XCTUnwrap(view.roots.first?.children.first)
+        view.outlineView.expandItem(node)
+        waitUntil {
+            guard case let .message(message) = node.children.first?.kind else { return false }
+            return message.hasPrefix("Couldn’t load steps:")
+        }
+        XCTAssertFalse(view.refreshButton.isEnabled)
+        XCTAssertFalse(view.loadMoreButton.isEnabled)
+        XCTAssertEqual(availability, [true])
+        XCTAssertTrue(view.statusLabel.stringValue.hasPrefix("Rate limited until"))
+        XCTAssertNotNil(sleep)
+        guard let resume = sleep else { return }
+        try attachScreenshot(of: view, named: "Workflow Checks - Job Step Cooldown")
+
+        view.refresh(nil)
+        view.loadMore(nil)
+        view.outlineView.collapseItem(node)
+        view.outlineView.expandItem(node)
+        XCTAssertEqual(reader.reads.count, 1)
+        XCTAssertTrue(node.loadsStepsOnExpand)
+        XCTAssertEqual(reader.stepReads, 1)
+
+        reader.beforeReturningSteps = nil
+        reader.stepPage = try ForgeWorkflowPage(items: [ForgeWorkflowStep(number: 1, name: "Build", outcome: .succeeded)])
+        now = deadline
+        sleep = nil
+        resume.resume()
+        waitUntil { view.refreshButton.isEnabled && view.loadMoreButton.isEnabled }
+        view.outlineView.collapseItem(node)
+        view.outlineView.expandItem(node)
+        waitUntil {
+            guard case let .step(step) = node.children.first?.kind else { return false }
+            return step.name == "Build"
+        }
+        XCTAssertEqual(reader.stepReads, 2)
+    }
+
+    func testFailedPaginationLeavesAVisibleStepRetryForTheRetainedJob() throws {
+        let reader = FakeReader()
+        let job = try WorkflowFixture.job("build", .running)
+        let suite = try WorkflowFixture.suite("ci", .failed, jobs: [job])
+        reader.snapshots = try [
+            .success(WorkflowFixture.snapshot([suite], next: ForgePageCursor("suites"))),
+            .failure(ForgeWorkflowInspectionError.readFailed("Pagination failed")),
+        ]
+        let stepGate = StepReadGate()
+        reader.beforeReturningSteps = { try await stepGate.wait() }
+        let service = ForgeWorkflowInspectionService(reader: reader)
+        let view = try ForgeWorkflowChecksView(service: service, pullRequest: WorkflowFixture.pullRequest())
+        let window = host(view)
+        defer {
+            stepGate.finish(.failure(CancellationError()))
+            window.close()
+        }
+        view.start()
+        waitUntil { view.inspection != nil }
+        let node = try XCTUnwrap(view.roots.first?.children.first)
+        view.outlineView.expandItem(node)
+        waitUntil { stepGate.isWaiting }
+        view.loadMore(nil)
+        waitUntil { view.statusLabel.stringValue.contains("Pagination failed") }
+        XCTAssertIdentical(view.roots.first?.children.first, node)
+        reader.beforeReturningSteps = nil
+        stepGate.finish(.failure(ForgeWorkflowInspectionError.readFailed("Earlier step result")))
+        waitUntil { node.loadsStepsOnExpand }
+        guard case let .message(message) = node.children.first?.kind else {
+            return XCTFail("Expected a visible retry message")
+        }
+        XCTAssertTrue(message.contains("reopen"))
+        XCTAssertTrue(view.statusLabel.stringValue.contains("Pagination failed"))
+        XCTAssertTrue(view.outlineView.isItemExpanded(node))
+        try attachScreenshot(of: view, named: "Workflow Checks - Retry Steps After Pagination")
+        view.outlineView.collapseItem(node)
+        view.outlineView.expandItem(node)
+        waitUntil {
+            guard case let .message(message) = node.children.first?.kind else { return false }
+            return message == "No steps"
+        }
+        XCTAssertEqual(reader.stepReads, 2)
+    }
+
+    func testStepThrottleFromAReplacedOutlineDoesNotPauseTheNewInspection() throws {
+        let reader = FakeReader()
+        let job = try WorkflowFixture.job("build", .running)
+        let suite = try WorkflowFixture.suite("ci", .failed, jobs: [job])
+        reader.snapshots = try [
+            .success(WorkflowFixture.snapshot([suite])),
+            .success(WorkflowFixture.snapshot([suite])),
+        ]
+        let gate = StepReadGate()
+        reader.beforeReturningSteps = { try await gate.wait() }
+        let service = ForgeWorkflowInspectionService(reader: reader)
+        let view = try ForgeWorkflowChecksView(service: service, pullRequest: WorkflowFixture.pullRequest())
+        let window = host(view)
+        defer {
+            gate.finish(.failure(CancellationError()))
+            window.close()
+        }
+        view.start()
+        waitUntil { view.inspection != nil }
+        let original = try XCTUnwrap(view.roots.first?.children.first)
+        view.outlineView.expandItem(original)
+        waitUntil { gate.isWaiting }
+        view.refresh(nil)
+        waitUntil { view.refreshButton.isEnabled && view.roots.first?.children.first !== original }
+        let current = try XCTUnwrap(view.roots.first?.children.first)
+        reader.beforeReturningSteps = nil
+        gate.finish(.failure(ForgeWorkflowInspectionError.rateLimited(until: nil)))
+
+        view.outlineView.expandItem(current)
+        waitUntil {
+            guard case let .message(message) = current.children.first?.kind else { return false }
+            return message == "No steps"
+        }
+        XCTAssertEqual(reader.stepReads, 2)
+        XCTAssertTrue(view.refreshButton.isEnabled)
+        XCTAssertTrue(view.statusLabel.isHidden)
+    }
+
+    @MainActor
+    private final class StepReadGate {
+        private var pending: CheckedContinuation<Void, Error>?
+        private var terminal: Result<Void, Error>?
+
+        var isWaiting: Bool {
+            pending != nil
+        }
+
+        func wait() async throws {
+            if let terminal {
+                return try terminal.get()
+            }
+            try await withCheckedThrowingContinuation { pending = $0 }
+        }
+
+        func finish(_ result: Result<Void, Error>) {
+            terminal = result
+            pending?.resume(with: result)
+            pending = nil
+        }
     }
 
     func testChecksViewLoadsMoreSuitesAndJobsAndReportsFailures() throws {

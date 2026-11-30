@@ -114,6 +114,40 @@ final class ForgeWorkflowOutlineNode: NSObject {
     }
 }
 
+private struct ForgeWorkflowStepPresentation {
+    let steps: [ForgeWorkflowStep]
+    let message: String?
+    let allowsRetry: Bool
+
+    init(_ result: Result<ForgeWorkflowStepsResult, Error>) {
+        switch result {
+        case let .success(value):
+            steps = value.steps
+            allowsRetry = !value.isComplete
+            message = if !value.isComplete {
+                "Some steps could not be loaded."
+            } else {
+                value.steps.isEmpty ? "No steps" : nil
+            }
+        case let .failure(error):
+            steps = []
+            message = "Couldn’t load steps: \(error.localizedDescription)"
+            allowsRetry = true
+        }
+    }
+}
+
+private struct ForgeWorkflowCooldown {
+    let deadline: Date
+    let message: String
+
+    init(until: Date?, now: Date) {
+        deadline = until ?? now.addingTimeInterval(60)
+        let time = until.map { $0.formatted(date: .omitted, time: .shortened) }
+        message = time.map { "Rate limited until \($0)" } ?? "Rate limited by GitHub"
+    }
+}
+
 /// The workflow runs, jobs and steps of a pull request's head commit (ADR 0015). Steps load when a job is
 /// expanded. Reruns and logs stay on GitHub: every button opens a page there.
 @MainActor
@@ -130,7 +164,8 @@ final class ForgeWorkflowChecksView: NSView, NSOutlineViewDataSource, NSOutlineV
     private(set) var roots: [ForgeWorkflowOutlineNode] = []
     private var loadToken = 0
     private var isLoadingChecks = false
-    private var rateLimitedUntil: Date?
+    private var checksStatus: String?
+    private var cooldown: ForgeWorkflowCooldown?
     private var rateLimitRecovery: Task<Void, Never>?
     var onChecksAvailability: ((Bool) -> Void)?
 
@@ -187,9 +222,6 @@ final class ForgeWorkflowChecksView: NSView, NSOutlineViewDataSource, NSOutlineV
             do {
                 let inspection = try await service.inspect(pullRequest, refresh: refresh)
                 guard let self, token == loadToken else { return }
-                rateLimitedUntil = nil
-                rateLimitRecovery?.cancel()
-                refreshButton.toolTip = nil
                 apply(inspection)
             } catch {
                 guard let self, token == loadToken else { return }
@@ -278,41 +310,62 @@ final class ForgeWorkflowChecksView: NSView, NSOutlineViewDataSource, NSOutlineV
               node.loadsStepsOnExpand,
               case let .job(job) = node.kind
         else { return }
+        guard !isRateLimited else {
+            if node.children.isEmpty {
+                node.children = [ForgeWorkflowOutlineNode(.message("Collapse and reopen after the rate limit to try again."))]
+            }
+            return
+        }
         node.loadsStepsOnExpand = false
         if node.children.isEmpty {
             node.children = [ForgeWorkflowOutlineNode(.message("Loading steps…"))]
         }
         let token = loadToken
         Task { @MainActor [weak self, service] in
-            var children: [ForgeWorkflowOutlineNode]
-            let isComplete: Bool
+            let result: Result<ForgeWorkflowStepsResult, Error>
             do {
-                let result = try await service.steps(of: job)
-                isComplete = result.isComplete
-                children = result.steps.map { ForgeWorkflowOutlineNode(.step($0)) }
-                if !isComplete {
-                    children.append(ForgeWorkflowOutlineNode(.message("Some steps could not be loaded.")))
-                } else if children.isEmpty {
-                    children = [ForgeWorkflowOutlineNode(.message("No steps"))]
-                }
+                result = try .success(await service.steps(of: job))
             } catch {
-                isComplete = false
-                children = [ForgeWorkflowOutlineNode(.message("Couldn’t load steps: \(error.localizedDescription)"))]
+                result = .failure(error)
             }
-            guard let self, roots.contains(where: { $0.children.contains { $0 === node } }) else { return }
-            guard token == loadToken else {
-                node.loadsStepsOnExpand = true
-                return
-            }
-            let wasExpanded = outlineView.isItemExpanded(node)
-            node.children = children
-            outlineView.reloadItem(node, reloadChildren: true)
-            if wasExpanded {
-                outlineView.expandItem(node)
-            }
-            // A later user expansion can retry. Reloading this expansion must not start another request.
-            node.loadsStepsOnExpand = !isComplete
+            self?.finishSteps(result, for: node, token: token)
         }
+    }
+
+    private func finishSteps(_ result: Result<ForgeWorkflowStepsResult, Error>, for node: ForgeWorkflowOutlineNode, token: Int) {
+        guard roots.lazy.flatMap(\.children).contains(where: { $0 === node }) else { return }
+        guard token == loadToken else {
+            Self.logger.debug("Discarded a superseded workflow step result for a retained job")
+            let steps = node.children.filter {
+                if case .step = $0.kind {
+                    return true
+                }
+                return false
+            }
+            let retry = ForgeWorkflowOutlineNode(.message("Steps weren’t loaded. Collapse and reopen to try again."))
+            displayStepChildren(steps + [retry], for: node, allowsRetry: true)
+            return
+        }
+        let presentation = ForgeWorkflowStepPresentation(result)
+        var children = presentation.steps.map { ForgeWorkflowOutlineNode(.step($0)) }
+        if let message = presentation.message {
+            children.append(ForgeWorkflowOutlineNode(.message(message)))
+        }
+        if case let .failure(error) = result, case let ForgeWorkflowInspectionError.rateLimited(until) = error {
+            applyCooldown(until: until)
+        }
+        displayStepChildren(children, for: node, allowsRetry: presentation.allowsRetry)
+    }
+
+    private func displayStepChildren(_ children: [ForgeWorkflowOutlineNode], for node: ForgeWorkflowOutlineNode, allowsRetry: Bool) {
+        let wasExpanded = outlineView.isItemExpanded(node)
+        node.children = children
+        outlineView.reloadItem(node, reloadChildren: true)
+        if wasExpanded {
+            outlineView.expandItem(node)
+        }
+        // Only a user expansion can retry, including after a reload restores an expanded row.
+        node.loadsStepsOnExpand = allowsRetry
     }
 
     // MARK: Actions
@@ -344,7 +397,7 @@ final class ForgeWorkflowChecksView: NSView, NSOutlineViewDataSource, NSOutlineV
     }
 
     private var isRateLimited: Bool {
-        rateLimitedUntil.map { $0 > now() } ?? false
+        cooldown.map { $0.deadline > now() } ?? false
     }
 
     func updateButtons() {
@@ -417,32 +470,40 @@ final class ForgeWorkflowChecksView: NSView, NSOutlineViewDataSource, NSOutlineV
     private func fail(_ error: Error) {
         onChecksAvailability?(false)
         if case let ForgeWorkflowInspectionError.rateLimited(until) = error {
-            let deadline = until ?? now().addingTimeInterval(60)
-            rateLimitedUntil = deadline
-            let time = until.map { $0.formatted(date: .omitted, time: .shortened) }
-            showStatus(time.map { "Rate limited until \($0)" } ?? "Rate limited by GitHub", busy: false)
-            refreshButton.toolTip = statusLabel.stringValue
-            rateLimitRecovery?.cancel()
-            rateLimitRecovery = Task { [weak self, now, waitForCooldown] in
-                while deadline > now() {
-                    do { try await waitForCooldown(.seconds(max(0, deadline.timeIntervalSince(now())))) } catch { return }
-                    guard !Task.isCancelled else { return }
-                }
-                guard let self, !Task.isCancelled, self.rateLimitedUntil == deadline else { return }
-                self.rateLimitedUntil = nil
-                self.refreshButton.toolTip = nil
-                self.updateButtons()
-            }
+            applyCooldown(until: until)
+            showStatus(nil, busy: false)
+        } else {
+            showStatus("Couldn’t load checks: \(error.localizedDescription)", busy: false)
+        }
+    }
+
+    private func applyCooldown(until: Date?) {
+        let next = ForgeWorkflowCooldown(until: until, now: now())
+        let deadline = next.deadline
+        if let cooldown, cooldown.deadline >= deadline {
             return
         }
-        showStatus("Couldn’t load checks: \(error.localizedDescription)", busy: false)
+        cooldown = next
+        Self.logger.notice("Paused workflow reads after a rate limit")
+        updateButtons()
+        renderStatus()
+        rateLimitRecovery?.cancel()
+        rateLimitRecovery = Task { [weak self, now, waitForCooldown] in
+            while deadline > now() {
+                do { try await waitForCooldown(.seconds(max(0, deadline.timeIntervalSince(now())))) } catch { return }
+                guard !Task.isCancelled else { return }
+            }
+            guard let self, !Task.isCancelled, self.cooldown?.deadline == deadline else { return }
+            self.cooldown = nil
+            self.updateButtons()
+            self.renderStatus()
+        }
     }
 
     private func showStatus(_ message: String?, busy: Bool) {
+        checksStatus = message
         isLoadingChecks = busy
         updateButtons()
-        statusLabel.stringValue = message ?? ""
-        statusLabel.isHidden = message == nil
         if busy {
             spinner.isHidden = false
             spinner.startAnimation(nil)
@@ -450,6 +511,17 @@ final class ForgeWorkflowChecksView: NSView, NSOutlineViewDataSource, NSOutlineV
             spinner.stopAnimation(nil)
             spinner.isHidden = true
         }
+        renderStatus()
+    }
+
+    private func renderStatus() {
+        let cooldownMessage = isRateLimited ? cooldown?.message : nil
+        refreshButton.toolTip = cooldownMessage
+        let message = isLoadingChecks ? checksStatus : (cooldownMessage ?? checksStatus)
+        let value = message ?? ""
+        guard statusLabel.stringValue != value || statusLabel.isHidden != (message == nil) else { return }
+        statusLabel.stringValue = value
+        statusLabel.isHidden = message == nil
         if let message {
             NSAccessibility.post(element: self, notification: .announcementRequested, userInfo: [
                 .announcement: message,
