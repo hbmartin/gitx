@@ -1,8 +1,7 @@
-import AppKit
 import CryptoKit
 import Darwin
 import GitXCore
-import Quartz
+import QuickLookUI
 import Synchronization
 
 // swiftlint:disable:next unused_import -- Logger interpolation requires OSLog.
