@@ -2231,20 +2231,20 @@ final class WorktreeAppKitTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: tree.path))
         XCTAssertFalse(try fixture.git(["rev-parse", "refs/heads/topic"]).isEmpty)
         controller.pruneWorktrees(nil)
-        sheet = try await waitForSheet(in: window, containing: "Nothing to prune")
+        sheet = try await waitForSheet(in: window, containing: "Nothing to prune", restoreForeground: true)
         try clickSheetButton("OK", in: sheet)
         await waitUntil { window.attachedSheet == nil }
         try await operation(.addExisting(path: fixture.linked.path, branch: "topic"), service: service)
         try FileManager.default.removeItem(at: fixture.linked)
         controller.pruneWorktrees(nil)
-        sheet = try await waitForSheet(in: window, containing: "Prune these worktrees?")
+        sheet = try await waitForSheet(in: window, containing: "Prune these worktrees?", restoreForeground: true)
         XCTAssertTrue(descendants(sheet.contentView).compactMap { $0 as? NSTextField }.contains { $0.stringValue.contains("linked") })
         try attachScreenshot(of: sheet, named: "Worktrees-Prune-Dry-Run-Sheet")
         try clickSheetButton("Cancel", in: sheet)
         await waitUntil { window.attachedSheet == nil }
         XCTAssertNotNil(service.worktree(forBranch: "refs/heads/topic"))
         controller.pruneWorktrees(nil)
-        sheet = try await waitForSheet(in: window)
+        sheet = try await waitForSheet(in: window, containing: "Prune these worktrees?", restoreForeground: true)
         try clickSheetButton("Prune", in: sheet)
         await waitUntil { service.worktree(forBranch: "refs/heads/topic") == nil }
         XCTAssertEqual(try fixture.git(["rev-parse", "HEAD"]), head)
@@ -3395,9 +3395,19 @@ final class WorktreeAppKitTests: XCTestCase {
         }
     }
 
-    private func waitUntil(_ condition: @escaping @MainActor () -> Bool, file: StaticString = #filePath, line: UInt = #line) async {
+    private func waitUntil(
+        _ condition: @escaping @MainActor () -> Bool, restoreForegroundFor window: NSWindow? = nil,
+        file: StaticString = #filePath, line: UInt = #line
+    ) async {
         let deadline = ContinuousClock.now + .seconds(15)
+        var windowToRestore = window
         while !condition(), ContinuousClock.now < deadline {
+            if let owner = windowToRestore, owner.isVisible, !NSApp.isActive {
+                // The explicit foreground fixture models returning to its own queued consent once.
+                windowToRestore = nil
+                await activateWorktreeTestApplication(file: file, line: line)
+                owner.makeKeyAndOrderFront(nil)
+            }
             try? await Task.sleep(for: .milliseconds(10))
         }
         XCTAssertTrue(condition(), file: file, line: line)
@@ -3417,13 +3427,15 @@ final class WorktreeAppKitTests: XCTestCase {
         return "Active: \(NSApp.isActive), hidden: \(NSApp.isHidden), XCTest configuration: \(ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil)\nFrontmost: \(frontmost?.bundleIdentifier ?? "unknown") pid=\(frontmost?.processIdentifier ?? 0)\nOwner attached sheet: \(window.attachedSheet != nil), visible: \(window.isVisible), key: \(window.isKeyWindow), main: \(window.isMainWindow), miniaturized: \(window.isMiniaturized)\nVisible ordered windows:\n\(visible)"
     }
 
-    private func waitForSheet(in window: NSWindow, containing title: String? = nil, file: StaticString = #filePath, line: UInt = #line) async throws -> NSWindow {
+    private func waitForSheet(
+        in window: NSWindow, containing title: String? = nil, restoreForeground: Bool = false, file: StaticString = #filePath, line: UInt = #line
+    ) async throws -> NSWindow {
         let initialState = presentationWaitState(window)
         let expected: @MainActor () -> Bool = {
             guard let sheet = window.attachedSheet else { return false }
             return title.map { title in self.descendants(sheet.contentView).contains { ($0 as? NSButton)?.title == title || ($0 as? NSTextField)?.stringValue == title } } ?? true
         }
-        await waitUntil(expected, file: file, line: line)
+        await waitUntil(expected, restoreForegroundFor: restoreForeground ? window : nil, file: file, line: line)
         if !expected() {
             let current = window.attachedSheet.map(sheetText) ?? "No attached sheet"
             let evidence = "Expected sheet containing: \(title ?? "any sheet")\nBefore waiting:\n\(initialState)\nAfter waiting:\n\(presentationWaitState(window))\nCurrent sheet:\n\(current)"

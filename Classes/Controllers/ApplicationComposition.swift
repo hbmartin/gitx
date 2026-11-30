@@ -115,6 +115,8 @@ final nonisolated class ApplicationComposition: NSObject {
     }
 
     @objc(startupUserDefaults)
+    // ApplicationController.m calls this Objective-C selector.
+    // swiftlint:disable:next unused_declaration
     static func startupUserDefaults() -> UserDefaults {
         // Stop an invalid test launch before it can write to the real preferences.
         try! startupUserDefaults(environment: ProcessInfo.processInfo.environment)

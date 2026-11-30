@@ -2415,16 +2415,16 @@ class VerificationWorkflowTests(unittest.TestCase):
                 for index, marker in enumerate(markers)}
 
     def test_native_ci_keeps_complete_check_commands_and_budgets(self):
-        commands = [
-            'scripts/xcodebuild.sh --run-id "verify-correctness-${{ github.run_id }}-${{ github.run_attempt }}" test correctness',
-            'scripts/xcodebuild.sh --run-id "verify-analyze-${{ github.run_id }}-${{ github.run_attempt }}" analyze',
-        ]
-        for command in commands:
+        commands = {
+            'scripts/xcodebuild.sh --run-id "verify-correctness-${{ github.run_id }}-${{ github.run_attempt }}" test correctness': 75,
+            'scripts/xcodebuild.sh --run-id "verify-analyze-${{ github.run_id }}-${{ github.run_attempt }}" analyze': 120,
+        }
+        for command, minutes in commands.items():
             with self.subTest(command=command):
                 matching = [body for body in self.jobs().values() if command in body]
                 self.assertEqual(len(matching), 1)
                 self.assertIn('runs-on: macos-26', matching[0])
-                self.assertIn('timeout-minutes: 75', matching[0])
+                self.assertIn(f'timeout-minutes: {minutes}', matching[0])
                 self.assertIn('xcode-version: "26.6"', matching[0])
 
     def test_native_ci_checks_have_independent_jobs_and_a_required_gate(self):

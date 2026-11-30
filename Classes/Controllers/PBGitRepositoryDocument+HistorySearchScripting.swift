@@ -1,4 +1,4 @@
-import AppKit
+import Foundation
 import GitXCore
 
 // SwiftLint analyze misclassifies this import; Logger requires it at compile time.
