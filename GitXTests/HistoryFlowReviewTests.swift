@@ -366,6 +366,31 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         try attachScreenshot(of: adapter, named: "Flow diagnostics explain analysis limits")
     }
 
+    func testEmptyReportShowsOmittedFilesInsideTheVisibleOverlay() throws {
+        let adapter = try makeAdapter()
+        window?.setContentSize(NSSize(width: 540, height: 260))
+        let empty = try FlowDeltaAnalyzer().analyze(RevisionComparison(base: Self.base, target: Self.target, files: []))
+        let omitted = HistoryFlowDiagnosticInput(
+            severity: .warning, path: "Missing.swift", message: "Download its Git LFS content.", code: .resourceLimit
+        )
+        adapter.display(empty, omitting: [omitted])
+        adapter.layoutSubtreeIfNeeded()
+        let warning = try XCTUnwrap(control(NSTextView.self, "History.Flow.EmptyDiagnostics", in: adapter))
+        XCTAssertFalse(warning.isHiddenOrHasHiddenAncestor)
+        XCTAssertTrue(warning.string.contains("Missing.swift: Download its Git LFS content."))
+        XCTAssertEqual(warning.accessibilityLabel(), warning.string)
+        XCTAssertTrue(adapter.reviewView.isHiddenOrHasHiddenAncestor)
+        try attachScreenshot(of: adapter, named: "History Flow - Empty Report with Omitted Files")
+
+        try adapter.display(Self.report(), omitting: [omitted])
+        XCTAssertTrue(warning.isHiddenOrHasHiddenAncestor)
+        XCTAssertEqual(warning.string, "")
+        let banner = try XCTUnwrap(control(NSTextField.self, "History.Flow.Diagnostics", in: adapter))
+        XCTAssertFalse(banner.isHiddenOrHasHiddenAncestor)
+        XCTAssertTrue(banner.stringValue.contains("Missing.swift:"))
+        try attachScreenshot(of: adapter, named: "History Flow - Report with Omitted Files")
+    }
+
     // MARK: Main menu
 
     func testViewMenuOffersEveryFlowReviewCommand() throws {

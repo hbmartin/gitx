@@ -1620,10 +1620,15 @@ final class HistoryControllerTests: XCTestCase, @unchecked Sendable {
         try fixture.git(["add", ".gitattributes", "Missing.swift"])
         try commitAndReloadHistory("add a missing LFS source")
         selectCommitForFlowAnalysis(revision: "HEAD")
-        let banner = try XCTUnwrap(descendant(identifier: "History.Flow.Diagnostics", in: flowView) as? NSTextField)
+        let banner = try XCTUnwrap(descendant(identifier: "History.Flow.EmptyDiagnostics", in: flowView) as? NSTextView)
         XCTAssertTrue(waitForCondition(timeout: 10) {
-            !banner.isHiddenOrHasHiddenAncestor && banner.stringValue.contains("Missing.swift:")
+            !banner.isHiddenOrHasHiddenAncestor && banner.string.contains("Missing.swift:")
         })
+        let container = try XCTUnwrap(banner.superview)
+        XCTAssertNotNil(sequence(first: container, next: { $0.superview }).first { $0 is NSVisualEffectView },
+                        "The omission warning belongs to the visible empty-state overlay")
+        XCTAssertTrue(banner.accessibilityLabel()?.contains("Missing.swift:") == true)
+        try attachScreenshot(of: flowView, named: "History-Flow-All-Files-Omitted")
         XCTAssertTrue(reviewView.isHiddenOrHasHiddenAncestor)
     }
 
