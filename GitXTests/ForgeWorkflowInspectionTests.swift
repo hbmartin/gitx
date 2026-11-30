@@ -874,7 +874,7 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
         XCTAssertFalse(view.loadMoreButton.isEnabled)
         XCTAssertEqual(availability, [true])
         XCTAssertTrue(view.statusLabel.stringValue.hasPrefix("Rate limited until"))
-        XCTAssertNotNil(sleep)
+        waitUntil { sleep != nil }
         guard let resume = sleep else { return }
         try attachScreenshot(of: view, named: "Workflow Checks - Job Step Cooldown")
 
