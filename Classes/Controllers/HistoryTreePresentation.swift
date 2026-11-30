@@ -224,23 +224,42 @@ final class HistoryTreePresentation: NSObject {
 /// never construct file URLs from missing temporary paths.
 @objc(PBHistoryFilePreview)
 final class HistoryFilePreview: NSObject {
+    static func isCommittedFile(_ tree: PBGitTree) -> Bool {
+        tree.leaf && !(tree is PBWorkingTree)
+    }
+
     static func externalRequest(for tree: PBGitTree) -> HistoryExternalPreviewRequest? {
-        guard let node = tree as? HistoryCommittedTreeNode,
-              let path = IndexFilePresentation.safePath(rawPath: node.rawPath),
-              let revision = node.sha,
+        guard isCommittedFile(tree),
+              let rawPath = (tree as? HistoryCommittedTreeNode)?.rawPath ?? fullTreePath(for: tree),
+              let path = IndexFilePresentation.safePath(rawPath: rawPath),
+              let revision = tree.sha, !revision.isEmpty,
               let executablePath = PBGitBinary.path(),
-              let gitDirectoryPath = node.repository?.gitURL()?.path
+              let repository = tree.repository,
+              let gitDirectoryPath = repository.gitURL()?.path
         else { return nil }
         return HistoryExternalPreviewRequest(
             repository: QuickLookGitRepositoryDescriptor(
                 executablePath: executablePath,
                 gitDirectoryPath: gitDirectoryPath,
-                workingDirectoryPath: node.repository?.workingDirectoryURL()?.path
+                workingDirectoryPath: repository.workingDirectoryURL()?.path
             ),
             revision: revision,
-            rawPath: node.rawPath,
+            rawPath: rawPath,
             path: path
         )
+    }
+
+    /// Full-tree nodes carry one Git name per level. Join the names without filesystem normalization.
+    private static func fullTreePath(for tree: PBGitTree) -> Data? {
+        var components: [String] = []
+        var node = tree
+        while let parent = node.parent {
+            guard let name = node.path, !name.isEmpty, name != ".", name != "..", !name.contains("/") else { return nil }
+            components.append(name)
+            node = parent
+        }
+        guard !node.leaf, node.path?.isEmpty == true, !components.isEmpty else { return nil }
+        return Data(components.reversed().joined(separator: "/").utf8)
     }
 
     @objc(urlForTree:)

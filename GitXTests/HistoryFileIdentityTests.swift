@@ -1,4 +1,5 @@
 import AppKit
+@testable import GitX
 import XCTest
 
 @MainActor
@@ -95,6 +96,48 @@ final class HistoryFileIdentityTests: XCTestCase {
         }
     }
 
+    func testFullTreeExternalPreviewKeepsByteDistinctNestedNames() throws {
+        try fixture { directory in
+            PBApplicationSettings.changedFilesOnly = false
+            let names = ["folder/caf\u{00E9}.txt", "folder/cafe\u{0301}.txt"]
+            let paths = names.map { Data($0.utf8) }
+            let blobs = try names.map { try blob($0, directory: directory) }
+            try put(Array(zip(paths, blobs)), directory: directory)
+            try GitXTestGitFixture.run(["commit", "-q", "-m", "byte-distinct nested paths"], in: directory)
+            let repository = try XCTUnwrap(GitXTestGitRepository(url: directory))
+            defer { repository.revisionList?.cleanup() }
+            let presentation = PBHistoryTreePresentation(repository: repository)
+            let root = try presentation.tree(for: headCommit(in: repository))
+            let folders = try XCTUnwrap(root.children as? [PBGitTree])
+            let folder = try XCTUnwrap(folders.first)
+            let leaves = try XCTUnwrap(folder.children as? [PBGitTree])
+            XCTAssertEqual(leaves.count, 2)
+            let previews = GitX.HistoryExternalPreviews()
+            defer { previews.close() }
+            previews.updateSelection(leaves, reload: nil)
+            XCTAssertEqual((0 ..< leaves.count).map { previews.previewItem(at: $0)?.previewItemTitle }, leaves.map {
+                "Loading \($0.path ?? "")…"
+            })
+            var received: [Data] = []
+            for leaf in leaves {
+                let handled = previews.open(tree: leaf, opener: { url in
+                    do { try received.append(Data(contentsOf: url)) } catch { XCTFail(error.localizedDescription) }
+                    return false
+                }, onError: { _ in })
+                XCTAssertTrue(handled)
+                if !handled {
+                    return
+                }
+            }
+            let deadline = Date().addingTimeInterval(5)
+            while received.count != 2, Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            XCTAssertEqual(Set(received), Set(paths))
+            withExtendedLifetime(root) {}
+        }
+    }
+
     func testRenamedCommittedFilesRetainTheirOriginAndStatusSortOrdersCurrentPaths() throws {
         try fixture { directory in
             let contents = try blob("renamed contents\n", directory: directory)
@@ -144,6 +187,19 @@ final class HistoryFileIdentityTests: XCTestCase {
             XCTAssertNil(unsafe.perform(NSSelectorFromString("tmpFileNameForContents")))
             XCTAssertNil(PBHistoryFilePreview.url(for: unsafe))
             XCTAssertFalse(PBHistoryFileOpening.open(tree: unsafe, outline: nil, item: nil, opener: { _ in XCTFail("Unsafe leaf reached opener"); return true }))
+            let previews = GitX.HistoryExternalPreviews { _, _ in
+                XCTFail("An unsupported filename must never reach the worker")
+                throw CancellationError()
+            }
+            defer { previews.close() }
+            previews.updateSelection([unsafe], reload: nil)
+            XCTAssertEqual(previews.previewItem(at: 0)?.previewItemTitle, "Couldn’t preview f\\xFF")
+            var error: Error?
+            XCTAssertTrue(previews.open(tree: unsafe, opener: { _ in
+                XCTFail("An unsupported filename must never reach the opener")
+                return false
+            }, onError: { error = $0 }))
+            XCTAssertEqual(error?.localizedDescription, "The selected file could not be located in this revision.")
             XCTAssertEqual(safe.contents, "literal contents")
             XCTAssertEqual(safe.textContents(), "literal contents")
             XCTAssertFalse(safe.blame().isEmpty)

@@ -467,6 +467,91 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(reloads, 0)
     }
 
+    func testReopeningAnEditedTemporaryFileReplacesTheQuickLookItem() throws {
+        let tree = try committedNode("stored/content.bin")
+        let gate = PreviewGate()
+        let previews = GitX.HistoryExternalPreviews { _, cancellation in
+            try await gate.load(cancellation: cancellation)
+        }
+        defer {
+            previews.close()
+            gate.drain()
+        }
+        let originalURL = directory.appendingPathComponent("original.txt")
+        let replacementURL = directory.appendingPathComponent("replacement.txt")
+        try Data(Self.storedText.utf8).write(to: originalURL)
+        try Data(Self.storedText.utf8).write(to: replacementURL)
+        var reloads = 0
+        var opened: [URL] = []
+        previews.updateSelection([tree], reload: { reloads += 1 })
+        let opener: (URL) -> Bool = { opened.append($0); return true }
+        let onError: (Error) -> Void = { XCTFail($0.localizedDescription) }
+        XCTAssertTrue(previews.open(tree: tree, opener: opener, onError: onError))
+        waitForPreview { gate.pending.count == 1 }
+        guard gate.pending.count == 1 else { return }
+        gate.deliver(url: originalURL)
+        waitForPreview { opened == [originalURL] }
+        XCTAssertEqual(previews.previewItem(at: 0)?.previewItemURL, originalURL)
+
+        try Data("External edit".utf8).write(to: originalURL)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1000)], ofItemAtPath: originalURL.path)
+        XCTAssertTrue(previews.open(tree: tree, opener: opener, onError: onError))
+        XCTAssertEqual(reloads, 2, "Reload Quick Look as soon as the displayed file is invalidated")
+        let loading = try XCTUnwrap(previews.previewItem(at: 0))
+        XCTAssertEqual(loading.previewItemTitle, "Loading content.bin…")
+        XCTAssertNotEqual(loading.previewItemURL, originalURL)
+        XCTAssertIdentical(previews.previewItem(at: 0), loading)
+
+        waitForPreview { gate.pending.count == 1 }
+        guard gate.pending.count == 1 else { return }
+        gate.deliver(url: replacementURL)
+        waitForPreview { opened == [originalURL, replacementURL] }
+        XCTAssertEqual(reloads, 3)
+        let verified = try XCTUnwrap(previews.previewItem(at: 0)?.previewItemURL)
+        XCTAssertEqual(verified, replacementURL)
+        XCTAssertEqual(try Data(contentsOf: verified), Data(Self.storedText.utf8))
+    }
+
+    func testFullTreeOpenAndQuickLookSharePreparationAndKeepTheOriginalRequest() throws {
+        let previous = PBApplicationSettings.changedFilesOnly
+        PBApplicationSettings.changedFilesOnly = false
+        defer { PBApplicationSettings.changedFilesOnly = previous }
+        let root = try PBHistoryTreePresentation(repository: repository).tree(for: headCommit())
+        let nodes = try XCTUnwrap(root.children as? [PBGitTree])
+        let folder = try XCTUnwrap(nodes.first { $0.path == "stored" })
+        let leaves = try XCTUnwrap(folder.children as? [PBGitTree])
+        let stored = try XCTUnwrap(leaves.first { $0.path == "content.bin" })
+        let notes = try XCTUnwrap(nodes.first { $0.path == "notes.txt" })
+        let coordinator = GitX.HistoryExternalPreviews()
+        defer { coordinator.close() }
+        var opened: [Data] = []
+        var openedURL: URL?
+        defer {
+            if let openedURL {
+                try? FileManager.default.removeItem(at: openedURL.deletingLastPathComponent())
+            }
+        }
+        var reloads = 0
+        coordinator.updateSelection([stored], reload: { reloads += 1 })
+        XCTAssertEqual(coordinator.previewItem(at: 0)?.previewItemTitle, "Loading content.bin…")
+        guard coordinator.open(tree: stored, opener: { url in
+            openedURL = url
+            do { try opened.append(Data(contentsOf: url)) } catch { XCTFail(error.localizedDescription) }
+            return true
+        }, onError: { XCTFail($0.localizedDescription) }) else {
+            XCTFail("The coordinator must own Open for a full-tree committed file")
+            return
+        }
+
+        coordinator.updateSelection([notes], reload: { reloads += 1 })
+        XCTAssertEqual(coordinator.previewItem(at: 0)?.previewItemTitle, "Loading notes.txt…")
+        waitForPreview { opened.count == 1 && reloads == 1 }
+        XCTAssertEqual(opened, [Data(Self.storedText.utf8)])
+        let url = try XCTUnwrap(coordinator.previewItem(at: 0)?.previewItemURL)
+        XCTAssertEqual(try Data(contentsOf: url), Data(Self.pointerText.utf8))
+        withExtendedLifetime(root) {}
+    }
+
     func testExternalPreviewStreamsAnOrdinaryBlobAndPreservesUntrackedPointerText() async throws {
         let ordinary = Data(repeating: 0x62, count: 256 * 1024)
         try ordinary.write(to: directory.appendingPathComponent("ordinary.txt"))
