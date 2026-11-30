@@ -70,6 +70,11 @@ struct ForgeWorkflowReadPage<Value: Sendable>: Sendable {
     let permissionsURL: URL?
 }
 
+struct ForgeWorkflowStepsResult: Equatable, Sendable {
+    let steps: [ForgeWorkflowStep]
+    let isComplete: Bool
+}
+
 /// The reads a workflow inspection makes, so its decisions are testable without the network.
 protocol ForgeWorkflowReading: Sendable {
     /// The repository every read is bound to.
@@ -152,7 +157,11 @@ final class ForgeWorkflowInspectionService {
 
     private let reader: any ForgeWorkflowReading
     private var inspections: [ForgeCommitID: ForgeWorkflowInspection] = [:]
-    private var cachedCapability: ForgeOperationCapability?
+    private var capabilityRevision = 0
+    private var cachedCapability: ForgeOperationCapability? {
+        didSet { capabilityRevision &+= 1 }
+    }
+
     private var deniedCommits: Set<ForgeCommitID> = []
     private var steps: [ForgeObjectID: [ForgeWorkflowStep]] = [:]
     private var refreshGenerations: [ForgeCommitID: UInt64] = [:]
@@ -190,6 +199,7 @@ final class ForgeWorkflowInspectionService {
             refreshGenerations[commit] = generation
         }
         let started = generation
+        let startingCapabilityRevision = capabilityRevision
         defer {
             if refresh, refreshGenerations[commit] == started {
                 refreshGenerations[commit] = nil
@@ -241,7 +251,7 @@ final class ForgeWorkflowInspectionService {
             cachedCapability = .unavailable(.missingPermission(.actions))
         } else if evidence?.0 == .success {
             promoteUnverifiedRead(capability)
-        } else if unavailable != .authorizationEvidenceUnavailable {
+        } else if startingCapabilityRevision == capabilityRevision, unavailable != .authorizationEvidenceUnavailable {
             cachedCapability = capability
         }
         inspections[commit] = inspection
@@ -327,24 +337,34 @@ final class ForgeWorkflowInspectionService {
         return merged
     }
 
-    /// Reads a job's steps, all of them, once.
-    func steps(of job: ForgeWorkflowJob) async throws -> [ForgeWorkflowStep] {
+    /// Reads a job's steps and remembers the result only after a complete traversal.
+    func steps(of job: ForgeWorkflowJob) async throws -> ForgeWorkflowStepsResult {
         if let cached = steps[job.id] {
-            return cached
+            return ForgeWorkflowStepsResult(steps: cached, isComplete: true)
         }
         let started = generation
         var page = try await read { try await reader.steps(of: job) }
         var items = page.value.items
+        var isComplete = !page.isPartial
         var cursors: Set<ForgePageCursor> = []
         var numbers = Set(items.map(\.number))
-        while let cursor = page.value.nextCursor, cursors.insert(cursor).inserted {
+        while let cursor = page.value.nextCursor {
+            guard cursors.insert(cursor).inserted else {
+                isComplete = false
+                break
+            }
             guard started == generation else { throw ForgeWorkflowInspectionError.superseded }
             page = try await read { try await reader.steps(of: job, after: cursor) }
+            isComplete = isComplete && !page.isPartial
             items.append(contentsOf: page.value.items.filter { numbers.insert($0.number).inserted })
         }
         guard started == generation else { throw ForgeWorkflowInspectionError.superseded }
-        steps[job.id] = items
-        return items
+        if isComplete {
+            steps[job.id] = items
+        } else {
+            Self.logger.notice("Workflow step read was incomplete after loading \(items.count) steps")
+        }
+        return ForgeWorkflowStepsResult(steps: items, isComplete: isComplete)
     }
 
     /// Forgets every answer, for example after the credential changes.
