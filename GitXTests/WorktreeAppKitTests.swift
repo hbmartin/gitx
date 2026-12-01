@@ -993,9 +993,13 @@ final class WorktreeAppKitTests: XCTestCase {
         try FileManager.default.removeItem(at: gitfile)
         service.refresh()
         await waitUntil { service.worktrees.first { WorktreePaths.identity($0.path) == WorktreePaths.identity(fixture.linked.path) }?.hasBrokenLink == true }
-        let style = try await waitForSheet(in: window, containing: "Absolute Paths")
+        let style = try await waitForSheet(in: window, containing: "Absolute Paths", restoreForeground: true)
         window.endSheet(style, returnCode: .alertFirstButtonReturn)
-        await waitUntil { FileManager.default.fileExists(atPath: gitfile.path) || window.attachedSheet.map { self.descendants($0.contentView).contains { ($0 as? NSButton)?.title == "Reclaim" } } == true }
+        await waitUntil({
+            FileManager.default.fileExists(atPath: gitfile.path) || window.attachedSheet.map {
+                worktreeTestOwnerHasForeground(window) && self.descendants($0.contentView).contains { ($0 as? NSButton)?.title == "Reclaim" }
+            } == true
+        }, restoreForegroundFor: window)
         XCTAssertFalse(FileManager.default.fileExists(atPath: gitfile.path), "A missing ownership anchor must not be reconstructed before separate reclaim consent")
         guard let consent = window.attachedSheet else { return }
         let reclaim = try XCTUnwrap(descendants(consent.contentView).compactMap { $0 as? NSButton }.first { $0.title == "Reclaim" })
@@ -1012,9 +1016,9 @@ final class WorktreeAppKitTests: XCTestCase {
         XCTAssertEqual(try registrationMetadata(administrative), originalMetadata)
         XCTAssertEqual(try fixture.git(["rev-parse", "HEAD"]), originalHead)
         controller.repairWorktreeLinks(nil)
-        let nextStyle = try await waitForSheet(in: window, containing: "Absolute Paths")
+        let nextStyle = try await waitForSheet(in: window, containing: "Absolute Paths", restoreForeground: true)
         window.endSheet(nextStyle, returnCode: .alertFirstButtonReturn)
-        let nextConsent = try await waitForSheet(in: window, containing: "Reclaim")
+        let nextConsent = try await waitForSheet(in: window, containing: "Reclaim", restoreForeground: true)
         window.endSheet(nextConsent, returnCode: .alertFirstButtonReturn)
         await waitUntil { FileManager.default.fileExists(atPath: gitfile.path) && service.worktrees.first { WorktreePaths.identity($0.path) == WorktreePaths.identity(fixture.linked.path) }?.hasBrokenLink == false && window.attachedSheet == nil }
         XCTAssertEqual(try registrationMetadata(administrative), originalMetadata)
@@ -2318,13 +2322,13 @@ final class WorktreeAppKitTests: XCTestCase {
         let tree = try XCTUnwrap(service.worktree(forBranch: "refs/heads/topic"))
         let item = NSMenuItem(); item.representedObject = tree
         controller.lockWorktree(item)
-        var sheet = try await waitForSheet(in: window, containing: "Lock")
+        var sheet = try await waitForSheet(in: window, containing: "Lock", restoreForeground: true)
         try attachScreenshot(of: sheet, named: "Worktrees-Lock-Reason-Sheet")
         try clickSheetButton("Cancel", in: sheet)
         await waitUntil { window.attachedSheet == nil }
         XCTAssertFalse(service.worktree(forBranch: "refs/heads/topic")?.isLocked ?? true)
         controller.lockWorktree(item)
-        sheet = try await waitForSheet(in: window, containing: "Lock")
+        sheet = try await waitForSheet(in: window, containing: "Lock", restoreForeground: true)
         let field = try XCTUnwrap(descendants(sheet.contentView).compactMap { $0 as? NSTextField }.first { $0.placeholderString == "Reason (optional)" })
         field.stringValue = "offline disk"
         try clickSheetButton("Lock", in: sheet)
@@ -2339,13 +2343,13 @@ final class WorktreeAppKitTests: XCTestCase {
         item.representedObject = try XCTUnwrap(service.worktree(forBranch: "refs/heads/topic"))
         try "dirty\n".write(to: fixture.linked.appendingPathComponent("untracked.txt"), atomically: true, encoding: .utf8)
         controller.removeWorktree(item)
-        sheet = try await waitForSheet(in: window)
+        sheet = try await waitForSheet(in: window, restoreForeground: true)
         try attachScreenshot(of: sheet, named: "Worktrees-Remove-Confirmation-Sheet")
         try clickSheetButton("Cancel", in: sheet)
         await waitUntil { window.attachedSheet == nil }
         XCTAssertTrue(FileManager.default.fileExists(atPath: tree.path))
         controller.removeWorktree(item)
-        sheet = try await waitForSheet(in: window)
+        sheet = try await waitForSheet(in: window, restoreForeground: true)
         XCTAssertTrue(NSApp.isActive, "Removal begins with the fixture active")
         try clickSheetButton("Remove", in: sheet)
         XCTAssertTrue(NSApp.isActive, "Removing a worktree keeps GitX active")
@@ -2356,7 +2360,7 @@ final class WorktreeAppKitTests: XCTestCase {
         await waitUntil { window.attachedSheet == nil }
         XCTAssertTrue(FileManager.default.fileExists(atPath: tree.path))
         controller.removeWorktree(item)
-        sheet = try await waitForSheet(in: window)
+        sheet = try await waitForSheet(in: window, restoreForeground: true)
         try clickSheetButton("Remove", in: sheet)
         sheet = try await waitForSheet(in: window, containing: "Remove Anyway", restoreForeground: true)
         try clickSheetButton("Remove Anyway", in: sheet)
@@ -2981,7 +2985,7 @@ final class WorktreeAppKitTests: XCTestCase {
         }
         if let guidanceToDispatch {
             XCTAssertTrue(try NSApp.sendAction(XCTUnwrap(guidanceToDispatch.action), to: controller, from: guidanceToDispatch))
-            let guidance = try await waitForSheet(in: window)
+            let guidance = try await waitForSheet(in: window, restoreForeground: true)
             XCTAssertTrue(sheetText(guidance).contains("A moved worktree needs manual link repair"))
             XCTAssertTrue(sheetText(guidance).contains(WorktreePaths.canonical(movedNested.path)))
             XCTAssertFalse(descendants(guidance.contentView).contains { ($0 as? NSButton)?.title == "Absolute Paths" || ($0 as? NSButton)?.title == "Prune" })
@@ -2999,7 +3003,7 @@ final class WorktreeAppKitTests: XCTestCase {
             } else {
                 controller.repairWorktreeLinks(nil)
             }
-            let notice = try await waitForSheet(in: window)
+            let notice = try await waitForSheet(in: window, restoreForeground: true)
             let text = sheetText(notice)
             XCTAssertTrue(text.contains("A moved worktree needs manual link repair"))
             XCTAssertTrue(text.contains("Its .git link cannot be replaced safely. Restore a regular Git link file before repairing or pruning:"))
