@@ -895,12 +895,13 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
             guard case let .message(message) = node.children.first?.kind else { return false }
             return message.hasPrefix("Couldn’t load steps:")
         }
+        // The job can report failure before the view receives the shared cooldown.
+        waitUntil { sleep != nil }
+        let resume = try XCTUnwrap(sleep)
         XCTAssertFalse(view.refreshButton.isEnabled)
         XCTAssertFalse(view.loadMoreButton.isEnabled)
         XCTAssertEqual(availability, [true])
         XCTAssertTrue(view.statusLabel.stringValue.hasPrefix("Rate limited until"))
-        waitUntil { sleep != nil }
-        guard let resume = sleep else { return }
         try attachScreenshot(of: view, named: "Workflow Checks - Job Step Cooldown")
 
         view.refresh(nil)
