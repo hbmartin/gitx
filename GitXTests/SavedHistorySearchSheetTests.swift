@@ -377,9 +377,44 @@ final class SavedHistorySearchSheetTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    func testRemovingAfterARefusedRenameLetsDoneAndSearchActOnTheFirstClick() throws {
+        let remaining = try store.save(name: "Ada", query: raw).get()
+        for apply in [false, true] {
+            _ = try store.save(name: "Needles", query: pickaxe).get()
+            var applied: [SavedHistorySearch] = []
+            let sheet = makeManageSheet(onApply: { applied.append($0) })
+            sheet.present(for: window)
+            defer {
+                if window.attachedSheet === sheet.panel {
+                    window.endSheet(sheet.panel)
+                    sheet.panel.orderOut(nil)
+                }
+            }
+            sheet.rename(row: 1, to: "Ada")
+            XCTAssertFalse(sheet.messageField.isHidden)
+            sheet.tableView.selectRowIndexes(IndexSet(integer: 1), byExtendingSelection: false)
+            sheet.removeSelected(nil)
+            XCTAssertEqual(sheet.searches.map(\.id), [remaining.id])
+            XCTAssertTrue(sheet.messageField.isHidden)
+            sheet.tableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+            if apply {
+                try attachScreenshot(of: sheet.panel, named: "Saved Searches - Search Ready After Removing A Refused Rename")
+            }
+
+            if apply {
+                sheet.applySelected(nil)
+            } else {
+                sheet.done(nil)
+            }
+            XCTAssertNil(window.attachedSheet)
+            XCTAssertEqual(applied.map(\.id), apply ? [remaining.id] : [])
+        }
+    }
+
     func testCorruptLibraryCanBeBackedUpFromItsOwnSheet() throws {
+        _ = try store.save(name: "Ada", query: raw).get()
+        _ = try store.save(name: "Needles", query: pickaxe).get()
         let original = Data([0xFF, 0x00, 0x7B])
-        defaults.set(original, forKey: "PBSavedHistorySearches")
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -389,6 +424,10 @@ final class SavedHistorySearchSheetTests: XCTestCase, @unchecked Sendable {
             destination = choose
         })
         sheet.present(for: window)
+        sheet.rename(row: 0, to: "Needles")
+        XCTAssertTrue(sheet.messageField.stringValue.contains("already exists"))
+        defaults.set(original, forKey: "PBSavedHistorySearches")
+        notificationCenter.post(name: .savedHistorySearchesDidChange, object: store)
         let button = try XCTUnwrap(button("GitX.SavedSearches.BackUpAndReset", in: sheet.panel.contentView))
         XCTAssertFalse(button.isHidden)
         try attachScreenshot(of: sheet.panel, named: "Saved Searches - Back Up and Reset")
@@ -408,6 +447,8 @@ final class SavedHistorySearchSheetTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(try Data(contentsOf: url), original)
         XCTAssertTrue(sheet.messageField.isHidden)
         XCTAssertTrue(button.isHidden)
+        sheet.done(nil)
+        XCTAssertNil(window.attachedSheet)
     }
 
     func testCancellingNativeBackupKeepsTheCorruptLibrary() throws {
