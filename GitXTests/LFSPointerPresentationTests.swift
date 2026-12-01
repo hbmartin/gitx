@@ -228,12 +228,16 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
         controller.treeController.content = try [committedNode("stored/content.bin")]
         controller.treeController.setSelectionIndexPath(IndexPath(index: 0))
 
-        await activateWorktreeTestApplication()
-        window.makeKeyAndOrderFront(nil)
-        XCTAssertTrue(window.makeFirstResponder(controller.commitList))
-        await waitForPanel { NSApp.isActive && window.isKeyWindow }
-        controller.toggleQLPreviewPanel(self)
-        await waitForPanel { panel.isVisible && panel.currentController as? PBGitHistoryController === controller }
+        func openFromOwner() async {
+            await activateWorktreeTestApplication()
+            window.makeKeyAndOrderFront(nil)
+            XCTAssertTrue(window.makeFirstResponder(controller.commitList))
+            await waitForPanel { NSApp.isActive && window.isKeyWindow }
+            controller.toggleQLPreviewPanel(self)
+            await waitForPanel { panel.isVisible && panel.currentController as? PBGitHistoryController === controller }
+        }
+
+        await openFromOwner()
         await waitForPanel { panel.currentPreviewItem?.previewItemURL?.lastPathComponent == "content.bin" }
         let verified = try XCTUnwrap(panel.currentPreviewItem?.previewItemURL)
         XCTAssertEqual(try Data(contentsOf: verified), Data(Self.storedText.utf8))
@@ -241,9 +245,7 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
         controller.toggleQLPreviewPanel(self)
         await waitForPanel { !panel.isVisible }
 
-        window.makeKeyAndOrderFront(nil)
-        controller.toggleQLPreviewPanel(self)
-        await waitForPanel { panel.isVisible && panel.currentController as? PBGitHistoryController === controller }
+        await openFromOwner()
         controller.closeView()
         closedController = true
         await waitForPanel { !panel.isVisible }

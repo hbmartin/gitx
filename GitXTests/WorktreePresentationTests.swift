@@ -1551,6 +1551,8 @@ func establishHandledWorktreeRepairOffer(_ owner: NSWindowController) -> Bool {
                 XCTAssertFalse(journey.origin.gate.commands.contains { $0.starts(with: ["worktree", "repair"]) })
                 XCTAssertTrue(journey.window.attachedSheet === occupant.window)
                 journey.window.endSheet(occupant.window, returnCode: .alertFirstButtonReturn)
+                await activateWorktreeTestApplication()
+                journey.window.makeKeyAndOrderFront(nil)
                 try await approveChosenRepair(journey)
                 let arguments = ["worktree", "repair", relative ? "--relative-paths" : "--no-relative-paths", WorktreePaths.canonical(journey.fixture.main.path), WorktreePaths.canonical(journey.fixture.linked.path)]
                 await waitUntil { journey.origin.gate.commands.contains(arguments) && journey.origin.service.worktree(forBranch: "refs/heads/topic")?.hasBrokenLink == false }
