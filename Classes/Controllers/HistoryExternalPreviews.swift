@@ -521,6 +521,9 @@ final class HistoryExternalPreviews: NSObject {
             _ = entry.invalidateEditedFile()
             if entry.item == nil {
                 startPreview(request, entry: entry)
+            } else if entry.pending, !entry.wantsPreview {
+                entry.wantsPreview = true
+                admitPreparations()
             }
             return entry.item
         }
@@ -591,6 +594,12 @@ final class HistoryExternalPreviews: NSObject {
             let next = queue.remove(at: index)
             activePreview = next
             prepare(next)
+        } else if activePreview == nil, let opening = activeOpen, opening.entry.wantsPreview,
+                  queue.contains(where: { $0.entry.open != nil })
+        {
+            // The selected file already has a reader. Free the Open slot for the next explicit request.
+            activePreview = opening
+            activeOpen = nil
         }
         if activeOpen == nil, let index = queue.firstIndex(where: { $0.entry.open != nil }) {
             let next = queue.remove(at: index)

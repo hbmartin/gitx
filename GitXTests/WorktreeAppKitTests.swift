@@ -4,6 +4,7 @@ import XCTest
 
 @MainActor
 func activateWorktreeTestApplication(file: StaticString = #filePath, line: UInt = #line) async {
+    guard !Task.isCancelled else { return }
     // Launch Services models an explicit user return even when macOS declines self-activation.
     let configuration = NSWorkspace.OpenConfiguration()
     configuration.activates = true
@@ -2200,6 +2201,34 @@ final class WorktreeAppKitTests: XCTestCase {
         XCTAssertTrue(other.isVisible)
     }
 
+    func testForegroundSheetWaitRestoresAnAlreadyAttachedSheet() async throws {
+        let frame = NSRect(x: 20, y: 20, width: 320, height: 220)
+        let owner = NSWindow(contentRect: frame, styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        let other = NSWindow(contentRect: frame, styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        let alert = NSAlert()
+        alert.messageText = "Already attached"
+        owner.isReleasedWhenClosed = false
+        other.isReleasedWhenClosed = false
+        defer {
+            if owner.attachedSheet === alert.window {
+                owner.endSheet(alert.window)
+            }
+            other.close()
+            owner.close()
+        }
+        owner.orderFront(nil)
+        await activateWorktreeTestApplication()
+        owner.makeKeyAndOrderFront(nil)
+        alert.beginSheetModal(for: owner, completionHandler: nil)
+        await waitUntil { alert.window.isKeyWindow }
+        other.makeKeyAndOrderFront(nil)
+        await waitUntil { NSApp.isActive && other.isKeyWindow }
+
+        let sheet = try await waitForSheet(in: owner, containing: "Already attached", restoreForeground: true)
+        XCTAssertIdentical(sheet, alert.window)
+        XCTAssertTrue(NSApp.isActive && (sheet.isKeyWindow || owner.isKeyWindow))
+    }
+
     func testLockRemovalAndPruneSheetsRequireTheirOwnConfirmation() async throws {
         let fixture = try Fixture()
         defer { fixture.cleanup() }
@@ -3454,30 +3483,42 @@ final class WorktreeAppKitTests: XCTestCase {
         var activating = false
         defer { activation?.cancel() }
         while !condition(), ContinuousClock.now < deadline {
-            if let owner = window, owner.isVisible, !owner.isMiniaturized, owner.attachedSheet == nil,
-               !activating, ContinuousClock.now >= nextAttempt, !NSApp.isActive || !owner.isKeyWindow
+            if let owner = window, owner.isVisible, !owner.isMiniaturized,
+               !activating, ContinuousClock.now >= nextAttempt, !hasForeground(owner)
             {
                 nextAttempt = ContinuousClock.now + .milliseconds(500)
                 print("WORKTREE_CONSENT_FOCUS restoring owner; active=\(NSApp.isActive), key=\(owner.isKeyWindow)")
                 if NSApp.isActive {
-                    owner.makeKeyAndOrderFront(nil)
-                    print("WORKTREE_CONSENT_FOCUS owner now key=\(owner.isKeyWindow)")
+                    restoreForeground(owner)
                 } else {
                     activating = true
                     activation = Task { @MainActor [weak owner] in
                         defer { activating = false }
                         await activateWorktreeTestApplication(file: file, line: line)
                         guard !Task.isCancelled, ContinuousClock.now < deadline,
-                              let owner, owner.isVisible, !owner.isMiniaturized, owner.attachedSheet == nil
+                              let owner, owner.isVisible, !owner.isMiniaturized
                         else { return }
-                        owner.makeKeyAndOrderFront(nil)
-                        print("WORKTREE_CONSENT_FOCUS activation result; active=\(NSApp.isActive), key=\(owner.isKeyWindow)")
+                        restoreForeground(owner)
                     }
                 }
             }
             do { try await Task.sleep(for: .milliseconds(10)) } catch { break }
         }
         XCTAssertTrue(condition(), file: file, line: line)
+    }
+
+    private func hasForeground(_ owner: NSWindow) -> Bool {
+        NSApp.isActive && (owner.isKeyWindow || owner.attachedSheet?.isKeyWindow == true)
+    }
+
+    private func restoreForeground(_ owner: NSWindow) {
+        if let sheet = owner.attachedSheet, sheet.isVisible {
+            owner.orderFront(nil)
+            sheet.makeKey()
+        } else {
+            owner.makeKeyAndOrderFront(nil)
+        }
+        print("WORKTREE_CONSENT_FOCUS restoration result; active=\(NSApp.isActive), ownerKey=\(owner.isKeyWindow), sheetKey=\(owner.attachedSheet?.isKeyWindow == true)")
     }
 
     private func clickSheetButton(_ title: String, in sheet: NSWindow, file: StaticString = #filePath, line: UInt = #line) throws {
@@ -3500,6 +3541,7 @@ final class WorktreeAppKitTests: XCTestCase {
         let initialState = presentationWaitState(window)
         let expected: @MainActor () -> Bool = {
             guard let sheet = window.attachedSheet else { return false }
+            guard !restoreForeground || self.hasForeground(window) else { return false }
             return title.map { title in self.descendants(sheet.contentView).contains { ($0 as? NSButton)?.title == title || ($0 as? NSTextField)?.stringValue == title } } ?? true
         }
         await waitUntil(expected, restoreForegroundFor: restoreForeground ? window : nil, file: file, line: line)

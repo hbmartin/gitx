@@ -590,6 +590,66 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(previews.previewItem(at: 0))
     }
 
+    func testAnActiveOpenCanShareThePreviewSlotAndAdmitAnotherOpen() throws {
+        let first = try committedNode("stored/content.bin")
+        let second = try committedNode("notes.txt")
+        let gate = PreviewGate()
+        let previews = GitX.HistoryExternalPreviews { _, cancellation in
+            try await gate.load(cancellation: cancellation)
+        }
+        defer {
+            previews.close()
+            gate.drain()
+        }
+        let open: (URL) -> Bool = { _ in true }
+        let fail: (Error) -> Void = { XCTFail($0.localizedDescription) }
+        XCTAssertTrue(previews.open(tree: first, opener: open, onError: fail))
+        waitForPreview { gate.pending.count == 1 }
+        let original = try XCTUnwrap(gate.pending.first).cancellation
+
+        previews.updateSelection([first], reload: nil)
+        XCTAssertEqual(previews.previewItem(at: 0)?.previewItemTitle, "Loading content.bin…")
+        XCTAssertTrue(previews.open(tree: second, opener: open, onError: fail))
+        waitForPreview { gate.pending.count == 2 }
+        XCTAssertTrue(gate.pending.first?.cancellation === original)
+        XCTAssertFalse(original.isCancelled)
+    }
+
+    func testAReselectedPendingOpenRegainsItsPreviewSlot() throws {
+        let opening = try committedNode("stored/content.bin")
+        let oldPreview = try committedNode("model.bin")
+        let selected = try committedNode("notes.txt")
+        let gate = PreviewGate()
+        let previews = GitX.HistoryExternalPreviews { _, cancellation in
+            try await gate.load(cancellation: cancellation)
+        }
+        defer {
+            previews.close()
+            gate.drain()
+        }
+        let open: (URL) -> Bool = { _ in true }
+        let fail: (Error) -> Void = { XCTFail($0.localizedDescription) }
+        XCTAssertTrue(previews.open(tree: opening, opener: open, onError: fail))
+        waitForPreview { gate.pending.count == 1 }
+        previews.updateSelection([oldPreview], reload: nil)
+        XCTAssertNotNil(previews.previewItem(at: 0))
+        waitForPreview { gate.pending.count == 2 }
+        let old = try XCTUnwrap(gate.pending.last).cancellation
+
+        previews.updateSelection([selected], reload: nil)
+        let item = try XCTUnwrap(previews.previewItem(at: 0))
+        XCTAssertTrue(previews.open(tree: selected, opener: open, onError: fail))
+        previews.endPreviewing()
+        previews.updateSelection([selected], reload: nil)
+        XCTAssertIdentical(previews.previewItem(at: 0), item)
+        XCTAssertTrue(old.isCancelled)
+        guard gate.pending.count == 2 else { return XCTFail("Expected both slots to be occupied") }
+
+        gate.deliver(url: directory, at: 1)
+        waitForPreview { gate.pending.count == 2 }
+        XCTAssertFalse(try XCTUnwrap(gate.pending.last).cancellation.isCancelled)
+    }
+
     func testHistoryPreviewsTheRecordedSubmoduleCommitWithoutOpeningAFile() throws {
         let previous = PBApplicationSettings.changedFilesOnly
         defer { PBApplicationSettings.changedFilesOnly = previous }
