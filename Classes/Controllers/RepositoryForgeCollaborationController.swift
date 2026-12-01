@@ -561,13 +561,17 @@ final class RepositoryForgeCollaborationController: PBViewController {
             reviewApplicationSession: reviewApplicationSession,
             reviewAccountID: account.id
         )
-        let workflows = ForgeWorkflowInspectionService(reader: ForgeGitHubWorkflowReader(
-            adapter: adapter,
-            accountID: account.id,
-            repository: binding.primaryRepository,
-            capabilities: pullRequestMutationService ?? UnavailableRepositoryPullRequestMutationService(),
-            state: services.githubMutationState
-        ))
+        let workflows = ForgeWorkflowInspectionService(
+            reader: ForgeGitHubWorkflowReader(
+                adapter: adapter,
+                accountID: account.id,
+                repository: binding.primaryRepository,
+                capabilities: pullRequestMutationService ?? UnavailableRepositoryPullRequestMutationService(),
+                state: services.githubMutationState
+            ),
+            credential: account.currentCredential.reference,
+            cooldowns: services.credentialCooldowns
+        )
         workflowInspection = workflows
         readController?.setWorkflowInspector(workflows)
         let session = try RepositoryAttentionSession(

@@ -1717,7 +1717,11 @@ final class ForgeReadSurfaceViewControllerTests: XCTestCase {
             destinationRouter: RecordingDestinationRouter(),
             defaultRevision: .branch(ForgeRefName("main"))
         )
-        controller.workflowInspection = ForgeWorkflowInspectionService(reader: UnavailableWorkflowReader(repository: session.repositoryIdentity))
+        controller.workflowInspection = ForgeWorkflowInspectionService(
+            reader: UnavailableWorkflowReader(repository: session.repositoryIdentity),
+            credential: session.account.currentCredential.reference,
+            cooldowns: ForgeCredentialCooldownRegistry()
+        )
         let window = makeWindow(controller)
         defer { window.close() }
         controller.viewDidAppear()

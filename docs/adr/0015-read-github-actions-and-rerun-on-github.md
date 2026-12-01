@@ -11,6 +11,6 @@ Installations accepted under ADR 0006 do not grant Actions: read until their own
 
 Unverified Read never overrides known evidence. Fine-grained personal access tokens use their reported `actions` permission. Classic tokens and the GitHub CLI read Actions with the full `repo` scope, or with `public_repo` on a public repository.
 
-GitX reads workflow runs only when a pull request inspector or the Attention "Show Failed Jobs…" sheet shows them. Answers are cached per head commit until Refresh or a credential change; nothing polls. While GitHub is rate limiting the credential, Refresh is disabled and says until when.
+GitX reads workflow runs only when a pull request inspector or the Attention "Show Failed Jobs…" sheet shows them. Answers are cached per head commit until Refresh or a Credential change. Both surfaces observe the same Credential Cooldown, even when the originating job row or inspection has since changed. During the cooldown, cached steps remain available and controls for fresh reads show when retry is possible. After expiry, the user can explicitly retry. Opening a new view or receiving a late response from a replaced Credential leaves the current Credential's cooldown intact.
 
 Workflow Run and Workflow Job destinations are GitHub.com-only. They open in the browser and are not part of GitX's own deep links.

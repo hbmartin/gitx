@@ -20,6 +20,10 @@ _Avoid_: Dirty commit, working-tree commit
 The repository perspective for inspecting immutable Commits alongside the selectable Uncommitted Changes entry.
 _Avoid_: History mode, revisions view
 
+**Submodule Entry**:
+A path in a Commit that records the exact Commit of a nested Git repository. The entry stores a commit reference and has no file contents of its own.
+_Avoid_: Submodule file
+
 **Staging Pane**:
 The Details-tab presentation of the Uncommitted Changes entry, used for staging Working State changes and composing the next Commit.
 _Avoid_: Commit view, stage view, commit mode
@@ -113,6 +117,10 @@ _Avoid_: Git account, credential
 **Credential**:
 The single current authorization for a Forge Account, sourced from a GitHub App, GitHub CLI, or personal access token.
 _Avoid_: Account, identity
+
+**Credential Cooldown**:
+The interval during which the Forge has asked GitX to pause requests made with one Credential.
+_Avoid_: Repository cooldown, permission denial
 
 **Unverified Write**:
 A repository capability whose write authority cannot be proven from Credential metadata but may be tested by an explicitly confirmed user operation. It is neither verified permission nor automatic authorization.
