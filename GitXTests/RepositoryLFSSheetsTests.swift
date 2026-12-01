@@ -208,10 +208,18 @@ final class RepositoryLFSSheetsTests: XCTestCase {
         let executable = directory.appendingPathComponent("git")
         try """
         #!/bin/sh
-        echo "$2" >> invocations
-        case "$2" in
-        fetch) \(fetch) ;;
-        checkout) \(checkout) ;;
+        fixture=$(dirname "$0")
+        case "$1 $2" in
+        "lfs version") printf '%s\\n' 'git-lfs/3.8.1 (GitX fixture)' ;;
+        "lfs fetch"|"lfs checkout")
+            cd "$fixture" || exit 1
+            echo "$2" >> invocations
+            case "$2" in
+            fetch) \(fetch) ;;
+            checkout) \(checkout) ;;
+            esac
+            ;;
+        *) exec /usr/bin/git "$@" ;;
         esac
         """.write(to: executable, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
@@ -219,6 +227,7 @@ final class RepositoryLFSSheetsTests: XCTestCase {
         let document = try GitX.PBGitRepositoryDocument(contentsOf: checkoutURL, ofType: PBGitRepositoryDocumentType)
         let host = window()
         let controller = GitX.PBGitWindowController(window: host)
+        controller.lfsStatusExecutableOverride = executable.path
         document.addWindowController(controller)
         XCTAssertNotNil(controller.repository)
         controller.makeLFSDownloadOperation = { _, plan, update in
@@ -305,7 +314,7 @@ final class RepositoryLFSSheetsTests: XCTestCase {
         defer { repository.close() }
         spin(until: "the LFS status") { repository.controller.lfsStatusSnapshot.summary.notDownloadedPaths == paths }
         let snapshot = repository.controller.lfsStatusSnapshot
-        try XCTSkipUnless(snapshot.tool.isAvailable, "The real status requires the supported git-lfs executable")
+        XCTAssertTrue(snapshot.tool.isAvailable, "The fixture executable provides the tool version")
         var announcements: [String] = []
         let post = GitX.AccessibilityAnnouncer.post
         GitX.AccessibilityAnnouncer.post = { message, _ in announcements.append(message) }
@@ -333,6 +342,10 @@ final class RepositoryLFSSheetsTests: XCTestCase {
         XCTAssertEqual(repository.invocations, ["fetch", "checkout"])
         XCTAssertEqual(active.phase, .finished(.checkedOut))
         XCTAssertTrue(announcements.contains("Git LFS content downloaded"))
+        spin(until: "the refreshed LFS status", in: repository.window) {
+            let summary = repository.controller.lfsStatusSnapshot.summary
+            return summary.pointerCount == paths.count && summary.notDownloadedPaths.isEmpty
+        }
         for path in paths {
             let file = repository.directory.appendingPathComponent("checkout", isDirectory: true).appendingPathComponent(path)
             XCTAssertEqual(try Data(contentsOf: file), Self.checkoutPayload, path)

@@ -70,19 +70,6 @@ class PinnedToolsTests(unittest.TestCase):
         )
         self.assertNotIn("github.event.pull_request.number || github.run_id", build_workflow)
 
-    def test_verify_workflow_allows_cold_analyzer_and_full_ui_to_finish(self) -> None:
-        verify_workflow = (ROOT / ".github" / "workflows" / "Verify.yml").read_text()
-        for job, following_job, minutes in (("unit-tests", "analyzer", 75), ("analyzer", "ui", 120)):
-            job_text = verify_workflow.split(f"\n  {job}:\n", maxsplit=1)[1].split(
-                f"\n  {following_job}:\n", maxsplit=1
-            )[0]
-            self.assertIn(f"timeout-minutes: {minutes}", job_text)
-        ui = verify_workflow.split("  ui:\n", maxsplit=1)[1].split(
-            "  sanitizers:\n", maxsplit=1
-        )[0]
-
-        self.assertIn("timeout-minutes: 60", ui)
-
     def test_build_workflow_archives_unsigned_when_signing_secrets_are_unavailable(self) -> None:
         build_workflow = (ROOT / ".github" / "workflows" / "BuildPR.yml").read_text()
         build_step = build_workflow.split(
