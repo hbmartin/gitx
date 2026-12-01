@@ -58,6 +58,17 @@ final class RepositoryLFSDownloadOperationTests: XCTestCase, @unchecked Sendable
         }
     }
 
+    private final nonisolated class FakeLFSRepository: PBGitRepository {
+        var executable: URL?
+
+        override func task(withArguments arguments: [Any]?) -> PBTask {
+            if let executable, let arguments = arguments as? [String], arguments.first == "lfs" {
+                return PBTask(launchPath: executable.path, arguments: arguments, inDirectory: executable.deletingLastPathComponent().path)
+            }
+            return super.task(withArguments: arguments)
+        }
+    }
+
     private func fakeGit(fetch: String = "exit 0", checkout: String = "exit 0") throws -> FakeGit {
         let executable = directory.appendingPathComponent("git")
         let log = directory.appendingPathComponent("invocations")
@@ -123,15 +134,11 @@ final class RepositoryLFSDownloadOperationTests: XCTestCase, @unchecked Sendable
         let repositoryURL = directory.appendingPathComponent("repository")
         try FileManager.default.createDirectory(at: repositoryURL, withIntermediateDirectories: true)
         try GitXTestGitFixture.run(["init", "-q", "-b", "main"], in: repositoryURL)
-        let repository = try GitXTestGitRepository(url: repositoryURL)
+        let repository = try FakeLFSRepository(url: repositoryURL)
+        repository.executable = fake.executable
         let plan = try plan(.paths(["a.bin", "b c.bin"]))
         let result = run { update in
-            GitX.RepositoryLFSDownloadOperation(
-                plan: plan,
-                writer: IndexWriterCoordinator.coordinator(for: repository),
-                makeTask: fake.makeTask,
-                update: update
-            )
+            GitX.RepositoryLFSDownloadOperation(repository: repository, plan: plan, update: update)
         }
 
         XCTAssertEqual(result.phases.first, .fetching(fraction: nil, detail: nil))

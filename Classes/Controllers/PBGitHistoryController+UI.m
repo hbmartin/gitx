@@ -154,6 +154,7 @@
 
 - (IBAction)toggleQLPreviewPanel:(id)sender
 {
+	if (self.externalPreviews.isClosed) return;
 	QLPreviewPanel *panel = [QLPreviewPanel sharedPreviewPanel];
 	if (panel.isVisible) {
 		[panel close];
@@ -273,11 +274,12 @@
 
 - (BOOL)acceptsPreviewPanelControl:(QLPreviewPanel *)panel
 {
-	return self.isViewLoaded && self.view.window != nil;
+	return !self.externalPreviews.isClosed && self.isViewLoaded && self.view.window != nil;
 }
 
 - (void)beginPreviewPanelControl:(QLPreviewPanel *)panel
 {
+	if (self.externalPreviews.isClosed) return;
 	[self updateExternalPreviewSelection:panel];
 	panel.dataSource = (id<QLPreviewPanelDataSource>)self;
 	panel.delegate = (id<QLPreviewPanelDelegate>)self;
@@ -287,8 +289,8 @@
 - (void)endPreviewPanelControl:(QLPreviewPanel *)panel
 {
 	[self.externalPreviews endPreviewing];
-	panel.dataSource = nil;
-	panel.delegate = nil;
+	if (panel.dataSource == (id)self) panel.dataSource = nil;
+	if (panel.delegate == self) panel.delegate = nil;
 	NSLog(@"[GitX] Quick Look ended History control");
 }
 
@@ -303,12 +305,9 @@
 	[self.externalPreviews close];
 	if (![QLPreviewPanel sharedPreviewPanelExists]) return;
 	QLPreviewPanel *panel = [QLPreviewPanel sharedPreviewPanel];
-	if (panel.currentController != self) return;
-	[panel close];
-	if (panel.currentController == self) {
-		panel.dataSource = nil;
-		panel.delegate = nil;
-	}
+	if (panel.currentController == self) [panel close];
+	if (panel.dataSource == (id)self) panel.dataSource = nil;
+	if (panel.delegate == self) panel.delegate = nil;
 }
 
 #pragma mark <QLPreviewPanelDataSource>

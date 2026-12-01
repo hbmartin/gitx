@@ -2414,18 +2414,26 @@ class VerificationWorkflowTests(unittest.TestCase):
                                         if index + 1 < len(markers) else len(workflow)]
                 for index, marker in enumerate(markers)}
 
+    def assert_job_budget(self, job, minutes):
+        header = job.split('\n    steps:', 1)[0]
+        budgets = re.findall(r'^    timeout-minutes:[ \t]+([0-9]+)[ \t]*(?:#.*)?$', header, re.MULTILINE)
+        self.assertEqual([int(budget) for budget in budgets], [minutes])
+
     def test_native_ci_keeps_complete_check_commands_and_budgets(self):
-        commands = {
-            'scripts/xcodebuild.sh --run-id "verify-correctness-${{ github.run_id }}-${{ github.run_attempt }}" test correctness': 75,
-            'scripts/xcodebuild.sh --run-id "verify-analyze-${{ github.run_id }}-${{ github.run_attempt }}" analyze': 120,
+        checks = {
+            'unit-tests': ('verify-correctness', 'test correctness', 75),
+            'analyzer': ('verify-analyze', 'analyze', 120),
+            'ui': ('verify-ui', 'test ui', 60),
         }
-        for command, minutes in commands.items():
-            with self.subTest(command=command):
-                matching = [body for body in self.jobs().values() if command in body]
-                self.assertEqual(len(matching), 1)
-                self.assertIn('runs-on: macos-26', matching[0])
-                self.assertIn(f'timeout-minutes: {minutes}', matching[0])
-                self.assertIn('xcode-version: "26.6"', matching[0])
+        jobs = self.jobs()
+        for name, (run_id, invocation, minutes) in checks.items():
+            with self.subTest(job=name):
+                job = jobs[name]
+                command = f'scripts/xcodebuild.sh --run-id "{run_id}-${{{{ github.run_id }}}}-${{{{ github.run_attempt }}}}" {invocation}'
+                self.assertEqual([key for key, body in jobs.items() if command in body], [name])
+                self.assertIn('runs-on: macos-26', job)
+                self.assert_job_budget(job, minutes)
+                self.assertIn('xcode-version: "26.6"', job)
 
     def test_native_ci_checks_have_independent_jobs_and_a_required_gate(self):
         jobs = self.jobs()
@@ -2451,7 +2459,7 @@ class VerificationWorkflowTests(unittest.TestCase):
         job = self.jobs()['worktree-contracts']
         step = job.split('- name: Repeat the stabilized native CI regressions five times', 1)[1].split('- name:', 1)[0]
         self.assertIn('test correctness -test-iterations 5', step)
-        self.assertIn('timeout-minutes: 75', job)
+        self.assert_job_budget(job, 75)
         for selector in [
             'WorktreeAppKitTests/testFailedWorktreeRefreshShowsAccessibleWarningAndEqualSnapshotRecoveryClearsIt',
             'WorktreeAppKitTests/testClosedSidebarPreservesSortAndSuppressesRemoteResponderRouting',

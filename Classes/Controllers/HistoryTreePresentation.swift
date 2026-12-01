@@ -228,15 +228,14 @@ final class HistoryFilePreview: NSObject {
         tree.leaf && !(tree is PBWorkingTree)
     }
 
-    static func externalRequest(for tree: PBGitTree) -> HistoryExternalPreviewRequest? {
+    static func externalRequest(for tree: PBGitTree) throws(HistoryExternalPreviewError) -> HistoryExternalPreviewRequest {
         guard isCommittedFile(tree),
               let rawPath = (tree as? HistoryCommittedTreeNode)?.rawPath ?? fullTreePath(for: tree),
               let path = IndexFilePresentation.safePath(rawPath: rawPath),
-              let revision = tree.sha, !revision.isEmpty,
-              let executablePath = PBGitBinary.path(),
-              let repository = tree.repository,
-              let gitDirectoryPath = repository.gitURL()?.path
-        else { return nil }
+              let revision = tree.sha, ReflogParser.isObjectID(revision)
+        else { throw .unavailableFile }
+        guard let repository = tree.repository, let gitDirectoryPath = repository.gitURL()?.path else { throw .repositoryUnavailable }
+        guard let executablePath = PBGitBinary.path() else { throw .gitUnavailable }
         return HistoryExternalPreviewRequest(
             repository: QuickLookGitRepositoryDescriptor(
                 executablePath: executablePath,

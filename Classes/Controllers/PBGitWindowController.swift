@@ -324,6 +324,8 @@ open class PBGitWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         RepositoryLFSDownloadOperation(repository: repository, plan: plan, update: update)
     }
 
+    final var lfsStatusExecutableOverride: String?
+
     final var refreshLFSCheckout: (PBGitWindowController) -> Void = { owner in
         owner.repository?.index.refresh()
         owner.refreshLocalRepositoryContent()
@@ -648,7 +650,7 @@ open class PBGitWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             self.repositoryLocalStatusSnapshot = snapshot
             self.updateStatus()
         }
-        repositoryLFSStatusLoader = RepositoryLFSStatusLoader(repository: repository, gitExecutablePath: selection.path) { [weak self] snapshot in
+        repositoryLFSStatusLoader = RepositoryLFSStatusLoader(repository: repository, gitExecutablePath: lfsStatusExecutableOverride ?? selection.path) { [weak self] snapshot in
             guard let self, self.acceptsGitLoaderResult(generation: generation, identity: identity) else { return }
             self.repositoryStatusBarController?.updateLFS(snapshot)
         }

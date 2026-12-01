@@ -73,6 +73,7 @@ struct ForgeWorkflowReadPage<Value: Sendable>: Sendable {
 struct ForgeWorkflowStepsResult: Equatable, Sendable {
     let steps: [ForgeWorkflowStep]
     let isComplete: Bool
+    var failure: ForgeWorkflowInspectionError?
 }
 
 /// The reads a workflow inspection makes, so its decisions are testable without the network.
@@ -156,6 +157,9 @@ final class ForgeWorkflowInspectionService {
     private static let logger = Logger(subsystem: "com.gitx.gitx", category: "ForgeWorkflows")
 
     private let reader: any ForgeWorkflowReading
+    let credential: ForgeCredentialReference
+    let cooldowns: ForgeCredentialCooldownRegistry
+    let now: () -> Date
     private var inspections: [ForgeCommitID: ForgeWorkflowInspection] = [:]
     private var capabilityRevision = 0
     private var cachedCapability: ForgeOperationCapability? {
@@ -165,10 +169,16 @@ final class ForgeWorkflowInspectionService {
     private var deniedCommits: Set<ForgeCommitID> = []
     private var steps: [ForgeObjectID: [ForgeWorkflowStep]] = [:]
     private var refreshGenerations: [ForgeCommitID: UInt64] = [:]
-    private var generation: UInt64 = 0
+    private(set) var generation: UInt64 = 0
 
-    init(reader: any ForgeWorkflowReading) {
+    init(
+        reader: any ForgeWorkflowReading, credential: ForgeCredentialReference, cooldowns: ForgeCredentialCooldownRegistry,
+        now: @escaping () -> Date = Date.init
+    ) {
         self.reader = reader
+        self.credential = credential
+        self.cooldowns = cooldowns
+        self.now = now
     }
 
     /// The repository whose pull requests this service inspects; others are not shown.
@@ -337,10 +347,17 @@ final class ForgeWorkflowInspectionService {
         return merged
     }
 
+    func cachedSteps(of job: ForgeWorkflowJob) -> ForgeWorkflowStepsResult? {
+        steps[job.id].map { ForgeWorkflowStepsResult(steps: $0, isComplete: true) }
+    }
+
     /// Reads a job's steps and remembers the result only after a complete traversal.
-    func steps(of job: ForgeWorkflowJob) async throws -> ForgeWorkflowStepsResult {
-        if let cached = steps[job.id] {
-            return ForgeWorkflowStepsResult(steps: cached, isComplete: true)
+    func steps(of job: ForgeWorkflowJob, expecting expectedGeneration: UInt64? = nil) async throws -> ForgeWorkflowStepsResult {
+        if let expectedGeneration, expectedGeneration != generation {
+            throw ForgeWorkflowInspectionError.superseded
+        }
+        if let cached = cachedSteps(of: job) {
+            return cached
         }
         let started = generation
         var page = try await read { try await reader.steps(of: job) }
@@ -354,7 +371,12 @@ final class ForgeWorkflowInspectionService {
                 break
             }
             guard started == generation else { throw ForgeWorkflowInspectionError.superseded }
-            page = try await read { try await reader.steps(of: job, after: cursor) }
+            do {
+                page = try await read { try await reader.steps(of: job, after: cursor) }
+            } catch let error as ForgeWorkflowInspectionError where started == generation && error != .superseded {
+                Self.logger.notice("Workflow steps retained partial results after a later page failed")
+                return ForgeWorkflowStepsResult(steps: items, isComplete: false, failure: error)
+            }
             isComplete = isComplete && !page.isPartial
             items.append(contentsOf: page.value.items.filter { numbers.insert($0.number).inserted })
         }
@@ -389,21 +411,40 @@ final class ForgeWorkflowInspectionService {
     }
 
     private func read<Value>(_ operation: () async throws -> Value) async throws -> Value {
+        try Task.checkCancellation()
+        let deadline = await cooldowns.activeDeadline(for: credential, at: now())
+        try Task.checkCancellation()
+        if let deadline {
+            throw ForgeWorkflowInspectionError.rateLimited(until: deadline)
+        }
         do {
             return try await operation()
         } catch is CancellationError {
             throw CancellationError()
         } catch let error as ForgeWorkflowInspectionError {
+            if case let .rateLimited(until) = error {
+                await recordRateLimit(until: until)
+            }
             throw error
         } catch let GitHubReadError.rateLimited(response) {
-            Self.logger.error("Workflow read rate limited")
-            throw ForgeWorkflowInspectionError.rateLimited(until: response.rateLimit.retryAt ?? response.rateLimit.resetAt)
+            let until = response.rateLimit.retryAt ?? response.rateLimit.resetAt
+            await recordRateLimit(until: until)
+            throw ForgeWorkflowInspectionError.rateLimited(until: until)
         } catch let ForgeGitHubPullRequestCompositionError.rateLimited(until) {
+            await recordRateLimit(until: until)
             throw ForgeWorkflowInspectionError.rateLimited(until: until)
         } catch {
             Self.logger.error("Workflow read failed: \(error.localizedDescription, privacy: .private)")
             throw ForgeWorkflowInspectionError.readFailed(error.localizedDescription)
         }
+    }
+
+    private func recordRateLimit(until: Date?) async {
+        // The adapter may already have recorded a deadline, including its fallback for a headerless throttle.
+        let recorded = await cooldowns.retainedDeadline(for: credential)
+        let deadline = until ?? recorded ?? now().addingTimeInterval(60)
+        await cooldowns.register(ForgeCredentialCooldown(credential: credential, deadline: deadline))
+        Self.logger.notice("Workflow read reported an active credential cooldown")
     }
 }
 

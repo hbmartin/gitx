@@ -34,9 +34,13 @@ nonisolated struct HistoryExternalPreviewRequest: Sendable {
     }
 }
 
-private nonisolated enum HistoryExternalPreviewError: LocalizedError {
+nonisolated enum HistoryExternalPreviewError: LocalizedError {
     case invalidBlob
+    case invalidFilter
     case unavailableFile
+    case gitUnavailable
+    case repositoryUnavailable
+    case submodule(String)
     case unavailableLFS(LFSPointer)
     case invalidLFS(LFSPointer)
     case cannotOpen(String)
@@ -45,8 +49,16 @@ private nonisolated enum HistoryExternalPreviewError: LocalizedError {
         switch self {
         case .invalidBlob:
             "Git did not return a complete file for this revision."
+        case .invalidFilter:
+            "Git did not return valid filter information for this file."
         case .unavailableFile:
             "The selected file could not be located in this revision."
+        case .gitUnavailable:
+            "Git must be available to read this revision."
+        case .repositoryUnavailable:
+            "The repository is no longer available."
+        case let .submodule(path):
+            "“\(path)” is a submodule entry and has no file contents to open."
         case let .unavailableLFS(pointer):
             "Download the Git LFS content (\(LFSPresentation.byteCount(pointer.size))), then try again."
         case let .invalidLFS(pointer):
@@ -61,13 +73,15 @@ private nonisolated enum HistoryExternalPreviewError: LocalizedError {
 /// the usual system temporary-file lifetime because GitX cannot observe when that application is done reading.
 final nonisolated class HistoryExternalPreviewFile: Sendable {
     let url: URL
+    let submodulePath: String?
     private let ownedDirectory: URL?
     private let keepForExternalApp = Mutex(false)
     private let modifiedAt: Date?
 
-    init(url: URL, ownedDirectory: URL? = nil) {
+    init(url: URL, ownedDirectory: URL? = nil, submodulePath: String? = nil) {
         self.url = url
         self.ownedDirectory = ownedDirectory
+        self.submodulePath = submodulePath
         modifiedAt = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
     }
 
@@ -90,13 +104,25 @@ final nonisolated class HistoryExternalPreviewFile: Sendable {
     }
 
     func quickLookItem(title: String? = nil) -> any QLPreviewItem & Sendable {
-        HistoryQuickLookItem(file: self, title: title)
+        HistoryQuickLookItem(file: self, title: title ?? submodulePath.map { "Submodule: \($0)" })
     }
 
     static func makeDirectory() throws -> URL {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("GitX-History-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         return directory
+    }
+
+    static func statusFile(title: String, message: String, submodulePath: String? = nil) throws -> HistoryExternalPreviewFile {
+        let directory = try makeDirectory()
+        do {
+            let url = directory.appendingPathComponent("Preview.txt")
+            try (title + "\n\n" + message + "\n").write(to: url, atomically: true, encoding: .utf8)
+            return HistoryExternalPreviewFile(url: url, ownedDirectory: directory, submodulePath: submodulePath)
+        } catch {
+            try? FileManager.default.removeItem(at: directory)
+            throw error
+        }
     }
 }
 
@@ -112,28 +138,39 @@ private final nonisolated class HistoryExternalPreviewGitRead: @unchecked Sendab
             inDirectory: repository.workingDirectoryPath
         )
         task.separatesStandardError = true
-        task.additionalEnvironment = ["GIT_TERMINAL_PROMPT": "0", "GIT_LITERAL_PATHSPECS": "1"]
+        task.additionalEnvironment = [
+            "GIT_TERMINAL_PROMPT": "0", "GIT_LITERAL_PATHSPECS": "1", "GIT_GLOB_PATHSPECS": "0",
+            "GIT_NOGLOB_PATHSPECS": "0", "GIT_ICASE_PATHSPECS": "0",
+        ]
     }
 
-    func run(cancellation: StagingReadCancellation, writingTo output: FileHandle? = nil, limit: Int = 4096) throws -> Data {
+    func read(cancellation: StagingReadCancellation, limit: Int) throws -> Data {
+        let buffer = Mutex(Data())
+        try consume(cancellation: cancellation) { chunk in
+            try buffer.withLock {
+                guard chunk.count <= limit - $0.count else { throw HistoryExternalPreviewError.invalidBlob }
+                $0.append(chunk)
+            }
+        }
+        return buffer.withLock { $0 }
+    }
+
+    func writeBlob(to output: FileHandle, cancellation: StagingReadCancellation) throws {
+        task.timeout = 0
+        try consume(cancellation: cancellation) { try output.write(contentsOf: $0) }
+    }
+
+    func consume(cancellation: StagingReadCancellation, chunk: @escaping @Sendable (Data) throws -> Void) throws {
         let observation = cancellation.observe { [weak self] in self?.task.terminate() }
         defer { cancellation.removeObserver(observation) }
         guard !cancellation.isCancelled else { throw CancellationError() }
         task.capturesStandardOutput = false
-        let buffer = Mutex<Data>(Data())
         let writeError = Mutex<(any Error)?>(nil)
         let result = Result {
-            try task.launch { [self] chunk in
+            try task.launch { [self] data in
                 guard !cancellation.isCancelled else { return }
                 do {
-                    if let output {
-                        try output.write(contentsOf: chunk)
-                    } else {
-                        try buffer.withLock {
-                            guard chunk.count <= limit - $0.count else { throw HistoryExternalPreviewError.invalidBlob }
-                            $0.append(chunk)
-                        }
-                    }
+                    try chunk(data)
                 } catch {
                     writeError.withLock { $0 = error }
                     task.terminate()
@@ -145,12 +182,70 @@ private final nonisolated class HistoryExternalPreviewGitRead: @unchecked Sendab
             throw error
         }
         try result.get()
-        return buffer.withLock { $0 }
+    }
+}
+
+/// The selected path and attribute name must match byte-for-byte. Only the three bytes in `lfs`
+/// can affect the match, so arbitrarily long custom values need no additional storage.
+private nonisolated struct HistoryFilterAttribute {
+    private let prefix: Data
+    private var prefixBytes = 0
+    private var matchingBytes: Int? = 0
+    private(set) var isComplete = false
+
+    init(path: Data) {
+        var prefix = path
+        prefix.append(contentsOf: [0] + Array("filter".utf8) + [0])
+        self.prefix = prefix
+    }
+
+    var tracksLFS: Bool {
+        matchingBytes == 3
+    }
+
+    mutating func append(_ data: Data) throws {
+        let lfs = Array("lfs".utf8)
+        for byte in data {
+            if prefixBytes < prefix.count {
+                guard byte == prefix[prefixBytes] else { throw HistoryExternalPreviewError.invalidFilter }
+                prefixBytes += 1
+            } else if isComplete {
+                throw HistoryExternalPreviewError.invalidFilter
+            } else if byte == 0 {
+                isComplete = true
+            } else if let matchingBytes {
+                self.matchingBytes = matchingBytes < lfs.count && byte == lfs[matchingBytes] ? matchingBytes + 1 : nil
+            }
+        }
+    }
+}
+
+private nonisolated enum HistoryPreviewTreeEntry {
+    case blob(String, Int64)
+    case submodule(String)
+
+    init(_ data: Data, path: Data) throws {
+        guard !data.isEmpty else { throw HistoryExternalPreviewError.unavailableFile }
+        guard data.last == 0, let tab = data.firstIndex(of: 9), data[tab + 1 ..< data.endIndex - 1].elementsEqual(path),
+              let header = String(data: data[..<tab], encoding: .utf8)
+        else { throw HistoryExternalPreviewError.invalidBlob }
+        let fields = header.split(separator: " ")
+        guard fields.count == 4, ReflogParser.isObjectID(String(fields[2])) else { throw HistoryExternalPreviewError.invalidBlob }
+        let object = String(fields[2])
+        if fields[0] == "160000", fields[1] == "commit", fields[3] == "-" {
+            self = .submodule(object)
+            return
+        }
+        guard fields[1] == "blob", ["100644", "100755", "120000"].contains(fields[0]),
+              let size = Int64(fields[3]), size >= 0
+        else { throw HistoryExternalPreviewError.invalidBlob }
+        self = .blob(object, size)
     }
 }
 
 nonisolated struct HistoryExternalPreviewWorker: Sendable {
-    private let queue = DispatchQueue(label: "com.gitx.gitx.history-preview", qos: .userInitiated)
+    /// Admission is bounded by the History owner's preview and Open slots.
+    private let queue = DispatchQueue(label: "com.gitx.gitx.history-preview", qos: .userInitiated, attributes: .concurrent)
 
     func prepare(_ request: HistoryExternalPreviewRequest, cancellation: StagingReadCancellation) async throws -> HistoryExternalPreviewFile {
         try await withCheckedThrowingContinuation { continuation in
@@ -164,11 +259,22 @@ nonisolated struct HistoryExternalPreviewWorker: Sendable {
         _ request: HistoryExternalPreviewRequest, cancellation: StagingReadCancellation
     ) throws -> HistoryExternalPreviewFile {
         let repository = request.repository
-        let object = "\(request.revision):\(request.path)"
-        let sizeOutput = try HistoryExternalPreviewGitRead(["cat-file", "-s", object], repository: repository).run(cancellation: cancellation)
-        guard let size = Int64(String(decoding: sizeOutput, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)), size >= 0
-        else { throw HistoryExternalPreviewError.invalidBlob }
+        let listing = HistoryExternalPreviewGitRead(["ls-tree", "-l", "-z", "--full-tree", request.revision, "--", request.path], repository: repository)
+        let entry = try HistoryPreviewTreeEntry(listing.read(cancellation: cancellation, limit: request.rawPath.count + 128), path: request.rawPath)
+        switch entry {
+        case let .submodule(commit):
+            return try HistoryExternalPreviewFile.statusFile(
+                title: "Submodule: \(request.path)", message: "Recorded commit: \(commit)", submodulePath: request.path
+            )
+        case let .blob(object, size):
+            return try materializeBlob(object, size: size, request: request, cancellation: cancellation)
+        }
+    }
 
+    private static func materializeBlob(
+        _ object: String, size: Int64, request: HistoryExternalPreviewRequest, cancellation: StagingReadCancellation
+    ) throws -> HistoryExternalPreviewFile {
+        let repository = request.repository
         let directory = try HistoryExternalPreviewFile.makeDirectory()
         do {
             let writer = try StagedFileWriter(rootURL: directory)
@@ -177,7 +283,7 @@ nonisolated struct HistoryExternalPreviewWorker: Sendable {
             defer { try? output.close() }
             let blob = HistoryExternalPreviewGitRead(["cat-file", "blob", object], repository: repository)
             if size < LFSPointer.maximumSize {
-                let bytes = try blob.run(cancellation: cancellation, limit: Int(LFSPointer.maximumSize))
+                let bytes = try blob.read(cancellation: cancellation, limit: Int(LFSPointer.maximumSize))
                 guard bytes.count == size else { throw HistoryExternalPreviewError.invalidBlob }
                 if let pointer = LFSPointer.parse(bytes), try tracksLFS(request, cancellation: cancellation) {
                     try copyVerified(pointer, repository: repository, to: output, cancellation: cancellation)
@@ -185,7 +291,7 @@ nonisolated struct HistoryExternalPreviewWorker: Sendable {
                     try output.write(contentsOf: bytes)
                 }
             } else {
-                _ = try blob.run(cancellation: cancellation, writingTo: output)
+                try blob.writeBlob(to: output, cancellation: cancellation)
                 guard try output.offset() == size else { throw HistoryExternalPreviewError.invalidBlob }
             }
             guard !cancellation.isCancelled else { throw CancellationError() }
@@ -201,11 +307,14 @@ nonisolated struct HistoryExternalPreviewWorker: Sendable {
 
     private static func tracksLFS(_ request: HistoryExternalPreviewRequest, cancellation: StagingReadCancellation) throws -> Bool {
         let task = HistoryExternalPreviewGitRead(["check-attr", "-z", "filter", "--", request.path], repository: request.repository)
-        let fields = try task.run(cancellation: cancellation, limit: request.rawPath.count + 64)
-            .split(separator: 0, omittingEmptySubsequences: false)
-        guard fields.count == 4, fields[0].elementsEqual(request.rawPath), fields[1].elementsEqual("filter".utf8), fields[3].isEmpty
-        else { throw HistoryExternalPreviewError.invalidBlob }
-        return fields[2].elementsEqual("lfs".utf8)
+        let attribute = Mutex(HistoryFilterAttribute(path: request.rawPath))
+        try task.consume(cancellation: cancellation) { chunk in
+            try attribute.withLock { try $0.append(chunk) }
+        }
+        return try attribute.withLock {
+            guard $0.isComplete else { throw HistoryExternalPreviewError.invalidFilter }
+            return $0.tracksLFS
+        }
     }
 
     private static func copyVerified(
@@ -245,16 +354,16 @@ nonisolated struct HistoryExternalPreviewWorker: Sendable {
 
 /// Quick Look reads these immutable properties from its own file-coordination queue.
 private final nonisolated class HistoryQuickLookItem: NSObject, QLPreviewItem, Sendable {
-    let file: HistoryExternalPreviewFile
+    let file: HistoryExternalPreviewFile?
     let previewItemTitle: String?
 
-    init(file: HistoryExternalPreviewFile, title: String? = nil) {
+    init(file: HistoryExternalPreviewFile?, title: String? = nil) {
         self.file = file
         previewItemTitle = title
     }
 
     var previewItemURL: URL? {
-        file.url
+        file?.url
     }
 }
 
@@ -265,14 +374,16 @@ private final nonisolated class HistoryQuickLookItem: NSObject, QLPreviewItem, S
 final class HistoryExternalPreviews: NSObject {
     typealias Loader = @Sendable (HistoryExternalPreviewRequest, StagingReadCancellation) async throws -> HistoryExternalPreviewFile
 
-    private static let logger = Logger(subsystem: "com.gitx.gitx", category: "HistoryExternalPreview")
+    private nonisolated static let logger = Logger(subsystem: "com.gitx.gitx", category: "HistoryExternalPreview")
 
     private struct OpenAction {
         let open: (URL) -> Bool
         let fail: (Error) -> Void
 
         func deliver(_ file: HistoryExternalPreviewFile, fileName: String) {
-            if open(file.url) {
+            if let path = file.submodulePath {
+                fail(HistoryExternalPreviewError.submodule(path))
+            } else if open(file.url) {
                 file.retainForExternalApp()
             } else {
                 fail(HistoryExternalPreviewError.cannotOpen(fileName))
@@ -282,17 +393,21 @@ final class HistoryExternalPreviews: NSObject {
 
     private enum SelectionItem {
         case committed(HistoryExternalPreviewRequest)
-        case unavailable(String)
+        case unavailable(UnavailableItem)
         case other(PBGitTree)
+    }
 
-        init(tree: PBGitTree) {
-            if let request = HistoryFilePreview.externalRequest(for: tree) {
-                self = .committed(request)
-            } else if HistoryFilePreview.isCommittedFile(tree) {
-                self = .unavailable(tree.displayPath ?? "file")
-            } else {
-                self = .other(tree)
-            }
+    private final class UnavailableItem {
+        let tree: PBGitTree
+        let title: String
+        let explanation: String
+        var item: any QLPreviewItem & Sendable
+
+        init(tree: PBGitTree, explanation: String) {
+            self.tree = tree
+            self.explanation = explanation
+            title = "Couldn’t preview \(tree.displayPath ?? "file")"
+            item = HistoryQuickLookItem(file: nil, title: title)
         }
     }
 
@@ -300,6 +415,7 @@ final class HistoryExternalPreviews: NSObject {
         let id = UUID()
         let cancellation = StagingReadCancellation()
         var pending = false
+        var wantsPreview = false
         var prepared: HistoryExternalPreviewFile?
         var item: (any QLPreviewItem & Sendable)?
         var open: OpenAction?
@@ -313,12 +429,20 @@ final class HistoryExternalPreviews: NSObject {
         }
     }
 
+    private struct Preparation {
+        let request: HistoryExternalPreviewRequest
+        let entry: Entry
+    }
+
     private let load: Loader
     private var selection: [SelectionItem] = []
     private var previewKeys: Set<HistoryExternalPreviewRequest.Key> = []
     private var entries: [HistoryExternalPreviewRequest.Key: Entry] = [:]
+    private var queue: [Preparation] = []
+    private var activePreview: Preparation?
+    private var activeOpen: Preparation?
     private var reload: (() -> Void)?
-    private var isClosed = false
+    @objc private(set) var isClosed = false
 
     @objc override convenience init() {
         let worker = HistoryExternalPreviewWorker()
@@ -337,16 +461,34 @@ final class HistoryExternalPreviews: NSObject {
     @objc(updateSelection:reload:)
     func updateSelection(_ trees: [PBGitTree], reload: (() -> Void)?) {
         guard !isClosed else { return }
-        selection = trees.map(SelectionItem.init)
+        let previous = selection
+        selection = trees.map { tree in
+            guard HistoryFilePreview.isCommittedFile(tree) else { return .other(tree) }
+            do {
+                return try .committed(HistoryFilePreview.externalRequest(for: tree))
+            } catch {
+                let explanation = error.localizedDescription
+                for case let .unavailable(item) in previous where item.tree === tree && item.explanation == explanation {
+                    return .unavailable(item)
+                }
+                let item = UnavailableItem(tree: tree, explanation: explanation)
+                prepareUnavailableItem(item)
+                return .unavailable(item)
+            }
+        }
         self.reload = reload
         previewKeys = Set(selection.compactMap { item in
             guard case let .committed(request) = item else { return nil }
             return request.key
         })
-        for (key, entry) in entries where !previewKeys.contains(key) && entry.open == nil {
-            entry.cancellation.cancel()
-            entries[key] = nil
+        for (key, entry) in entries where !previewKeys.contains(key) {
+            entry.wantsPreview = false
+            if entry.open == nil {
+                entry.cancellation.cancel()
+                entries[key] = nil
+            }
         }
+        admitPreparations()
     }
 
     @objc func endPreviewing() {
@@ -354,8 +496,12 @@ final class HistoryExternalPreviews: NSObject {
     }
 
     @objc func close() {
-        endPreviewing()
+        guard !isClosed else { return }
         isClosed = true
+        selection.removeAll()
+        previewKeys.removeAll()
+        reload = nil
+        queue.removeAll()
         for entry in entries.values {
             entry.cancellation.cancel()
         }
@@ -368,13 +514,16 @@ final class HistoryExternalPreviews: NSObject {
         switch selection[index] {
         case let .other(tree):
             return HistoryFilePreview.url(for: tree).map { $0 as NSURL }
-        case let .unavailable(name):
-            return Self.placeholder(title: "Couldn’t preview \(name)", message: HistoryExternalPreviewError.unavailableFile.localizedDescription)
+        case let .unavailable(status):
+            return status.item
         case let .committed(request):
             let entry = entry(for: request.key)
             _ = entry.invalidateEditedFile()
             if entry.item == nil {
                 startPreview(request, entry: entry)
+            } else if entry.pending, !entry.wantsPreview {
+                entry.wantsPreview = true
+                admitPreparations()
             }
             return entry.item
         }
@@ -384,9 +533,12 @@ final class HistoryExternalPreviews: NSObject {
     func open(tree: PBGitTree, opener: @escaping (URL) -> Bool, onError: @escaping (Error) -> Void) -> Bool {
         guard HistoryFilePreview.isCommittedFile(tree) else { return false }
         guard !isClosed else { return true }
-        guard let request = HistoryFilePreview.externalRequest(for: tree) else {
-            Self.logger.debug("Cannot open a committed History file without its path and revision")
-            onError(HistoryExternalPreviewError.unavailableFile)
+        let request: HistoryExternalPreviewRequest
+        do {
+            request = try HistoryFilePreview.externalRequest(for: tree)
+        } catch {
+            Self.logger.debug("Could not build History Open request: \(error.localizedDescription, privacy: .private)")
+            onError(error)
             return true
         }
         let action = OpenAction(open: opener, fail: onError)
@@ -408,6 +560,7 @@ final class HistoryExternalPreviews: NSObject {
     }
 
     private func startPreview(_ request: HistoryExternalPreviewRequest, entry: Entry) {
+        entry.wantsPreview = true
         entry.item = Self.placeholder(title: "Loading \(request.fileName)…", message: "Preparing this revision’s file for Quick Look.")
         start(request, entry: entry)
     }
@@ -422,8 +575,42 @@ final class HistoryExternalPreviews: NSObject {
     }
 
     private func start(_ request: HistoryExternalPreviewRequest, entry: Entry) {
-        guard !entry.pending else { return }
-        entry.pending = true
+        if !entry.pending {
+            entry.pending = true
+            queue.append(Preparation(request: request, entry: entry))
+        }
+        admitPreparations()
+    }
+
+    private func admitPreparations() {
+        guard !isClosed else { return }
+        queue.removeAll { $0.entry.cancellation.isCancelled }
+        if activeOpen == nil, let preview = activePreview, preview.entry.open != nil, !preview.entry.wantsPreview {
+            // Open still owns this read after selection changes. The same worker can finish in the Open slot.
+            activeOpen = preview
+            activePreview = nil
+        }
+        if activePreview == nil, let index = queue.firstIndex(where: { $0.entry.wantsPreview }) {
+            let next = queue.remove(at: index)
+            activePreview = next
+            prepare(next)
+        } else if activePreview == nil, let opening = activeOpen, opening.entry.wantsPreview,
+                  queue.contains(where: { $0.entry.open != nil })
+        {
+            // The selected file already has a reader. Free the Open slot for the next explicit request.
+            activePreview = opening
+            activeOpen = nil
+        }
+        if activeOpen == nil, let index = queue.firstIndex(where: { $0.entry.open != nil }) {
+            let next = queue.remove(at: index)
+            activeOpen = next
+            prepare(next)
+        }
+    }
+
+    private func prepare(_ preparation: Preparation) {
+        let request = preparation.request
+        let entry = preparation.entry
         let id = entry.id
         let cancellation = entry.cancellation
         Self.logger.debug("Preparing History preview for \(request.path, privacy: .private)")
@@ -439,6 +626,13 @@ final class HistoryExternalPreviews: NSObject {
     }
 
     private func complete(_ request: HistoryExternalPreviewRequest, id: UUID, result: Result<HistoryExternalPreviewFile, Error>) {
+        if activePreview?.entry.id == id {
+            activePreview = nil
+        }
+        if activeOpen?.entry.id == id {
+            activeOpen = nil
+        }
+        defer { admitPreparations() }
         let key = request.key
         guard let entry = entries[key], entry.id == id else {
             Self.logger.debug("Discarded a retired History preview")
@@ -469,13 +663,27 @@ final class HistoryExternalPreviews: NSObject {
         }
     }
 
-    private static func placeholder(title: String, message: String) -> (any QLPreviewItem & Sendable)? {
+    private func prepareUnavailableItem(_ status: UnavailableItem) {
+        let title = status.title
+        let explanation = status.explanation
+        Task { [weak self, weak status] in
+            let item = await Task.detached(priority: .utility) {
+                Self.placeholder(title: title, message: explanation)
+            }.value
+            guard let self, let status, let item, selection.contains(where: {
+                if case let .unavailable(current) = $0 {
+                    return current === status
+                }
+                return false
+            }) else { return }
+            status.item = item
+            reload?()
+        }
+    }
+
+    private nonisolated static func placeholder(title: String, message: String) -> (any QLPreviewItem & Sendable)? {
         do {
-            let directory = try HistoryExternalPreviewFile.makeDirectory()
-            let url = directory.appendingPathComponent("Preview.txt")
-            let file = HistoryExternalPreviewFile(url: url, ownedDirectory: directory)
-            try (title + "\n\n" + message + "\n").write(to: url, atomically: true, encoding: .utf8)
-            return file.quickLookItem(title: title)
+            return try HistoryExternalPreviewFile.statusFile(title: title, message: message).quickLookItem(title: title)
         } catch {
             logger.error("Could not create Quick Look status item: \(error.localizedDescription, privacy: .private)")
             return nil

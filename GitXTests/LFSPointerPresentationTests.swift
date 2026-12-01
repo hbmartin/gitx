@@ -201,63 +201,99 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
 
     func testVisibleHistoryQuickLookReloadsAndClosesWithItsOwner() async throws {
         let previous = PBApplicationSettings.changedFilesOnly
+        let detailKey = "PBHistorySelectedDetailIndex"
+        let previousDetail = UserDefaults.standard.object(forKey: detailKey)
         PBApplicationSettings.changedFilesOnly = true
-        defer { PBApplicationSettings.changedFilesOnly = previous }
+        defer {
+            PBApplicationSettings.changedFilesOnly = previous
+            UserDefaults.standard.set(previousDetail, forKey: detailKey)
+        }
+        let submoduleCommit = String(repeating: "1", count: 40)
+        try git(["update-index", "--add", "--cacheinfo", "160000,\(submoduleCommit),dependency"])
+        try git(["commit", "-q", "--amend", "--no-edit"])
         let controller = try XCTUnwrap(PBGitHistoryController(repository: repository, superController: nil))
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
             styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false
         )
         window.isReleasedWhenClosed = false
-        window.contentViewController = controller
-        let fileView = try XCTUnwrap(controller.value(forKey: "fileView") as? NSObject)
-        let fileLoadQueue = try XCTUnwrap(fileView.value(forKey: "fileLoadQueue") as? DispatchQueue)
-        let panel = try XCTUnwrap(QLPreviewPanel.shared())
+        var fileLoadQueue: DispatchQueue?
+        var openedPanel: QLPreviewPanel?
         var closedController = false
         defer {
             if !closedController {
                 controller.closeView()
             }
-            if panel.currentController as? PBGitHistoryController === controller {
-                panel.close()
-            }
+            openedPanel?.close()
             window.close()
-            fileLoadQueue.sync(flags: .barrier) {}
+            fileLoadQueue?.sync(flags: .barrier) {}
         }
-        XCTAssertFalse(panel.isVisible)
-        controller.treeController.content = try [committedNode("stored/content.bin")]
-        controller.treeController.setSelectionIndexPath(IndexPath(index: 0))
+        window.contentViewController = controller
+        let fileView = try XCTUnwrap(controller.value(forKey: "fileView") as? NSObject)
+        fileLoadQueue = try XCTUnwrap(fileView.value(forKey: "fileLoadQueue") as? DispatchQueue)
+        let panel = try XCTUnwrap(QLPreviewPanel.shared())
+        guard !panel.isVisible else { return XCTFail("Expected the shared Quick Look panel to start hidden") }
+        let head = try headCommit().sha
+        window.orderFront(nil)
+        try await waitForPanel {
+            let commits = controller.commitController.arrangedObjects as? [PBGitCommit]
+            return self.repository.revisionList?.isUpdating != true && commits?.contains { $0.sha == head } == true
+        }
+        let commits = try XCTUnwrap(controller.commitController.arrangedObjects as? [PBGitCommit])
+        let commit = try XCTUnwrap(commits.first { $0.sha == head })
+        XCTAssertTrue(controller.commitController.setSelectedObjects([commit]))
+        controller.selectedCommitDetailsIndex = 1
+        controller.updateKeys()
+        func node(at path: String) -> NSTreeNode? {
+            controller.treeController.arrangedObjects.children?.first {
+                ($0.representedObject as? PBGitTree)?.fullPath == path
+            }
+        }
+        try await waitForPanel { node(at: "stored/content.bin") != nil }
+        try controller.treeController.setSelectionIndexPath(XCTUnwrap(node(at: "stored/content.bin")).indexPath)
 
-        func openFromOwner() async {
+        func openFromOwner() async throws {
+            window.orderFront(nil)
             await activateWorktreeTestApplication()
             window.makeKeyAndOrderFront(nil)
             XCTAssertTrue(window.makeFirstResponder(controller.commitList))
-            await waitForPanel { NSApp.isActive && window.isKeyWindow }
+            try await waitForPanel { NSApp.isActive && window.isKeyWindow }
+            openedPanel = panel
             controller.toggleQLPreviewPanel(self)
-            await waitForPanel { panel.isVisible && panel.currentController as? PBGitHistoryController === controller }
+            try await waitForPanel { panel.isVisible && panel.currentController as? PBGitHistoryController === controller }
         }
 
-        await openFromOwner()
-        await waitForPanel { panel.currentPreviewItem?.previewItemURL?.lastPathComponent == "content.bin" }
+        try await openFromOwner()
+        try await waitForPanel { panel.currentPreviewItem?.previewItemURL?.lastPathComponent == "content.bin" }
         let verified = try XCTUnwrap(panel.currentPreviewItem?.previewItemURL)
         XCTAssertEqual(try Data(contentsOf: verified), Data(Self.storedText.utf8))
 
         controller.toggleQLPreviewPanel(self)
-        await waitForPanel { !panel.isVisible }
+        try await waitForPanel { !panel.isVisible }
 
-        await openFromOwner()
+        try await openFromOwner()
+        try await waitForPanel { panel.currentPreviewItem?.previewItemURL?.lastPathComponent == "content.bin" }
+        try controller.treeController.setSelectionIndexPath(XCTUnwrap(node(at: "dependency")).indexPath)
+        try await waitForPanel { panel.currentPreviewItem?.previewItemTitle == "Submodule: dependency" }
+        let summary = try String(contentsOf: XCTUnwrap(panel.currentPreviewItem?.previewItemURL), encoding: .utf8)
+        XCTAssertTrue(summary.contains("Recorded commit: \(submoduleCommit)"))
         controller.closeView()
         closedController = true
-        await waitForPanel { !panel.isVisible }
+        try await waitForPanel { !panel.isVisible }
+        XCTAssertFalse(panel.dataSource as AnyObject? === controller)
+        XCTAssertFalse(panel.delegate as AnyObject? === controller)
         XCTAssertEqual(controller.numberOfPreviewItems(inPreviewPanel: panel), 0)
+        window.contentView = controller.view
+        XCTAssertIdentical(controller.view.window, window)
+        XCTAssertFalse(controller.acceptsPreviewPanelControl(panel))
     }
 
-    private func waitForPanel(_ condition: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async {
+    private func waitForPanel(_ condition: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
         let deadline = ContinuousClock.now + .seconds(5)
         while !condition(), ContinuousClock.now < deadline {
-            try? await Task.sleep(for: .milliseconds(10))
+            try await Task.sleep(for: .milliseconds(10))
         }
-        XCTAssertTrue(condition(), file: file, line: line)
+        _ = try XCTUnwrap(condition() ? true : nil, "Timed out waiting for the Quick Look fixture", file: file, line: line)
     }
 
     func testHistoryFileReaderHandlesAReleasedRepository() throws {
@@ -379,7 +415,7 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
         )
         XCTAssertEqual(try destination.resourceValues(forKeys: [.fileSizeKey]).fileSize, size)
 
-        let request = try XCTUnwrap(GitX.HistoryFilePreview.externalRequest(for: node))
+        let request = try GitX.HistoryFilePreview.externalRequest(for: node)
         let worker = GitX.HistoryExternalPreviewWorker()
         let external = try await worker.prepare(request, cancellation: GitX.StagingReadCancellation())
         XCTAssertEqual(try external.url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size)
@@ -412,8 +448,8 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
             }
         }
 
-        func deliver(url: URL) {
-            pending.removeFirst().completion.resume(returning: GitX.HistoryExternalPreviewFile(url: url))
+        func deliver(url: URL, at index: Int = 0, ownedDirectory: URL? = nil) {
+            pending.remove(at: index).completion.resume(returning: GitX.HistoryExternalPreviewFile(url: url, ownedDirectory: ownedDirectory))
         }
 
         func drain() {
@@ -514,6 +550,133 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(try Data(contentsOf: verified), Data(Self.storedText.utf8))
     }
 
+    func testQueuedOpenCanShareThePreviewSlotWhileAnotherOpenIsPreparing() throws {
+        let first = try committedNode("stored/content.bin")
+        let selected = try committedNode("notes.txt")
+        let gate = PreviewGate()
+        let previews = GitX.HistoryExternalPreviews { _, cancellation in
+            try await gate.load(cancellation: cancellation)
+        }
+        defer {
+            previews.close()
+            gate.drain()
+        }
+        var opened: [URL] = []
+        let open: (URL) -> Bool = { opened.append($0); return true }
+        let fail: (Error) -> Void = { XCTFail($0.localizedDescription) }
+        XCTAssertTrue(previews.open(tree: first, opener: open, onError: fail))
+        waitForPreview { gate.pending.count == 1 }
+        XCTAssertTrue(previews.open(tree: selected, opener: open, onError: fail))
+        previews.updateSelection([selected], reload: nil)
+        XCTAssertNotNil(previews.previewItem(at: 0))
+        waitForPreview { gate.pending.count == 2 }
+        guard gate.pending.count == 2 else { return }
+        let file = directory.appendingPathComponent("second.txt")
+        try Data("Other file".utf8).write(to: file)
+        gate.deliver(url: file, at: 1)
+        waitForPreview { opened == [file] }
+        XCTAssertEqual(previews.previewItem(at: 0)?.previewItemURL, file)
+        XCTAssertFalse(try XCTUnwrap(gate.pending.first).cancellation.isCancelled)
+
+        previews.close()
+        XCTAssertTrue(try XCTUnwrap(gate.pending.first).cancellation.isCancelled)
+        let retired = directory.appendingPathComponent("retired", isDirectory: true)
+        try FileManager.default.createDirectory(at: retired, withIntermediateDirectories: true)
+        let retiredFile = retired.appendingPathComponent("unused.txt")
+        try Data("Late result".utf8).write(to: retiredFile)
+        gate.deliver(url: retiredFile, ownedDirectory: retired)
+        waitForPreview { !FileManager.default.fileExists(atPath: retired.path) }
+        XCTAssertEqual(opened, [file])
+        XCTAssertNil(previews.previewItem(at: 0))
+    }
+
+    func testAnActiveOpenCanShareThePreviewSlotAndAdmitAnotherOpen() throws {
+        let first = try committedNode("stored/content.bin")
+        let second = try committedNode("notes.txt")
+        let gate = PreviewGate()
+        let previews = GitX.HistoryExternalPreviews { _, cancellation in
+            try await gate.load(cancellation: cancellation)
+        }
+        defer {
+            previews.close()
+            gate.drain()
+        }
+        let open: (URL) -> Bool = { _ in true }
+        let fail: (Error) -> Void = { XCTFail($0.localizedDescription) }
+        XCTAssertTrue(previews.open(tree: first, opener: open, onError: fail))
+        waitForPreview { gate.pending.count == 1 }
+        let original = try XCTUnwrap(gate.pending.first).cancellation
+
+        previews.updateSelection([first], reload: nil)
+        XCTAssertEqual(previews.previewItem(at: 0)?.previewItemTitle, "Loading content.bin…")
+        XCTAssertTrue(previews.open(tree: second, opener: open, onError: fail))
+        waitForPreview { gate.pending.count == 2 }
+        XCTAssertTrue(gate.pending.first?.cancellation === original)
+        XCTAssertFalse(original.isCancelled)
+    }
+
+    func testAReselectedPendingOpenRegainsItsPreviewSlot() throws {
+        let opening = try committedNode("stored/content.bin")
+        let oldPreview = try committedNode("model.bin")
+        let selected = try committedNode("notes.txt")
+        let gate = PreviewGate()
+        let previews = GitX.HistoryExternalPreviews { _, cancellation in
+            try await gate.load(cancellation: cancellation)
+        }
+        defer {
+            previews.close()
+            gate.drain()
+        }
+        let open: (URL) -> Bool = { _ in true }
+        let fail: (Error) -> Void = { XCTFail($0.localizedDescription) }
+        XCTAssertTrue(previews.open(tree: opening, opener: open, onError: fail))
+        waitForPreview { gate.pending.count == 1 }
+        previews.updateSelection([oldPreview], reload: nil)
+        XCTAssertNotNil(previews.previewItem(at: 0))
+        waitForPreview { gate.pending.count == 2 }
+        let old = try XCTUnwrap(gate.pending.last).cancellation
+
+        previews.updateSelection([selected], reload: nil)
+        let item = try XCTUnwrap(previews.previewItem(at: 0))
+        XCTAssertTrue(previews.open(tree: selected, opener: open, onError: fail))
+        previews.endPreviewing()
+        previews.updateSelection([selected], reload: nil)
+        XCTAssertIdentical(previews.previewItem(at: 0), item)
+        XCTAssertTrue(old.isCancelled)
+        guard gate.pending.count == 2 else { return XCTFail("Expected both slots to be occupied") }
+
+        gate.deliver(url: directory, at: 1)
+        waitForPreview { gate.pending.count == 2 }
+        XCTAssertFalse(try XCTUnwrap(gate.pending.last).cancellation.isCancelled)
+    }
+
+    func testHistoryPreviewsTheRecordedSubmoduleCommitWithoutOpeningAFile() throws {
+        let previous = PBApplicationSettings.changedFilesOnly
+        defer { PBApplicationSettings.changedFilesOnly = previous }
+        let commit = String(repeating: "1", count: 40)
+        try git(["update-index", "--add", "--cacheinfo", "160000,\(commit),dependency"])
+        try git(["commit", "-q", "-m", "Record a submodule"])
+        for changedFilesOnly in [true, false] {
+            PBApplicationSettings.changedFilesOnly = changedFilesOnly
+            let root = try PBHistoryTreePresentation(repository: repository).tree(for: headCommit())
+            let nodes = try XCTUnwrap(root.children as? [PBGitTree])
+            let tree = try XCTUnwrap(nodes.first { $0.path == "dependency" })
+            let previews = GitX.HistoryExternalPreviews()
+            defer { previews.close() }
+            previews.updateSelection([tree], reload: nil)
+            XCTAssertNotNil(previews.previewItem(at: 0))
+            var error: Error?
+            XCTAssertTrue(previews.open(tree: tree, opener: { _ in XCTFail("A gitlink cannot be opened as a file"); return false }, onError: { error = $0 }))
+            waitForPreview { error != nil }
+            XCTAssertTrue(error?.localizedDescription.contains("is a submodule entry") == true)
+            let item = try XCTUnwrap(previews.previewItem(at: 0))
+            XCTAssertEqual(item.previewItemTitle, "Submodule: dependency")
+            let summary = try String(contentsOf: XCTUnwrap(item.previewItemURL), encoding: .utf8)
+            XCTAssertTrue(summary.contains("Recorded commit: \(commit)"))
+            withExtendedLifetime(root) {}
+        }
+    }
+
     func testFullTreeOpenAndQuickLookSharePreparationAndKeepTheOriginalRequest() throws {
         let previous = PBApplicationSettings.changedFilesOnly
         PBApplicationSettings.changedFilesOnly = false
@@ -558,11 +721,15 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
         let ordinary = Data(repeating: 0x62, count: 256 * 1024)
         try ordinary.write(to: directory.appendingPathComponent("ordinary.txt"))
         try "more-notes.txt".write(to: directory, contents: Self.pointerText)
-        try git(["add", "--", "ordinary.txt", "more-notes.txt"])
+        try "custom-filter.txt".write(to: directory, contents: Self.pointerText)
+        let attributes = directory.appendingPathComponent(".gitattributes")
+        let previous = try String(contentsOf: attributes, encoding: .utf8)
+        try (previous + "custom-filter.txt filter=\(String(repeating: "a", count: 100))\n").write(to: attributes, atomically: true, encoding: .utf8)
+        try git(["add", "--", "ordinary.txt", "more-notes.txt", "custom-filter.txt", ".gitattributes"])
         try git(["commit", "-q", "-m", "Preview ordinary committed blobs"])
         let worker = GitX.HistoryExternalPreviewWorker()
-        for (name, expected) in [("ordinary.txt", ordinary), ("more-notes.txt", Data(Self.pointerText.utf8))] {
-            let request = try XCTUnwrap(GitX.HistoryFilePreview.externalRequest(for: committedNode(name)))
+        for (name, expected) in [("ordinary.txt", ordinary), ("more-notes.txt", Data(Self.pointerText.utf8)), ("custom-filter.txt", Data(Self.pointerText.utf8))] {
+            let request = try GitX.HistoryFilePreview.externalRequest(for: committedNode(name))
             let file = try await worker.prepare(request, cancellation: GitX.StagingReadCancellation())
             XCTAssertEqual(try Data(contentsOf: file.url), expected)
         }
@@ -587,6 +754,63 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
         let explanation = try String(contentsOf: XCTUnwrap(failed.previewItemURL), encoding: .utf8)
         XCTAssertTrue(explanation.contains("Download the Git LFS content"))
         XCTAssertEqual(error?.localizedDescription, "Download the Git LFS content (12.4 MB), then try again.")
+    }
+
+    func testAReleasedRepositoryKeepsOneQuickLookStatusItemAndExplainsWhyOpenFailed() throws {
+        let node = try committedNode("stored/content.bin")
+        node.repository = nil
+        let previews = GitX.HistoryExternalPreviews()
+        defer { previews.close() }
+        var reloads = 0
+        previews.updateSelection([node], reload: { reloads += 1 })
+        let pending = try XCTUnwrap(previews.previewItem(at: 0))
+        XCTAssertIdentical(previews.previewItem(at: 0), pending)
+        waitForPreview { reloads == 1 }
+        let status = try XCTUnwrap(previews.previewItem(at: 0))
+        previews.updateSelection([node], reload: { reloads += 1 })
+        XCTAssertIdentical(previews.previewItem(at: 0), status)
+        let message = try String(contentsOf: XCTUnwrap(status.previewItemURL), encoding: .utf8)
+        XCTAssertTrue(message.contains("The repository is no longer available."))
+        var failure: Error?
+        XCTAssertTrue(previews.open(tree: node, opener: { _ in XCTFail("Open needs an available repository"); return false }, onError: { failure = $0 }))
+        XCTAssertEqual(failure?.localizedDescription, "The repository is no longer available.")
+    }
+
+    func testCancellingAStreamingBlobReadStopsItsGitProcess() async throws {
+        try Data(repeating: 0x68, count: 256 * 1024).write(to: directory.appendingPathComponent("large.txt"))
+        try git(["add", "--", "large.txt"])
+        try git(["commit", "-q", "-m", "Add a regular blob to stream"])
+        let original = try GitX.HistoryFilePreview.externalRequest(for: committedNode("large.txt"))
+        let executable = directory.appendingPathComponent("preview-git")
+        let started = directory.appendingPathComponent("stream-started")
+        let script = #"""
+        #!/bin/sh
+        if [ "$4" = cat-file ] && [ "$5" = blob ]; then
+            fixture=$(dirname "$0")
+            touch "$fixture/stream-started"
+            until [ -f "$fixture/allow-stream" ]; do sleep 0.01; done
+        fi
+        exec /usr/bin/git "$@"
+        """#
+        try script.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        let request = GitX.HistoryExternalPreviewRequest(
+            repository: GitX.QuickLookGitRepositoryDescriptor(
+                executablePath: executable.path, gitDirectoryPath: original.repository.gitDirectoryPath,
+                workingDirectoryPath: original.repository.workingDirectoryPath
+            ),
+            revision: original.revision, rawPath: original.rawPath, path: original.path
+        )
+        let cancellation = GitX.StagingReadCancellation()
+        let worker = GitX.HistoryExternalPreviewWorker()
+        let pending = Task { try await worker.prepare(request, cancellation: cancellation) }
+        defer { cancellation.cancel() }
+        try await waitForPanel { FileManager.default.fileExists(atPath: started.path) }
+        cancellation.cancel()
+        do {
+            _ = try await pending.value
+            XCTFail("A retired blob read must cancel without releasing the Git command")
+        } catch is CancellationError {}
     }
 
     func testQuickLookCanReadThePreviewItemOffTheMainActor() async {

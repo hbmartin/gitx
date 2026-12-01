@@ -453,13 +453,12 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
 
     private func control<Control: NSView>(_: Control.Type, _ identifier: String, in root: NSView?) -> Control? {
         guard let root else { return nil }
-        if root.accessibilityIdentifier() == identifier, let match = root as? Control {
-            return match
-        }
-        for subview in root.subviews {
-            if let match = control(Control.self, identifier, in: subview) {
+        var views = [root]
+        while let view = views.popLast() {
+            if view.accessibilityIdentifier() == identifier, let match = view as? Control {
                 return match
             }
+            views.append(contentsOf: view.subviews.reversed())
         }
         return nil
     }

@@ -28,7 +28,12 @@ final class SavedHistorySearchesSheetController: NSObject {
     private let backupButton = NSButton()
     let messageField = NSTextField(wrappingLabelWithString: "")
     private(set) var searches: [SavedHistorySearch] = []
-    private var hasUnacknowledgedRenameRejection = false
+    private struct SheetMessage {
+        let text: String
+        var consumesAction: Bool
+    }
+
+    private var message: SheetMessage?
     private var displayedLibraryIssue: SavedHistorySearchStoreIssue?
     private weak var hostWindow: NSWindow?
     /// Keeps the controller alive while its sheet is open.
@@ -57,7 +62,7 @@ final class SavedHistorySearchesSheetController: NSObject {
     }
 
     func present(for window: NSWindow) {
-        hasUnacknowledgedRenameRejection = false
+        show(nil)
         hostWindow = window
         presentedSelf = self
         reload()
@@ -188,7 +193,7 @@ final class SavedHistorySearchesSheetController: NSObject {
         backupButton.isHidden = issue != .corruptLibrary
         if let issue {
             show(issue.message)
-        } else if let displayedLibraryIssue, messageField.stringValue == displayedLibraryIssue.message {
+        } else if let displayedLibraryIssue, message?.text == displayedLibraryIssue.message {
             show(nil)
         }
         displayedLibraryIssue = issue
@@ -203,11 +208,12 @@ final class SavedHistorySearchesSheetController: NSObject {
         applyButton.isEnabled = selectedSearch != nil
     }
 
-    private func show(_ message: String?) {
-        messageField.stringValue = message ?? ""
-        messageField.isHidden = message == nil
-        if let message {
-            AccessibilityAnnouncer.announce(message, from: messageField)
+    private func show(_ text: String?, consumesAction: Bool = false) {
+        message = text.map { SheetMessage(text: $0, consumesAction: consumesAction) }
+        messageField.stringValue = text ?? ""
+        messageField.isHidden = text == nil
+        if let text {
+            AccessibilityAnnouncer.announce(text, from: messageField)
         }
     }
 
@@ -260,8 +266,8 @@ final class SavedHistorySearchesSheetController: NSObject {
     private func finishRenameForAction() -> Bool {
         guard panel.makeFirstResponder(nil) else { return false }
         // Mouse-down may already have moved focus from the editor before the action arrives.
-        guard hasUnacknowledgedRenameRejection else { return true }
-        hasUnacknowledgedRenameRejection = false
+        guard message?.consumesAction == true else { return true }
+        message?.consumesAction = false
         Self.logger.info("Kept the Saved Searches sheet open after a refused rename")
         return false
     }
@@ -278,11 +284,9 @@ final class SavedHistorySearchesSheetController: NSObject {
         guard name != search.name else { return }
         switch store.rename(id: search.id, to: name) {
         case .success:
-            hasUnacknowledgedRenameRejection = false
             show(nil)
         case let .failure(issue):
-            hasUnacknowledgedRenameRejection = true
-            show(issue.message)
+            show(issue.message, consumesAction: true)
             tableView.reloadData(forRowIndexes: IndexSet(integer: row), columnIndexes: IndexSet(integer: 0))
         }
     }
@@ -329,7 +333,7 @@ extension SavedHistorySearchesSheetController: NSTableViewDataSource, NSTableVie
     }
 
     func controlTextDidBeginEditing(_: Notification) {
-        hasUnacknowledgedRenameRejection = false
+        message?.consumesAction = false
     }
 
     func controlTextDidEndEditing(_ notification: Notification) {
@@ -339,8 +343,8 @@ extension SavedHistorySearchesSheetController: NSTableViewDataSource, NSTableVie
 
     func control(_: NSControl, textView _: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         guard commandSelector == #selector(NSResponder.insertNewline(_:)) else { return false }
-        if panel.makeFirstResponder(nil), hasUnacknowledgedRenameRejection {
-            hasUnacknowledgedRenameRejection = false
+        if panel.makeFirstResponder(nil), message?.consumesAction == true {
+            message?.consumesAction = false
             Self.logger.info("Displayed the refused Saved Searches rename after Return")
         }
         return true
