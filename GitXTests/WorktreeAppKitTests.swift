@@ -4,7 +4,7 @@ import XCTest
 
 @MainActor
 func activateWorktreeTestApplication(file: StaticString = #filePath, line: UInt = #line, ownerIsEligible: () -> Bool = { true }) async {
-    guard prepareWorktreeTestReopen(ownerIsEligible) else { return }
+    guard await prepareWorktreeTestReopen(ownerIsEligible), worktreeTestCanReopen(ownerIsEligible) else { return }
     // Launch Services models an explicit user return even when macOS declines self-activation.
     let configuration = NSWorkspace.OpenConfiguration()
     configuration.activates = true
@@ -41,13 +41,27 @@ func activateWorktreeTestApplication(file: StaticString = #filePath, line: UInt 
 }
 
 @MainActor
-private func prepareWorktreeTestReopen(_ ownerIsEligible: () -> Bool) -> Bool {
+private func prepareWorktreeTestReopen(
+    _ ownerIsEligible: () -> Bool,
+    isHidden: () -> Bool = { NSApp.isHidden },
+    requestUnhide: () -> Void = { NSApp.unhideWithoutActivation() }
+) async -> Bool {
     guard !Task.isCancelled else { return false }
-    if NSApp.isHidden {
-        // Restore the ordered fixture windows before Launch Services handles the reopen.
-        NSApp.unhideWithoutActivation()
+    guard isHidden() else { return ownerIsEligible() }
+
+    // Restore the ordered fixture windows before Launch Services handles the reopen.
+    requestUnhide()
+    let deadline = ContinuousClock.now + .seconds(1)
+    while ContinuousClock.now < deadline, !Task.isCancelled {
+        if !isHidden(), ownerIsEligible() {
+            return !Task.isCancelled
+        }
+        do { try await Task.sleep(for: .milliseconds(10)) } catch { return false }
     }
-    return worktreeTestCanReopen(ownerIsEligible)
+    if !Task.isCancelled {
+        print("WORKTREE_ACTIVATION timed out waiting for the hidden test host and its owner to become visible")
+    }
+    return false
 }
 
 @MainActor
@@ -1141,9 +1155,9 @@ final class WorktreeAppKitTests: XCTestCase {
                 try FileManager.default.removeItem(at: gitfile)
                 service.refresh()
                 await waitUntil { service.worktrees.first { WorktreePaths.identity($0.path) == WorktreePaths.identity(fixture.linked.path) }?.hasBrokenLink == true }
-                let style = try await waitForSheet(in: window, containing: "Absolute Paths")
+                let style = try await waitForSheet(in: window, containing: "Absolute Paths", restoreForeground: true)
                 window.endSheet(style, returnCode: .alertFirstButtonReturn)
-                let consent = try await waitForSheet(in: window, containing: "Reclaim")
+                let consent = try await waitForSheet(in: window, containing: "Reclaim", restoreForeground: true)
                 if hidesWindow {
                     window.orderOut(nil)
                     XCTAssertFalse(window.isVisible)
@@ -2305,6 +2319,45 @@ final class WorktreeAppKitTests: XCTestCase {
         await waitUntil({ NSApp.isActive && !NSApp.isHidden && owner.isVisible && owner.isKeyWindow }, restoreForegroundFor: owner)
     }
 
+    func testOneShotForegroundReopenWaitsForUnhideAndOwnerVisibility() async {
+        var unhideRequests = 0
+        var readsAfterUnhide = 0
+        var ownerVisibilityReads = 0
+        let admitted = await prepareWorktreeTestReopen {
+            ownerVisibilityReads += 1
+            return ownerVisibilityReads > 1
+        } isHidden: {
+            guard unhideRequests > 0 else { return true }
+            readsAfterUnhide += 1
+            return readsAfterUnhide == 1
+        } requestUnhide: {
+            unhideRequests += 1
+        }
+
+        XCTAssertTrue(admitted, "A single call must wait for both AppKit states before allowing a reopen")
+        XCTAssertEqual(unhideRequests, 1)
+    }
+
+    func testForegroundReopenCancelledWhileUnhidingDoesNotAdmitTheOwner() async {
+        let pending = Task { @MainActor in
+            var unhideRequested = false
+            return await prepareWorktreeTestReopen {
+                XCTFail("A cancelled preparation must not admit the owner")
+                return true
+            } isHidden: {
+                if unhideRequested {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }
+                return true
+            } requestUnhide: {
+                unhideRequested = true
+            }
+        }
+
+        let admitted = await pending.value
+        XCTAssertFalse(admitted)
+    }
+
     func testForegroundRecoveryRejectsAnOwnerOrderedOutBeforeHiding() async {
         let frame = NSRect(x: 20, y: 20, width: 320, height: 220)
         let owner = NSWindow(contentRect: frame, styleMask: .titled, backing: .buffered, defer: false)
@@ -2325,7 +2378,8 @@ final class WorktreeAppKitTests: XCTestCase {
         NSApp.hide(nil)
         await waitUntil { NSApp.isHidden }
 
-        XCTAssertFalse(prepareWorktreeTestReopen { worktreeTestWindowIsOrdered(owner) })
+        let admitted = await prepareWorktreeTestReopen { worktreeTestWindowIsOrdered(owner) }
+        XCTAssertFalse(admitted)
         await waitUntil { !NSApp.isHidden && other.isVisible }
         XCTAssertFalse(owner.isVisible)
     }
@@ -2411,10 +2465,21 @@ final class WorktreeAppKitTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: tree.path))
         controller.removeWorktree(item)
         sheet = try await waitForSheet(in: window, restoreForeground: true)
+        let initialSheetIdentity = ObjectIdentifier(sheet)
+        let forceSheetBecameKey = XCTNSNotificationExpectation(name: NSWindow.didBecomeKeyNotification)
+        forceSheetBecameKey.handler = { [weak window] notification in
+            guard let candidate = notification.object as? NSWindow else { return false }
+            // swift6-safety-justification: AppKit posts key-window changes on the main thread.
+            return MainActor.assumeIsolated {
+                guard let window else { return false }
+                return NSApp.isActive && candidate.sheetParent === window && ObjectIdentifier(candidate) != initialSheetIdentity
+            }
+        }
         try clickSheetButton("Remove", in: sheet)
         XCTAssertTrue(NSApp.isActive, "Removing a worktree keeps GitX active")
         sheet = try await waitForSheet(in: window, containing: "Remove Anyway")
-        XCTAssertTrue(NSApp.isActive && sheet.isKeyWindow, "The follow-up presents in the foreground without fixture recovery")
+        let handoff = await XCTWaiter.fulfillment(of: [forceSheetBecameKey], timeout: 15)
+        XCTAssertEqual(handoff, .completed, "The follow-up becomes key without fixture recovery")
         try attachScreenshot(of: sheet, named: "Worktrees-Force-Confirmation-Sheet")
         try clickSheetButton("Cancel", in: sheet)
         await waitUntil { window.attachedSheet == nil }

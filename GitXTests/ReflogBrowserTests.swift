@@ -401,27 +401,33 @@ final class ReflogBrowserTests: XCTestCase {
             try RepositoryReflogService(repository: $0, context: gate.context)
         })) as ReflogBrowserController?
         weak let released = controller
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 600), styleMask: [.titled], backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        defer { controller?.closeView(); window.close() }
-        window.contentView = try XCTUnwrap(controller).view
-        window.makeKeyAndOrderFront(nil)
-        controller?.updateView()
-        try await waitUntilIdle(XCTUnwrap(controller))
-        try control("Events", in: XCTUnwrap(controller), as: NSTableView.self).selectRowIndexes(IndexSet(integer: 1), byExtendingSelection: false)
-        try await waitUntilIdle(XCTUnwrap(controller))
+        var fixtureWindow: NSWindow? = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 900, height: 600), styleMask: [.titled], backing: .buffered, defer: false
+        )
+        fixtureWindow?.isReleasedWhenClosed = false
+        defer { controller?.closeView(); fixtureWindow?.close() }
         let branchName = "recovery/detached-browser"
-        if let mode {
-            _ = try await preview(mode, browser: (controller: XCTUnwrap(controller), window: window, repository: repository))
-            try dismissSheet(window, response: .alertFirstButtonReturn)
-            if mode == .hard {
-                await waitUntil { self.sheetButton("Discard Changes and Reset", window: window) != nil }
-                try dismissSheet(window, response: .alertSecondButtonReturn)
+        do {
+            let window = try XCTUnwrap(fixtureWindow)
+            let owner = try XCTUnwrap(controller)
+            window.contentView = owner.view
+            window.makeKeyAndOrderFront(nil)
+            owner.updateView()
+            await waitUntilIdle(owner)
+            try control("Events", in: owner, as: NSTableView.self).selectRowIndexes(IndexSet(integer: 1), byExtendingSelection: false)
+            await waitUntilIdle(owner)
+            if let mode {
+                _ = try await preview(mode, browser: (controller: owner, window: window, repository: repository))
+                try dismissSheet(window, response: .alertFirstButtonReturn)
+                if mode == .hard {
+                    await waitUntil { self.sheetButton("Discard Changes and Reset", window: window) != nil }
+                    try dismissSheet(window, response: .alertSecondButtonReturn)
+                }
+            } else {
+                try control("CreateBranch", in: owner, as: NSButton.self).performClick(nil)
+                try sheetControl("BranchName", window: window, as: NSTextField.self).stringValue = branchName
+                try dismissSheet(window, response: .alertFirstButtonReturn)
             }
-        } else {
-            try control("CreateBranch", in: XCTUnwrap(controller), as: NSButton.self).performClick(nil)
-            try sheetControl("BranchName", window: window, as: NSTextField.self).stringValue = branchName
-            try dismissSheet(window, response: .alertFirstButtonReturn)
         }
         await waitUntil { FileManager.default.fileExists(atPath: gate.started.path) }
         if failing {
@@ -436,11 +442,14 @@ final class ReflogBrowserTests: XCTestCase {
         }
         defer { reconciliation.invalidate() }
         let admitted = try XCTUnwrap(controller?.operation)
-        controller?.closeView()
-        window.makeFirstResponder(nil)
-        window.contentView = nil
-        window.close()
-        controller = nil
+        autoreleasepool {
+            controller?.closeView()
+            fixtureWindow?.makeFirstResponder(nil)
+            fixtureWindow?.contentView = nil
+            fixtureWindow?.close()
+            fixtureWindow = nil
+            controller = nil
+        }
         try gate.open()
         await admitted.value
         reconciliation.invalidate()
@@ -767,9 +776,9 @@ final class ReflogBrowserTests: XCTestCase {
     }
 
     private func waitUntilIdle(_ controller: ReflogBrowserController) async {
-        let expectation = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+        let expectation = XCTNSPredicateExpectation(predicate: NSPredicate { [weak controller] _, _ in
             // swift6-safety-justification: AppKit test predicates are evaluated on the main thread.
-            MainActor.assumeIsolated { !controller.isBusy }
+            MainActor.assumeIsolated { controller?.isBusy == false }
         }, object: nil)
         let result = await XCTWaiter.fulfillment(of: [expectation], timeout: 10)
         XCTAssertEqual(result, .completed)

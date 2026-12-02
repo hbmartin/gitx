@@ -918,20 +918,24 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
         var now = Date(timeIntervalSince1970: 1_800_000_000)
         let service = WorkflowFixture.service(reader, now: { now })
         let deadline = now.addingTimeInterval(30)
+        let extendedDeadline = now.addingTimeInterval(300)
         reader.beforeReturningSteps = { throw ForgeWorkflowInspectionError.rateLimited(until: deadline) }
-        var sleep: CheckedContinuation<Void, Never>?
+        var sleeps: [Duration: CheckedContinuation<Void, Never>] = [:]
         let view = try ForgeWorkflowChecksView(
             service: service,
             pullRequest: WorkflowFixture.pullRequest(),
             waitForCooldown: { duration in
-                XCTAssertEqual(duration, .seconds(30))
-                await withCheckedContinuation { sleep = $0 }
+                await withCheckedContinuation { continuation in
+                    sleeps.updateValue(continuation, forKey: duration)?.resume()
+                }
             }
         )
         let window = host(view)
         defer {
-            sleep?.resume()
             window.close()
+            for sleep in sleeps.values {
+                sleep.resume()
+            }
         }
         var availability: [Bool] = []
         view.onChecksAvailability = { availability.append($0) }
@@ -944,14 +948,32 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
             return message.hasPrefix("Couldn’t load steps:")
         }
         // The job can report failure before the view receives the shared cooldown.
-        waitUntil { sleep != nil }
-        let resume = try XCTUnwrap(sleep)
+        waitUntil { sleeps[.seconds(30)] != nil }
         XCTAssertFalse(view.refreshButton.isEnabled)
         XCTAssertFalse(view.loadMoreButton.isEnabled)
         XCTAssertEqual(availability, [true])
         XCTAssertTrue(view.statusLabel.stringValue.hasPrefix("Rate limited until"))
-        try attachScreenshot(of: view, named: "Workflow Checks - Job Step Cooldown")
+        guard case let .message(message) = node.children.first?.kind else {
+            return XCTFail("Expected the step read error")
+        }
+        XCTAssertEqual(message, "Couldn’t load steps: GitHub is rate limiting requests.")
 
+        Task {
+            await service.cooldowns.register(ForgeCredentialCooldown(credential: service.credential, deadline: extendedDeadline))
+        }
+        let extendedStatus = "Rate limited until \(extendedDeadline.formatted(date: .omitted, time: .shortened))"
+        waitUntil { sleeps[.seconds(300)] != nil && view.statusLabel.stringValue == extendedStatus }
+        XCTAssertEqual(view.refreshButton.toolTip, extendedStatus)
+        guard case let .message(retainedMessage) = node.children.first?.kind else {
+            return XCTFail("Expected the retained step read error")
+        }
+        XCTAssertEqual(retainedMessage, "Couldn’t load steps: GitHub is rate limiting requests.")
+        try attachScreenshot(of: view, named: "Workflow Checks - Extended Job Step Cooldown")
+
+        now = deadline
+        try XCTUnwrap(sleeps.removeValue(forKey: .seconds(30))).resume()
+        XCTAssertFalse(view.refreshButton.isEnabled)
+        XCTAssertFalse(view.loadMoreButton.isEnabled)
         view.refresh(nil)
         view.loadMore(nil)
         view.outlineView.collapseItem(node)
@@ -962,10 +984,10 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
 
         reader.beforeReturningSteps = nil
         reader.stepPage = try ForgeWorkflowPage(items: [ForgeWorkflowStep(number: 1, name: "Build", outcome: .succeeded)])
-        now = deadline
-        sleep = nil
-        resume.resume()
+        now = extendedDeadline
+        try XCTUnwrap(sleeps.removeValue(forKey: .seconds(300))).resume()
         waitUntil { view.refreshButton.isEnabled && view.loadMoreButton.isEnabled }
+        XCTAssertEqual(reader.stepReads, 1, "Expiration only makes retry available")
         view.outlineView.collapseItem(node)
         view.outlineView.expandItem(node)
         waitUntil {
@@ -973,6 +995,36 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
             return step.name == "Build"
         }
         XCTAssertEqual(reader.stepReads, 2)
+    }
+
+    func testLaterStepRateLimitPreservesCompletedRowsAndUsesTheSharedDeadline() throws {
+        let reader = FakeReader()
+        let job = try WorkflowFixture.job("build", .running)
+        let suite = try WorkflowFixture.suite("ci", .failed, jobs: [job])
+        reader.snapshots = try [.success(WorkflowFixture.snapshot([suite]))]
+        let compiled = try ForgeWorkflowStep(number: 1, name: "Compile", outcome: .succeeded)
+        reader.stepPage = try ForgeWorkflowPage(items: [compiled], nextCursor: ForgePageCursor("next"))
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let deadline = now.addingTimeInterval(90)
+        reader.moreStepsFailure = .rateLimited(until: deadline)
+        let service = WorkflowFixture.service(reader, now: { now })
+        let view = try ForgeWorkflowChecksView(service: service, pullRequest: WorkflowFixture.pullRequest())
+        let window = host(view)
+        defer { window.close() }
+        view.start()
+        waitUntil { view.inspection != nil }
+        let node = try XCTUnwrap(view.roots.first?.children.first)
+        view.outlineView.expandItem(node)
+        let cooldown = "Rate limited until \(deadline.formatted(date: .omitted, time: .shortened))"
+        waitUntil { node.stepChildren.count == 1 && view.statusLabel.stringValue == cooldown }
+        guard case let .step(step) = node.children.first?.kind,
+              case let .message(message) = node.children.last?.kind
+        else { return XCTFail("Expected both the completed step and the pagination error") }
+        XCTAssertEqual(step, compiled)
+        XCTAssertEqual(message, "Some steps could not be loaded: GitHub is rate limiting requests.")
+        XCTAssertEqual(view.refreshButton.toolTip, cooldown)
+        XCTAssertTrue(node.loadsStepsOnExpand)
+        XCTAssertNil(service.cachedSteps(of: job))
     }
 
     func testFailedPaginationLeavesAVisibleStepRetryForTheRetainedJob() throws {

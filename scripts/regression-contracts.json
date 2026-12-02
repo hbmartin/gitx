@@ -1559,7 +1559,7 @@
           "identifier": "GitXTests/WorktreeAppKitTests/testLockRemovalAndPruneSheetsRequireTheirOwnConfirmation",
           "check": "correctness",
           "role": "boundary",
-          "oracle": "Use the real native confirmation buttons after foreground readiness. Lock, removal and prune each require their own affirmative choice; cancellation preserves exact worktree and repository contents."
+          "oracle": "Use the real native confirmation buttons after foreground readiness. Observe the initial force-removal sheet's native key handoff without restoring focus. Lock, removal and prune each require a separate affirmative choice, and cancellation preserves the worktree and repository contents."
         },
         {
           "source": "GitXTests/WorktreeAppKitTests.swift",
@@ -2480,6 +2480,18 @@
           "identifier": "GitXTests/WorktreeAppKitTests/testForegroundRecoveryUnhidesTheApplicationAndRestoresTheOwner",
           "role": "boundary",
           "oracle": "Hide the app until the fixture window is invisible. The explicit foreground wait must unhide the app and restore that same owner as the active key window."
+        },
+        {
+          "source": "GitXTests/WorktreeAppKitTests.swift",
+          "identifier": "GitXTests/WorktreeAppKitTests/testOneShotForegroundReopenWaitsForUnhideAndOwnerVisibility",
+          "role": "boundary",
+          "oracle": "Keep the fixture hidden across its first observation after an unhide request and delay owner visibility separately. A single preparation may admit the reopen only after both states settle."
+        },
+        {
+          "source": "GitXTests/WorktreeAppKitTests.swift",
+          "identifier": "GitXTests/WorktreeAppKitTests/testForegroundReopenCancelledWhileUnhidingDoesNotAdmitTheOwner",
+          "role": "failure",
+          "oracle": "Cancel a one-shot activation as it waits for the hidden fixture to return and require refusal before evaluating the owner."
         },
         {
           "source": "GitXTests/WorktreeAppKitTests.swift",
@@ -4337,8 +4349,8 @@
     {
       "id": "FORGE-001",
       "family": "Credential cooldown and Checks presentation",
-      "invariant": "A reported Checks throttle registers a future deadline for the same credential, including after an earlier deadline expires. Rate limits and supersession from capability discovery stop the inspection. An in-flight read retains its loading label while shared cooldown feedback remains available, and retry needs an explicit user action.",
-      "rootCause": "An expired retained deadline can mask a fallback, capability fallback can consume control-flow errors, and independent reads can extend a cooldown while a view is still busy.",
+      "invariant": "A reported Checks throttle registers a future deadline for the same credential, including after an earlier deadline expires. Rate limits and supersession from capability discovery stop the inspection. An in-flight read retains its loading label. Shared status owns the live deadline, step errors keep no timestamp, and retry needs an explicit user action.",
+      "rootCause": "An expired retained deadline can mask a fallback, capability fallback can consume control-flow errors, and independent reads can extend a cooldown after a step error is rendered.",
       "sourcePaths": [
         "Classes/Controllers/ForgeWorkflowInspectionService.swift",
         "Classes/Controllers/RepositoryForgeOverlaySession.swift",
@@ -4367,6 +4379,18 @@
           "identifier": "GitXTests/ForgeWorkflowInspectionTests/testChecksKeepLoadingStatusWhileAnotherReadLimitsTheCredential",
           "role": "valid",
           "oracle": "Gate the in-flight read, register an external cooldown, and require loading status until completion and cooldown status afterward."
+        },
+        {
+          "source": "GitXTests/ForgeWorkflowInspectionTests.swift",
+          "identifier": "GitXTests/ForgeWorkflowInspectionTests/testStepRateLimitPausesAllChecksReadsUntilTheDeadline",
+          "role": "boundary",
+          "oracle": "Fail a step read, extend its credential cooldown, and require stable generic row text, the updated shared deadline, disabled reads through the original expiry, and retry only on explicit expansion."
+        },
+        {
+          "source": "GitXTests/ForgeWorkflowInspectionTests.swift",
+          "identifier": "GitXTests/ForgeWorkflowInspectionTests/testLaterStepRateLimitPreservesCompletedRowsAndUsesTheSharedDeadline",
+          "role": "failure",
+          "oracle": "Throttle the second step page and require the completed step to remain visible and retryable with the time shown only by the shared cooldown."
         }
       ]
     },
@@ -4426,8 +4450,8 @@
     {
       "id": "HISTORY-003",
       "family": "History external previews and file preparation",
-      "invariant": "Streaming progress renews the idle deadline. A stalled Git read or owner cancellation retires its preparation, and the next queued Open receives its original file. A failed status-file write retains one stable Quick Look item. Git attribute parsing preserves exact raw path bytes, including slices.",
-      "rootCause": "An unbounded child can occupy the Open slot indefinitely. A missing status file can look like an unstarted read. A Data slice can start at a nonzero index.",
+      "invariant": "Git has five minutes to write its first blob chunk. Each successful chunk starts a new two-minute idle deadline. A stalled Git read or owner cancellation retires its preparation, and the next queued Open receives its original file. A failed status-file write retains one stable Quick Look item. Git attribute parsing preserves exact raw path bytes, including slices.",
+      "rootCause": "An unbounded child can occupy the Open slot indefinitely. A single deadline can interrupt useful startup work before Git writes any bytes. A missing status file can look like an unstarted read. A Data slice can start at a nonzero index.",
       "sourcePaths": [
         "Classes/Controllers/HistoryExternalPreviews.swift",
         "Classes/Controllers/HistoryTreePresentation.swift"
@@ -4442,13 +4466,25 @@
           "source": "GitXTests/LFSPointerPresentationTests.swift",
           "identifier": "GitXTests/LFSPointerPresentationTests/testStreamingBlobProgressMovesTheIdleDeadline",
           "role": "valid",
-          "oracle": "Advance a controlled clock through the original and renewed deadlines and observe one timeout. Finishing a different stream suppresses its pending timer."
+          "oracle": "Require an early first chunk to shorten the startup deadline. Subsequent progress renews the idle deadline, and finishing suppresses a pending timer."
+        },
+        {
+          "source": "GitXTests/LFSPointerPresentationTests.swift",
+          "identifier": "GitXTests/LFSPointerPresentationTests/testStreamingBlobHasFiveMinutesToProduceItsFirstChunk",
+          "role": "boundary",
+          "oracle": "Advance an output-free stream past the idle interval and require exactly one timeout at the five-minute startup boundary."
+        },
+        {
+          "source": "GitXTests/LFSPointerPresentationTests.swift",
+          "identifier": "GitXTests/LFSPointerPresentationTests/testStreamingOpenCompletesWhenTheFirstChunkArrivesAfterTheIdleLimit",
+          "role": "valid",
+          "oracle": "Hold a real Git wrapper past the idle limit, release it within the startup budget, and require Open to deliver the original file bytes."
         },
         {
           "source": "GitXTests/LFSPointerPresentationTests.swift",
           "identifier": "GitXTests/LFSPointerPresentationTests/testStalledStreamingOpenFailsAndLetsTheNextOpenFinish",
           "role": "boundary",
-          "oracle": "Hold a real Git wrapper in the Open slot, advance its idle deadline, and observe its timeout followed by a different Open with exact file bytes."
+          "oracle": "Hold a real Git wrapper in the Open slot without output, reach its startup deadline, and observe its timeout followed by a different Open with exact file bytes."
         },
         {
           "source": "GitXTests/LFSPointerPresentationTests.swift",

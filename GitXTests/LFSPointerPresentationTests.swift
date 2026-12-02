@@ -893,21 +893,76 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
         let timeouts = Mutex(0)
         let watchdog = GitX.HistoryBlobStreamWatchdog(timing: clock.timing) { timeouts.withLock { $0 += 1 } }
         watchdog.start()
-        clock.advance(to: 119)
+        clock.advance(to: 1)
         watchdog.receivedProgress()
         clock.advance(to: 120)
         XCTAssertEqual(timeouts.withLock { $0 }, 0)
-        clock.advance(to: 238)
-        XCTAssertEqual(timeouts.withLock { $0 }, 0)
-        clock.advance(to: 239)
-        XCTAssertEqual(timeouts.withLock { $0 }, 1)
+        clock.advance(to: 121)
+        XCTAssertEqual(timeouts.withLock { $0 }, 1, "An early first chunk replaces the startup budget with the idle budget")
         XCTAssertTrue(watchdog.finish())
+
+        let renewed = GitX.HistoryBlobStreamWatchdog(timing: clock.timing) { timeouts.withLock { $0 += 1 } }
+        renewed.start()
+        renewed.receivedProgress()
+        clock.advance(to: 240)
+        renewed.receivedProgress()
+        clock.advance(to: 241)
+        clock.advance(to: 359)
+        XCTAssertEqual(timeouts.withLock { $0 }, 1)
+        clock.advance(to: 360)
+        XCTAssertEqual(timeouts.withLock { $0 }, 2)
+        XCTAssertTrue(renewed.finish())
 
         let completed = GitX.HistoryBlobStreamWatchdog(timing: clock.timing) { timeouts.withLock { $0 += 1 } }
         completed.start()
         XCTAssertFalse(completed.finish())
-        clock.advance(to: 359)
+        clock.advance(to: 660)
+        XCTAssertEqual(timeouts.withLock { $0 }, 2)
+    }
+
+    func testStreamingBlobHasFiveMinutesToProduceItsFirstChunk() {
+        let clock = BlobStreamClock()
+        let timeouts = Mutex(0)
+        let watchdog = GitX.HistoryBlobStreamWatchdog(timing: clock.timing) { timeouts.withLock { $0 += 1 } }
+        watchdog.start()
+        clock.advance(to: 120)
+        clock.advance(to: 240)
+        clock.advance(to: 299)
+        XCTAssertEqual(timeouts.withLock { $0 }, 0)
+        clock.advance(to: 300)
         XCTAssertEqual(timeouts.withLock { $0 }, 1)
+        XCTAssertTrue(watchdog.finish())
+    }
+
+    func testStreamingOpenCompletesWhenTheFirstChunkArrivesAfterTheIdleLimit() async throws {
+        let fixture = try makeStreamingFixture()
+        let tree = try committedNode("large.txt")
+        let expected = try Data(contentsOf: directory.appendingPathComponent("large.txt"))
+        let clock = BlobStreamClock()
+        let worker = GitX.HistoryExternalPreviewWorker(streamTiming: clock.timing)
+        let previews = GitX.HistoryExternalPreviews { _, cancellation in
+            try await worker.prepare(fixture.request, cancellation: cancellation)
+        }
+        defer {
+            previews.close()
+            _ = FileManager.default.createFile(atPath: fixture.release.path, contents: nil)
+        }
+        let completed = expectation(description: "Open completes with the original file after delayed Git output")
+        XCTAssertTrue(previews.open(tree: tree, opener: { url in
+            defer {
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                completed.fulfill()
+            }
+            XCTAssertEqual(try? Data(contentsOf: url), expected)
+            return true
+        }, onError: { error in
+            XCTFail("A slow first chunk must still open: \(error.localizedDescription)")
+            completed.fulfill()
+        }))
+        try await waitForPanel { FileManager.default.fileExists(atPath: fixture.started.path) }
+        clock.advance(to: 180)
+        XCTAssertTrue(FileManager.default.createFile(atPath: fixture.release.path, contents: nil))
+        await fulfillment(of: [completed], timeout: 10)
     }
 
     func testStalledStreamingOpenFailsAndLetsTheNextOpenFinish() async throws {
@@ -943,7 +998,7 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
             opened.fulfill()
             return true
         }, onError: { error in XCTFail(error.localizedDescription) }))
-        clock.advance(to: 120)
+        clock.advance(to: 300)
         await fulfillment(of: [stalled, opened], timeout: 10, enforceOrder: true)
     }
 
@@ -1025,7 +1080,7 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
         private let state = Mutex(State())
 
         var timing: GitX.HistoryBlobStreamTiming {
-            GitX.HistoryBlobStreamTiming(inactivityLimit: 120, now: { self.state.withLock { $0.now } }) { delay, action in
+            GitX.HistoryBlobStreamTiming(startupLimit: 300, inactivityLimit: 120, now: { self.state.withLock { $0.now } }) { delay, action in
                 self.state.withLock { $0.pending.append(($0.now + delay, action)) }
             }
         }
