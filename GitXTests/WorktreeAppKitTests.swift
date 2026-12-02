@@ -1155,9 +1155,9 @@ final class WorktreeAppKitTests: XCTestCase {
                 try FileManager.default.removeItem(at: gitfile)
                 service.refresh()
                 await waitUntil { service.worktrees.first { WorktreePaths.identity($0.path) == WorktreePaths.identity(fixture.linked.path) }?.hasBrokenLink == true }
-                let style = try await waitForSheet(in: window, containing: "Absolute Paths")
+                let style = try await waitForSheet(in: window, containing: "Absolute Paths", restoreForeground: true)
                 window.endSheet(style, returnCode: .alertFirstButtonReturn)
-                let consent = try await waitForSheet(in: window, containing: "Reclaim")
+                let consent = try await waitForSheet(in: window, containing: "Reclaim", restoreForeground: true)
                 if hidesWindow {
                     window.orderOut(nil)
                     XCTAssertFalse(window.isVisible)
