@@ -221,12 +221,16 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
         var fileLoadQueue: DispatchQueue?
         var openedPanel: QLPreviewPanel?
         var closedController = false
+        var hidAppForRecovery = false
         defer {
             if !closedController {
                 controller.closeView()
             }
             openedPanel?.close()
             window.close()
+            if hidAppForRecovery, NSApp.isHidden {
+                NSApp.unhideWithoutActivation()
+            }
             fileLoadQueue?.sync(flags: .barrier) {}
         }
         window.contentViewController = controller
@@ -264,23 +268,36 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
             XCTAssertTrue(window.makeFirstResponder(controller.commitList), "Restore the History responder for \(phase)", file: file, line: line)
         }
 
+        func recoverAfterFocusLoss() async throws {
+            try await returnToOwner(for: "restoring the Quick Look preview after focus loss")
+            if !panel.isVisible {
+                controller.toggleQLPreviewPanel(self)
+            }
+        }
+
         func openFromOwner(_ phase: String, file: StaticString = #filePath, line: UInt = #line) async throws {
             try await returnToOwner(for: phase, file: file, line: line)
             _ = try XCTUnwrap(panel.isVisible ? nil : true, "Expected Quick Look to be hidden before \(phase)", file: file, line: line)
             openedPanel = panel
             controller.toggleQLPreviewPanel(self)
-            try await waitForPanel("History to own the visible panel after \(phase)", file: file, line: line) {
+            try await waitForPanel("History to own the visible panel after \(phase)", file: file, line: line, recoverAfterFocusLoss: recoverAfterFocusLoss) {
                 panel.isVisible && panel.currentController as? PBGitHistoryController === controller
             }
         }
 
         try await openFromOwner("the initial Quick Look open")
-        try await waitForPanel { panel.currentPreviewItem?.previewItemURL?.lastPathComponent == "content.bin" }
+        hidAppForRecovery = true
+        NSApp.hide(nil)
+        try await waitForPanel("Quick Look to hide with its application") { NSApp.isHidden && !panel.isVisible }
+        try await waitForPanel("content.bin after returning to Quick Look", recoverAfterFocusLoss: recoverAfterFocusLoss) {
+            panel.isVisible && panel.currentPreviewItem?.previewItemURL?.lastPathComponent == "content.bin"
+        }
+        hidAppForRecovery = false
         let verified = try XCTUnwrap(panel.currentPreviewItem?.previewItemURL)
         XCTAssertEqual(try Data(contentsOf: verified), Data(Self.storedText.utf8))
 
         try await returnToOwner(for: "the Quick Look close toggle")
-        try await waitForPanel("History to own the visible panel before the close toggle") {
+        try await waitForPanel("History to own the visible panel before the close toggle", recoverAfterFocusLoss: recoverAfterFocusLoss) {
             NSApp.isActive && window.isKeyWindow && panel.isVisible && panel.currentController as? PBGitHistoryController === controller
         }
         let didClose = XCTNSNotificationExpectation(name: NSWindow.willCloseNotification, object: panel)
@@ -290,26 +307,32 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
         try await waitForPanel("the Quick Look panel to be hidden after closing") { !panel.isVisible }
 
         try await openFromOwner("the Quick Look reopen")
-        try await waitForPanel { panel.currentPreviewItem?.previewItemURL?.lastPathComponent == "content.bin" }
+        try await waitForPanel("content.bin after reopening", recoverAfterFocusLoss: recoverAfterFocusLoss) {
+            panel.isVisible && panel.currentPreviewItem?.previewItemURL?.lastPathComponent == "content.bin"
+        }
         try controller.treeController.setSelectionIndexPath(XCTUnwrap(node(at: "dependency")).indexPath)
-        try await waitForPanel { panel.currentPreviewItem?.previewItemTitle == "Submodule: dependency" }
+        try await waitForPanel("the selected submodule", recoverAfterFocusLoss: recoverAfterFocusLoss) {
+            panel.currentPreviewItem?.previewItemTitle == "Submodule: dependency"
+        }
         let summary = try String(contentsOf: XCTUnwrap(panel.currentPreviewItem?.previewItemURL), encoding: .utf8)
         XCTAssertTrue(summary.contains("Recorded commit: \(submoduleCommit)"))
-        try await attachQuickLookScreenshot(of: panel, named: "History Quick Look - Recorded Submodule Commit", text: summary)
+        try await attachQuickLookScreenshot(of: panel, named: "History Quick Look - Recorded Submodule Commit", text: summary,
+                                            recoverAfterFocusLoss: recoverAfterFocusLoss)
 
         let releasedNode = try XCTUnwrap(node(at: "stored/content.bin"))
         let releasedTree = try XCTUnwrap(releasedNode.representedObject as? PBGitTree)
         releasedTree.repository = nil
         defer { releasedTree.repository = repository }
         XCTAssertTrue(controller.treeController.setSelectionIndexPath(releasedNode.indexPath))
-        try await waitForPanel("the unavailable repository status in Quick Look") {
+        try await waitForPanel("the unavailable repository status in Quick Look", recoverAfterFocusLoss: recoverAfterFocusLoss) {
             guard let url = panel.currentPreviewItem?.previewItemURL,
                   let text = try? String(contentsOf: url, encoding: .utf8)
             else { return false }
             return text.contains("The repository is no longer available.")
         }
         let unavailable = try String(contentsOf: XCTUnwrap(panel.currentPreviewItem?.previewItemURL), encoding: .utf8)
-        try await attachQuickLookScreenshot(of: panel, named: "History Quick Look - Repository Unavailable", text: unavailable)
+        try await attachQuickLookScreenshot(of: panel, named: "History Quick Look - Repository Unavailable", text: unavailable,
+                                            recoverAfterFocusLoss: recoverAfterFocusLoss)
         controller.closeView()
         closedController = true
         try await waitForPanel { !panel.isVisible }
@@ -321,7 +344,9 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(controller.acceptsPreviewPanelControl(panel))
     }
 
-    private func attachQuickLookScreenshot(of panel: QLPreviewPanel, named name: String, text: String) async throws {
+    private func attachQuickLookScreenshot(of panel: QLPreviewPanel, named name: String, text: String,
+                                           recoverAfterFocusLoss: @escaping () async throws -> Void) async throws
+    {
         let possibleTitle = panel.currentPreviewItem?.previewItemTitle
         let title: String = try XCTUnwrap(possibleTitle.flatMap { $0 })
         func showsTitle(_ view: NSView?) -> Bool {
@@ -331,18 +356,22 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
             }
             return view.subviews.contains(where: showsTitle)
         }
-        try await waitForPanel("the rendered Quick Look title \(title)") {
-            panel.title == title || showsTitle(panel.contentView?.superview)
+        try await waitForPanel("the rendered Quick Look title \(title)", recoverAfterFocusLoss: recoverAfterFocusLoss) {
+            panel.isVisible && NSApp.isActive && (panel.title == title || showsTitle(panel.contentView?.superview))
         }
         try attachScreenshot(of: panel, named: name)
         attachDiagnosticText(text, named: name + " - Preview Text")
     }
 
     private func waitForPanel(
-        _ state: String = "the Quick Look fixture", file: StaticString = #filePath, line: UInt = #line, until condition: () -> Bool
+        _ state: String = "the Quick Look fixture", file: StaticString = #filePath, line: UInt = #line,
+        recoverAfterFocusLoss: (() async throws -> Void)? = nil, until condition: () -> Bool
     ) async throws {
-        let deadline = ContinuousClock.now + .seconds(5)
+        let deadline = ContinuousClock.now + .seconds(recoverAfterFocusLoss == nil ? 5 : 15)
         while !condition(), ContinuousClock.now < deadline {
+            if !NSApp.isActive || NSApp.isHidden {
+                try await recoverAfterFocusLoss?()
+            }
             try await Task.sleep(for: .milliseconds(10))
         }
         _ = try XCTUnwrap(condition() ? true : nil, "Timed out waiting for \(state)", file: file, line: line)

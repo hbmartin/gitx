@@ -1206,7 +1206,7 @@
           "identifier": "GitXTests/WorktreePresentationTests/testDeferredRepairFailureWaitsForItsHiddenOrMinimizedOwnerExactlyOnce",
           "check": "correctness",
           "role": "boundary",
-          "oracle": "Queue a real Git failure behind a sheet, hide/order out/minimize its owner, then explicitly return to that same window for exactly one presentation; preserve links, history, index and checkout contents."
+          "oracle": "Queue a real Git failure behind a sheet, hide/order out/minimize its owner, and observe no presentation. Use bounded focus restoration only for the explicit return to that same window and require exactly one presentation, preserving links, history, index and checkout contents."
         },
         {
           "source": "GitXTests/WorktreePresentationTests.swift",
@@ -1689,7 +1689,7 @@
           "source": "GitXTests/WorktreePresentationTests.swift",
           "identifier": "GitXTests/WorktreePresentationTests/testDelayedFirstRemoveFailureDoesNotRetainItsReleasedControllerAndReleasesFIFO",
           "role": "boundary",
-          "oracle": "Release the original controller while its admitted Remove awaits a real dirty-checkout refusal; prove deallocation before completion, no error/force presentation or writer cancellation, exact Git/index/content preservation and following FIFO writer progress."
+          "oracle": "Observe dismissal of the first confirmation, then release the original controller while its admitted Remove awaits a real dirty-checkout refusal. Prove deallocation before completion, no error/force presentation or writer cancellation, exact Git/index/content preservation and following FIFO writer progress."
         },
         {
           "source": "GitXTests/WorktreePresentationTests.swift",
@@ -2473,7 +2473,7 @@
           "source": "GitXTests/LFSPointerPresentationTests.swift",
           "identifier": "GitXTests/LFSPointerPresentationTests/testVisibleHistoryQuickLookReloadsAndClosesWithItsOwner",
           "role": "boundary",
-          "oracle": "Restore the History window before each toggle and wait for the shared panel's native close notification before reopening. Verify closed History releases the panel's data source and delegate."
+          "oracle": "Hide the app during an open preview, return to the original History window and verify its file. Restore the owner before each toggle, require the shared panel's native close notification, then verify closed History releases the panel's data source and delegate."
         },
         {
           "source": "GitXTests/WorktreeAppKitTests.swift",
@@ -2510,7 +2510,7 @@
           "identifier": "GitXTests/WorktreePresentationTests/testFixtureOpenEstablishesTheActiveVisibleKeyOwnerBeforeQueueActions",
           "check": "correctness",
           "role": "boundary",
-          "oracle": "Hide the test application, explicitly open a fixture, and require the same existing host to be active with a visible key owner before starting queue assertions."
+          "oracle": "Hide the test application. For the explicit fixture open, unhide before ordering the window and require bounded recovery of the same existing host and visible key owner before starting queue assertions."
         },
         {
           "source": "GitXTests/HistoryControllerTests.swift",

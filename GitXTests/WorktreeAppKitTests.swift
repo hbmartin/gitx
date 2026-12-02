@@ -3,14 +3,14 @@ import GitXCore
 import XCTest
 
 @MainActor
-func activateWorktreeTestApplication(for owner: NSWindow? = nil, file: StaticString = #filePath, line: UInt = #line) async {
-    guard prepareWorktreeTestReopen(for: owner) else { return }
+func activateWorktreeTestApplication(file: StaticString = #filePath, line: UInt = #line, ownerIsEligible: () -> Bool = { true }) async {
+    guard prepareWorktreeTestReopen(ownerIsEligible) else { return }
     // Launch Services models an explicit user return even when macOS declines self-activation.
     let configuration = NSWorkspace.OpenConfiguration()
     configuration.activates = true
     do {
         let application = try await NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration)
-        guard worktreeTestCanReopen(for: owner) else { return }
+        guard worktreeTestCanReopen(ownerIsEligible) else { return }
         XCTAssertEqual(application.processIdentifier, ProcessInfo.processInfo.processIdentifier, "Activate the existing test host", file: file, line: line)
         if !NSRunningApplication.current.isActive {
             // The app cannot always grant itself foreground authority after its
@@ -29,31 +29,35 @@ func activateWorktreeTestApplication(for owner: NSWindow? = nil, file: StaticStr
                     }
                 }
             }
-            guard let status, worktreeTestCanReopen(for: owner) else { return }
+            guard let status, worktreeTestCanReopen(ownerIsEligible) else { return }
             XCTAssertEqual(status, 0, "Request foreground return through Launch Services", file: file, line: line)
             print("WORKTREE_ACTIVATION requested system open for existing PID \(ProcessInfo.processInfo.processIdentifier), status=\(status)")
         }
     } catch {
-        if worktreeTestCanReopen(for: owner) {
+        if worktreeTestCanReopen(ownerIsEligible) {
             XCTFail("Could not activate the test host: \(error)", file: file, line: line)
         }
     }
 }
 
 @MainActor
-private func prepareWorktreeTestReopen(for owner: NSWindow?) -> Bool {
+private func prepareWorktreeTestReopen(_ ownerIsEligible: () -> Bool) -> Bool {
     guard !Task.isCancelled else { return false }
     if NSApp.isHidden {
         // Restore the ordered fixture windows before Launch Services handles the reopen.
         NSApp.unhideWithoutActivation()
     }
-    return worktreeTestCanReopen(for: owner)
+    return worktreeTestCanReopen(ownerIsEligible)
 }
 
 @MainActor
-private func worktreeTestCanReopen(for owner: NSWindow?) -> Bool {
-    guard !Task.isCancelled, !NSApp.isHidden else { return false }
-    return owner.map { $0.isVisible && !$0.isMiniaturized } ?? true
+private func worktreeTestCanReopen(_ ownerIsEligible: () -> Bool) -> Bool {
+    !Task.isCancelled && !NSApp.isHidden && ownerIsEligible()
+}
+
+@MainActor
+private func worktreeTestWindowIsOrdered(_ owner: NSWindow?) -> Bool {
+    owner.map { $0.isVisible && !$0.isMiniaturized } ?? false
 }
 
 @MainActor
@@ -101,9 +105,8 @@ func waitForWorktreeTestCondition(
                 activating = true
                 activation = Task { @MainActor [weak owner] in
                     defer { activating = false }
-                    guard let owner else { return }
-                    await activateWorktreeTestApplication(for: owner, file: file, line: line)
-                    guard ContinuousClock.now < deadline, worktreeTestCanReopen(for: owner)
+                    await activateWorktreeTestApplication(file: file, line: line) { worktreeTestWindowIsOrdered(owner) }
+                    guard let owner, ContinuousClock.now < deadline, worktreeTestCanReopen({ worktreeTestWindowIsOrdered(owner) })
                     else { return }
                     restoreWorktreeTestForeground(owner)
                 }
@@ -2322,7 +2325,7 @@ final class WorktreeAppKitTests: XCTestCase {
         NSApp.hide(nil)
         await waitUntil { NSApp.isHidden }
 
-        XCTAssertFalse(prepareWorktreeTestReopen(for: owner))
+        XCTAssertFalse(prepareWorktreeTestReopen { worktreeTestWindowIsOrdered(owner) })
         await waitUntil { !NSApp.isHidden && other.isVisible }
         XCTAssertFalse(owner.isVisible)
     }
@@ -3594,6 +3597,9 @@ final class WorktreeAppKitTests: XCTestCase {
     }
 
     private func showForegroundWindow(_ controller: PBGitWindowController, repairOfferAlreadyHandled: Bool = false, file: StaticString = #filePath, line: UInt = #line) async {
+        if NSApp.isHidden {
+            NSApp.unhideWithoutActivation()
+        }
         controller.showWindow(nil)
         if repairOfferAlreadyHandled {
             // Explicit Prune fixtures model a previously handled automatic offer.
@@ -3601,9 +3607,7 @@ final class WorktreeAppKitTests: XCTestCase {
             XCTAssertTrue(establishHandledWorktreeRepairOffer(controller), file: file, line: line)
         }
         guard let window = controller.window else { XCTFail("The test window did not load", file: file, line: line); return }
-        await activateWorktreeTestApplication(for: window, file: file, line: line)
-        window.makeKeyAndOrderFront(nil)
-        await waitUntil({ NSApp.isActive && (window.isKeyWindow || window.attachedSheet?.isKeyWindow == true) }, file: file, line: line)
+        await waitUntil({ worktreeTestOwnerHasForeground(window) }, restoreForegroundFor: window, file: file, line: line)
         if repairOfferAlreadyHandled {
             XCTAssertNil(window.attachedSheet, file: file, line: line)
         }
