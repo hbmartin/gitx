@@ -73,11 +73,12 @@ nonisolated enum HistoryExternalPreviewError: LocalizedError {
 }
 
 nonisolated struct HistoryBlobStreamTiming: Sendable {
+    let startupLimit: TimeInterval
     let inactivityLimit: TimeInterval
     let now: @Sendable () -> TimeInterval
     let schedule: @Sendable (TimeInterval, @escaping @Sendable () -> Void) -> Void
 
-    static let live = Self(inactivityLimit: 120, now: { ProcessInfo.processInfo.systemUptime }) { delay, action in
+    static let live = Self(startupLimit: 300, inactivityLimit: 120, now: { ProcessInfo.processInfo.systemUptime }) { delay, action in
         DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + delay, execute: action)
     }
 }
@@ -96,16 +97,19 @@ final nonisolated class HistoryBlobStreamWatchdog: Sendable {
 
     init(timing: HistoryBlobStreamTiming, onTimeout: @escaping @Sendable () -> Void) {
         self.timing = timing
-        state = Mutex(State(deadline: timing.now() + timing.inactivityLimit))
+        state = Mutex(State(deadline: timing.now() + timing.startupLimit))
         self.onTimeout = onTimeout
     }
 
     func start() {
-        schedule(after: timing.inactivityLimit)
+        schedule(after: timing.startupLimit)
     }
 
     func receivedProgress() {
-        state.withLock { $0.deadline = timing.now() + timing.inactivityLimit }
+        state.withLock {
+            guard !$0.finished, !$0.expired else { return }
+            $0.deadline = timing.now() + timing.inactivityLimit
+        }
     }
 
     func finish() -> Bool {
@@ -116,7 +120,8 @@ final nonisolated class HistoryBlobStreamWatchdog: Sendable {
     }
 
     private func schedule(after delay: TimeInterval) {
-        timing.schedule(delay) { [weak self] in self?.check() }
+        // The first written chunk can shorten the deadline while a startup check is pending.
+        timing.schedule(min(delay, timing.inactivityLimit)) { [weak self] in self?.check() }
     }
 
     private func check() {
@@ -192,8 +197,8 @@ final nonisolated class HistoryExternalPreviewFile: Sendable {
     }
 }
 
-// swift6-safety-justification: Only the owning worker configures and launches the task. The cancellation callback
-// can only terminate its process group, and PBTask delivers all output chunks before launch returns.
+// swift6-safety-justification: Only the owning worker configures and launches PBTask, which drains output before returning.
+// The cancellation callback and watchdog only request process group termination through PBTask's synchronized terminate method.
 private final nonisolated class HistoryExternalPreviewGitRead: @unchecked Sendable {
     private let task: PBTask
 

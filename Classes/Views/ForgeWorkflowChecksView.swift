@@ -153,15 +153,23 @@ private struct ForgeWorkflowStepPresentation {
             steps = value.steps
             allowsRetry = !value.isComplete
             messages = if !value.isComplete {
-                [value.failure.map { "Some steps could not be loaded: \($0.localizedDescription)" } ?? "Some steps could not be loaded."]
+                [value.failure.map { "Some steps could not be loaded: \(Self.detail(for: $0))" } ?? "Some steps could not be loaded."]
             } else {
                 value.steps.isEmpty ? ["No steps"] : []
             }
         case let .failure(error):
             steps = []
-            messages = ["Couldn’t load steps: \(error.localizedDescription)", "Collapse and reopen to try again."]
+            messages = ["Couldn’t load steps: \(Self.detail(for: error))", "Collapse and reopen to try again."]
             allowsRetry = true
         }
+    }
+
+    private static func detail(for error: any Error) -> String {
+        if case ForgeWorkflowInspectionError.rateLimited = error {
+            // The status label observes the current credential deadline, which can change after this error.
+            return ForgeWorkflowInspectionError.rateLimited(until: nil).localizedDescription
+        }
+        return error.localizedDescription
     }
 
     func children(keeping prior: [ForgeWorkflowOutlineNode]) -> [ForgeWorkflowOutlineNode] {
