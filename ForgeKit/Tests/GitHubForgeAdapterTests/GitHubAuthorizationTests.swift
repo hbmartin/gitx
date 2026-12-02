@@ -313,6 +313,23 @@ final class GitHubAuthorizationTests: XCTestCase {
         XCTAssertEqual(cooldown.deadline, Date(timeIntervalSince1970: 1100))
     }
 
+    func testSecondaryThrottleUsesRetryAfterWhilePrimaryQuotaRemains() {
+        for status in [200, 403, 429] {
+            let metadata = GitHubRateLimitParser.parse(
+                statusCode: status,
+                headers: ["x-ratelimit-remaining": "24", "x-ratelimit-reset": "4300", "retry-after": "60"],
+                receivedAt: now
+            )
+            XCTAssertEqual(metadata.cooldownDeadline(statusCode: status, now: now), now.addingTimeInterval(60))
+        }
+        let secondary = GitHubRateLimitParser.parse(
+            statusCode: 429,
+            headers: ["x-ratelimit-remaining": "24", "x-ratelimit-reset": "4300"],
+            receivedAt: now
+        )
+        XCTAssertEqual(secondary.cooldownDeadline(statusCode: 429, now: now), now.addingTimeInterval(60))
+    }
+
     func testRateLimitParserAcceptsHTTPDateAndCooldownOnlyWhenServerReportsThrottle() throws {
         let httpDate = GitHubRateLimitParser.parse(
             statusCode: 403,

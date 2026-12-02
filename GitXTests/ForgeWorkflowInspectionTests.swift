@@ -1,6 +1,7 @@
 import AppKit
 import ForgeKit
 import GitHubForgeAdapter
+import Synchronization
 import XCTest
 
 /// Workflow inspection (ADR 0015): the access policy, the cached service, the checks view and its sheet,
@@ -475,8 +476,9 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
                 statusCode: 403,
                 headers: [
                     "x-ratelimit-limit": "5000",
-                    "x-ratelimit-remaining": "0",
-                    "x-ratelimit-used": "5000",
+                    "x-ratelimit-remaining": "200",
+                    "x-ratelimit-used": "4800",
+                    "x-ratelimit-reset": String(Int(now.timeIntervalSince1970) + 3300),
                     "x-ratelimit-resource": "graphql",
                     "retry-after": "60",
                 ],
@@ -921,12 +923,17 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
         let extendedDeadline = now.addingTimeInterval(300)
         reader.beforeReturningSteps = { throw ForgeWorkflowInspectionError.rateLimited(until: deadline) }
         var sleeps: [Duration: CheckedContinuation<Void, Never>] = [:]
+        let cancelledWaits = Mutex(Set<Duration>())
         let view = try ForgeWorkflowChecksView(
             service: service,
             pullRequest: WorkflowFixture.pullRequest(),
             waitForCooldown: { duration in
-                await withCheckedContinuation { continuation in
-                    sleeps.updateValue(continuation, forKey: duration)?.resume()
+                await withTaskCancellationHandler {
+                    await withCheckedContinuation { continuation in
+                        sleeps.updateValue(continuation, forKey: duration)?.resume()
+                    }
+                } onCancel: {
+                    _ = cancelledWaits.withLock { $0.insert(duration) }
                 }
             }
         )
@@ -957,12 +964,17 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
             return XCTFail("Expected the step read error")
         }
         XCTAssertEqual(message, "Couldn’t load steps: GitHub is rate limiting requests.")
+        XCTAssertTrue(node.children.contains {
+            guard case let .message(hint) = $0.kind else { return false }
+            return hint == "Collapse and reopen after the rate limit to try again."
+        })
 
         Task {
             await service.cooldowns.register(ForgeCredentialCooldown(credential: service.credential, deadline: extendedDeadline))
         }
         let extendedStatus = "Rate limited until \(extendedDeadline.formatted(date: .omitted, time: .shortened))"
         waitUntil { sleeps[.seconds(300)] != nil && view.statusLabel.stringValue == extendedStatus }
+        XCTAssertTrue(cancelledWaits.withLock { $0.contains(.seconds(30)) }, "Extending the cooldown must cancel the original wait")
         XCTAssertEqual(view.refreshButton.toolTip, extendedStatus)
         guard case let .message(retainedMessage) = node.children.first?.kind else {
             return XCTFail("Expected the retained step read error")

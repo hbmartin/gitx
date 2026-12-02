@@ -36,6 +36,7 @@ nonisolated struct HistoryExternalPreviewRequest: Sendable {
 
 nonisolated enum HistoryExternalPreviewError: LocalizedError {
     case invalidBlob
+    case gitReadStartupTimedOut
     case blobReadStalled
     case invalidFilter
     case unavailableFile
@@ -50,6 +51,8 @@ nonisolated enum HistoryExternalPreviewError: LocalizedError {
         switch self {
         case .invalidBlob:
             "Git did not return a complete file for this revision."
+        case .gitReadStartupTimedOut:
+            "Git took too long to prepare this file. Try opening it again."
         case .blobReadStalled:
             "Git stopped making progress while reading this file. Try opening it again."
         case .invalidFilter:
@@ -85,38 +88,64 @@ nonisolated struct HistoryBlobStreamTiming: Sendable {
 
 /// One scheduled check per live stream. Chunk delivery updates the deadline without creating timers.
 final nonisolated class HistoryBlobStreamWatchdog: Sendable {
+    enum Phase: String, Sendable {
+        case startup, inactivity
+    }
+
     private struct State {
         var deadline: TimeInterval
-        var expired = false
+        var phase = Phase.startup
+        var expiration: Phase?
         var finished = false
     }
 
+    private static let logger = Logger(subsystem: "com.gitx.gitx", category: "HistoryExternalPreview")
     private let timing: HistoryBlobStreamTiming
     private let state: Mutex<State>
     private let onTimeout: @Sendable () -> Void
 
-    init(timing: HistoryBlobStreamTiming, onTimeout: @escaping @Sendable () -> Void) {
+    init(timing: HistoryBlobStreamTiming, startupDeadline: TimeInterval? = nil, onTimeout: @escaping @Sendable () -> Void) {
         self.timing = timing
-        state = Mutex(State(deadline: timing.now() + timing.startupLimit))
+        state = Mutex(State(deadline: startupDeadline ?? timing.now() + timing.startupLimit))
         self.onTimeout = onTimeout
     }
 
     func start() {
-        schedule(after: timing.startupLimit)
+        check()
     }
 
     func receivedProgress() {
-        state.withLock {
-            guard !$0.finished, !$0.expired else { return }
-            $0.deadline = timing.now() + timing.inactivityLimit
+        state.withLock { state in
+            let now = timing.now()
+            guard !state.finished, state.expiration == nil, now < state.deadline else { return }
+            state.phase = .inactivity
+            state.deadline = now + timing.inactivityLimit
         }
     }
 
-    func finish() -> Bool {
+    func finish() -> Phase? {
         state.withLock {
             $0.finished = true
-            return $0.expired
+            return $0.expiration
         }
+    }
+
+    func complete(
+        _ result: Result<Void, any Error>, consumerError: (any Error)? = nil, cancelled: Bool
+    ) throws {
+        let expiration = finish()
+        guard !cancelled else { throw CancellationError() }
+        if let consumerError {
+            throw consumerError
+        }
+        if case .failure = result, let expiration {
+            Self.logger.error("History Git read reached its \(expiration.rawValue, privacy: .public) deadline")
+            switch expiration {
+            case .startup: throw HistoryExternalPreviewError.gitReadStartupTimedOut
+            case .inactivity: throw HistoryExternalPreviewError.blobReadStalled
+            }
+        }
+        try result.get()
     }
 
     private func schedule(after delay: TimeInterval) {
@@ -126,9 +155,11 @@ final nonisolated class HistoryBlobStreamWatchdog: Sendable {
 
     private func check() {
         let remaining = state.withLock { state -> TimeInterval? in
-            guard !state.finished, !state.expired else { return nil }
+            guard !state.finished, state.expiration == nil else { return nil }
             let remaining = state.deadline - timing.now()
-            state.expired = remaining <= 0
+            if remaining <= 0 {
+                state.expiration = state.phase
+            }
             return remaining
         }
         guard let remaining else { return }
@@ -137,6 +168,16 @@ final nonisolated class HistoryBlobStreamWatchdog: Sendable {
         } else {
             onTimeout()
         }
+    }
+}
+
+private nonisolated struct HistoryGitReadBudget {
+    let timing: HistoryBlobStreamTiming
+    let deadline: TimeInterval
+
+    init(timing: HistoryBlobStreamTiming) {
+        self.timing = timing
+        deadline = timing.now() + timing.startupLimit
     }
 }
 
@@ -198,7 +239,7 @@ final nonisolated class HistoryExternalPreviewFile: Sendable {
 }
 
 // swift6-safety-justification: Only the owning worker configures and launches PBTask, which drains output before returning.
-// The cancellation callback and watchdog only request process group termination through PBTask's synchronized terminate method.
+// Cancellation, the watchdog and chunk errors request process group termination through PBTask's synchronized terminate method.
 private final nonisolated class HistoryExternalPreviewGitRead: @unchecked Sendable {
     private let task: PBTask
 
@@ -215,9 +256,9 @@ private final nonisolated class HistoryExternalPreviewGitRead: @unchecked Sendab
         ]
     }
 
-    func read(cancellation: StagingReadCancellation, limit: Int) throws -> Data {
+    func read(cancellation: StagingReadCancellation, budget: HistoryGitReadBudget, limit: Int) throws -> Data {
         let buffer = Mutex(Data())
-        try consume(cancellation: cancellation) { chunk in
+        try consume(cancellation: cancellation, budget: budget) { chunk in
             try buffer.withLock {
                 guard chunk.count <= limit - $0.count else { throw HistoryExternalPreviewError.invalidBlob }
                 $0.append(chunk)
@@ -226,46 +267,41 @@ private final nonisolated class HistoryExternalPreviewGitRead: @unchecked Sendab
         return buffer.withLock { $0 }
     }
 
-    func writeBlob(to output: FileHandle, cancellation: StagingReadCancellation, timing: HistoryBlobStreamTiming) throws {
-        task.timeout = 0
-        let watchdog = HistoryBlobStreamWatchdog(timing: timing) { [weak self] in self?.task.terminate() }
-        watchdog.start()
-        let result = Result {
-            try consume(cancellation: cancellation) { data in
-                try output.write(contentsOf: data)
-                watchdog.receivedProgress()
-            }
+    func writeBlob(to output: FileHandle, cancellation: StagingReadCancellation, budget: HistoryGitReadBudget) throws {
+        try consume(cancellation: cancellation, budget: budget, streamsBlob: true) { data in
+            try output.write(contentsOf: data)
         }
-        let expired = watchdog.finish()
-        guard !cancellation.isCancelled else { throw CancellationError() }
-        if expired {
-            throw HistoryExternalPreviewError.blobReadStalled
-        }
-        try result.get()
     }
 
-    func consume(cancellation: StagingReadCancellation, chunk: @escaping @Sendable (Data) throws -> Void) throws {
+    func consume(
+        cancellation: StagingReadCancellation, budget: HistoryGitReadBudget, streamsBlob: Bool = false,
+        chunk: @escaping @Sendable (Data) throws -> Void
+    ) throws {
         let observation = cancellation.observe { [weak self] in self?.task.terminate() }
         defer { cancellation.removeObserver(observation) }
         guard !cancellation.isCancelled else { throw CancellationError() }
+        task.timeout = 0
         task.capturesStandardOutput = false
-        let writeError = Mutex<(any Error)?>(nil)
+        let consumerError = Mutex<(any Error)?>(nil)
+        let watchdog = HistoryBlobStreamWatchdog(timing: budget.timing, startupDeadline: budget.deadline) { [weak self] in
+            self?.task.terminate()
+        }
+        watchdog.start()
         let result = Result {
             try task.launch { [self] data in
                 guard !cancellation.isCancelled else { return }
                 do {
                     try chunk(data)
+                    if streamsBlob {
+                        watchdog.receivedProgress()
+                    }
                 } catch {
-                    writeError.withLock { $0 = error }
+                    consumerError.withLock { $0 = error }
                     task.terminate()
                 }
             }
         }
-        guard !cancellation.isCancelled else { throw CancellationError() }
-        if let error = writeError.withLock({ $0 }) {
-            throw error
-        }
-        try result.get()
+        try watchdog.complete(result, consumerError: consumerError.withLock { $0 }, cancelled: cancellation.isCancelled)
     }
 }
 
@@ -348,20 +384,21 @@ nonisolated struct HistoryExternalPreviewWorker: Sendable {
         _ request: HistoryExternalPreviewRequest, cancellation: StagingReadCancellation
     ) throws -> HistoryExternalPreviewFile {
         let repository = request.repository
+        let budget = HistoryGitReadBudget(timing: streamTiming)
         let listing = HistoryExternalPreviewGitRead(["ls-tree", "-l", "-z", "--full-tree", request.revision, "--", request.path], repository: repository)
-        let entry = try HistoryPreviewTreeEntry(listing.read(cancellation: cancellation, limit: request.rawPath.count + 128), path: request.rawPath)
+        let entry = try HistoryPreviewTreeEntry(listing.read(cancellation: cancellation, budget: budget, limit: request.rawPath.count + 128), path: request.rawPath)
         switch entry {
         case let .submodule(commit):
             return try HistoryExternalPreviewFile.statusFile(
                 title: "Submodule: \(request.path)", message: "Recorded commit: \(commit)", submodulePath: request.path
             )
         case let .blob(object, size):
-            return try materializeBlob(object, size: size, request: request, cancellation: cancellation)
+            return try materializeBlob(object, size: size, request: request, cancellation: cancellation, budget: budget)
         }
     }
 
     private func materializeBlob(
-        _ object: String, size: Int64, request: HistoryExternalPreviewRequest, cancellation: StagingReadCancellation
+        _ object: String, size: Int64, request: HistoryExternalPreviewRequest, cancellation: StagingReadCancellation, budget: HistoryGitReadBudget
     ) throws -> HistoryExternalPreviewFile {
         let repository = request.repository
         let directory = try HistoryExternalPreviewFile.makeDirectory()
@@ -372,15 +409,15 @@ nonisolated struct HistoryExternalPreviewWorker: Sendable {
             defer { try? output.close() }
             let blob = HistoryExternalPreviewGitRead(["cat-file", "blob", object], repository: repository)
             if size < LFSPointer.maximumSize {
-                let bytes = try blob.read(cancellation: cancellation, limit: Int(LFSPointer.maximumSize))
+                let bytes = try blob.read(cancellation: cancellation, budget: budget, limit: Int(LFSPointer.maximumSize))
                 guard bytes.count == size else { throw HistoryExternalPreviewError.invalidBlob }
-                if let pointer = LFSPointer.parse(bytes), try Self.tracksLFS(request, cancellation: cancellation) {
+                if let pointer = LFSPointer.parse(bytes), try Self.tracksLFS(request, cancellation: cancellation, budget: budget) {
                     try Self.copyVerified(pointer, repository: repository, to: output, cancellation: cancellation)
                 } else {
                     try output.write(contentsOf: bytes)
                 }
             } else {
-                try blob.writeBlob(to: output, cancellation: cancellation, timing: streamTiming)
+                try blob.writeBlob(to: output, cancellation: cancellation, budget: budget)
                 guard try output.offset() == size else { throw HistoryExternalPreviewError.invalidBlob }
             }
             guard !cancellation.isCancelled else { throw CancellationError() }
@@ -394,10 +431,10 @@ nonisolated struct HistoryExternalPreviewWorker: Sendable {
         }
     }
 
-    private static func tracksLFS(_ request: HistoryExternalPreviewRequest, cancellation: StagingReadCancellation) throws -> Bool {
+    private static func tracksLFS(_ request: HistoryExternalPreviewRequest, cancellation: StagingReadCancellation, budget: HistoryGitReadBudget) throws -> Bool {
         let task = HistoryExternalPreviewGitRead(["check-attr", "-z", "filter", "--", request.path], repository: request.repository)
         let attribute = Mutex(HistoryFilterAttribute(path: request.rawPath))
-        try task.consume(cancellation: cancellation) { chunk in
+        try task.consume(cancellation: cancellation, budget: budget) { chunk in
             try attribute.withLock { try $0.append(chunk) }
         }
         return try attribute.withLock {

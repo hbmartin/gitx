@@ -40,6 +40,9 @@ _Avoid_: Sequential diff, merge diff
 One of Source, Blame, History, or Diff used to inspect selected files in the Tree view.
 _Avoid_: Tab, scope
 
+**History File Preparation**:
+Making the stored contents of a file from a Commit available to Open or Quick Look.
+
 **Scheduled Fetch**:
 A noninteractive background fetch performed for repositories selected by the global auto-refresh scope.
 _Avoid_: Pull, background sync

@@ -427,25 +427,26 @@ final class ForgeWorkflowInspectionService {
             throw CancellationError()
         } catch let error as ForgeWorkflowInspectionError {
             if case let .rateLimited(until) = error {
-                throw ForgeWorkflowInspectionError.rateLimited(until: await recordRateLimit([until]))
+                throw ForgeWorkflowInspectionError.rateLimited(until: await recordRateLimit(until))
             }
             throw error
         } catch let GitHubReadError.rateLimited(response) {
-            let deadline = await recordRateLimit([response.rateLimit.retryAt, response.rateLimit.resetAt])
+            let reported = response.rateLimit.cooldownDeadline(statusCode: response.statusCode, now: now())
+            let deadline = await recordRateLimit(reported)
             throw ForgeWorkflowInspectionError.rateLimited(until: deadline)
         } catch let ForgeGitHubPullRequestCompositionError.rateLimited(until) {
-            throw ForgeWorkflowInspectionError.rateLimited(until: await recordRateLimit([until]))
+            throw ForgeWorkflowInspectionError.rateLimited(until: await recordRateLimit(until))
         } catch {
             Self.logger.error("Workflow read failed: \(error.localizedDescription, privacy: .private)")
             throw ForgeWorkflowInspectionError.readFailed(error.localizedDescription)
         }
     }
 
-    private func recordRateLimit(_ reported: [Date?]) async -> Date {
+    private func recordRateLimit(_ reported: Date?) async -> Date {
         // The adapter may already have recorded a deadline, including its fallback for a headerless throttle.
         let recorded = await cooldowns.retainedDeadline(for: credential)
         let current = now()
-        let deadline = (reported + [recorded]).compactMap { $0 }
+        let deadline = [reported, recorded].compactMap { $0 }
             .filter { $0.timeIntervalSinceReferenceDate.isFinite && $0 > current }.max() ?? current.addingTimeInterval(60)
         await cooldowns.register(ForgeCredentialCooldown(credential: credential, deadline: deadline))
         Self.logger.notice("Workflow read reported an active credential cooldown")
