@@ -149,6 +149,7 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
     private final class FakeReader: ForgeWorkflowReading, @unchecked Sendable {
         let repository = WorkflowFixture.repository
         var capability: ForgeOperationCapability = .verified(.knownAuthority)
+        var capabilityFailure: ForgeWorkflowInspectionError?
         var snapshots: [Result<ForgeCommitWorkflowSnapshot, Error>] = []
         var jobPages: [ForgeWorkflowPage<ForgeWorkflowJob>] = []
         var stepPage = try! ForgeWorkflowPage<ForgeWorkflowStep>(items: [])
@@ -164,7 +165,10 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
         var permissionsURL: URL?
 
         func readCapability() async throws -> ForgeOperationCapability {
-            capability
+            if let capabilityFailure {
+                throw capabilityFailure
+            }
+            return capability
         }
 
         func record(_ outcome: ForgeCapabilityAttemptOutcome, for _: ForgeUnverifiedReadAttempt) async {
@@ -503,6 +507,50 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
         XCTAssertEqual(ForgeWorkflowInspectionError.rateLimited(until: nil).errorDescription, "GitHub is rate limiting requests.")
         XCTAssertNotNil(ForgeWorkflowInspectionError.headUnavailable.errorDescription)
         XCTAssertNotNil(ForgeWorkflowInspectionError.superseded.errorDescription)
+    }
+
+    func testASecondHeaderlessThrottleAfterExpiryRegistersANewCooldown() async throws {
+        let reader = FakeReader()
+        let initial = Date(timeIntervalSince1970: 1_800_000_000)
+        var now = initial
+        let service = WorkflowFixture.service(reader, now: { now })
+        let pullRequest = try WorkflowFixture.pullRequest()
+        reader.snapshots = [
+            .failure(ForgeWorkflowInspectionError.rateLimited(until: initial.addingTimeInterval(10))),
+            .failure(ForgeWorkflowInspectionError.rateLimited(until: nil)),
+            .failure(ForgeWorkflowInspectionError.rateLimited(until: initial)),
+        ]
+        for (elapsed, fallback) in [(0.0, 10.0), (10, 60), (70, 60)] {
+            now = initial.addingTimeInterval(elapsed)
+            let expected = now.addingTimeInterval(fallback)
+            do {
+                _ = try await service.inspect(pullRequest)
+                XCTFail("Expected rate limiting")
+            } catch {
+                XCTAssertEqual(error as? ForgeWorkflowInspectionError, .rateLimited(until: expected))
+            }
+            let admittedDeadline = await service.cooldowns.activeDeadline(for: service.credential, at: now)
+            XCTAssertEqual(admittedDeadline, expected)
+        }
+        XCTAssertEqual(reader.reads.count, 3)
+    }
+
+    func testCapabilityRateLimitingAndSupersessionDoNotStartAnOrdinaryChecksRead() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let pullRequest = try WorkflowFixture.pullRequest()
+        for error in [ForgeWorkflowInspectionError.superseded, .rateLimited(until: now.addingTimeInterval(60))] {
+            let reader = FakeReader()
+            reader.capabilityFailure = error
+            reader.snapshots = try [.success(WorkflowFixture.snapshot([]))]
+            let service = WorkflowFixture.service(reader, now: { now })
+            do {
+                _ = try await service.inspect(pullRequest)
+                XCTFail("Expected capability failure to escape the fallback")
+            } catch let observed as ForgeWorkflowInspectionError {
+                XCTAssertEqual(observed, error)
+            }
+            XCTAssertTrue(reader.reads.isEmpty)
+        }
     }
 
     func testServiceAppendsSuitesJobsAndCachesSteps() async throws {
@@ -955,10 +1003,13 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
         reader.beforeReturningSteps = nil
         stepGate.finish(.failure(ForgeWorkflowInspectionError.readFailed("Earlier step result")))
         waitUntil { node.loadsStepsOnExpand }
-        guard case let .message(message) = node.children.first?.kind else {
+        guard case let .message(message) = node.children.first?.kind,
+              case let .message(retry) = node.children.last?.kind
+        else {
             return XCTFail("Expected a visible retry message")
         }
-        XCTAssertTrue(message.contains("reopen"))
+        XCTAssertEqual(message, "Couldn’t load steps: Earlier step result")
+        XCTAssertEqual(retry, "Collapse and reopen to try again.")
         XCTAssertTrue(view.statusLabel.stringValue.contains("Pagination failed"))
         XCTAssertTrue(view.outlineView.isItemExpanded(node))
         try attachScreenshot(of: view, named: "Workflow Checks - Retry Steps After Pagination")
@@ -1120,6 +1171,31 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
         XCTAssertEqual(reader.stepReads, 1)
         XCTAssertEqual(siblingReader.stepReads, 1)
         try attachScreenshot(of: sibling, named: "Workflow Checks - Cached Steps During Credential Cooldown")
+    }
+
+    func testChecksKeepLoadingStatusWhileAnotherReadLimitsTheCredential() throws {
+        let reader = FakeReader()
+        reader.snapshots = try [.success(WorkflowFixture.snapshot([]))]
+        let read = StepReadGate()
+        reader.beforeReturning = { try? await read.wait() }
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let service = WorkflowFixture.service(reader, now: { now })
+        let view = try ForgeWorkflowChecksView(service: service, pullRequest: WorkflowFixture.pullRequest())
+        let window = host(view)
+        defer {
+            read.finish(.failure(CancellationError()))
+            window.close()
+        }
+        view.start()
+        waitUntil { read.isWaiting }
+        Task {
+            await service.cooldowns.register(ForgeCredentialCooldown(credential: service.credential, deadline: now.addingTimeInterval(60)))
+        }
+        waitUntil { view.refreshButton.toolTip?.hasPrefix("Rate limited until") == true }
+        XCTAssertEqual(view.statusLabel.stringValue, "Loading checks…")
+        try attachScreenshot(of: view, named: "Workflow Checks - In Flight During Credential Cooldown")
+        read.finish(.success(()))
+        waitUntil { view.inspection != nil && view.statusLabel.stringValue.hasPrefix("Rate limited until") }
     }
 
     func testFirstLoadKeepsARefreshInstructionWhenTheCooldownEnds() throws {

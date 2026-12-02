@@ -4335,6 +4335,42 @@
       ]
     },
     {
+      "id": "FORGE-001",
+      "family": "Credential cooldown and Checks presentation",
+      "invariant": "A reported Checks throttle registers a future deadline for the same credential, including after an earlier deadline expires. Rate limits and supersession from capability discovery stop the inspection. An in-flight read retains its loading label while shared cooldown feedback remains available, and retry needs an explicit user action.",
+      "rootCause": "An expired retained deadline can mask a fallback, capability fallback can consume control-flow errors, and independent reads can extend a cooldown while a view is still busy.",
+      "sourcePaths": [
+        "Classes/Controllers/ForgeWorkflowInspectionService.swift",
+        "Classes/Controllers/RepositoryForgeOverlaySession.swift",
+        "Classes/Views/ForgeWorkflowChecksView.swift",
+        "ForgeKit/Sources/GitHubForgeAdapter/GitHubMutationSessionGate.swift"
+      ],
+      "requiredChecks": [
+        "correctness",
+        "thread-sanitizer"
+      ],
+      "tests": [
+        {
+          "source": "GitXTests/ForgeWorkflowInspectionTests.swift",
+          "identifier": "GitXTests/ForgeWorkflowInspectionTests/testASecondHeaderlessThrottleAfterExpiryRegistersANewCooldown",
+          "role": "boundary",
+          "oracle": "Advance a fake clock exactly to each expiry, fail subsequent requests with absent and past deadlines, and assert the normalized error and live shared deadline."
+        },
+        {
+          "source": "GitXTests/ForgeWorkflowInspectionTests.swift",
+          "identifier": "GitXTests/ForgeWorkflowInspectionTests/testCapabilityRateLimitingAndSupersessionDoNotStartAnOrdinaryChecksRead",
+          "role": "failure",
+          "oracle": "Inject typed capability failures and assert the caller receives them with zero ordinary Checks requests."
+        },
+        {
+          "source": "GitXTests/ForgeWorkflowInspectionTests.swift",
+          "identifier": "GitXTests/ForgeWorkflowInspectionTests/testChecksKeepLoadingStatusWhileAnotherReadLimitsTheCredential",
+          "role": "valid",
+          "oracle": "Gate the in-flight read, register an external cooldown, and require loading status until completion and cooldown status afterward."
+        }
+      ]
+    },
+    {
       "id": "HISTORY-002",
       "family": "Bounded Forge presentation reset",
       "invariant": "Session replacement clears only weakly tracked commit objects which actually received presentations, including replay. Clear backing and KVO state before revealing rows, batch affected visible rows once for visible Forge columns, and preserve unloaded History and browsing state. Hidden-column scroll/demand performs no viewport accessibility scan; revealing columns after session removal clears reused-cell labels without starting new Forge demand. Release measurements distinguish hidden and visible column populations, including demand-created overlays.",
