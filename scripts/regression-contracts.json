@@ -1077,7 +1077,7 @@
           "source": "GitXTests/WorktreePresentationTests.swift",
           "identifier": "GitXTests/WorktreePresentationTests/testHeldPrunePreparationPreservesAnOccupiedSheetAndCanStartAFreshJourney",
           "role": "boundary",
-          "oracle": "A report delivered while another presenter owns the sheet preserves that sheet and registration evidence. When a competing window is key, the preview waits until the test returns to the original owner, then cancels without pruning."
+          "oracle": "A report delivered while another presenter owns the sheet preserves that sheet and registration evidence. A second preview on the same repository drains the shared Git queue while a competing window is key; the original service must have issued no refresh report. Returning to the owner issues exactly one report and presents the confirmation, which the test cancels without pruning."
         },
         {
           "source": "GitXTests/WorktreeServiceTests.swift",
@@ -2430,6 +2430,7 @@
         "GitXTests/WorktreeAppKitTests.swift",
         "GitXTests/WorktreePresentationTests.swift",
         "GitXTests/LFSPointerPresentationTests.swift",
+        "GitXTests/RepositoryLFSDownloadOperationTests.swift",
         "scripts/tests/test_workflow_cleanup.py",
         "scripts/tests/support.py",
         "GitXTests/HistoryControllerTests.swift",
@@ -2479,6 +2480,24 @@
           "identifier": "GitXTests/WorktreeAppKitTests/testForegroundRecoveryUnhidesTheApplicationAndRestoresTheOwner",
           "role": "boundary",
           "oracle": "Hide the app until the fixture window is invisible. The explicit foreground wait must unhide the app and restore that same owner as the active key window."
+        },
+        {
+          "source": "GitXTests/WorktreeAppKitTests.swift",
+          "identifier": "GitXTests/WorktreeAppKitTests/testForegroundRecoveryRejectsAnOwnerOrderedOutBeforeHiding",
+          "role": "boundary",
+          "oracle": "Order out the target window before hiding the app. Unhiding restores the other fixture window, and the absent target cannot trigger a Launch Services reopen."
+        },
+        {
+          "source": "GitXTests/WorktreeAppKitTests.swift",
+          "identifier": "GitXTests/WorktreeAppKitTests/testCancelledForegroundReopenIgnoresTheFallbackStatus",
+          "role": "boundary",
+          "oracle": "Cancel the activation task before its fallback returns a nonzero exit status. The cancelled task delivers no status to the fixture assertion."
+        },
+        {
+          "source": "GitXTests/RepositoryLFSDownloadOperationTests.swift",
+          "identifier": "GitXTests/RepositoryLFSDownloadOperationTests/testFetchReportsProgressThenChecksOutUnderTheIndexWriter",
+          "role": "boundary",
+          "oracle": "Run the repository-based operation against an LFS stand-in. Its recorded working directory and Git directory must match the fixture checkout, and its global Git configuration must remain isolated."
         },
         {
           "source": "GitXTests/WorktreePresentationTests.swift",
@@ -4915,7 +4934,7 @@
           "identifier": "GitXUITests/Milestone2WorkflowUITests/testNativeQuitRevalidatesAllRecoveredDocumentsAfterKeepEditing",
           "role": "boundary",
           "check": "ui",
-          "oracle": "Use the application-menu Quit action with actual documents, moves or held Git. Keep Editing/Cancel Quit preserve state; accepted Quit follows all guards."
+          "oracle": "Focus the Go To Folder path field before opening the second fixture repository. The application-menu Quit journey then verifies that Keep Editing preserves both recovered documents."
         },
         {
           "source": "GitXUITests/Milestone2WorkflowUITests.swift",

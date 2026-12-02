@@ -253,14 +253,13 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
         try controller.treeController.setSelectionIndexPath(XCTUnwrap(node(at: "stored/content.bin")).indexPath)
 
         func returnToOwner(for phase: String, file: StaticString = #filePath, line: UInt = #line) async throws {
-            window.orderFront(nil)
-            if !NSApp.isActive {
-                await activateWorktreeTestApplication(file: file, line: line)
+            if !NSApp.isHidden {
+                window.orderFront(nil)
             }
-            window.makeKeyAndOrderFront(nil)
-            try await waitForPanel("the active History window for \(phase)", file: file, line: line) {
-                NSApp.isActive && window.isKeyWindow
-            }
+            let foreground = await waitForWorktreeTestCondition({
+                worktreeTestOwnerHasForeground(window) && window.isKeyWindow
+            }, restoreForegroundFor: window, file: file, line: line)
+            _ = try XCTUnwrap(foreground ? true : nil, "Expected the active History window for \(phase)", file: file, line: line)
             XCTAssertTrue(window.makeFirstResponder(controller.commitList), "Restore the History responder for \(phase)", file: file, line: line)
         }
 

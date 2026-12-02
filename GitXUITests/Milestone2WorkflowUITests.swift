@@ -164,10 +164,12 @@ final class Milestone2WorkflowUITests: XCTestCase, @unchecked Sendable {
         open.typeKey("g", modifierFlags: [.command, .shift])
         let go = app.sheets["GoToWindow"]
         try requireExists(go, timeout: 10)
-        // The native sheet already focuses its path field.
-        app.typeKey("a", modifierFlags: .command)
-        app.typeText(second.path)
-        app.typeKey(.return, modifierFlags: [])
+        let pathField = go.textFields["PathTextField"]
+        try requireExists(pathField, timeout: 10)
+        pathField.click()
+        pathField.typeKey("a", modifierFlags: .command)
+        pathField.typeText(second.path)
+        pathField.typeKey(.return, modifierFlags: [])
         let chosen = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in !go.exists }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [chosen], timeout: 10), .completed)
         open.typeKey(.return, modifierFlags: [])
