@@ -246,7 +246,8 @@ public struct GitHubRateLimitMetadata: Equatable, Sendable {
         guard GitHubCheckedTime.isFinite(now) else { return nil }
         let isThrottled = statusCode == 429 || remaining == 0 || retryAt != nil
         guard isThrottled else { return nil }
-        if let reported = [retryAt, resetAt]
+        // A primary quota reset only constrains retry when that quota is exhausted.
+        if let reported = [retryAt, remaining == 0 ? resetAt : nil]
             .compactMap({ $0 })
             .filter({ GitHubCheckedTime.isFinite($0) && $0 > now })
             .max()

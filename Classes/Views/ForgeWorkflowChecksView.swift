@@ -143,6 +143,7 @@ final class ForgeWorkflowOutlineNode: NSObject {
 }
 
 private struct ForgeWorkflowStepPresentation {
+    static let retryAfterCooldown = "Collapse and reopen after the rate limit to try again."
     let steps: [ForgeWorkflowStep]
     let messages: [String]
     let allowsRetry: Bool
@@ -159,7 +160,12 @@ private struct ForgeWorkflowStepPresentation {
             }
         case let .failure(error):
             steps = []
-            messages = ["Couldn’t load steps: \(Self.detail(for: error))", "Collapse and reopen to try again."]
+            let retry = if case ForgeWorkflowInspectionError.rateLimited = error {
+                Self.retryAfterCooldown
+            } else {
+                "Collapse and reopen to try again."
+            }
+            messages = ["Couldn’t load steps: \(Self.detail(for: error))", retry]
             allowsRetry = true
         }
     }
@@ -363,7 +369,7 @@ final class ForgeWorkflowChecksView: NSView, NSOutlineViewDataSource, NSOutlineV
             return
         }
         guard !isRateLimited else {
-            node.children = node.stepChildren + [ForgeWorkflowOutlineNode(.message("Collapse and reopen after the rate limit to try again."))]
+            node.children = node.stepChildren + [ForgeWorkflowOutlineNode(.message(ForgeWorkflowStepPresentation.retryAfterCooldown))]
             return
         }
         node.stepState = .loading

@@ -1,6 +1,7 @@
 import AppKit
 @testable import class GitX.PBGitWindowController
 import GitXCore
+import Synchronization
 import XCTest
 
 /// Keep the Objective-C bridge fixtures on their imported controller view.
@@ -2057,8 +2058,14 @@ func establishHandledWorktreeRepairOffer(_ owner: NSWindowController) -> Bool {
             var controller: RecordingWindowController? = await recordingController(for: origin)
             weak let releasedController = controller
             var originalWindow = controller?.window
-            weak let releasedWindow = originalWindow
+            let ownerID = originalWindow.map(ObjectIdentifier.init)
+            let sheetBegins = Mutex(0)
+            let sheetObserver = NotificationCenter.default.addObserver(forName: NSWindow.willBeginSheetNotification, object: nil, queue: .main) { notification in
+                guard let owner = notification.object as? NSWindow, ObjectIdentifier(owner) == ownerID else { return }
+                sheetBegins.withLock { $0 += 1 }
+            }
             defer {
+                NotificationCenter.default.removeObserver(sheetObserver)
                 if let window = originalWindow, let sheet = window.attachedSheet {
                     window.endSheet(sheet, returnCode: .cancel)
                 }
@@ -2074,12 +2081,17 @@ func establishHandledWorktreeRepairOffer(_ owner: NSWindowController) -> Bool {
                 let window = try XCTUnwrap(originalWindow)
                 autoreleasepool { _ = controller?.removeWorktree(item) }
                 let confirmation = try await waitForSheet(in: window, containing: "Remove")
-                let didEnd = XCTNSNotificationExpectation(name: NSWindow.didEndSheetNotification, object: window)
+                let didEnd = XCTNSNotificationExpectation(name: NSWindow.didEndSheetNotification, object: nil)
+                didEnd.handler = { notification in
+                    guard let owner = notification.object as? NSWindow else { return false }
+                    return ObjectIdentifier(owner) == ownerID
+                }
                 window.endSheet(confirmation, returnCode: .alertFirstButtonReturn)
                 await fulfillment(of: [didEnd], timeout: 5)
             }
             await waitUntil { origin.gate.writer.isPending }
             // This real dirty-checkout refusal would offer Remove Anyway in a live owner.
+            XCTAssertEqual(sheetBegins.withLock { $0 }, 1, "The observer must see the original Remove confirmation")
             let refused = try fixture.gitFailure(removeArguments)
             XCTAssertTrue(WorktreePolicy.offersForcedRemoval(gitMessage: String(decoding: refused.data, as: UTF8.self)))
             XCTAssertEqual(controller?.errors.count, 0)
@@ -2099,7 +2111,7 @@ func establishHandledWorktreeRepairOffer(_ owner: NSWindowController) -> Bool {
             await fulfillment(of: [followingDone], timeout: 15)
             await drainCallbacks()
             XCTAssertNil(releasedController)
-            XCTAssertNil(releasedWindow?.attachedSheet, "A released owner cannot present an error or a Remove Anyway sheet")
+            XCTAssertEqual(sheetBegins.withLock { $0 }, 1, "A released owner cannot present an error or a Remove Anyway sheet")
             XCTAssertEqual(origin.gate.commands.filter { $0 == removeArguments }.count, 1)
             XCTAssertFalse(origin.gate.commands.contains(["worktree", "remove", "--force", tree.path]))
             XCTAssertEqual(try fixture.ownershipProof(), initial)
