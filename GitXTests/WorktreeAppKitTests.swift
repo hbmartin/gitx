@@ -2465,10 +2465,21 @@ final class WorktreeAppKitTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: tree.path))
         controller.removeWorktree(item)
         sheet = try await waitForSheet(in: window, restoreForeground: true)
+        let initialSheetIdentity = ObjectIdentifier(sheet)
+        let forceSheetBecameKey = XCTNSNotificationExpectation(name: NSWindow.didBecomeKeyNotification)
+        forceSheetBecameKey.handler = { [weak window] notification in
+            guard let candidate = notification.object as? NSWindow else { return false }
+            // swift6-safety-justification: AppKit posts key-window changes on the main thread.
+            return MainActor.assumeIsolated {
+                guard let window else { return false }
+                return NSApp.isActive && candidate.sheetParent === window && ObjectIdentifier(candidate) != initialSheetIdentity
+            }
+        }
         try clickSheetButton("Remove", in: sheet)
         XCTAssertTrue(NSApp.isActive, "Removing a worktree keeps GitX active")
         sheet = try await waitForSheet(in: window, containing: "Remove Anyway")
-        XCTAssertTrue(NSApp.isActive && sheet.isKeyWindow, "The follow-up presents in the foreground without fixture recovery")
+        let handoff = await XCTWaiter.fulfillment(of: [forceSheetBecameKey], timeout: 15)
+        XCTAssertEqual(handoff, .completed, "The follow-up becomes key without fixture recovery")
         try attachScreenshot(of: sheet, named: "Worktrees-Force-Confirmation-Sheet")
         try clickSheetButton("Cancel", in: sheet)
         await waitUntil { window.attachedSheet == nil }

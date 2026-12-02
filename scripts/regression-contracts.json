@@ -1559,7 +1559,7 @@
           "identifier": "GitXTests/WorktreeAppKitTests/testLockRemovalAndPruneSheetsRequireTheirOwnConfirmation",
           "check": "correctness",
           "role": "boundary",
-          "oracle": "Use the real native confirmation buttons after foreground readiness. Lock, removal and prune each require their own affirmative choice; cancellation preserves exact worktree and repository contents."
+          "oracle": "Use the real native confirmation buttons after foreground readiness. Observe the initial force-removal sheet's native key handoff without restoring focus. Lock, removal and prune each require a separate affirmative choice, and cancellation preserves the worktree and repository contents."
         },
         {
           "source": "GitXTests/WorktreeAppKitTests.swift",
