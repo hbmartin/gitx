@@ -2058,10 +2058,9 @@ func establishHandledWorktreeRepairOffer(_ owner: NSWindowController) -> Bool {
             var controller: RecordingWindowController? = await recordingController(for: origin)
             weak let releasedController = controller
             var originalWindow = controller?.window
-            let ownerID = originalWindow.map(ObjectIdentifier.init)
             let sheetBegins = Mutex(0)
-            let sheetObserver = NotificationCenter.default.addObserver(forName: NSWindow.willBeginSheetNotification, object: nil, queue: .main) { notification in
-                guard let owner = notification.object as? NSWindow, ObjectIdentifier(owner) == ownerID else { return }
+            let sheetObserver = NotificationCenter.default.addObserver(forName: NSWindow.willBeginSheetNotification, object: nil, queue: .main) { [weak originalWindow] notification in
+                guard let owner = notification.object as? NSWindow, owner === originalWindow else { return }
                 sheetBegins.withLock { $0 += 1 }
             }
             defer {
@@ -2082,9 +2081,9 @@ func establishHandledWorktreeRepairOffer(_ owner: NSWindowController) -> Bool {
                 autoreleasepool { _ = controller?.removeWorktree(item) }
                 let confirmation = try await waitForSheet(in: window, containing: "Remove")
                 let didEnd = XCTNSNotificationExpectation(name: NSWindow.didEndSheetNotification, object: nil)
-                didEnd.handler = { notification in
+                didEnd.handler = { [weak originalWindow] notification in
                     guard let owner = notification.object as? NSWindow else { return false }
-                    return ObjectIdentifier(owner) == ownerID
+                    return owner === originalWindow
                 }
                 window.endSheet(confirmation, returnCode: .alertFirstButtonReturn)
                 await fulfillment(of: [didEnd], timeout: 5)

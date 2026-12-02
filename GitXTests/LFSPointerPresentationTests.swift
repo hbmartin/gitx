@@ -888,6 +888,30 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(try Data(contentsOf: file.url), Data(Self.storedText.utf8))
     }
 
+    func testHistoryUsesTheConfiguredLFSStoragePath() async throws {
+        let gitDirectory = directory.appendingPathComponent(".git", isDirectory: true)
+        try FileManager.default.moveItem(at: gitDirectory.appendingPathComponent("lfs"), to: gitDirectory.appendingPathComponent("custom LFS"))
+        try git(["config", "lfs.storage", "custom LFS"])
+        let request = try GitX.HistoryFilePreview.externalRequest(for: committedNode("stored/content.bin"))
+        let worker = GitX.HistoryExternalPreviewWorker()
+        let file = try await worker.prepare(request, cancellation: GitX.StagingReadCancellation())
+        XCTAssertEqual(try Data(contentsOf: file.url), Data(Self.storedText.utf8))
+    }
+
+    func testHistoryRejectsMalformedLFSStorageOutput() async throws {
+        let config = try FileHandle(forWritingTo: directory.appendingPathComponent(".git/config"))
+        try config.seekToEnd()
+        try config.write(contentsOf: Data("[lfs]\n\tstorage = ".utf8) + Data([0xFF, 0x0A]))
+        try config.close()
+        let request = try GitX.HistoryFilePreview.externalRequest(for: committedNode("stored/content.bin"))
+        do {
+            _ = try await GitX.HistoryExternalPreviewWorker().prepare(request, cancellation: GitX.StagingReadCancellation())
+            XCTFail("An invalid storage value must not fall back to the default store")
+        } catch GitX.HistoryExternalPreviewError.invalidLFSStorage {
+            try await captureHistoryErrorSheet(GitX.HistoryExternalPreviewError.invalidLFSStorage, named: "History Open - Invalid LFS Storage")
+        }
+    }
+
     func testStreamingBlobProgressMovesTheIdleDeadline() {
         let clock = BlobStreamClock()
         let timeouts = Mutex(0)
@@ -954,6 +978,22 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
         let writeFailure = CocoaError(.fileWriteOutOfSpace)
         XCTAssertThrowsError(try expiredWatchdog().complete(.failure(writeFailure), consumerError: writeFailure, cancelled: false)) { error in
             XCTAssertEqual((error as? CocoaError)?.code, .fileWriteOutOfSpace)
+        }
+    }
+
+    func testGitExitFailureOutranksLateWatchdogExpiry() {
+        let clock = BlobStreamClock()
+        let watchdog = GitX.HistoryBlobStreamWatchdog(timing: clock.timing) {}
+        let git = PBTask(launchPath: "/usr/bin/git", arguments: ["cat-file", "blob", "missing-object"], inDirectory: directory.path)
+        git.separatesStandardError = true
+        watchdog.start()
+        let result = Result { try git.launch() }
+        clock.advance(to: 300)
+        XCTAssertThrowsError(try watchdog.complete(result, cancelled: false)) { error in
+            let gitError = error as NSError
+            XCTAssertEqual(gitError.domain, PBTaskErrorDomain)
+            XCTAssertEqual(gitError.code, Int(PBTaskErrorCode.nonZeroExitCodeError.rawValue))
+            XCTAssertNotNil(gitError.userInfo[PBTaskTerminationOutputKey])
         }
     }
 
@@ -1082,6 +1122,50 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(try Data(contentsOf: prepared.url), Data(repeating: 0x68, count: 500))
     }
 
+    func testLFSStorageLookupHonorsTheRemainingStartupBudgetAndOwnerCancellation() async throws {
+        let original = try GitX.HistoryFilePreview.externalRequest(for: committedNode("stored/content.bin"))
+        for cancels in [false, true] {
+            let fixture = try makeGatedGitFixture(original, gatesTree: true, gatesConfig: true)
+            let clock = BlobStreamClock()
+            let worker = GitX.HistoryExternalPreviewWorker(streamTiming: clock.timing)
+            let cancellation = GitX.StagingReadCancellation()
+            let finished = expectation(description: "History ends the gated LFS config read (cancel: \(cancels))")
+            let pending = Task {
+                defer { finished.fulfill() }
+                return try await worker.prepare(fixture.request, cancellation: cancellation)
+            }
+            defer {
+                cancellation.cancel()
+                _ = FileManager.default.createFile(atPath: fixture.releaseTree.path, contents: nil)
+                _ = FileManager.default.createFile(atPath: fixture.release.path, contents: nil)
+            }
+            try await waitForPanel { FileManager.default.fileExists(atPath: fixture.treeStarted.path) }
+            clock.advance(to: 290)
+            XCTAssertTrue(FileManager.default.createFile(atPath: fixture.releaseTree.path, contents: nil))
+            try await waitForPanel { FileManager.default.fileExists(atPath: fixture.started.path) }
+            if cancels {
+                cancellation.cancel()
+            } else {
+                clock.advance(to: 300)
+            }
+            await fulfillment(of: [finished], timeout: 4)
+            _ = FileManager.default.createFile(atPath: fixture.release.path, contents: nil)
+            do {
+                _ = try await pending.value
+                XCTFail("The LFS object must not be published after the read is stopped")
+            } catch {
+                if cancels {
+                    XCTAssertTrue(error is CancellationError)
+                } else {
+                    guard case GitX.HistoryExternalPreviewError.gitReadStartupTimedOut = error else {
+                        XCTFail("Expected History startup timeout, received \(error)")
+                        continue
+                    }
+                }
+            }
+        }
+    }
+
     func testHistoryReadDeadlineErrorSheetsExplainTheFailedPhase() async throws {
         for (inactivity, attachment, message) in [
             (false, "History Open - Git Startup Timeout", "Git took too long to prepare this file. Try opening it again."),
@@ -1094,27 +1178,34 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
                 watchdog.receivedProgress()
             }
             clock.advance(to: inactivity ? 120 : 300)
-
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 360), styleMask: .titled, backing: .buffered, defer: false)
-            window.isReleasedWhenClosed = false
-            let owner = GitX.PBGitWindowController(window: window)
-            defer {
-                if let sheet = window.attachedSheet {
-                    window.endSheet(sheet, returnCode: .cancel)
-                }
-                window.close()
-            }
-            window.orderFront(nil)
             do {
-                try watchdog.complete(.failure(CocoaError(.fileReadUnknown)), cancelled: false)
+                // Startup can expire before launch; an idle stream has already been launched and is terminated by signal.
+                let termination: any Error = inactivity
+                    ? NSError(domain: PBTaskErrorDomain, code: Int(PBTaskErrorCode.caughtSignalError.rawValue))
+                    : CocoaError(.userCancelled)
+                try watchdog.complete(.failure(termination), cancelled: false)
                 XCTFail("Expected expiration before presenting an error")
             } catch {
                 XCTAssertEqual(error.localizedDescription, message)
-                owner.showErrorSheet(error)
+                try await captureHistoryErrorSheet(error, named: attachment)
             }
-            try await waitForPanel { window.attachedSheet != nil }
-            try attachScreenshot(of: XCTUnwrap(window.attachedSheet), named: attachment)
         }
+    }
+
+    private func captureHistoryErrorSheet(_ error: any Error, named attachment: String) async throws {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 360), styleMask: .titled, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let owner = GitX.PBGitWindowController(window: window)
+        defer {
+            if let sheet = window.attachedSheet {
+                window.endSheet(sheet, returnCode: .cancel)
+            }
+            window.close()
+        }
+        window.orderFront(nil)
+        owner.showErrorSheet(error)
+        try await waitForPanel { window.attachedSheet != nil }
+        try attachScreenshot(of: XCTUnwrap(window.attachedSheet), named: attachment)
     }
 
     func testCancellingAStreamingBlobReadStopsItsGitProcess() async throws {
@@ -1163,6 +1254,12 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
         try git(["add", "--", "large.txt"])
         try git(["commit", "-q", "-m", "Add a regular blob to stream"])
         let original = try GitX.HistoryFilePreview.externalRequest(for: committedNode("large.txt"))
+        return try makeGatedGitFixture(original, gatesTree: gatesTree)
+    }
+
+    private func makeGatedGitFixture(
+        _ original: GitX.HistoryExternalPreviewRequest, gatesTree: Bool, gatesConfig: Bool = false
+    ) throws -> StreamingFixture {
         let gateDirectory = directory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: gateDirectory, withIntermediateDirectories: false)
         let executable = gateDirectory.appendingPathComponent("preview-git")
@@ -1172,6 +1269,9 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
         let releaseTree = gateDirectory.appendingPathComponent("allow-tree")
         if gatesTree {
             try Data().write(to: gateDirectory.appendingPathComponent("hold-tree"))
+        }
+        if gatesConfig {
+            try Data().write(to: gateDirectory.appendingPathComponent("hold-config"))
         }
         let script = #"""
         #!/bin/sh
@@ -1186,9 +1286,14 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
                 sleep 0.05
             done
         }
-        if [ "$4" = cat-file ] && [ "$5" = blob ]; then
+        if [ -f "$fixture/hold-config" ]; then
+            if [ "$4" = config ] || [ "$2" = config ]; then
+                wait_for_gate stream
+            fi
+        elif [ "$4" = cat-file ] && [ "$5" = blob ]; then
             wait_for_gate stream
-        elif [ "$4" = ls-tree ] && [ -f "$fixture/hold-tree" ]; then
+        fi
+        if [ "$4" = ls-tree ] && [ -f "$fixture/hold-tree" ]; then
             wait_for_gate tree
         fi
         exec /usr/bin/git "$@"

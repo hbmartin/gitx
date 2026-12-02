@@ -16,6 +16,7 @@ import XCTest
             XCTAssertEqual(proof & 0b0100, 0b0100, "Clone-loader composition proof failed")
             XCTAssertEqual(proof & 0b1000, 0b1000, "Clone-service composition proof failed")
             XCTAssertEqual(proof & 0b10000, 0b10000, "Classic-credential composition proof failed")
+            XCTAssertEqual(proof & 0b100000, 0b100000, "Classic-credential scope retry proof failed")
         }
 
         func testShippedReviewReadCompositionCoverageProof() async {

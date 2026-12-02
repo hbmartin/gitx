@@ -2238,13 +2238,8 @@ final class GitHubMutationAdapterTests: XCTestCase {
                 GitHubMutationHTTPResponse(statusCode: 403, headers: [:], data: Data()),
                 .permissionDenied(GitHubResponseMetadata(
                     statusCode: 403,
-                    rateLimit: GitHubRateLimitMetadata(
-                        limit: nil,
-                        remaining: nil,
-                        used: nil,
-                        resetAt: nil,
-                        retryAt: nil,
-                        resource: nil
+                    rateLimit: GitHubRateLimitParser.parse(
+                        statusCode: 403, headers: [:], receivedAt: Date(timeIntervalSince1970: 1_775_000_000)
                     )
                 ))
             ),
@@ -2252,13 +2247,8 @@ final class GitHubMutationAdapterTests: XCTestCase {
                 GitHubMutationHTTPResponse(statusCode: 404, headers: [:], data: Data()),
                 .permissionDenied(GitHubResponseMetadata(
                     statusCode: 404,
-                    rateLimit: GitHubRateLimitMetadata(
-                        limit: nil,
-                        remaining: nil,
-                        used: nil,
-                        resetAt: nil,
-                        retryAt: nil,
-                        resource: nil
+                    rateLimit: GitHubRateLimitParser.parse(
+                        statusCode: 404, headers: [:], receivedAt: Date(timeIntervalSince1970: 1_775_000_000)
                     )
                 ))
             ),
@@ -3307,6 +3297,20 @@ final class GitHubMutationAdapterTests: XCTestCase {
                 }
             }
         }
+    }
+
+    func testMutationPresentationKeepsZeroRetryAfterAvailable() {
+        let rateLimit = GitHubRateLimitParser.parse(
+            statusCode: 403,
+            headers: ["Retry-After": "0", "X-RateLimit-Remaining": "5", "X-RateLimit-Reset": "4100000000"],
+            receivedAt: Date(timeIntervalSince1970: 1_775_000_000)
+        )
+        let failure = GitHubMutationError.rateLimited(GitHubResponseMetadata(statusCode: 403, rateLimit: rateLimit))
+        let outcome: ForgeMutationPresentationOutcome<Int> = GitHubMutationUIMapper.outcome(.failure(failure))
+        guard case let .authoritativeFailure(message) = outcome else {
+            return XCTFail("An explicit zero-second wait must leave manual retry available")
+        }
+        XCTAssertEqual(message, "GitHub rate limited this request. You can try again.")
     }
 
     func testHeaderlessGraphQLSecondaryRateLimitRecordsMinimumCooldown() async throws {

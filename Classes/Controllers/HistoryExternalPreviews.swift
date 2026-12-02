@@ -39,6 +39,7 @@ nonisolated enum HistoryExternalPreviewError: LocalizedError {
     case gitReadStartupTimedOut
     case blobReadStalled
     case invalidFilter
+    case invalidLFSStorage
     case unavailableFile
     case gitUnavailable
     case repositoryUnavailable
@@ -57,6 +58,8 @@ nonisolated enum HistoryExternalPreviewError: LocalizedError {
             "Git stopped making progress while reading this file. Try opening it again."
         case .invalidFilter:
             "Git did not return valid filter information for this file."
+        case .invalidLFSStorage:
+            "Git did not return a valid local Git LFS storage path."
         case .unavailableFile:
             "The selected file could not be located in this revision."
         case .gitUnavailable:
@@ -138,7 +141,7 @@ final nonisolated class HistoryBlobStreamWatchdog: Sendable {
         if let consumerError {
             throw consumerError
         }
-        if case .failure = result, let expiration {
+        if case let .failure(error) = result, let expiration, Self.isInterruptedGitRead(error) {
             Self.logger.error("History Git read reached its \(expiration.rawValue, privacy: .public) deadline")
             switch expiration {
             case .startup: throw HistoryExternalPreviewError.gitReadStartupTimedOut
@@ -146,6 +149,14 @@ final nonisolated class HistoryBlobStreamWatchdog: Sendable {
             }
         }
         try result.get()
+    }
+
+    private static func isInterruptedGitRead(_ error: any Error) -> Bool {
+        let failure = error as NSError
+        if failure.domain == PBTaskErrorDomain {
+            return failure.code == Int(PBTaskErrorCode.caughtSignalError.rawValue)
+        }
+        return failure.domain == NSCocoaErrorDomain && failure.code == NSUserCancelledError
     }
 
     private func schedule(after delay: TimeInterval) {
@@ -256,11 +267,14 @@ private final nonisolated class HistoryExternalPreviewGitRead: @unchecked Sendab
         ]
     }
 
-    func read(cancellation: StagingReadCancellation, budget: HistoryGitReadBudget, limit: Int) throws -> Data {
+    func read(
+        cancellation: StagingReadCancellation, budget: HistoryGitReadBudget, limit: Int,
+        overflowError: HistoryExternalPreviewError = .invalidBlob
+    ) throws -> Data {
         let buffer = Mutex(Data())
         try consume(cancellation: cancellation, budget: budget) { chunk in
             try buffer.withLock {
-                guard chunk.count <= limit - $0.count else { throw HistoryExternalPreviewError.invalidBlob }
+                guard chunk.count <= limit - $0.count else { throw overflowError }
                 $0.append(chunk)
             }
         }
@@ -412,7 +426,7 @@ nonisolated struct HistoryExternalPreviewWorker: Sendable {
                 let bytes = try blob.read(cancellation: cancellation, budget: budget, limit: Int(LFSPointer.maximumSize))
                 guard bytes.count == size else { throw HistoryExternalPreviewError.invalidBlob }
                 if let pointer = LFSPointer.parse(bytes), try Self.tracksLFS(request, cancellation: cancellation, budget: budget) {
-                    try Self.copyVerified(pointer, repository: repository, to: output, cancellation: cancellation)
+                    try Self.copyVerified(pointer, repository: repository, to: output, cancellation: cancellation, budget: budget)
                 } else {
                     try output.write(contentsOf: bytes)
                 }
@@ -444,14 +458,15 @@ nonisolated struct HistoryExternalPreviewWorker: Sendable {
     }
 
     private static func copyVerified(
-        _ pointer: LFSPointer, repository: QuickLookGitRepositoryDescriptor, to output: FileHandle, cancellation: StagingReadCancellation
+        _ pointer: LFSPointer, repository: QuickLookGitRepositoryDescriptor, to output: FileHandle,
+        cancellation: StagingReadCancellation, budget: HistoryGitReadBudget
     ) throws {
-        let inspector = LFSPointerInspector(
-            executablePath: repository.executablePath, gitDirectoryPath: repository.gitDirectoryPath,
-            workingDirectoryPath: repository.workingDirectoryPath
-        )
-        guard let object = inspector.objectURL(for: pointer) else { throw HistoryExternalPreviewError.unavailableLFS(pointer) }
-        let fd = open(object.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        let configured = try lfsStorageSetting(repository: repository, cancellation: cancellation, budget: budget)
+        let common = LFSPointerInspector.commonDirectory(ofGitDirectory: repository.gitDirectoryPath)
+        let storage = LFSObjectStore.storageDirectory(commonDirectory: common, configuredStorage: configured)
+        let object = LFSObjectStore.objectPath(for: pointer, storageDirectory: storage)
+        guard !cancellation.isCancelled else { throw CancellationError() }
+        let fd = open(object, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else {
             if errno == ENOENT || errno == ENOTDIR {
                 throw HistoryExternalPreviewError.unavailableLFS(pointer)
@@ -475,6 +490,25 @@ nonisolated struct HistoryExternalPreviewWorker: Sendable {
         }
         let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
         guard remaining == 0, digest == pointer.oid else { throw HistoryExternalPreviewError.invalidLFS(pointer) }
+    }
+
+    private static func lfsStorageSetting(
+        repository: QuickLookGitRepositoryDescriptor, cancellation: StagingReadCancellation, budget: HistoryGitReadBudget
+    ) throws -> String? {
+        let setting = HistoryExternalPreviewGitRead(["config", "--get", "lfs.storage"], repository: repository)
+        do {
+            let data = try setting.read(cancellation: cancellation, budget: budget, limit: 64 << 10, overflowError: .invalidLFSStorage)
+            guard !data.contains(0), let path = String(data: data, encoding: .utf8) else {
+                throw HistoryExternalPreviewError.invalidLFSStorage
+            }
+            return path
+        } catch let error as NSError where error.domain == PBTaskErrorDomain
+            && error.code == Int(PBTaskErrorCode.nonZeroExitCodeError.rawValue)
+            && (error.userInfo[PBTaskTerminationStatusKey] as? NSNumber)?.intValue == 1
+        {
+            // Git config exits with status 1 when the fixed key is unset.
+            return nil
+        }
     }
 }
 

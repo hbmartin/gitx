@@ -234,6 +234,23 @@ enum GitHubAuthorizationRecoveryPolicy {
     }
 }
 
+public enum GitHubThrottleDisposition: Equatable, Sendable {
+    case notThrottled
+    case retryAvailable
+    case cooldown(until: Date)
+
+    public var deadline: Date? {
+        guard case let .cooldown(until) = self else { return nil }
+        return until
+    }
+}
+
+enum GitHubThrottleEvidence: Equatable, Sendable {
+    case headers
+    case graphQL
+    case secondary
+}
+
 public struct GitHubRateLimitMetadata: Equatable, Sendable {
     public let limit: Int?
     public let remaining: Int?
@@ -241,21 +258,29 @@ public struct GitHubRateLimitMetadata: Equatable, Sendable {
     public let resetAt: Date?
     public let retryAt: Date?
     public let resource: String?
+    var observedAt: Date? = nil
+    var throttleEvidence: GitHubThrottleEvidence = .headers
 
-    public func cooldownDeadline(statusCode: Int, now: Date) -> Date? {
-        guard GitHubCheckedTime.isFinite(now) else { return nil }
-        let isThrottled = statusCode == 429 || remaining == 0 || retryAt != nil
-        guard isThrottled else { return nil }
-        // A primary quota reset only constrains retry when that quota is exhausted.
-        if let reported = [retryAt, remaining == 0 ? resetAt : nil]
-            .compactMap({ $0 })
-            .filter({ GitHubCheckedTime.isFinite($0) && $0 > now })
-            .max()
+    public func throttleDisposition(statusCode: Int, now: Date, confirmed: Bool = false) -> GitHubThrottleDisposition {
+        guard GitHubCheckedTime.isFinite(now) else { return .notThrottled }
+        let reportedThrottle = confirmed || throttleEvidence != .headers || statusCode == 429 || statusCode == 403 && remaining == 0
+        guard reportedThrottle || remaining == 0 || retryAt != nil else { return .notThrottled }
+        // An explicit Retry-After also covers an immediate retry. A GraphQL
+        // reset is a fallback when the provider hasn't identified a secondary throttle.
+        let useReset = remaining == 0 || throttleEvidence == .graphQL && retryAt == nil
+        if let deadline = [retryAt, useReset ? resetAt : nil].compactMap({ $0 })
+            .filter(GitHubCheckedTime.isFinite).max()
         {
-            return reported
+            return deadline > now ? .cooldown(until: deadline) : .retryAvailable
         }
-        guard statusCode == 429 else { return nil }
-        return GitHubCheckedTime.adding(60, to: now)
+        guard reportedThrottle else { return .retryAvailable }
+        let fallback = GitHubCheckedTime.adding(60, to: observedAt ?? now)
+        guard let fallback, fallback > now else { return .retryAvailable }
+        return .cooldown(until: fallback)
+    }
+
+    public func cooldownDeadline(statusCode: Int, now: Date, confirmed: Bool = false) -> Date? {
+        throttleDisposition(statusCode: statusCode, now: now, confirmed: confirmed).deadline
     }
 
     public func credentialCooldown(
@@ -270,9 +295,10 @@ public struct GitHubRateLimitMetadata: Equatable, Sendable {
 
 public enum GitHubRateLimitParser {
     public static func parse(
-        statusCode _: Int,
+        statusCode: Int,
         headers values: [String: String],
-        receivedAt: Date
+        receivedAt: Date,
+        body: Data = Data()
     ) -> GitHubRateLimitMetadata {
         let headers = GitHubHTTPHeaders(values)
         let limit = nonnegativeInteger(headers["x-ratelimit-limit"])
@@ -293,7 +319,9 @@ public enum GitHubRateLimitParser {
             },
             resetAt: resetAt,
             retryAt: retryAt,
-            resource: resource
+            resource: resource,
+            observedAt: receivedAt,
+            throttleEvidence: (statusCode == 403 || statusCode == 429) && GitHubSecondaryRateLimitEvidence.detect(in: body) ? .secondary : .headers
         )
     }
 

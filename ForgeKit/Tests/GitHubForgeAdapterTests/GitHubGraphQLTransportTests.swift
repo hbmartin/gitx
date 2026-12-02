@@ -68,9 +68,9 @@ final class GitHubGraphQLTransportTests: XCTestCase {
         let box = GitHubResponseMetadataBox()
         box.record(response)
         box.record(response, body: Data(#"{"message":"You have exceeded a "#.utf8))
-        XCTAssertFalse(box.indicatesSecondaryRateLimit())
+        XCTAssertEqual(box.take()?.rateLimit.throttleEvidence, .headers)
         box.record(response, body: Data(#"secondary rate limit."}"#.utf8))
-        XCTAssertTrue(box.indicatesSecondaryRateLimit())
+        XCTAssertEqual(box.take()?.rateLimit.throttleEvidence, .secondary)
 
         let oversizedBox = GitHubResponseMetadataBox()
         oversizedBox.record(response, body: Data(
@@ -81,7 +81,7 @@ final class GitHubGraphQLTransportTests: XCTestCase {
         oversizedBox.record(response, body: Data(
             #"{"message":"You have exceeded a secondary rate limit."}"#.utf8
         ))
-        XCTAssertFalse(oversizedBox.indicatesSecondaryRateLimit())
+        XCTAssertEqual(oversizedBox.take()?.rateLimit.throttleEvidence, .headers)
     }
 
     func testMetadataBoxKeepsSecondaryRateLimitDetectionOnceEstablished() throws {
@@ -95,11 +95,11 @@ final class GitHubGraphQLTransportTests: XCTestCase {
         box.record(response, body: Data(
             #"{"message":"You have exceeded a secondary rate limit."}"#.utf8
         ))
-        XCTAssertTrue(box.indicatesSecondaryRateLimit())
+        XCTAssertEqual(box.take()?.rateLimit.throttleEvidence, .secondary)
 
         box.record(response, body: Data(#"{"message":"ok"}"#.utf8))
-        XCTAssertTrue(
-            box.indicatesSecondaryRateLimit(),
+        XCTAssertEqual(
+            box.take()?.rateLimit.throttleEvidence, .secondary,
             "A later unparseable accumulation must not revert an established detection"
         )
 
@@ -107,8 +107,8 @@ final class GitHubGraphQLTransportTests: XCTestCase {
             repeating: 0x20,
             count: GitHubSecondaryRateLimitEvidence.maximumBodySize
         ))
-        XCTAssertTrue(
-            box.indicatesSecondaryRateLimit(),
+        XCTAssertEqual(
+            box.take()?.rateLimit.throttleEvidence, .secondary,
             "Evidence overflow must not revert an established detection"
         )
     }

@@ -46,6 +46,7 @@ enum ForgeWorkflowInspectionError: Error, Equatable, LocalizedError {
     /// A newer request or a credential change replaced this one.
     case superseded
     case rateLimited(until: Date?)
+    case rateLimitedRetryAvailable
     case readFailed(String)
 
     var errorDescription: String? {
@@ -58,6 +59,7 @@ enum ForgeWorkflowInspectionError: Error, Equatable, LocalizedError {
             } else {
                 "GitHub is rate limiting requests."
             }
+        case .rateLimitedRetryAvailable: "GitHub rate limited this request. You can try again."
         case let .readFailed(message): message
         }
     }
@@ -228,6 +230,8 @@ final class ForgeWorkflowInspectionService {
                 throw ForgeWorkflowInspectionError.superseded
             } catch let ForgeWorkflowInspectionError.rateLimited(until) {
                 throw ForgeWorkflowInspectionError.rateLimited(until: until)
+            } catch ForgeWorkflowInspectionError.rateLimitedRetryAvailable {
+                throw ForgeWorkflowInspectionError.rateLimitedRetryAvailable
             } catch {
                 Self.logger.notice("Actions capability unavailable; reading ordinary checks")
                 capability = .unavailable(.authorizationEvidenceUnavailable)
@@ -427,30 +431,38 @@ final class ForgeWorkflowInspectionService {
             throw CancellationError()
         } catch let error as ForgeWorkflowInspectionError {
             if case let .rateLimited(until) = error {
-                throw ForgeWorkflowInspectionError.rateLimited(until: await recordRateLimit(until))
+                throw await recordRateLimit(until ?? now().addingTimeInterval(60))
             }
             throw error
         } catch let GitHubReadError.rateLimited(response) {
-            let reported = response.rateLimit.cooldownDeadline(statusCode: response.statusCode, now: now())
-            let deadline = await recordRateLimit(reported)
-            throw ForgeWorkflowInspectionError.rateLimited(until: deadline)
+            let disposition = response.rateLimit.throttleDisposition(statusCode: response.statusCode, now: now(), confirmed: true)
+            if let deadline = disposition.deadline {
+                throw await recordRateLimit(deadline)
+            }
+            throw await recordRateLimit(nil)
         } catch let ForgeGitHubPullRequestCompositionError.rateLimited(until) {
-            throw ForgeWorkflowInspectionError.rateLimited(until: await recordRateLimit(until))
+            throw await recordRateLimit(until)
+        } catch ForgeGitHubPullRequestCompositionError.rateLimitedRetryAvailable {
+            throw await recordRateLimit(nil)
         } catch {
             Self.logger.error("Workflow read failed: \(error.localizedDescription, privacy: .private)")
             throw ForgeWorkflowInspectionError.readFailed(error.localizedDescription)
         }
     }
 
-    private func recordRateLimit(_ reported: Date?) async -> Date {
+    private func recordRateLimit(_ reported: Date?) async -> ForgeWorkflowInspectionError {
         // The adapter may already have recorded a deadline, including its fallback for a headerless throttle.
         let recorded = await cooldowns.retainedDeadline(for: credential)
         let current = now()
         let deadline = [reported, recorded].compactMap { $0 }
-            .filter { $0.timeIntervalSinceReferenceDate.isFinite && $0 > current }.max() ?? current.addingTimeInterval(60)
+            .filter { $0.timeIntervalSinceReferenceDate.isFinite && $0 > current }.max()
+        guard let deadline else {
+            Self.logger.notice("Workflow read was throttled with manual retry available")
+            return .rateLimitedRetryAvailable
+        }
         await cooldowns.register(ForgeCredentialCooldown(credential: credential, deadline: deadline))
         Self.logger.notice("Workflow read reported an active credential cooldown")
-        return deadline
+        return .rateLimited(until: deadline)
     }
 }
 

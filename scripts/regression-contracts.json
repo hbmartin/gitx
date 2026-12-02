@@ -1689,7 +1689,7 @@
           "source": "GitXTests/WorktreePresentationTests.swift",
           "identifier": "GitXTests/WorktreePresentationTests/testDelayedFirstRemoveFailureDoesNotRetainItsReleasedControllerAndReleasesFIFO",
           "role": "boundary",
-          "oracle": "Observe the first confirmation begin and end, then release the original controller while its admitted Remove awaits a real dirty-checkout refusal. Prove deallocation before completion and require the retained sheet notification count to stay unchanged. Preserve Git/index/content and verify following FIFO writer progress."
+          "oracle": "Observe the first confirmation begin and end against a weak reference to its actual owner, then release the original controller while its admitted Remove awaits a real dirty-checkout refusal. Prove deallocation before completion and require the independently retained sheet notification count to stay unchanged. Preserve Git/index/content and verify following FIFO writer progress."
         },
         {
           "source": "GitXTests/WorktreePresentationTests.swift",
@@ -4349,14 +4349,17 @@
     {
       "id": "FORGE-001",
       "family": "Credential cooldown and Checks presentation",
-      "invariant": "A reported Checks throttle registers a future deadline for the same credential. Retry-After applies independently of the primary quota reset, which constrains retry only when that quota is exhausted. Rate limits and supersession from capability discovery stop the inspection. An in-flight read retains its loading label. Shared status owns the live deadline, step errors keep no timestamp, and retry needs an explicit user action after expiry.",
-      "rootCause": "A primary reset header can outlast a brief secondary throttle. An expired retained deadline can mask a fallback, capability fallback can consume control-flow errors, and independent reads can extend a cooldown after a step error is rendered.",
+      "invariant": "A Checks throttle preserves classification and registers only a future deadline for the same credential. An exhausted quota honors the applicable reset. With quota remaining, explicit Retry-After takes precedence, including zero for immediate manual retry. A GraphQL RATE_LIMITED response without Retry-After or secondary evidence honors a usable quota reset. Other confirmed throttles without a deadline use a fallback anchored to receipt. Elapsed deadlines never rearm. Rate limits and supersession from capability discovery stop the inspection. Shared status owns the live deadline. Partial steps survive a throttle and explain when manual retry is possible.",
+      "rootCause": "A primary reset header can outlast a brief secondary throttle, but ignoring it for an ambiguous GraphQL throttle can cause repeated failed requests. A zero Retry-After can be misclassified as a permission failure. Capability fallback can consume control-flow errors, and independent reads can extend a cooldown after a step error is rendered.",
       "sourcePaths": [
         "Classes/Controllers/ForgeWorkflowInspectionService.swift",
+        "Classes/Controllers/GitHubPullRequestComposition.swift",
         "Classes/Controllers/RepositoryForgeOverlaySession.swift",
         "Classes/Views/ForgeWorkflowChecksView.swift",
+        "ForgeKit/Sources/GitHubForgeAdapter/GitHubAuthenticationTransport.swift",
         "ForgeKit/Sources/GitHubForgeAdapter/GitHubMutationSessionGate.swift",
-        "ForgeKit/Sources/GitHubForgeAdapter/GitHubAuthorization.swift"
+        "ForgeKit/Sources/GitHubForgeAdapter/GitHubAuthorization.swift",
+        "ForgeKit/Sources/GitHubForgeAdapter/GitHubReadAdapter.swift"
       ],
       "requiredChecks": [
         "correctness",
@@ -4372,6 +4375,26 @@
           "oracle": "With quota remaining, use Retry-After for REST and GraphQL throttles and the short fallback for a bare 429."
         },
         {
+          "source": "ForgeKit/Tests/GitHubForgeAdapterTests/GitHubAuthorizationTests.swift",
+          "identifier": "GitHubForgeAdapterTests/GitHubAuthorizationTests/testThrottleDispositionDistinguishesPermissionFailureAndImmediateRetry",
+          "role": "boundary",
+          "check": "forgekit",
+          "oracle": "Require different dispositions for a permission 403, a 403 with zero Retry-After, ambiguous GraphQL throttling, and confirmed secondary throttling. Re-evaluate elapsed deadlines without creating a new cooldown."
+        },
+        {
+          "source": "ForgeKit/Tests/GitHubForgeAdapterTests/GitHubReadAdapterTests.swift",
+          "identifier": "GitHubForgeAdapterTests/GitHubReadAdapterTests/testGraphQLThrottleUsesAnApplicableResetEvenWithPointsRemaining",
+          "role": "failure",
+          "check": "forgekit",
+          "oracle": "Return HTTP 200 with RATE_LIMITED and five points remaining. Require the provider quota reset to reach both the typed read error and the shared credential gate."
+        },
+        {
+          "source": "GitXTests/Milestone2CompositionCoverageHarnessTests.swift",
+          "identifier": "GitXTests/Milestone2CompositionCoverageHarnessTests/testShippedAsyncCompositionCoverageProof",
+          "role": "failure",
+          "oracle": "Return an ordinary permission 403 and a zero Retry-After 403 during classic scope lookup. Preserve distinct outcomes and leave the credential gate open. A manual retry with scope evidence must verify the operation."
+        },
+        {
           "source": "GitXTests/ForgeWorkflowInspectionTests.swift",
           "identifier": "GitXTests/ForgeWorkflowInspectionTests/testServiceMapsRateLimitsAndFailures",
           "role": "boundary",
@@ -4381,7 +4404,7 @@
           "source": "GitXTests/ForgeWorkflowInspectionTests.swift",
           "identifier": "GitXTests/ForgeWorkflowInspectionTests/testASecondHeaderlessThrottleAfterExpiryRegistersANewCooldown",
           "role": "boundary",
-          "oracle": "Advance a fake clock exactly to each expiry, fail subsequent requests with absent and past deadlines, and assert the normalized error and live shared deadline."
+          "oracle": "Advance a fake clock exactly to each expiry. A new headerless response gets a fallback. A concrete elapsed deadline preserves manual retry without extending the shared cooldown."
         },
         {
           "source": "GitXTests/ForgeWorkflowInspectionTests.swift",
@@ -4405,7 +4428,13 @@
           "source": "GitXTests/ForgeWorkflowInspectionTests.swift",
           "identifier": "GitXTests/ForgeWorkflowInspectionTests/testLaterStepRateLimitPreservesCompletedRowsAndUsesTheSharedDeadline",
           "role": "failure",
-          "oracle": "Throttle the second step page and require the completed step to remain visible and retryable with the time shown only by the shared cooldown."
+          "oracle": "Throttle the second step page and require the completed step and retry hint to remain visible, with the deadline shown by shared status. Attach the workflow Checks view."
+        },
+        {
+          "source": "GitXTests/ForgeWorkflowInspectionTests.swift",
+          "identifier": "GitXTests/ForgeWorkflowInspectionTests/testZeroRetryAfterOffersExplicitStepRetryWithoutPausingCredential",
+          "role": "boundary",
+          "oracle": "Return a throttle 403 with zero Retry-After and quota remaining. Require the immediate retry hint, enabled Refresh, no shared cooldown and no automatic step request. Then explicitly retry and require the result. Attach the workflow Checks view."
         }
       ]
     },
@@ -4465,7 +4494,7 @@
     {
       "id": "HISTORY-003",
       "family": "History external previews and file preparation",
-      "invariant": "A History File Preparation shares five minutes across tree lookup, buffered blob and attribute reads, and the first streamed write. Each successful streamed write renews a two-minute idle deadline. Report startup and idle expiry separately, and accept a successful, complete read when the watchdog races with its completion. Owner cancellation retires the preparation. A failed preparation releases the Open slot, and a failed status-file write retains one stable Quick Look item. Git attribute parsing preserves exact raw path bytes, including slices.",
+      "invariant": "A History File Preparation shares five minutes across tree lookup, buffered blob and attribute reads, LFS storage configuration, and the first streamed write. Each successful streamed write renews a two-minute idle deadline. Report startup and idle expiry separately for a read interrupted by the watchdog. A successful read or a natural Git failure retains its original result even if the watchdog fires at completion. Owner cancellation retires the preparation. A failed preparation releases the Open slot, and a failed status-file write retains one stable Quick Look item. Git attribute parsing preserves exact raw path bytes, including slices.",
       "rootCause": "An unbounded child can occupy the Open slot indefinitely. The default Git command timeout can expire before streaming starts, and a fresh budget per command can compound startup delays. A watchdog can fire as a successful read is being delivered. A missing status file can look like an unstarted read. A Data slice can start at a nonzero index.",
       "sourcePaths": [
         "Classes/Controllers/HistoryExternalPreviews.swift",
@@ -4506,6 +4535,30 @@
           "identifier": "GitXTests/LFSPointerPresentationTests/testSuccessfulGitReadOutranksLateWatchdogExpiry",
           "role": "boundary",
           "oracle": "Expire the watchdog before delivering success. Accept success, preserve owner cancellation and keep an independent file-write failure."
+        },
+        {
+          "source": "GitXTests/LFSPointerPresentationTests.swift",
+          "identifier": "GitXTests/LFSPointerPresentationTests/testGitExitFailureOutranksLateWatchdogExpiry",
+          "role": "boundary",
+          "oracle": "Run a real failing Git command, expire the watchdog before delivering the result, and assert the original nonzero-exit error and status survive."
+        },
+        {
+          "source": "GitXTests/LFSPointerPresentationTests.swift",
+          "identifier": "GitXTests/LFSPointerPresentationTests/testLFSStorageLookupHonorsTheRemainingStartupBudgetAndOwnerCancellation",
+          "role": "failure",
+          "oracle": "Spend 290 simulated seconds on tree lookup before holding the LFS storage query. Require the read to stop before releasing the gate, both when the remaining budget expires and when the owner cancels."
+        },
+        {
+          "source": "GitXTests/LFSPointerPresentationTests.swift",
+          "identifier": "GitXTests/LFSPointerPresentationTests/testHistoryUsesTheConfiguredLFSStoragePath",
+          "role": "valid",
+          "oracle": "Move the local LFS store, configure its new relative path, and require the prepared History file to match the verified stored bytes."
+        },
+        {
+          "source": "GitXTests/LFSPointerPresentationTests.swift",
+          "identifier": "GitXTests/LFSPointerPresentationTests/testHistoryRejectsMalformedLFSStorageOutput",
+          "role": "failure",
+          "oracle": "Return a storage setting with invalid UTF-8 and require a configuration error with a diagnostic screenshot."
         },
         {
           "source": "GitXTests/LFSPointerPresentationTests.swift",

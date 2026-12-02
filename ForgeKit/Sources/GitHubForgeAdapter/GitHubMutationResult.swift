@@ -86,11 +86,10 @@ public enum GitHubMutationUIMapper {
             case let .cooldown(until):
                 return .cooldown(until: until)
             case let .rateLimited(metadata):
-                return .cooldown(
-                    until: metadata.rateLimit.retryAt
-                        ?? metadata.rateLimit.resetAt
-                        ?? Date.distantFuture
-                )
+                if let deadline = metadata.rateLimit.cooldownDeadline(statusCode: metadata.statusCode, now: Date(), confirmed: true) {
+                    return .cooldown(until: deadline)
+                }
+                return .authoritativeFailure("GitHub rate limited this request. You can try again.")
             case .capabilityUnavailable:
                 return .capabilityUnavailable
             case .permissionDenied, .samlAuthorizationRequired,
@@ -164,6 +163,10 @@ public enum GitHubMutationError: Error, Equatable, LocalizedError, Sendable,
     case outcomeUnknown(GitHubResponseMetadata?)
 
     public var errorDescription: String? {
+        message
+    }
+
+    private var message: String {
         switch self {
         case .githubDotComRequired:
             "Native mutations require an exact GitHub.com Forge Repository."
@@ -209,7 +212,7 @@ public enum GitHubMutationError: Error, Equatable, LocalizedError, Sendable,
         case .authoritative:
             "GitHub rejected the mutation (server message redacted)."
         default:
-            errorDescription ?? "GitHub mutation failed."
+            message
         }
     }
 

@@ -338,11 +338,11 @@ public struct GitHubAuthenticationTransport: Sendable {
         let rateLimit = GitHubRateLimitParser.parse(
             statusCode: response.statusCode,
             headers: response.headers,
-            receivedAt: receivedAt
+            receivedAt: receivedAt,
+            body: response.data
         )
         if response.statusCode != 200,
-           response.statusCode == 429 ||
-           rateLimit.cooldownDeadline(statusCode: response.statusCode, now: receivedAt) != nil
+           rateLimit.throttleDisposition(statusCode: response.statusCode, now: receivedAt) != .notThrottled
         {
             logger.error("Credential introspection rate limited status=\(response.statusCode, privacy: .public)")
             throw GitHubAuthenticationTransportError.rateLimited(rateLimit)

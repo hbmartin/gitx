@@ -46,8 +46,11 @@
                 let classic = await loggedProof("classic-credential") {
                     try await classicCredentialProof(fixture, environment: environment)
                 }
+                let scopeRetry = await loggedProof("classic-credential-scope-retry") {
+                    try await classicCredentialScopeRetryProof(fixture, environment: environment)
+                }
                 await environment.cleanup()
-                return bitProof([state, provider, loader, service, classic])
+                return bitProof([state, provider, loader, service, classic, scopeRetry])
             } catch {
                 NSLog("[M2CompositionCoverage] setup failed: %@", error.localizedDescription)
                 return 0
@@ -462,6 +465,61 @@
             )
             try await environment.services.accountStore.removeAccount(accountID)
             return capabilities[.createPullRequest] == .verified(.knownAuthority)
+        }
+
+        private static func classicCredentialScopeRetryProof(
+            _ fixture: CompositionCoverageFixture,
+            environment: CompositionCoverageEnvironment
+        ) async throws -> Bool {
+            let services = environment.services
+            let accountID = try ForgeAccountID(forge: fixture.repository.forge, value: "composition-classic-retry")
+            let account = try await services.accountStore.addPersonalAccessToken(
+                accountID: accountID,
+                login: "octocat",
+                credentialID: ForgeCredentialID("composition-classic-retry"),
+                kind: .classic,
+                token: Data("local-classic-retry-token".utf8),
+                expiresAt: nil
+            )
+            let credential = account.currentCredential.reference
+            let provider = ForgeGitHubPullRequestDependencyProvider(
+                loader: environment.loader,
+                now: { fixture.now },
+                sessionConfiguration: { CompositionCoverageURLProtocol.configuration() }
+            )
+            let facts = try repositoryFactsBody()
+            let cases: [(Int, [String: String], ForgeGitHubPullRequestCompositionError?)] = [
+                (403, ["X-RateLimit-Remaining": "5", "X-RateLimit-Reset": "4000"], .authorizationEvidenceUnavailable),
+                (403, ["X-RateLimit-Remaining": "5", "X-RateLimit-Reset": "4000", "Retry-After": "0"], .rateLimitedRetryAvailable),
+                (200, ["X-OAuth-Scopes": "repo"], nil),
+            ]
+            defer { CompositionCoverageURLProtocol.setHandler(nil) }
+            for (status, headers, expected) in cases {
+                CompositionCoverageURLProtocol.setHandler { request in
+                    guard let url = request.url else { throw CompositionCoverageError.expected }
+                    let isScopeLookup = url.path == "/user"
+                    guard let response = HTTPURLResponse(
+                        url: url, statusCode: isScopeLookup ? status : 200, httpVersion: "HTTP/1.1",
+                        headerFields: isScopeLookup ? headers : [:]
+                    ) else { throw CompositionCoverageError.expected }
+                    return (isScopeLookup ? Data("{}".utf8) : facts, response)
+                }
+                if let expected {
+                    let matches = await throwsCompositionAsync(expected) {
+                        _ = try await provider.operationCapabilities(accountID: accountID, repository: fixture.repository, operations: [.createPullRequest])
+                    }
+                    guard matches, await services.githubMutationState.sessionGate.retainedCooldownDeadline(for: credential) == nil else {
+                        return false
+                    }
+                } else {
+                    let capabilities = try await provider.operationCapabilities(
+                        accountID: accountID, repository: fixture.repository, operations: [.createPullRequest]
+                    )
+                    guard capabilities[.createPullRequest] == .verified(.knownAuthority) else { return false }
+                }
+            }
+            try await services.accountStore.removeAccount(accountID)
+            return true
         }
 
         // swiftlint:disable:next function_body_length
@@ -1029,12 +1087,12 @@
                 catalogs.flatMap { $0.repositories.map { String(describing: $0.relationship) } }.joined(separator: ",")
             )
 
-            let noDeadline = metadata(statusCode: 403, receivedAt: fixture.now)
+            let noDeadline = metadata(statusCode: 403, headers: ["retry-after": "0"], receivedAt: fixture.now)
             let fallbackService = RepositoryForgeCloneProductionService(
                 loader: environment.loader,
                 loaderFactory: { _ in CompositionCoverageRateLimitLoader(response: noDeadline) }
             )
-            let fallback = await throwsCompositionAsync(.capabilityUnavailable(.listCloneRepositories)) {
+            let fallback = await throwsCompositionAsync(.rateLimitedRetryAvailable) {
                 _ = try await fallbackService.cloneCatalogs()
             }
 

@@ -501,11 +501,9 @@ private extension GitHubReadAdapter {
         let startedAt = ContinuousClock.now
         do {
             let graphQLResponse = try await client.fetch(query: query, cachePolicy: .networkOnly)
-            guard let response = metadataBox.take() else { throw GitHubReadError.malformedResponse }
+            guard let metadata = metadataBox.take() else { throw GitHubReadError.malformedResponse }
             let problems = graphQLResponse.errors?.map(\.gitXProblem) ?? []
-            if problems.contains(where: { $0.classification == "RATE_LIMITED" }) {
-                await recordResponseMetadata(from: .rateLimited(response))
-            }
+            let response = metadata.recognizingThrottle(graphQL: problems.contains { $0.classification == "RATE_LIMITED" })
             guard let data = graphQLResponse.data else {
                 if let authorizationError = authorizationError(
                     response: response,
@@ -513,7 +511,7 @@ private extension GitHubReadAdapter {
                 ) {
                     throw authorizationError
                 }
-                if problems.contains(where: { $0.classification == "RATE_LIMITED" }) {
+                if response.rateLimit.throttleEvidence != .headers {
                     throw GitHubReadError.rateLimited(response)
                 }
                 if !problems.isEmpty {
@@ -579,7 +577,7 @@ private extension GitHubReadAdapter {
         switch metadata.statusCode {
         case 200 ... 299: return .malformedResponse
         case 401: return .authenticationRequired
-        case 403 where metadata.rateLimit.remaining == 0 || metadata.rateLimit.retryAt != nil:
+        case 403 where metadata.rateLimit.throttleDisposition(statusCode: metadata.statusCode, now: Date()) != .notThrottled:
             return .rateLimited(metadata)
         case 403: return .permissionDenied(metadata)
         case 429: return .rateLimited(metadata)
@@ -696,8 +694,9 @@ private extension GitHubReadAdapter {
         let evaluationDate = Date()
         let deadline = metadata.rateLimit.cooldownDeadline(
             statusCode: metadata.statusCode,
-            now: evaluationDate
-        ) ?? (assumesThrottle ? evaluationDate.addingTimeInterval(60) : nil)
+            now: evaluationDate,
+            confirmed: assumesThrottle
+        )
         guard let deadline else { return }
         await sessionGate.recordCooldown(for: expectedCredential, until: deadline)
         logger.notice("phase=gate transition=cooldown_recorded source=authenticated_read")

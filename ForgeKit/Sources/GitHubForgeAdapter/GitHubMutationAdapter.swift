@@ -845,7 +845,8 @@ private extension GitHubMutationAdapter {
     ) async throws -> GitHubExecutedMutation<Value> where Query.ResponseFormat == SingleResponseFormat {
         let permit = try await admitRequest()
         let metadataBox = GitHubResponseMetadataBox(
-            installationConfigurationURL: installationConfigurationURL
+            installationConfigurationURL: installationConfigurationURL,
+            now: now
         )
         let client = GitHubGraphQLTransportFactory.makeClient(
             accessToken: authentication.accessToken,
@@ -856,21 +857,19 @@ private extension GitHubMutationAdapter {
         let startedAt = ContinuousClock.now
         do {
             let graphQLResponse = try await client.fetch(query: query, cachePolicy: .networkOnly)
-            guard let response = metadataBox.take() else {
+            guard let metadata = metadataBox.take() else {
                 throw GitHubMutationError.malformedResponse
             }
-            let responseIsCoolingDown = await recordCooldown(response)
             let problems = mutationProblems(graphQLResponse.errors)
+            let response = metadata.recognizingThrottle(graphQL: problems.contains { $0.classification == "RATE_LIMITED" })
+            let responseIsCoolingDown = await recordCooldown(response)
             if let authorizationError = authorizationError(
                 response: response,
                 credentialSource: authentication.credential.source
             ) {
                 throw authorizationError
             }
-            if metadataBox.indicatesSecondaryRateLimit()
-                || problems.contains(where: { $0.classification == "RATE_LIMITED" })
-            {
-                await recordCooldown(response, assumeThrottled: true)
+            if response.rateLimit.throttleEvidence != .headers {
                 throw GitHubMutationError.rateLimited(response)
             }
             guard problems.isEmpty else {
@@ -900,7 +899,6 @@ private extension GitHubMutationAdapter {
                 error,
                 mutationStarted: false,
                 metadata: metadata,
-                secondaryRateLimitDetected: metadataBox.indicatesSecondaryRateLimit(),
                 credentialSource: authentication.credential.source
             )
             if case .rateLimited = classified, let metadata {
@@ -917,7 +915,8 @@ private extension GitHubMutationAdapter {
     ) async throws -> GitHubExecutedMutation<Value> where Mutation.ResponseFormat == SingleResponseFormat {
         let permit = try await admitRequest()
         let metadataBox = GitHubResponseMetadataBox(
-            installationConfigurationURL: installationConfigurationURL
+            installationConfigurationURL: installationConfigurationURL,
+            now: now
         )
         let client = GitHubGraphQLTransportFactory.makeClient(
             accessToken: authentication.accessToken,
@@ -928,21 +927,19 @@ private extension GitHubMutationAdapter {
         let startedAt = ContinuousClock.now
         do {
             let graphQLResponse = try await client.perform(mutation: mutation)
-            guard let response = metadataBox.take() else {
+            guard let metadata = metadataBox.take() else {
                 throw GitHubMutationError.outcomeUnknown(nil)
             }
-            let responseIsCoolingDown = await recordCooldown(response)
             let problems = mutationProblems(graphQLResponse.errors)
+            let response = metadata.recognizingThrottle(graphQL: problems.contains { $0.classification == "RATE_LIMITED" })
+            let responseIsCoolingDown = await recordCooldown(response)
             if let authorizationError = authorizationError(
                 response: response,
                 credentialSource: authentication.credential.source
             ) {
                 throw authorizationError
             }
-            if metadataBox.indicatesSecondaryRateLimit()
-                || problems.contains(where: { $0.classification == "RATE_LIMITED" })
-            {
-                await recordCooldown(response, assumeThrottled: true)
+            if response.rateLimit.throttleEvidence != .headers {
                 throw GitHubMutationError.rateLimited(response)
             }
             if !problems.isEmpty {
@@ -978,7 +975,6 @@ private extension GitHubMutationAdapter {
                 error,
                 mutationStarted: true,
                 metadata: metadata,
-                secondaryRateLimitDetected: metadataBox.indicatesSecondaryRateLimit(),
                 credentialSource: authentication.credential.source
             )
             if case .rateLimited = classified, let metadata {
@@ -1262,7 +1258,6 @@ private extension GitHubMutationAdapter {
         _ error: Error,
         mutationStarted: Bool,
         metadata: GitHubResponseMetadata?,
-        secondaryRateLimitDetected: Bool = false,
         credentialSource: ForgeCredentialSource
     ) -> GitHubMutationError {
         if let metadata,
@@ -1275,9 +1270,7 @@ private extension GitHubMutationAdapter {
         }
         if let metadata {
             switch metadata.statusCode {
-            case 403 where secondaryRateLimitDetected
-                || metadata.rateLimit.remaining == 0
-                || metadata.rateLimit.retryAt != nil:
+            case 403 where metadata.rateLimit.throttleDisposition(statusCode: metadata.statusCode, now: now()) != .notThrottled:
                 return .rateLimited(metadata)
             case 429:
                 return .rateLimited(metadata)
@@ -1337,7 +1330,8 @@ private extension GitHubMutationAdapter {
         let rateLimit = GitHubRateLimitParser.parse(
             statusCode: response.statusCode,
             headers: response.headers,
-            receivedAt: now()
+            receivedAt: now(),
+            body: response.data
         )
         let authorization = GitHubRESTAuthorizationParser.responseMetadata(
             statusCode: response.statusCode,
@@ -1369,9 +1363,7 @@ private extension GitHubMutationAdapter {
         }
         switch response.statusCode {
         case 401: return .authenticationRequired
-        case 403 where GitHubSecondaryRateLimitEvidence.detect(in: response.data)
-            || metadata.rateLimit.remaining == 0
-            || metadata.rateLimit.retryAt != nil:
+        case 403 where metadata.rateLimit.throttleDisposition(statusCode: metadata.statusCode, now: now()) != .notThrottled:
             return .rateLimited(metadata)
         case 403, 404: return .permissionDenied(metadata)
         case 429: return .rateLimited(metadata)
@@ -1410,8 +1402,9 @@ private extension GitHubMutationAdapter {
         let evaluationDate = now()
         let deadline = metadata.rateLimit.cooldownDeadline(
             statusCode: metadata.statusCode,
-            now: evaluationDate
-        ) ?? (assumeThrottled ? evaluationDate.addingTimeInterval(60) : nil)
+            now: evaluationDate,
+            confirmed: assumeThrottled
+        )
         guard let deadline else { return false }
         await sessionGate.recordCooldown(for: expectedCredential, until: deadline)
         logger.notice("phase=gate transition=cooldown_recorded")

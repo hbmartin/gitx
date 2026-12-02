@@ -122,7 +122,7 @@ The single current authorization for a Forge Account, sourced from a GitHub App,
 _Avoid_: Account, identity
 
 **Credential Cooldown**:
-The interval during which the Forge has asked GitX to pause requests made with one Credential.
+A temporary pause on requests made with one Credential after the Forge reports throttling or exhausted quota. A throttle can also leave manual retry available immediately.
 _Avoid_: Repository cooldown, permission denial
 
 **Unverified Write**:

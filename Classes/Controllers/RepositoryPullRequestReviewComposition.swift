@@ -1597,7 +1597,7 @@ actor RepositoryPullRequestReviewProductionService: RepositoryPullRequestReviewM
         case let .cooldown(until):
             RepositoryPullRequestReviewServiceError.rateLimited(until: until)
         case let .rateLimited(response):
-            response.rateLimit.cooldownDeadline(statusCode: response.statusCode, now: now())
+            response.rateLimit.cooldownDeadline(statusCode: response.statusCode, now: now(), confirmed: true)
                 .map(RepositoryPullRequestReviewServiceError.rateLimited(until:))
                 ?? RepositoryPullRequestReviewServiceError.authoritative(error.localizedDescription)
         case let .authoritative(problems, _):
