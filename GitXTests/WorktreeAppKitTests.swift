@@ -5,6 +5,10 @@ import XCTest
 @MainActor
 func activateWorktreeTestApplication(file: StaticString = #filePath, line: UInt = #line) async {
     guard !Task.isCancelled else { return }
+    if NSApp.isHidden {
+        // Restore the ordered fixture windows before Launch Services handles the reopen.
+        NSApp.unhideWithoutActivation()
+    }
     // Launch Services models an explicit user return even when macOS declines self-activation.
     let configuration = NSWorkspace.OpenConfiguration()
     configuration.activates = true
@@ -35,6 +39,57 @@ func activateWorktreeTestApplication(file: StaticString = #filePath, line: UInt 
             XCTFail("Could not activate the test host: \(error)", file: file, line: line)
         }
     }
+}
+
+@MainActor
+func worktreeTestOwnerHasForeground(_ owner: NSWindow) -> Bool {
+    NSApp.isActive && !NSApp.isHidden && owner.isVisible && (owner.isKeyWindow || owner.attachedSheet?.isKeyWindow == true)
+}
+
+@MainActor
+private func restoreWorktreeTestForeground(_ owner: NSWindow) {
+    if let sheet = owner.attachedSheet, sheet.isVisible {
+        owner.orderFront(nil)
+        sheet.makeKey()
+    } else {
+        owner.makeKeyAndOrderFront(nil)
+    }
+    print("WORKTREE_CONSENT_FOCUS restoration result; active=\(NSApp.isActive), ownerKey=\(owner.isKeyWindow), sheetKey=\(owner.attachedSheet?.isKeyWindow == true)")
+}
+
+@MainActor
+func waitForWorktreeTestCondition(
+    _ condition: @escaping @MainActor () -> Bool, restoreForegroundFor window: NSWindow? = nil,
+    file: StaticString = #filePath, line: UInt = #line
+) async -> Bool {
+    let deadline = ContinuousClock.now + .seconds(15)
+    var nextAttempt = ContinuousClock.now
+    var activation: Task<Void, Never>?
+    var activating = false
+    defer { activation?.cancel() }
+    while !condition(), ContinuousClock.now < deadline, !Task.isCancelled {
+        if let owner = window, owner.isVisible || NSApp.isHidden, !owner.isMiniaturized,
+           !activating, ContinuousClock.now >= nextAttempt, !worktreeTestOwnerHasForeground(owner)
+        {
+            nextAttempt = ContinuousClock.now + .milliseconds(500)
+            print("WORKTREE_CONSENT_FOCUS restoring owner; active=\(NSApp.isActive), hidden=\(NSApp.isHidden), key=\(owner.isKeyWindow)")
+            if NSApp.isActive && !NSApp.isHidden {
+                restoreWorktreeTestForeground(owner)
+            } else {
+                activating = true
+                activation = Task { @MainActor [weak owner] in
+                    defer { activating = false }
+                    await activateWorktreeTestApplication(file: file, line: line)
+                    guard !Task.isCancelled, ContinuousClock.now < deadline, !NSApp.isHidden,
+                          let owner, owner.isVisible, !owner.isMiniaturized
+                    else { return }
+                    restoreWorktreeTestForeground(owner)
+                }
+            }
+        }
+        do { try await Task.sleep(for: .milliseconds(10)) } catch { break }
+    }
+    return condition()
 }
 
 @MainActor
@@ -938,9 +993,13 @@ final class WorktreeAppKitTests: XCTestCase {
         try FileManager.default.removeItem(at: gitfile)
         service.refresh()
         await waitUntil { service.worktrees.first { WorktreePaths.identity($0.path) == WorktreePaths.identity(fixture.linked.path) }?.hasBrokenLink == true }
-        let style = try await waitForSheet(in: window, containing: "Absolute Paths")
+        let style = try await waitForSheet(in: window, containing: "Absolute Paths", restoreForeground: true)
         window.endSheet(style, returnCode: .alertFirstButtonReturn)
-        await waitUntil { FileManager.default.fileExists(atPath: gitfile.path) || window.attachedSheet.map { self.descendants($0.contentView).contains { ($0 as? NSButton)?.title == "Reclaim" } } == true }
+        await waitUntil({
+            FileManager.default.fileExists(atPath: gitfile.path) || window.attachedSheet.map {
+                worktreeTestOwnerHasForeground(window) && self.descendants($0.contentView).contains { ($0 as? NSButton)?.title == "Reclaim" }
+            } == true
+        }, restoreForegroundFor: window)
         XCTAssertFalse(FileManager.default.fileExists(atPath: gitfile.path), "A missing ownership anchor must not be reconstructed before separate reclaim consent")
         guard let consent = window.attachedSheet else { return }
         let reclaim = try XCTUnwrap(descendants(consent.contentView).compactMap { $0 as? NSButton }.first { $0.title == "Reclaim" })
@@ -957,9 +1016,9 @@ final class WorktreeAppKitTests: XCTestCase {
         XCTAssertEqual(try registrationMetadata(administrative), originalMetadata)
         XCTAssertEqual(try fixture.git(["rev-parse", "HEAD"]), originalHead)
         controller.repairWorktreeLinks(nil)
-        let nextStyle = try await waitForSheet(in: window, containing: "Absolute Paths")
+        let nextStyle = try await waitForSheet(in: window, containing: "Absolute Paths", restoreForeground: true)
         window.endSheet(nextStyle, returnCode: .alertFirstButtonReturn)
-        let nextConsent = try await waitForSheet(in: window, containing: "Reclaim")
+        let nextConsent = try await waitForSheet(in: window, containing: "Reclaim", restoreForeground: true)
         window.endSheet(nextConsent, returnCode: .alertFirstButtonReturn)
         await waitUntil { FileManager.default.fileExists(atPath: gitfile.path) && service.worktrees.first { WorktreePaths.identity($0.path) == WorktreePaths.identity(fixture.linked.path) }?.hasBrokenLink == false && window.attachedSheet == nil }
         XCTAssertEqual(try registrationMetadata(administrative), originalMetadata)
@@ -2201,6 +2260,26 @@ final class WorktreeAppKitTests: XCTestCase {
         XCTAssertTrue(other.isVisible)
     }
 
+    func testForegroundRecoveryUnhidesTheApplicationAndRestoresTheOwner() async {
+        let owner = NSWindow(contentRect: NSRect(x: 20, y: 20, width: 320, height: 220), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        owner.isReleasedWhenClosed = false
+        defer {
+            if NSApp.isHidden {
+                NSApp.unhideWithoutActivation()
+            }
+            owner.close()
+        }
+
+        owner.orderFront(nil)
+        await activateWorktreeTestApplication()
+        owner.makeKeyAndOrderFront(nil)
+        await waitUntil { NSApp.isActive && owner.isVisible && owner.isKeyWindow }
+        NSApp.hide(nil)
+        await waitUntil { NSApp.isHidden && !owner.isVisible }
+
+        await waitUntil({ NSApp.isActive && !NSApp.isHidden && owner.isVisible && owner.isKeyWindow }, restoreForegroundFor: owner)
+    }
+
     func testForegroundSheetWaitRestoresAnAlreadyAttachedSheet() async throws {
         let frame = NSRect(x: 20, y: 20, width: 320, height: 220)
         let owner = NSWindow(contentRect: frame, styleMask: [.titled, .closable], backing: .buffered, defer: false)
@@ -2243,13 +2322,13 @@ final class WorktreeAppKitTests: XCTestCase {
         let tree = try XCTUnwrap(service.worktree(forBranch: "refs/heads/topic"))
         let item = NSMenuItem(); item.representedObject = tree
         controller.lockWorktree(item)
-        var sheet = try await waitForSheet(in: window, containing: "Lock")
+        var sheet = try await waitForSheet(in: window, containing: "Lock", restoreForeground: true)
         try attachScreenshot(of: sheet, named: "Worktrees-Lock-Reason-Sheet")
         try clickSheetButton("Cancel", in: sheet)
         await waitUntil { window.attachedSheet == nil }
         XCTAssertFalse(service.worktree(forBranch: "refs/heads/topic")?.isLocked ?? true)
         controller.lockWorktree(item)
-        sheet = try await waitForSheet(in: window, containing: "Lock")
+        sheet = try await waitForSheet(in: window, containing: "Lock", restoreForeground: true)
         let field = try XCTUnwrap(descendants(sheet.contentView).compactMap { $0 as? NSTextField }.first { $0.placeholderString == "Reason (optional)" })
         field.stringValue = "offline disk"
         try clickSheetButton("Lock", in: sheet)
@@ -2264,13 +2343,13 @@ final class WorktreeAppKitTests: XCTestCase {
         item.representedObject = try XCTUnwrap(service.worktree(forBranch: "refs/heads/topic"))
         try "dirty\n".write(to: fixture.linked.appendingPathComponent("untracked.txt"), atomically: true, encoding: .utf8)
         controller.removeWorktree(item)
-        sheet = try await waitForSheet(in: window)
+        sheet = try await waitForSheet(in: window, restoreForeground: true)
         try attachScreenshot(of: sheet, named: "Worktrees-Remove-Confirmation-Sheet")
         try clickSheetButton("Cancel", in: sheet)
         await waitUntil { window.attachedSheet == nil }
         XCTAssertTrue(FileManager.default.fileExists(atPath: tree.path))
         controller.removeWorktree(item)
-        sheet = try await waitForSheet(in: window)
+        sheet = try await waitForSheet(in: window, restoreForeground: true)
         XCTAssertTrue(NSApp.isActive, "Removal begins with the fixture active")
         try clickSheetButton("Remove", in: sheet)
         XCTAssertTrue(NSApp.isActive, "Removing a worktree keeps GitX active")
@@ -2281,7 +2360,7 @@ final class WorktreeAppKitTests: XCTestCase {
         await waitUntil { window.attachedSheet == nil }
         XCTAssertTrue(FileManager.default.fileExists(atPath: tree.path))
         controller.removeWorktree(item)
-        sheet = try await waitForSheet(in: window)
+        sheet = try await waitForSheet(in: window, restoreForeground: true)
         try clickSheetButton("Remove", in: sheet)
         sheet = try await waitForSheet(in: window, containing: "Remove Anyway", restoreForeground: true)
         try clickSheetButton("Remove Anyway", in: sheet)
@@ -2906,7 +2985,7 @@ final class WorktreeAppKitTests: XCTestCase {
         }
         if let guidanceToDispatch {
             XCTAssertTrue(try NSApp.sendAction(XCTUnwrap(guidanceToDispatch.action), to: controller, from: guidanceToDispatch))
-            let guidance = try await waitForSheet(in: window)
+            let guidance = try await waitForSheet(in: window, restoreForeground: true)
             XCTAssertTrue(sheetText(guidance).contains("A moved worktree needs manual link repair"))
             XCTAssertTrue(sheetText(guidance).contains(WorktreePaths.canonical(movedNested.path)))
             XCTAssertFalse(descendants(guidance.contentView).contains { ($0 as? NSButton)?.title == "Absolute Paths" || ($0 as? NSButton)?.title == "Prune" })
@@ -2924,7 +3003,7 @@ final class WorktreeAppKitTests: XCTestCase {
             } else {
                 controller.repairWorktreeLinks(nil)
             }
-            let notice = try await waitForSheet(in: window)
+            let notice = try await waitForSheet(in: window, restoreForeground: true)
             let text = sheetText(notice)
             XCTAssertTrue(text.contains("A moved worktree needs manual link repair"))
             XCTAssertTrue(text.contains("Its .git link cannot be replaced safely. Restore a regular Git link file before repairing or pruning:"))
@@ -3477,48 +3556,8 @@ final class WorktreeAppKitTests: XCTestCase {
         _ condition: @escaping @MainActor () -> Bool, restoreForegroundFor window: NSWindow? = nil,
         file: StaticString = #filePath, line: UInt = #line
     ) async {
-        let deadline = ContinuousClock.now + .seconds(15)
-        var nextAttempt = ContinuousClock.now
-        var activation: Task<Void, Never>?
-        var activating = false
-        defer { activation?.cancel() }
-        while !condition(), ContinuousClock.now < deadline {
-            if let owner = window, owner.isVisible, !owner.isMiniaturized,
-               !activating, ContinuousClock.now >= nextAttempt, !hasForeground(owner)
-            {
-                nextAttempt = ContinuousClock.now + .milliseconds(500)
-                print("WORKTREE_CONSENT_FOCUS restoring owner; active=\(NSApp.isActive), key=\(owner.isKeyWindow)")
-                if NSApp.isActive {
-                    restoreForeground(owner)
-                } else {
-                    activating = true
-                    activation = Task { @MainActor [weak owner] in
-                        defer { activating = false }
-                        await activateWorktreeTestApplication(file: file, line: line)
-                        guard !Task.isCancelled, ContinuousClock.now < deadline,
-                              let owner, owner.isVisible, !owner.isMiniaturized
-                        else { return }
-                        restoreForeground(owner)
-                    }
-                }
-            }
-            do { try await Task.sleep(for: .milliseconds(10)) } catch { break }
-        }
-        XCTAssertTrue(condition(), file: file, line: line)
-    }
-
-    private func hasForeground(_ owner: NSWindow) -> Bool {
-        NSApp.isActive && (owner.isKeyWindow || owner.attachedSheet?.isKeyWindow == true)
-    }
-
-    private func restoreForeground(_ owner: NSWindow) {
-        if let sheet = owner.attachedSheet, sheet.isVisible {
-            owner.orderFront(nil)
-            sheet.makeKey()
-        } else {
-            owner.makeKeyAndOrderFront(nil)
-        }
-        print("WORKTREE_CONSENT_FOCUS restoration result; active=\(NSApp.isActive), ownerKey=\(owner.isKeyWindow), sheetKey=\(owner.attachedSheet?.isKeyWindow == true)")
+        let satisfied = await waitForWorktreeTestCondition(condition, restoreForegroundFor: window, file: file, line: line)
+        XCTAssertTrue(satisfied, file: file, line: line)
     }
 
     private func clickSheetButton(_ title: String, in sheet: NSWindow, file: StaticString = #filePath, line: UInt = #line) throws {
@@ -3541,7 +3580,7 @@ final class WorktreeAppKitTests: XCTestCase {
         let initialState = presentationWaitState(window)
         let expected: @MainActor () -> Bool = {
             guard let sheet = window.attachedSheet else { return false }
-            guard !restoreForeground || self.hasForeground(window) else { return false }
+            guard !restoreForeground || worktreeTestOwnerHasForeground(window) else { return false }
             return title.map { title in self.descendants(sheet.contentView).contains { ($0 as? NSButton)?.title == title || ($0 as? NSTextField)?.stringValue == title } } ?? true
         }
         await waitUntil(expected, restoreForegroundFor: restoreForeground ? window : nil, file: file, line: line)

@@ -252,26 +252,44 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
         try await waitForPanel { node(at: "stored/content.bin") != nil }
         try controller.treeController.setSelectionIndexPath(XCTUnwrap(node(at: "stored/content.bin")).indexPath)
 
-        func openFromOwner() async throws {
+        func returnToOwner(for phase: String, file: StaticString = #filePath, line: UInt = #line) async throws {
             window.orderFront(nil)
-            await activateWorktreeTestApplication()
+            if !NSApp.isActive {
+                await activateWorktreeTestApplication(file: file, line: line)
+            }
             window.makeKeyAndOrderFront(nil)
-            XCTAssertTrue(window.makeFirstResponder(controller.commitList))
-            try await waitForPanel { NSApp.isActive && window.isKeyWindow }
-            openedPanel = panel
-            controller.toggleQLPreviewPanel(self)
-            try await waitForPanel { panel.isVisible && panel.currentController as? PBGitHistoryController === controller }
+            try await waitForPanel("the active History window for \(phase)", file: file, line: line) {
+                NSApp.isActive && window.isKeyWindow
+            }
+            XCTAssertTrue(window.makeFirstResponder(controller.commitList), "Restore the History responder for \(phase)", file: file, line: line)
         }
 
-        try await openFromOwner()
+        func openFromOwner(_ phase: String, file: StaticString = #filePath, line: UInt = #line) async throws {
+            try await returnToOwner(for: phase, file: file, line: line)
+            _ = try XCTUnwrap(panel.isVisible ? nil : true, "Expected Quick Look to be hidden before \(phase)", file: file, line: line)
+            openedPanel = panel
+            controller.toggleQLPreviewPanel(self)
+            try await waitForPanel("History to own the visible panel after \(phase)", file: file, line: line) {
+                panel.isVisible && panel.currentController as? PBGitHistoryController === controller
+            }
+        }
+
+        try await openFromOwner("the initial Quick Look open")
         try await waitForPanel { panel.currentPreviewItem?.previewItemURL?.lastPathComponent == "content.bin" }
         let verified = try XCTUnwrap(panel.currentPreviewItem?.previewItemURL)
         XCTAssertEqual(try Data(contentsOf: verified), Data(Self.storedText.utf8))
 
+        try await returnToOwner(for: "the Quick Look close toggle")
+        try await waitForPanel("History to own the visible panel before the close toggle") {
+            NSApp.isActive && window.isKeyWindow && panel.isVisible && panel.currentController as? PBGitHistoryController === controller
+        }
+        let didClose = XCTNSNotificationExpectation(name: NSWindow.willCloseNotification, object: panel)
         controller.toggleQLPreviewPanel(self)
-        try await waitForPanel { !panel.isVisible }
+        let closeResult = await XCTWaiter.fulfillment(of: [didClose], timeout: 5)
+        _ = try XCTUnwrap(closeResult == .completed ? true : nil, "Expected the Quick Look close toggle to post a close notification")
+        try await waitForPanel("the Quick Look panel to be hidden after closing") { !panel.isVisible }
 
-        try await openFromOwner()
+        try await openFromOwner("the Quick Look reopen")
         try await waitForPanel { panel.currentPreviewItem?.previewItemURL?.lastPathComponent == "content.bin" }
         try controller.treeController.setSelectionIndexPath(XCTUnwrap(node(at: "dependency")).indexPath)
         try await waitForPanel { panel.currentPreviewItem?.previewItemTitle == "Submodule: dependency" }
@@ -288,12 +306,14 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(controller.acceptsPreviewPanelControl(panel))
     }
 
-    private func waitForPanel(_ condition: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
+    private func waitForPanel(
+        _ state: String = "the Quick Look fixture", file: StaticString = #filePath, line: UInt = #line, until condition: () -> Bool
+    ) async throws {
         let deadline = ContinuousClock.now + .seconds(5)
         while !condition(), ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(10))
         }
-        _ = try XCTUnwrap(condition() ? true : nil, "Timed out waiting for the Quick Look fixture", file: file, line: line)
+        _ = try XCTUnwrap(condition() ? true : nil, "Timed out waiting for \(state)", file: file, line: line)
     }
 
     func testHistoryFileReaderHandlesAReleasedRepository() throws {

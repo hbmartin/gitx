@@ -1077,7 +1077,7 @@
           "source": "GitXTests/WorktreePresentationTests.swift",
           "identifier": "GitXTests/WorktreePresentationTests/testHeldPrunePreparationPreservesAnOccupiedSheetAndCanStartAFreshJourney",
           "role": "boundary",
-          "oracle": "A report delivered while another presenter owns the sheet must not replace it or authorize prune; preserve registration evidence and allow a fresh cancelled preview journey."
+          "oracle": "A report delivered while another presenter owns the sheet preserves that sheet and registration evidence. When a competing window is key, the preview waits until the test returns to the original owner, then cancels without pruning."
         },
         {
           "source": "GitXTests/WorktreeServiceTests.swift",
@@ -2427,7 +2427,9 @@
         "scripts/workflow_session.py",
         "scripts/workflow_records.py",
         "scripts/regression_guardrails.py",
+        "GitXTests/WorktreeAppKitTests.swift",
         "GitXTests/WorktreePresentationTests.swift",
+        "GitXTests/LFSPointerPresentationTests.swift",
         "scripts/tests/test_workflow_cleanup.py",
         "scripts/tests/support.py",
         "GitXTests/HistoryControllerTests.swift",
@@ -2465,6 +2467,18 @@
           "identifier": "GitXTests/WorktreePresentationTests/testFixtureCleanupDrainsHeldDiscoveryBeforeRestoringGitPreferences",
           "role": "boundary",
           "oracle": "Hold an actual discovery worker; cleanup must remain pending with its files present until the late worker result is acknowledged on main."
+        },
+        {
+          "source": "GitXTests/LFSPointerPresentationTests.swift",
+          "identifier": "GitXTests/LFSPointerPresentationTests/testVisibleHistoryQuickLookReloadsAndClosesWithItsOwner",
+          "role": "boundary",
+          "oracle": "Restore the History window before each toggle and wait for the shared panel's native close notification before reopening. Verify closed History releases the panel's data source and delegate."
+        },
+        {
+          "source": "GitXTests/WorktreeAppKitTests.swift",
+          "identifier": "GitXTests/WorktreeAppKitTests/testForegroundRecoveryUnhidesTheApplicationAndRestoresTheOwner",
+          "role": "boundary",
+          "oracle": "Hide the app until the fixture window is invisible. The explicit foreground wait must unhide the app and restore that same owner as the active key window."
         },
         {
           "source": "GitXTests/WorktreePresentationTests.swift",
