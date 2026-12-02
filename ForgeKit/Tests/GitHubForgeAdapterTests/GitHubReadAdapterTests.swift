@@ -8,6 +8,28 @@ final class GitHubReadAdapterTests: XCTestCase {
         super.tearDown()
     }
 
+    func testGraphQLThrottleUsesAnApplicableResetEvenWithPointsRemaining() async throws {
+        let reset = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down) + 3000)
+        GitHubStubURLProtocol.setHandler { _ in
+            StubResponse(
+                status: 200,
+                headers: ["X-RateLimit-Remaining": "5", "X-RateLimit-Reset": String(Int(reset.timeIntervalSince1970))],
+                body: Data(#"{"errors":[{"message":"limit detail","extensions":{"type":"RATE_LIMITED"}}]}"#.utf8)
+            )
+        }
+        let authentication = try makeAuthentication()
+        let gate = GitHubMutationSessionGate()
+        let adapter = GitHubReadAdapter(
+            expectedCredential: authentication.credential.reference,
+            credentialAuthority: TestGitHubReadCredentialAuthority(authentication: authentication),
+            sessionConfiguration: stubConfiguration(),
+            sessionGate: gate
+        )
+        await XCTAssertThrowsRateLimit { try await adapter.repositoryFacts(repository: self.makeRepository()) }
+        let environment = await gate.environment(for: authentication.credential.reference, at: Date())
+        XCTAssertEqual(environment, .rateLimited(until: reset))
+    }
+
     func testAttentionViewerWithoutNodeIdentityThrowsMalformedResponse() throws {
         let repository = try makeRepository()
 
@@ -972,28 +994,6 @@ final class GitHubReadAdapterTests: XCTestCase {
             XCTAssertEqual(response.statusCode, 200)
             XCTAssertEqual(response.rateLimit.remaining, 0)
         }
-    }
-
-    func testGraphQLThrottleUsesAnApplicableResetEvenWithPointsRemaining() async throws {
-        let reset = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down) + 3000)
-        GitHubStubURLProtocol.setHandler { _ in
-            StubResponse(
-                status: 200,
-                headers: ["X-RateLimit-Remaining": "5", "X-RateLimit-Reset": String(Int(reset.timeIntervalSince1970))],
-                body: Data(#"{"errors":[{"message":"limit detail","extensions":{"type":"RATE_LIMITED"}}]}"#.utf8)
-            )
-        }
-        let authentication = try makeAuthentication()
-        let gate = GitHubMutationSessionGate()
-        let adapter = GitHubReadAdapter(
-            expectedCredential: authentication.credential.reference,
-            credentialAuthority: TestGitHubReadCredentialAuthority(authentication: authentication),
-            sessionConfiguration: stubConfiguration(),
-            sessionGate: gate
-        )
-        await XCTAssertThrowsRateLimit { try await adapter.repositoryFacts(repository: self.makeRepository()) }
-        let environment = await gate.environment(for: authentication.credential.reference, at: Date())
-        XCTAssertEqual(environment, .rateLimited(until: reset))
     }
 
     func testOfflineGateStopsAuthenticatedReadBeforeNetwork() async throws {
