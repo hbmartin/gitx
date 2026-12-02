@@ -1077,7 +1077,7 @@
           "source": "GitXTests/WorktreePresentationTests.swift",
           "identifier": "GitXTests/WorktreePresentationTests/testHeldPrunePreparationPreservesAnOccupiedSheetAndCanStartAFreshJourney",
           "role": "boundary",
-          "oracle": "A report delivered while another presenter owns the sheet preserves that sheet and registration evidence. When a competing window is key, the preview waits until the test returns to the original owner, then cancels without pruning."
+          "oracle": "A report delivered while another presenter owns the sheet preserves that sheet and registration evidence. A second preview on the same repository drains the shared Git queue while a competing window is key; the original service must have issued no refresh report. Returning to the owner issues exactly one report and presents the confirmation, which the test cancels without pruning."
         },
         {
           "source": "GitXTests/WorktreeServiceTests.swift",
@@ -1206,7 +1206,7 @@
           "identifier": "GitXTests/WorktreePresentationTests/testDeferredRepairFailureWaitsForItsHiddenOrMinimizedOwnerExactlyOnce",
           "check": "correctness",
           "role": "boundary",
-          "oracle": "Queue a real Git failure behind a sheet, hide/order out/minimize its owner, then explicitly return to that same window for exactly one presentation; preserve links, history, index and checkout contents."
+          "oracle": "Queue a real Git failure behind a sheet, hide/order out/minimize its owner, and observe no presentation. Use bounded focus restoration only for the explicit return to that same window and require exactly one presentation, preserving links, history, index and checkout contents."
         },
         {
           "source": "GitXTests/WorktreePresentationTests.swift",
@@ -1689,7 +1689,7 @@
           "source": "GitXTests/WorktreePresentationTests.swift",
           "identifier": "GitXTests/WorktreePresentationTests/testDelayedFirstRemoveFailureDoesNotRetainItsReleasedControllerAndReleasesFIFO",
           "role": "boundary",
-          "oracle": "Release the original controller while its admitted Remove awaits a real dirty-checkout refusal; prove deallocation before completion, no error/force presentation or writer cancellation, exact Git/index/content preservation and following FIFO writer progress."
+          "oracle": "Observe dismissal of the first confirmation, then release the original controller while its admitted Remove awaits a real dirty-checkout refusal. Prove deallocation before completion, no error/force presentation or writer cancellation, exact Git/index/content preservation and following FIFO writer progress."
         },
         {
           "source": "GitXTests/WorktreePresentationTests.swift",
@@ -2430,6 +2430,7 @@
         "GitXTests/WorktreeAppKitTests.swift",
         "GitXTests/WorktreePresentationTests.swift",
         "GitXTests/LFSPointerPresentationTests.swift",
+        "GitXTests/RepositoryLFSDownloadOperationTests.swift",
         "scripts/tests/test_workflow_cleanup.py",
         "scripts/tests/support.py",
         "GitXTests/HistoryControllerTests.swift",
@@ -2472,13 +2473,31 @@
           "source": "GitXTests/LFSPointerPresentationTests.swift",
           "identifier": "GitXTests/LFSPointerPresentationTests/testVisibleHistoryQuickLookReloadsAndClosesWithItsOwner",
           "role": "boundary",
-          "oracle": "Restore the History window before each toggle and wait for the shared panel's native close notification before reopening. Verify closed History releases the panel's data source and delegate."
+          "oracle": "Hide the app during an open preview, return to the original History window and verify its file. Restore the owner before each toggle, require the shared panel's native close notification, then verify closed History releases the panel's data source and delegate."
         },
         {
           "source": "GitXTests/WorktreeAppKitTests.swift",
           "identifier": "GitXTests/WorktreeAppKitTests/testForegroundRecoveryUnhidesTheApplicationAndRestoresTheOwner",
           "role": "boundary",
           "oracle": "Hide the app until the fixture window is invisible. The explicit foreground wait must unhide the app and restore that same owner as the active key window."
+        },
+        {
+          "source": "GitXTests/WorktreeAppKitTests.swift",
+          "identifier": "GitXTests/WorktreeAppKitTests/testForegroundRecoveryRejectsAnOwnerOrderedOutBeforeHiding",
+          "role": "boundary",
+          "oracle": "Order out the target window before hiding the app. Unhiding restores the other fixture window, and the absent target cannot trigger a Launch Services reopen."
+        },
+        {
+          "source": "GitXTests/WorktreeAppKitTests.swift",
+          "identifier": "GitXTests/WorktreeAppKitTests/testCancelledForegroundReopenIgnoresTheFallbackStatus",
+          "role": "boundary",
+          "oracle": "Cancel the activation task before its fallback returns a nonzero exit status. The cancelled task delivers no status to the fixture assertion."
+        },
+        {
+          "source": "GitXTests/RepositoryLFSDownloadOperationTests.swift",
+          "identifier": "GitXTests/RepositoryLFSDownloadOperationTests/testFetchReportsProgressThenChecksOutUnderTheIndexWriter",
+          "role": "boundary",
+          "oracle": "Run the repository-based operation against an LFS stand-in. Its recorded working directory and Git directory must match the fixture checkout, and its global Git configuration must remain isolated."
         },
         {
           "source": "GitXTests/WorktreePresentationTests.swift",
@@ -2491,7 +2510,7 @@
           "identifier": "GitXTests/WorktreePresentationTests/testFixtureOpenEstablishesTheActiveVisibleKeyOwnerBeforeQueueActions",
           "check": "correctness",
           "role": "boundary",
-          "oracle": "Hide the test application, explicitly open a fixture, and require the same existing host to be active with a visible key owner before starting queue assertions."
+          "oracle": "Hide the test application. For the explicit fixture open, unhide before ordering the window and require bounded recovery of the same existing host and visible key owner before starting queue assertions."
         },
         {
           "source": "GitXTests/HistoryControllerTests.swift",
@@ -4316,6 +4335,42 @@
       ]
     },
     {
+      "id": "FORGE-001",
+      "family": "Credential cooldown and Checks presentation",
+      "invariant": "A reported Checks throttle registers a future deadline for the same credential, including after an earlier deadline expires. Rate limits and supersession from capability discovery stop the inspection. An in-flight read retains its loading label while shared cooldown feedback remains available, and retry needs an explicit user action.",
+      "rootCause": "An expired retained deadline can mask a fallback, capability fallback can consume control-flow errors, and independent reads can extend a cooldown while a view is still busy.",
+      "sourcePaths": [
+        "Classes/Controllers/ForgeWorkflowInspectionService.swift",
+        "Classes/Controllers/RepositoryForgeOverlaySession.swift",
+        "Classes/Views/ForgeWorkflowChecksView.swift",
+        "ForgeKit/Sources/GitHubForgeAdapter/GitHubMutationSessionGate.swift"
+      ],
+      "requiredChecks": [
+        "correctness",
+        "thread-sanitizer"
+      ],
+      "tests": [
+        {
+          "source": "GitXTests/ForgeWorkflowInspectionTests.swift",
+          "identifier": "GitXTests/ForgeWorkflowInspectionTests/testASecondHeaderlessThrottleAfterExpiryRegistersANewCooldown",
+          "role": "boundary",
+          "oracle": "Advance a fake clock exactly to each expiry, fail subsequent requests with absent and past deadlines, and assert the normalized error and live shared deadline."
+        },
+        {
+          "source": "GitXTests/ForgeWorkflowInspectionTests.swift",
+          "identifier": "GitXTests/ForgeWorkflowInspectionTests/testCapabilityRateLimitingAndSupersessionDoNotStartAnOrdinaryChecksRead",
+          "role": "failure",
+          "oracle": "Inject typed capability failures and assert the caller receives them with zero ordinary Checks requests."
+        },
+        {
+          "source": "GitXTests/ForgeWorkflowInspectionTests.swift",
+          "identifier": "GitXTests/ForgeWorkflowInspectionTests/testChecksKeepLoadingStatusWhileAnotherReadLimitsTheCredential",
+          "role": "valid",
+          "oracle": "Gate the in-flight read, register an external cooldown, and require loading status until completion and cooldown status afterward."
+        }
+      ]
+    },
+    {
       "id": "HISTORY-002",
       "family": "Bounded Forge presentation reset",
       "invariant": "Session replacement clears only weakly tracked commit objects which actually received presentations, including replay. Clear backing and KVO state before revealing rows, batch affected visible rows once for visible Forge columns, and preserve unloaded History and browsing state. Hidden-column scroll/demand performs no viewport accessibility scan; revealing columns after session removal clears reused-cell labels without starting new Forge demand. Release measurements distinguish hidden and visible column populations, including demand-created overlays.",
@@ -4365,6 +4420,53 @@
           "role": "boundary",
           "check": "correctness",
           "oracle": "Use stale scroll rows beyond a one-commit and empty arranged history; demand neither traps nor reads cells."
+        }
+      ]
+    },
+    {
+      "id": "HISTORY-003",
+      "family": "History external previews and file preparation",
+      "invariant": "Streaming progress renews the idle deadline. A stalled Git read or owner cancellation retires its preparation, and the next queued Open receives its original file. A failed status-file write retains one stable Quick Look item. Git attribute parsing preserves exact raw path bytes, including slices.",
+      "rootCause": "An unbounded child can occupy the Open slot indefinitely. A missing status file can look like an unstarted read. A Data slice can start at a nonzero index.",
+      "sourcePaths": [
+        "Classes/Controllers/HistoryExternalPreviews.swift",
+        "Classes/Controllers/HistoryTreePresentation.swift"
+      ],
+      "requiredChecks": [
+        "correctness",
+        "address-undefined",
+        "thread-sanitizer"
+      ],
+      "tests": [
+        {
+          "source": "GitXTests/LFSPointerPresentationTests.swift",
+          "identifier": "GitXTests/LFSPointerPresentationTests/testStreamingBlobProgressMovesTheIdleDeadline",
+          "role": "valid",
+          "oracle": "Advance a controlled clock through the original and renewed deadlines and observe one timeout. Finishing a different stream suppresses its pending timer."
+        },
+        {
+          "source": "GitXTests/LFSPointerPresentationTests.swift",
+          "identifier": "GitXTests/LFSPointerPresentationTests/testStalledStreamingOpenFailsAndLetsTheNextOpenFinish",
+          "role": "boundary",
+          "oracle": "Hold a real Git wrapper in the Open slot, advance its idle deadline, and observe its timeout followed by a different Open with exact file bytes."
+        },
+        {
+          "source": "GitXTests/LFSPointerPresentationTests.swift",
+          "identifier": "GitXTests/LFSPointerPresentationTests/testCancellingAStreamingBlobReadStopsItsGitProcess",
+          "role": "failure",
+          "oracle": "Wait for the held wrapper's PID, cancel the read, and require both a bounded cancellation result and a reaped process."
+        },
+        {
+          "source": "GitXTests/LFSPointerPresentationTests.swift",
+          "identifier": "GitXTests/LFSPointerPresentationTests/testFailedStatusFileLeavesAStableItemWithoutRestartingThePreview",
+          "role": "boundary",
+          "oracle": "Fail both the read and status-file creation, then repeatedly query the same URL-less error item and require one loader invocation."
+        },
+        {
+          "source": "GitXTests/LFSPointerPresentationTests.swift",
+          "identifier": "GitXTests/LFSPointerPresentationTests/testFilterParsingKeepsTheExactBytesOfASlicedPath",
+          "role": "boundary",
+          "oracle": "Read a stored LFS object through a nonzero-index Data slice of its committed path and compare the exact resulting bytes."
         }
       ]
     },
@@ -4915,7 +5017,7 @@
           "identifier": "GitXUITests/Milestone2WorkflowUITests/testNativeQuitRevalidatesAllRecoveredDocumentsAfterKeepEditing",
           "role": "boundary",
           "check": "ui",
-          "oracle": "Use the application-menu Quit action with actual documents, moves or held Git. Keep Editing/Cancel Quit preserve state; accepted Quit follows all guards."
+          "oracle": "Focus the Go To Folder path field before opening the second fixture repository. The application-menu Quit journey then verifies that Keep Editing preserves both recovered documents."
         },
         {
           "source": "GitXUITests/Milestone2WorkflowUITests.swift",

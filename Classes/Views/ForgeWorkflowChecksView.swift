@@ -10,6 +10,17 @@ struct ForgeWorkflowChecksPresentation: Equatable {
     let showsPermissionsButton: Bool
     let canLoadMoreSuites: Bool
 
+    static func retryAfterRateLimit(hasInspection: Bool) -> String? {
+        hasInspection ? nil : "Checks haven’t loaded. Choose Refresh to try again."
+    }
+
+    static func status(_ message: String?, isLoading: Bool, cooldownDeadline: Date?, now: Date) -> (message: String?, refreshToolTip: String?) {
+        let cooldown = cooldownDeadline.flatMap { deadline in
+            deadline > now ? "Rate limited until \(deadline.formatted(date: .omitted, time: .shortened))" : nil
+        }
+        return (isLoading ? message : cooldown ?? message, cooldown)
+    }
+
     init(_ inspection: ForgeWorkflowInspection) {
         var notes: [String] = []
         if inspection.snapshot.suites.items.isEmpty {
@@ -133,7 +144,7 @@ final class ForgeWorkflowOutlineNode: NSObject {
 
 private struct ForgeWorkflowStepPresentation {
     let steps: [ForgeWorkflowStep]
-    let message: String?
+    let messages: [String]
     let allowsRetry: Bool
 
     init(_ result: Result<ForgeWorkflowStepsResult, Error>) {
@@ -141,14 +152,14 @@ private struct ForgeWorkflowStepPresentation {
         case let .success(value):
             steps = value.steps
             allowsRetry = !value.isComplete
-            message = if !value.isComplete {
-                value.failure.map { "Some steps could not be loaded: \($0.localizedDescription)" } ?? "Some steps could not be loaded."
+            messages = if !value.isComplete {
+                [value.failure.map { "Some steps could not be loaded: \($0.localizedDescription)" } ?? "Some steps could not be loaded."]
             } else {
-                value.steps.isEmpty ? "No steps" : nil
+                value.steps.isEmpty ? ["No steps"] : []
             }
         case let .failure(error):
             steps = []
-            message = "Couldn’t load steps: \(error.localizedDescription) Collapse and reopen to try again."
+            messages = ["Couldn’t load steps: \(error.localizedDescription)", "Collapse and reopen to try again."]
             allowsRetry = true
         }
     }
@@ -165,11 +176,8 @@ private struct ForgeWorkflowStepPresentation {
         for step in steps {
             byNumber[step.number] = step
         }
-        var children = byNumber.values.sorted { $0.number < $1.number }.map { ForgeWorkflowOutlineNode(.step($0)) }
-        if let message {
-            children.append(ForgeWorkflowOutlineNode(.message(message)))
-        }
-        return children
+        let children = byNumber.values.sorted { $0.number < $1.number }.map { ForgeWorkflowOutlineNode(.step($0)) }
+        return children + messages.map { ForgeWorkflowOutlineNode(.message($0)) }
     }
 }
 
@@ -192,7 +200,6 @@ final class ForgeWorkflowChecksView: NSView, NSOutlineViewDataSource, NSOutlineV
     private var cooldownDeadline: Date?
     private var cooldownObservation: Task<Void, Never>?
     private var rateLimitRecovery: Task<Void, Never>?
-    private let retryFirstLoadMessage = "Checks haven’t loaded. Choose Refresh to try again."
     var onChecksAvailability: ((Bool) -> Void)?
 
     let noteLabel = NSTextField(wrappingLabelWithString: "")
@@ -241,8 +248,8 @@ final class ForgeWorkflowChecksView: NSView, NSOutlineViewDataSource, NSOutlineV
 
     func load(refresh: Bool) {
         guard !isRateLimited else {
-            if inspection == nil, !isLoadingChecks {
-                showStatus(retryFirstLoadMessage, busy: false)
+            if !isLoadingChecks, let retry = ForgeWorkflowChecksPresentation.retryAfterRateLimit(hasInspection: inspection != nil) {
+                showStatus(retry, busy: false)
             }
             return
         }
@@ -490,8 +497,7 @@ final class ForgeWorkflowChecksView: NSView, NSOutlineViewDataSource, NSOutlineV
     private func fail(_ error: Error) {
         onChecksAvailability?(false)
         if case ForgeWorkflowInspectionError.rateLimited = error {
-            let retry = inspection == nil ? retryFirstLoadMessage : nil
-            showStatus(retry, busy: false)
+            showStatus(ForgeWorkflowChecksPresentation.retryAfterRateLimit(hasInspection: inspection != nil), busy: false)
         } else {
             showStatus("Couldn’t load checks: \(error.localizedDescription)", busy: false)
         }
@@ -546,9 +552,10 @@ final class ForgeWorkflowChecksView: NSView, NSOutlineViewDataSource, NSOutlineV
     }
 
     private func renderStatus() {
-        let cooldownMessage = isRateLimited ? cooldownDeadline.map { "Rate limited until \($0.formatted(date: .omitted, time: .shortened))" } : nil
-        refreshButton.toolTip = cooldownMessage
-        let message = cooldownMessage ?? checksStatus
+        let (message, refreshToolTip) = ForgeWorkflowChecksPresentation.status(
+            checksStatus, isLoading: isLoadingChecks, cooldownDeadline: cooldownDeadline, now: service.now()
+        )
+        refreshButton.toolTip = refreshToolTip
         let value = message ?? ""
         guard statusLabel.stringValue != value || statusLabel.isHidden != (message == nil) else { return }
         statusLabel.stringValue = value

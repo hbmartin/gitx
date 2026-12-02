@@ -1184,7 +1184,7 @@ func establishHandledWorktreeRepairOffer(_ owner: NSWindowController) -> Bool {
             }
             // Restoration is allowed to begin a fresh journey with its own single-use preview.
             controller.pruneWorktrees(nil)
-            let fresh = try await waitForSheet(in: window, containing: "Prune")
+            let fresh = try await waitForSheet(in: window, containing: "Prune", restoreForeground: true)
             window.endSheet(fresh, returnCode: .alertSecondButtonReturn)
             await waitUntil { window.attachedSheet == nil }
             XCTAssertEqual(try fixture.registrationProof(at: administrative), metadata)
@@ -1208,7 +1208,7 @@ func establishHandledWorktreeRepairOffer(_ owner: NSWindowController) -> Bool {
                     try FileManager.default.removeItem(at: fixture.linked.appendingPathComponent(".git"))
                     origin.service.refresh()
                     await waitUntil { origin.service.worktrees.contains { $0.hasBrokenLink } }
-                    let style = try await waitForSheet(in: window, containing: "Absolute Paths")
+                    let style = try await waitForSheet(in: window, containing: "Absolute Paths", restoreForeground: true)
                     origin.gate.holdNextArguments = arguments
                     window.endSheet(style, returnCode: .alertFirstButtonReturn)
                 } else {
@@ -1231,10 +1231,8 @@ func establishHandledWorktreeRepairOffer(_ owner: NSWindowController) -> Bool {
                 await fulfillment(of: [firstDrained], timeout: 15)
                 await drainCallbacks()
                 origin.gate.holdNextArguments = arguments
+                try await requireForeground(of: window)
                 window.endSheet(occupant.window, returnCode: .alertFirstButtonReturn)
-                await activateWorktreeTestApplication()
-                window.makeKeyAndOrderFront(nil)
-                await waitUntil { NSApp.isActive && (window.isKeyWindow || window.attachedSheet?.isKeyWindow == true) }
                 await waitUntil { origin.gate.writer.isPending }
                 // Force another wait while refresh consumes the original token.
                 window.orderOut(nil)
@@ -1251,10 +1249,8 @@ func establishHandledWorktreeRepairOffer(_ owner: NSWindowController) -> Bool {
                 await fulfillment(of: [failedReadDrained], timeout: 15)
                 await drainCallbacks()
                 XCTAssertEqual(controller.errors.count, 0)
-                await activateWorktreeTestApplication()
-                window.makeKeyAndOrderFront(nil)
-                await waitUntil { NSApp.isActive && (window.isKeyWindow || window.attachedSheet?.isKeyWindow == true) }
-                let errorSheet = try await waitForSheet(in: window, containing: "unknown-deferred-refresh-option")
+                window.orderFront(nil)
+                let errorSheet = try await waitForSheet(in: window, containing: "unknown-deferred-refresh-option", restoreForeground: true)
                 XCTAssertEqual(controller.errors.count, 1)
                 XCTAssertFalse(sheetText(errorSheet).contains("cancelled, consumed"))
                 window.endSheet(errorSheet, returnCode: .OK)
@@ -1603,12 +1599,13 @@ func establishHandledWorktreeRepairOffer(_ owner: NSWindowController) -> Bool {
             XCTAssertEqual(try Data(contentsOf: journey.fixture.linked.appendingPathComponent(".git")), originalGitfile)
             XCTAssertEqual(try journey.fixture.repairPayloadProof(at: journey.administrative), journey.payload)
 
+            try await requireForeground(of: journey.window)
             journey.window.endSheet(occupant.window, returnCode: .alertFirstButtonReturn)
-            let first = try await waitForSheet(in: journey.window, containing: "unknown-repair-overlap-option", restoreForeground: true)
+            let first = try await waitForSheet(in: journey.window, containing: "unknown-repair-overlap-option")
             XCTAssertEqual(journey.controller.errors.count, 1)
             try attachScreenshot(of: first, named: "Worktrees-Deferred-Repair-Failure-After-Unrelated-Sheet")
             journey.window.endSheet(first, returnCode: .OK)
-            let second = try await waitForSheet(in: journey.window, containing: "unknown-unlock-overlap-option", restoreForeground: true)
+            let second = try await waitForSheet(in: journey.window, containing: "unknown-unlock-overlap-option")
             XCTAssertEqual(journey.controller.errors.count, 2)
             journey.window.endSheet(second, returnCode: .OK)
             await waitUntil { journey.window.attachedSheet == nil }
@@ -1700,8 +1697,9 @@ func establishHandledWorktreeRepairOffer(_ owner: NSWindowController) -> Bool {
             await fulfillment(of: [rejected], timeout: 10)
             XCTAssertFalse(journey.origin.service.isSupported)
             XCTAssertTrue(journey.origin.gate.writer.isPending, "Keep the actual capability probe unresolved while the original error is delivered")
+            try await requireForeground(of: journey.window)
             journey.window.endSheet(occupant.window, returnCode: .alertFirstButtonReturn)
-            let errorSheet = try await waitForSheet(in: journey.window, containing: "unknown-pending-capability-option", restoreForeground: true)
+            let errorSheet = try await waitForSheet(in: journey.window, containing: "unknown-pending-capability-option")
             XCTAssertFalse(journey.origin.service.isSupported, "An error result must not depend on current consent capability")
             XCTAssertEqual(journey.controller.errors.count, 1)
             XCTAssertEqual(try journey.fixture.registrationProof(at: journey.administrative), originalLinks)
@@ -1796,11 +1794,12 @@ func establishHandledWorktreeRepairOffer(_ owner: NSWindowController) -> Bool {
                 default: XCTAssertTrue(journey.window.isMiniaturized)
                 }
                 // Only this explicit user return permits presentation.
-                NSApp.unhide(nil)
+                if NSApp.isHidden {
+                    NSApp.unhideWithoutActivation()
+                }
                 journey.window.deminiaturize(nil)
-                await activateWorktreeTestApplication()
-                journey.window.makeKeyAndOrderFront(nil)
-                let failure = try await waitForSheet(in: journey.window, containing: "unknown-hidden-overlap-option")
+                journey.window.orderFront(nil)
+                let failure = try await waitForSheet(in: journey.window, containing: "unknown-hidden-overlap-option", restoreForeground: true)
                 XCTAssertEqual(journey.controller.errors.count, 1)
                 XCTAssertTrue(journey.window.isVisible)
                 XCTAssertFalse(journey.window.isMiniaturized)
@@ -1877,11 +1876,32 @@ func establishHandledWorktreeRepairOffer(_ owner: NSWindowController) -> Bool {
             }, restoreForegroundFor: competingWindow)
             _ = try XCTUnwrap(competingHasFocus ? true : nil, "Expected the competing window to take focus")
             XCTAssertIdentical(window.attachedSheet, occupant.window)
+            let initialReports = origin.gate.commands.filter { $0 == WorktreeCommand.pruneReport.arguments }.count
+            let didEnd = XCTNSNotificationExpectation(name: NSWindow.didEndSheetNotification, object: window)
             window.endSheet(occupant.window, returnCode: .alertFirstButtonReturn)
             competingWindow.makeKeyAndOrderFront(nil)
+            await fulfillment(of: [didEnd], timeout: 5)
             await drainCallbacks()
+            XCTAssertTrue(worktreeTestOwnerHasForeground(competingWindow))
+
+            // Both services reserve the same repository's writer queue. A refresh
+            // admitted by sheet dismissal must finish ahead of this preview.
+            let barrier = expectation(description: "following preview drains any refresh admitted before returning to the owner")
+            enqueuePreview(following.service) { preview, error in
+                XCTAssertNil(error)
+                XCTAssertNotNil(preview)
+                if let preview {
+                    following.service.discardPrunePreview(preview)
+                }
+                barrier.fulfill()
+            }
+            await fulfillment(of: [barrier], timeout: 15)
+            XCTAssertTrue(worktreeTestOwnerHasForeground(competingWindow))
+            XCTAssertEqual(origin.gate.commands.filter { $0 == WorktreeCommand.pruneReport.arguments }.count, initialReports,
+                           "Prune must wait for its owner before refreshing the report")
             XCTAssertNil(window.attachedSheet, "Prune must wait for the user to return to its owner")
             let fresh = try await waitForSheet(in: window, containing: "Prune", restoreForeground: true)
+            XCTAssertEqual(origin.gate.commands.filter { $0 == WorktreeCommand.pruneReport.arguments }.count, initialReports + 1)
             XCTAssertTrue(worktreeTestOwnerHasForeground(window))
             XCTAssertTrue(competingWindow.isVisible)
             window.endSheet(fresh, returnCode: .alertSecondButtonReturn)
@@ -2036,9 +2056,10 @@ func establishHandledWorktreeRepairOffer(_ owner: NSWindowController) -> Bool {
             let following = try await installService(in: fixture)
             var controller: RecordingWindowController? = await recordingController(for: origin)
             weak let releasedController = controller
-            let window = try XCTUnwrap(controller?.window)
+            var originalWindow = controller?.window
+            weak let releasedWindow = originalWindow
             defer {
-                if let sheet = window.attachedSheet {
+                if let window = originalWindow, let sheet = window.attachedSheet {
                     window.endSheet(sheet, returnCode: .cancel)
                 }
                 controller?.close()
@@ -2049,16 +2070,24 @@ func establishHandledWorktreeRepairOffer(_ owner: NSWindowController) -> Bool {
             let item = NSMenuItem(); item.representedObject = tree
             let removeArguments = ["worktree", "remove", tree.path]
             origin.gate.holdNextArguments = removeArguments
-            controller?.removeWorktree(item)
-            let confirmation = try await waitForSheet(in: window, containing: "Remove")
-            window.endSheet(confirmation, returnCode: .alertFirstButtonReturn)
+            do {
+                let window = try XCTUnwrap(originalWindow)
+                autoreleasepool { _ = controller?.removeWorktree(item) }
+                let confirmation = try await waitForSheet(in: window, containing: "Remove")
+                let didEnd = XCTNSNotificationExpectation(name: NSWindow.didEndSheetNotification, object: window)
+                window.endSheet(confirmation, returnCode: .alertFirstButtonReturn)
+                await fulfillment(of: [didEnd], timeout: 5)
+            }
             await waitUntil { origin.gate.writer.isPending }
             // This real dirty-checkout refusal would offer Remove Anyway in a live owner.
             let refused = try fixture.gitFailure(removeArguments)
             XCTAssertTrue(WorktreePolicy.offersForcedRemoval(gitMessage: String(decoding: refused.data, as: UTF8.self)))
             XCTAssertEqual(controller?.errors.count, 0)
-            controller?.close()
-            controller = nil
+            autoreleasepool {
+                controller?.close()
+                controller = nil
+                originalWindow = nil
+            }
             await waitUntil { releasedController == nil }
             XCTAssertNil(releasedController, "The in-flight Remove callback must not retain its original controller")
             XCTAssertTrue(origin.gate.writer.isPending, "The first Remove must still await its delayed Git failure")
@@ -2070,7 +2099,7 @@ func establishHandledWorktreeRepairOffer(_ owner: NSWindowController) -> Bool {
             await fulfillment(of: [followingDone], timeout: 15)
             await drainCallbacks()
             XCTAssertNil(releasedController)
-            XCTAssertNil(window.attachedSheet, "A released owner cannot present an error or a Remove Anyway sheet")
+            XCTAssertNil(releasedWindow?.attachedSheet, "A released owner cannot present an error or a Remove Anyway sheet")
             XCTAssertEqual(origin.gate.commands.filter { $0 == removeArguments }.count, 1)
             XCTAssertFalse(origin.gate.commands.contains(["worktree", "remove", "--force", tree.path]))
             XCTAssertEqual(try fixture.ownershipProof(), initial)
@@ -2577,20 +2606,22 @@ func establishHandledWorktreeRepairOffer(_ owner: NSWindowController) -> Bool {
         }
 
         private func recordingController(for origin: InstalledService, file: StaticString = #filePath, line: UInt = #line) async -> RecordingWindowController {
-            let controller = RecordingWindowController()
-            controller.presentsErrors = false
-            controller.repository = origin.repository
-            controller.showWindow(nil)
+            if NSApp.isHidden {
+                NSApp.unhideWithoutActivation()
+            }
+            let controller = autoreleasepool {
+                let controller = RecordingWindowController()
+                controller.presentsErrors = false
+                controller.repository = origin.repository
+                controller.showWindow(nil)
+                return controller
+            }
             guard let window = controller.window else {
                 XCTFail("The explicit fixture open must load its owner window", file: file, line: line)
                 return controller
             }
-            await activateWorktreeTestApplication(file: file, line: line)
-            window.makeKeyAndOrderFront(nil)
-            await waitUntil({
-                NSApp.isActive && !NSApp.isHidden && window.isVisible
-                    && (window.isKeyWindow || window.attachedSheet?.isKeyWindow == true)
-            }, file: file, line: line)
+            let ready = await waitForWorktreeTestCondition({ worktreeTestOwnerHasForeground(window) }, restoreForegroundFor: window, file: file, line: line)
+            XCTAssertTrue(ready, "Expected the explicitly opened worktree fixture in the foreground", file: file, line: line)
             return controller
         }
 
@@ -2623,6 +2654,11 @@ func establishHandledWorktreeRepairOffer(_ owner: NSWindowController) -> Bool {
         private func selectGit() {
             preserveGitPreferenceUntilTeardown()
             UserDefaults.standard.set("/usr/bin/git", forKey: "gitExecutable")
+        }
+
+        private func requireForeground(of window: NSWindow, file: StaticString = #filePath, line: UInt = #line) async throws {
+            let ready = await waitForWorktreeTestCondition({ worktreeTestOwnerHasForeground(window) }, restoreForegroundFor: window, file: file, line: line)
+            _ = try XCTUnwrap(ready ? true : nil, "Expected the Worktree owner in the foreground before dismissing its sheet", file: file, line: line)
         }
 
         private func waitForSheet(

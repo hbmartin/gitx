@@ -62,10 +62,18 @@ final class RepositoryLFSDownloadOperationTests: XCTestCase, @unchecked Sendable
         var executable: URL?
 
         override func task(withArguments arguments: [Any]?) -> PBTask {
-            if let executable, let arguments = arguments as? [String], arguments.first == "lfs" {
-                return PBTask(launchPath: executable.path, arguments: arguments, inDirectory: executable.deletingLastPathComponent().path)
+            let original = super.task(withArguments: arguments)
+            GitXTestGitFixture.prepare(original)
+            guard let executable, arguments?.first as? String == "lfs" else { return original }
+            do {
+                let context = try original.executionContext()
+                let task = PBTask(launchPath: executable.path, arguments: context.arguments, inDirectory: context.workingDirectory)
+                GitXTestGitFixture.prepare(task, inheritedEnvironment: context.environment)
+                return task
+            } catch {
+                XCTFail("Could not configure the fake LFS task: \(error)")
+                return PBTask(launchPath: "/usr/bin/false", arguments: [], inDirectory: nil)
             }
-            return super.task(withArguments: arguments)
         }
     }
 
@@ -75,6 +83,9 @@ final class RepositoryLFSDownloadOperationTests: XCTestCase, @unchecked Sendable
         let environmentLog = directory.appendingPathComponent("environment")
         let script = """
         #!/bin/sh
+        case "$1" in
+          --git-dir=*) printf 'gitDirectory=%s\\nworkingDirectory=%s\\nconfigGlobal=%s\\n' "${1#--git-dir=}" "$PWD" "$GIT_CONFIG_GLOBAL" >> '\(environmentLog.path)'; shift ;;
+        esac
         for argument in "$@"; do printf '%s\\037' "$argument"; done >> '\(log.path)'
         printf '\\n' >> '\(log.path)'
         if [ "$2" = fetch ]; then
@@ -151,6 +162,9 @@ final class RepositoryLFSDownloadOperationTests: XCTestCase, @unchecked Sendable
         XCTAssertEqual(plan.checkoutArguments, ["lfs", "checkout", "--", "/a.bin", "/b c.bin"], "A space is literal in a git-lfs pattern")
 
         let environment = fake.environment
+        XCTAssertEqual(environment["gitDirectory"].map { URL(fileURLWithPath: $0).resolvingSymlinksInPath() }, repositoryURL.appendingPathComponent(".git").resolvingSymlinksInPath())
+        XCTAssertEqual(environment["workingDirectory"].map { URL(fileURLWithPath: $0).resolvingSymlinksInPath() }, repositoryURL.resolvingSymlinksInPath())
+        XCTAssertEqual(environment["configGlobal"], "/dev/null")
         XCTAssertEqual(environment["GIT_TERMINAL_PROMPT"], "0")
         XCTAssertEqual(environment["checkoutPrompt"], "0")
         XCTAssertEqual(environment["progressMode"], "600")
