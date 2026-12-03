@@ -607,12 +607,7 @@
             )
 
             ApplicationComposition.setSharedComposition(composition)
-            for _ in 0 ..< 1000 {
-                await Task.yield()
-                if probe.invocationCount != 0 {
-                    break
-                }
-            }
+            await composition.waitForAutomaticForgeServiceStartup()
             guard probe.invocationCount == 1 else { return 0 }
             var proof: UInt64 = 1 << 0
 

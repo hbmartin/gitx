@@ -153,29 +153,41 @@ private struct ForgeWorkflowStepPresentation {
         case let .success(value):
             steps = value.steps
             allowsRetry = !value.isComplete
-            messages = if !value.isComplete {
-                [value.failure.map { "Some steps could not be loaded: \(Self.detail(for: $0))" } ?? "Some steps could not be loaded."]
+            if !value.isComplete {
+                let summary = value.failure.map { "Some steps could not be loaded: \(Self.detail(for: $0))" } ?? "Some steps could not be loaded."
+                messages = switch value.failure {
+                case .rateLimited:
+                    [summary, Self.retryAfterCooldown]
+                case .rateLimitedRetryAvailable:
+                    [summary, "Collapse and reopen to try again."]
+                default:
+                    [summary]
+                }
             } else {
-                value.steps.isEmpty ? ["No steps"] : []
+                messages = value.steps.isEmpty ? ["No steps"] : []
             }
         case let .failure(error):
             steps = []
-            let retry = if case ForgeWorkflowInspectionError.rateLimited = error {
-                Self.retryAfterCooldown
-            } else {
-                "Collapse and reopen to try again."
-            }
-            messages = ["Couldn’t load steps: \(Self.detail(for: error))", retry]
+            messages = ["Couldn’t load steps: \(Self.detail(for: error))", Self.retryHint(for: error)]
             allowsRetry = true
         }
     }
 
-    private static func detail(for error: any Error) -> String {
+    private static func retryHint(for error: any Error) -> String {
         if case ForgeWorkflowInspectionError.rateLimited = error {
+            return retryAfterCooldown
+        }
+        return "Collapse and reopen to try again."
+    }
+
+    private static func detail(for error: any Error) -> String {
+        switch error as? ForgeWorkflowInspectionError {
+        case .rateLimited, .rateLimitedRetryAvailable:
             // The status label observes the current credential deadline, which can change after this error.
             return ForgeWorkflowInspectionError.rateLimited(until: nil).localizedDescription
+        default:
+            return error.localizedDescription
         }
-        return error.localizedDescription
     }
 
     func children(keeping prior: [ForgeWorkflowOutlineNode]) -> [ForgeWorkflowOutlineNode] {

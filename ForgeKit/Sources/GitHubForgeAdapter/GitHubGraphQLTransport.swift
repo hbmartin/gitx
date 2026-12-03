@@ -6,23 +6,25 @@ import Foundation
 final class GitHubResponseMetadataBox: @unchecked Sendable {
     private let lock = NSLock()
     private let installationConfigurationURL: URL?
+    private let now: @Sendable () -> Date
     private var value: GitHubResponseMetadata?
     private var responseBody = Data()
     private var responseBodyExceededEvidenceLimit = false
     private var secondaryRateLimitDetected = false
 
-    init(installationConfigurationURL: URL? = nil) {
+    init(installationConfigurationURL: URL? = nil, now: @escaping @Sendable () -> Date = Date.init) {
         self.installationConfigurationURL = installationConfigurationURL
+        self.now = now
     }
 
     func record(_ response: HTTPURLResponse, body: Data = Data()) {
-        let parsed = GitHubHTTPMetadataParser.metadata(
-            from: response,
-            body: body,
-            installationConfigurationURL: installationConfigurationURL,
-            receivedAt: Date()
-        )
         lock.withLock {
+            let parsed = GitHubHTTPMetadataParser.metadata(
+                from: response,
+                body: body,
+                installationConfigurationURL: installationConfigurationURL,
+                receivedAt: value?.rateLimit.observedAt ?? now()
+            )
             recordResponseBodyEvidence(body)
             value = GitHubResponseMetadata(
                 statusCode: parsed.statusCode,
@@ -35,11 +37,7 @@ final class GitHubResponseMetadataBox: @unchecked Sendable {
     }
 
     func take() -> GitHubResponseMetadata? {
-        lock.withLock { value }
-    }
-
-    func indicatesSecondaryRateLimit() -> Bool {
-        lock.withLock { secondaryRateLimitDetected }
+        lock.withLock { value?.recognizingThrottle(secondary: secondaryRateLimitDetected) }
     }
 
     private func recordResponseBodyEvidence(_ body: Data) {

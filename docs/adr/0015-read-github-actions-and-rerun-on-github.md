@@ -13,4 +13,6 @@ Unverified Read never overrides known evidence. Fine-grained personal access tok
 
 GitX reads workflow runs only when a pull request inspector or the Attention "Show Failed Jobs…" sheet shows them. Answers are cached per head commit until Refresh or a Credential change. Both surfaces observe the same Credential Cooldown, even when the originating job row or inspection has since changed. During the cooldown, cached steps remain available and controls for fresh reads show when retry is possible. After expiry, the user can explicitly retry. Opening a new view or receiving a late response from a replaced Credential leaves the current Credential's cooldown intact.
 
+With primary quota remaining, a reported Retry-After determines when manual retry becomes available, including immediate retry for a value of zero. A GraphQL rate-limit response without Retry-After or secondary-throttle evidence uses the reported quota reset. This can pause other requests made with the same Credential until the reset. A confirmed throttle without an applicable server deadline uses a one-minute wait from receipt. A response received after a pause has already been set can extend that pause. An expired response deadline leaves manual retry available.
+
 Workflow Run and Workflow Job destinations are GitHub.com-only. They open in the browser and are not part of GitX's own deep links.

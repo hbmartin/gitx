@@ -150,13 +150,13 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
     private final class FakeReader: ForgeWorkflowReading, @unchecked Sendable {
         let repository = WorkflowFixture.repository
         var capability: ForgeOperationCapability = .verified(.knownAuthority)
-        var capabilityFailure: ForgeWorkflowInspectionError?
+        var capabilityFailure: (any Error)?
         var snapshots: [Result<ForgeCommitWorkflowSnapshot, Error>] = []
         var jobPages: [ForgeWorkflowPage<ForgeWorkflowJob>] = []
         var stepPage = try! ForgeWorkflowPage<ForgeWorkflowStep>(items: [])
         var stepPageIsPartial = false
         var moreStepPages: [ForgeWorkflowPage<ForgeWorkflowStep>] = []
-        var moreStepsFailure: ForgeWorkflowInspectionError?
+        var moreStepsFailure: (any Error)?
         var lastStepPageIsPartial = false
         var recorded: [ForgeCapabilityAttemptOutcome] = []
         var reads: [(includeWorkflowRuns: Bool, after: ForgePageCursor?)] = []
@@ -522,14 +522,15 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
             .failure(ForgeWorkflowInspectionError.rateLimited(until: nil)),
             .failure(ForgeWorkflowInspectionError.rateLimited(until: initial)),
         ]
-        for (elapsed, fallback) in [(0.0, 10.0), (10, 60), (70, 60)] {
+        let cases: [(elapsed: TimeInterval, cooldown: TimeInterval?)] = [(0, 10), (10, 60), (70, nil)]
+        for (elapsed, fallback) in cases {
             now = initial.addingTimeInterval(elapsed)
-            let expected = now.addingTimeInterval(fallback)
+            let expected = fallback.map { now.addingTimeInterval($0) }
             do {
                 _ = try await service.inspect(pullRequest)
                 XCTFail("Expected rate limiting")
             } catch {
-                XCTAssertEqual(error as? ForgeWorkflowInspectionError, .rateLimited(until: expected))
+                XCTAssertEqual(error as? ForgeWorkflowInspectionError, expected.map { .rateLimited(until: $0) } ?? .rateLimitedRetryAvailable)
             }
             let admittedDeadline = await service.cooldowns.activeDeadline(for: service.credential, at: now)
             XCTAssertEqual(admittedDeadline, expected)
@@ -540,7 +541,14 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
     func testCapabilityRateLimitingAndSupersessionDoNotStartAnOrdinaryChecksRead() async throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let pullRequest = try WorkflowFixture.pullRequest()
-        for error in [ForgeWorkflowInspectionError.superseded, .rateLimited(until: now.addingTimeInterval(60))] {
+        let deadline = now.addingTimeInterval(60)
+        let cases: [(any Error, ForgeWorkflowInspectionError)] = [
+            (ForgeWorkflowInspectionError.superseded, .superseded),
+            (ForgeWorkflowInspectionError.rateLimited(until: deadline), .rateLimited(until: deadline)),
+            (ForgeGitHubPullRequestCompositionError.rateLimited(until: deadline), .rateLimited(until: deadline)),
+            (ForgeGitHubPullRequestCompositionError.rateLimitedRetryAvailable, .rateLimitedRetryAvailable),
+        ]
+        for (error, expected) in cases {
             let reader = FakeReader()
             reader.capabilityFailure = error
             reader.snapshots = try [.success(WorkflowFixture.snapshot([]))]
@@ -549,7 +557,7 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
                 _ = try await service.inspect(pullRequest)
                 XCTFail("Expected capability failure to escape the fallback")
             } catch let observed as ForgeWorkflowInspectionError {
-                XCTAssertEqual(observed, error)
+                XCTAssertEqual(observed, expected)
             }
             XCTAssertTrue(reader.reads.isEmpty)
         }
@@ -1018,7 +1026,7 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
         reader.stepPage = try ForgeWorkflowPage(items: [compiled], nextCursor: ForgePageCursor("next"))
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let deadline = now.addingTimeInterval(90)
-        reader.moreStepsFailure = .rateLimited(until: deadline)
+        reader.moreStepsFailure = ForgeWorkflowInspectionError.rateLimited(until: deadline)
         let service = WorkflowFixture.service(reader, now: { now })
         let view = try ForgeWorkflowChecksView(service: service, pullRequest: WorkflowFixture.pullRequest())
         let window = host(view)
@@ -1029,14 +1037,79 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
         view.outlineView.expandItem(node)
         let cooldown = "Rate limited until \(deadline.formatted(date: .omitted, time: .shortened))"
         waitUntil { node.stepChildren.count == 1 && view.statusLabel.stringValue == cooldown }
-        guard case let .step(step) = node.children.first?.kind,
-              case let .message(message) = node.children.last?.kind
-        else { return XCTFail("Expected both the completed step and the pagination error") }
+        guard case let .step(step) = node.children.first?.kind else { return XCTFail("Expected the completed step") }
+        let messages = node.children.compactMap { child -> String? in
+            guard case let .message(message) = child.kind else { return nil }
+            return message
+        }
         XCTAssertEqual(step, compiled)
-        XCTAssertEqual(message, "Some steps could not be loaded: GitHub is rate limiting requests.")
+        XCTAssertEqual(messages, ["Some steps could not be loaded: GitHub is rate limiting requests.", "Collapse and reopen after the rate limit to try again."])
         XCTAssertEqual(view.refreshButton.toolTip, cooldown)
         XCTAssertTrue(node.loadsStepsOnExpand)
         XCTAssertNil(service.cachedSteps(of: job))
+        try attachScreenshot(of: view, named: "Workflow Checks - Partial Steps Cooldown")
+    }
+
+    func testZeroRetryAfterOffersExplicitStepRetryWithoutPausingCredential() async throws {
+        let job = try WorkflowFixture.job("build", .running)
+        let suite = try WorkflowFixture.suite("ci", .failed, jobs: [job])
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let metadata = GitHubRateLimitParser.parse(
+            statusCode: 403, headers: ["Retry-After": "0", "X-RateLimit-Remaining": "5", "X-RateLimit-Reset": "1800003000"],
+            receivedAt: now
+        )
+        let failure = GitHubReadError.rateLimited(GitHubResponseMetadata(statusCode: 403, rateLimit: metadata))
+        for laterPage in [false, true] {
+            let reader = FakeReader()
+            reader.snapshots = try [.success(WorkflowFixture.snapshot([suite]))]
+            if laterPage {
+                reader.stepPage = try ForgeWorkflowPage(
+                    items: [ForgeWorkflowStep(number: 1, name: "Compile", outcome: .succeeded)], nextCursor: ForgePageCursor("next")
+                )
+                reader.moreStepsFailure = failure
+            } else {
+                reader.beforeReturningSteps = { throw failure }
+            }
+            let service = WorkflowFixture.service(reader, now: { now })
+            let view = try ForgeWorkflowChecksView(service: service, pullRequest: WorkflowFixture.pullRequest())
+            let window = host(view)
+            defer { window.close() }
+            view.start()
+            try await waitForView { view.inspection != nil }
+            let node = try XCTUnwrap(view.roots.first?.children.first)
+            view.outlineView.expandItem(node)
+            try await waitForView {
+                guard case let .message(message) = node.children.last?.kind else { return false }
+                return message == "Collapse and reopen to try again."
+            }
+            let deadline = await service.cooldowns.activeDeadline(for: service.credential, at: now)
+            XCTAssertNil(deadline)
+            XCTAssertTrue(view.refreshButton.isEnabled)
+            XCTAssertEqual(reader.stepReads, 1)
+            XCTAssertEqual(node.stepChildren.count, laterPage ? 1 : 0)
+            if !laterPage {
+                try attachScreenshot(of: view, named: "Workflow Checks - Manual Step Retry")
+            }
+
+            reader.beforeReturningSteps = nil
+            reader.moreStepsFailure = nil
+            reader.stepPage = try ForgeWorkflowPage(items: [ForgeWorkflowStep(number: 1, name: "Build", outcome: .succeeded)])
+            view.outlineView.collapseItem(node)
+            view.outlineView.expandItem(node)
+            try await waitForView {
+                guard case let .step(step) = node.children.first?.kind else { return false }
+                return step.name == "Build"
+            }
+            XCTAssertEqual(reader.stepReads, 2)
+        }
+    }
+
+    private func waitForView(file: StaticString = #filePath, line: UInt = #line, _ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !condition(), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        _ = try XCTUnwrap(condition() ? true : nil, "Timed out waiting for the Checks view", file: file, line: line)
     }
 
     func testFailedPaginationLeavesAVisibleStepRetryForTheRetainedJob() throws {

@@ -129,6 +129,13 @@ public struct GitHubResponseMetadata: Equatable, Sendable, CustomStringConvertib
         "GitHub response metadata (sensitive values redacted)"
     }
 
+    func recognizingThrottle(graphQL: Bool = false, secondary: Bool = false) -> Self {
+        guard graphQL || secondary else { return self }
+        var limit = rateLimit
+        limit.throttleEvidence = secondary || limit.throttleEvidence == .secondary ? .secondary : .graphQL
+        return Self(statusCode: statusCode, requestID: requestID, rateLimit: limit, saml: saml, installation: installation)
+    }
+
     public var debugDescription: String {
         description
     }

@@ -13,6 +13,7 @@ nonisolated enum ForgeGitHubPullRequestCompositionError: Error, Equatable, Local
     case explicitConfirmationRequired(ForgeOperation)
     case offline
     case rateLimited(until: Date)
+    case rateLimitedRetryAvailable
     case authoritative(String)
     case outcomeUnknown
     case malformedCloneCatalog
@@ -35,12 +36,22 @@ nonisolated enum ForgeGitHubPullRequestCompositionError: Error, Equatable, Local
             "GitHub mutations are unavailable while offline."
         case let .rateLimited(until):
             "GitHub mutations are paused for this Credential until \(until)."
+        case .rateLimitedRetryAvailable:
+            "GitHub rate limited this request. You can try again."
         case let .authoritative(message):
             message
         case .outcomeUnknown:
             "The GitHub mutation outcome remains unknown after authoritative reconciliation."
         case .malformedCloneCatalog:
             "GitHub returned an invalid repository clone catalog."
+        }
+    }
+
+    static func throttled(_ disposition: GitHubThrottleDisposition) -> Self? {
+        switch disposition {
+        case .notThrottled: nil
+        case .retryAvailable: .rateLimitedRetryAvailable
+        case let .cooldown(until): .rateLimited(until: until)
         }
     }
 }
@@ -620,7 +631,9 @@ final nonisolated class ForgeGitHubPullRequestDependencyProvider:
         request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
         request.setValue("GitX-ForgeKit", forHTTPHeaderField: "User-Agent")
         request = try await services.githubReadAdapterFactory.authorizedRequest(request, for: credential)
-        let (_, response) = try await URLSession.shared.data(for: request)
+        let session = URLSession(configuration: sessionConfiguration())
+        defer { session.finishTasksAndInvalidate() }
+        let (body, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw ForgeGitHubPullRequestCompositionError.authorizationEvidenceUnavailable
         }
@@ -634,7 +647,8 @@ final nonisolated class ForgeGitHubPullRequestDependencyProvider:
             rateLimit: GitHubRateLimitParser.parse(
                 statusCode: http.statusCode,
                 headers: headers,
-                receivedAt: now()
+                receivedAt: now(),
+                body: body
             )
         )
         await services.githubMutationState.record(
@@ -642,8 +656,11 @@ final nonisolated class ForgeGitHubPullRequestDependencyProvider:
             credential: credential,
             now: now()
         )
-        if let until = metadata.rateLimit.cooldownDeadline(statusCode: http.statusCode, now: now()) {
-            throw ForgeGitHubPullRequestCompositionError.rateLimited(until: until)
+        let throttle = metadata.rateLimit.throttleDisposition(statusCode: http.statusCode, now: now())
+        if http.statusCode != 200 || throttle.deadline != nil,
+           let error = ForgeGitHubPullRequestCompositionError.throttled(throttle)
+        {
+            throw error
         }
         guard http.statusCode == 200 else {
             throw ForgeGitHubPullRequestCompositionError.authorizationEvidenceUnavailable
@@ -1149,9 +1166,9 @@ actor RepositoryPullRequestProductionService: RepositoryPullRequestMutationServi
         case .offline:
             ForgeGitHubPullRequestCompositionError.offline
         case let .rateLimited(response):
-            response.rateLimit.cooldownDeadline(statusCode: response.statusCode, now: Date())
-                .map(ForgeGitHubPullRequestCompositionError.rateLimited(until:))
-                ?? error
+            ForgeGitHubPullRequestCompositionError.throttled(
+                response.rateLimit.throttleDisposition(statusCode: response.statusCode, now: Date(), confirmed: true)
+            ) ?? error
         case let .authoritative(problems, _):
             ForgeGitHubPullRequestCompositionError.authoritative(
                 problems.first?.authoritativeMessage ?? error.localizedDescription
@@ -1272,7 +1289,8 @@ final nonisolated class ForgeGitHubCloneCatalogLoader: ForgeGitHubCloneCatalogLo
             }
             let metadata = Self.metadata(http)
             responses.append(metadata)
-            if metadata.rateLimit.cooldownDeadline(statusCode: http.statusCode, now: Date()) != nil {
+            let throttle = metadata.rateLimit.throttleDisposition(statusCode: http.statusCode, now: Date())
+            if throttle.deadline != nil || (http.statusCode != 200 && throttle != .notThrottled) {
                 throw GitHubReadError.rateLimited(metadata)
             }
             guard http.statusCode == 200 else {
@@ -1372,9 +1390,9 @@ actor RepositoryForgeCloneProductionService: RepositoryForgeCloneCatalogServing 
                     credential: credential,
                     now: Date()
                 )
-                let until = response.rateLimit.cooldownDeadline(statusCode: response.statusCode, now: Date())
-                throw until.map(ForgeGitHubPullRequestCompositionError.rateLimited(until:))
-                    ?? ForgeGitHubPullRequestCompositionError.capabilityUnavailable(.listCloneRepositories)
+                let throttle = response.rateLimit.throttleDisposition(statusCode: response.statusCode, now: Date(), confirmed: true)
+                throw ForgeGitHubPullRequestCompositionError.throttled(throttle)
+                    ?? ForgeGitHubPullRequestCompositionError.rateLimitedRetryAvailable
             }
         }
         logger.notice("Loaded exact-account owned/organization clone catalogs accounts=\(catalogs.count, privacy: .public)")

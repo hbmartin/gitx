@@ -618,6 +618,15 @@ final class GitHubAuthenticationTransportTests: XCTestCase {
             (
                 response(
                     endpoint: GitHubAuthenticatedUserRequest.endpoint,
+                    statusCode: 403,
+                    headers: ["Retry-After": "0", "X-RateLimit-Remaining": "5", "X-RateLimit-Reset": "4000"],
+                    data: json(["message": "secret rate limit"])
+                ),
+                .rateLimited
+            ),
+            (
+                response(
+                    endpoint: GitHubAuthenticatedUserRequest.endpoint,
                     data: json(["login": "octocat\n", "id": 1, "node_id": "node"])
                 ),
                 .authentication(.nonGitHubIdentity)

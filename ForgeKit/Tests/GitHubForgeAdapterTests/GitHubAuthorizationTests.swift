@@ -368,7 +368,7 @@ final class GitHubAuthorizationTests: XCTestCase {
             headers: ["X-RateLimit-Remaining": "0"],
             receivedAt: now
         )
-        XCTAssertNil(exhaustedWithoutReset.cooldownDeadline(statusCode: 403, now: now))
+        XCTAssertEqual(exhaustedWithoutReset.cooldownDeadline(statusCode: 403, now: now), now.addingTimeInterval(60))
 
         let exhaustedWithReset = GitHubRateLimitParser.parse(
             statusCode: 403,
@@ -385,6 +385,27 @@ final class GitHubAuthorizationTests: XCTestCase {
                 now: Date(timeIntervalSinceReferenceDate: .nan)
             )
         )
+    }
+
+    func testThrottleDispositionDistinguishesPermissionFailureAndImmediateRetry() {
+        let quota = ["X-RateLimit-Remaining": "5", "X-RateLimit-Reset": "4000"]
+        let refused = GitHubRateLimitParser.parse(statusCode: 403, headers: quota, receivedAt: now)
+        XCTAssertEqual(refused.throttleDisposition(statusCode: 403, now: now), .notThrottled)
+
+        let immediate = GitHubRateLimitParser.parse(
+            statusCode: 403, headers: quota.merging(["Retry-After": "0"]) { _, value in value }, receivedAt: now
+        )
+        XCTAssertEqual(immediate.throttleDisposition(statusCode: 403, now: now), .retryAvailable)
+        XCTAssertEqual(immediate.throttleDisposition(statusCode: 403, now: now.addingTimeInterval(20)), .retryAvailable)
+
+        let graphQL = GitHubResponseMetadata(statusCode: 200, rateLimit: refused).recognizingThrottle(graphQL: true)
+        XCTAssertEqual(graphQL.rateLimit.throttleDisposition(statusCode: 200, now: now), .cooldown(until: Date(timeIntervalSince1970: 4000)))
+        XCTAssertEqual(graphQL.rateLimit.throttleDisposition(statusCode: 200, now: Date(timeIntervalSince1970: 4000)), .retryAvailable)
+
+        let secondary = graphQL.recognizingThrottle(secondary: true).rateLimit
+        let fallback = now.addingTimeInterval(60)
+        XCTAssertEqual(secondary.throttleDisposition(statusCode: 200, now: now.addingTimeInterval(10)), .cooldown(until: fallback))
+        XCTAssertEqual(secondary.throttleDisposition(statusCode: 200, now: fallback), .retryAvailable)
     }
 
     func testRateLimitParserFailsIndividualMalformedFieldsClosed() {

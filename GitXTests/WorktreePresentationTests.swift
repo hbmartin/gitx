@@ -2055,21 +2055,13 @@ func establishHandledWorktreeRepairOffer(_ owner: NSWindowController) -> Bool {
             try dirtyData.write(to: dirty)
             let origin = try await installService(in: fixture)
             let following = try await installService(in: fixture)
-            var controller: RecordingWindowController? = await recordingController(for: origin)
-            weak let releasedController = controller
-            var originalWindow = controller?.window
-            let ownerID = originalWindow.map(ObjectIdentifier.init)
+            weak var releasedController: RecordingWindowController?
             let sheetBegins = Mutex(0)
-            let sheetObserver = NotificationCenter.default.addObserver(forName: NSWindow.willBeginSheetNotification, object: nil, queue: .main) { notification in
-                guard let owner = notification.object as? NSWindow, ObjectIdentifier(owner) == ownerID else { return }
-                sheetBegins.withLock { $0 += 1 }
-            }
+            var sheetObserver: (any NSObjectProtocol)?
             defer {
-                NotificationCenter.default.removeObserver(sheetObserver)
-                if let window = originalWindow, let sheet = window.attachedSheet {
-                    window.endSheet(sheet, returnCode: .cancel)
+                if let sheetObserver {
+                    NotificationCenter.default.removeObserver(sheetObserver)
                 }
-                controller?.close()
             }
             let initial = try fixture.ownershipProof()
             let refs = try fixture.git(["show-ref", "--head"])
@@ -2077,30 +2069,51 @@ func establishHandledWorktreeRepairOffer(_ owner: NSWindowController) -> Bool {
             let item = NSMenuItem(); item.representedObject = tree
             let removeArguments = ["worktree", "remove", tree.path]
             origin.gate.holdNextArguments = removeArguments
-            do {
-                let window = try XCTUnwrap(originalWindow)
-                autoreleasepool { _ = controller?.removeWorktree(item) }
-                let confirmation = try await waitForSheet(in: window, containing: "Remove")
-                let didEnd = XCTNSNotificationExpectation(name: NSWindow.didEndSheetNotification, object: nil)
-                didEnd.handler = { notification in
-                    guard let owner = notification.object as? NSWindow else { return false }
-                    return ObjectIdentifier(owner) == ownerID
+            func admitRemovalAndCloseOwner() async throws {
+                let (controller, window) = autoreleasepool {
+                    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 260), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+                    window.isReleasedWhenClosed = false
+                    let controller = RecordingWindowController(window: window)
+                    controller.presentsErrors = false
+                    controller.repository = origin.repository
+                    controller.showWindow(nil)
+                    return (controller, window)
                 }
-                window.endSheet(confirmation, returnCode: .alertFirstButtonReturn)
-                await fulfillment(of: [didEnd], timeout: 5)
+                releasedController = controller
+                defer {
+                    autoreleasepool {
+                        if let sheet = window.attachedSheet {
+                            window.endSheet(sheet, returnCode: .cancel)
+                        }
+                        controller.close()
+                        // AppKit can retain the previous key window after it closes.
+                        controller.window = nil
+                    }
+                }
+                try await requireForeground(of: window)
+                sheetObserver = NotificationCenter.default.addObserver(forName: NSWindow.willBeginSheetNotification, object: nil, queue: .main) { [weak window] notification in
+                    guard let owner = notification.object as? NSWindow, owner === window else { return }
+                    sheetBegins.withLock { $0 += 1 }
+                }
+                autoreleasepool { controller.removeWorktree(item) }
+                let confirmation = try await waitForSheet(in: window, containing: "Remove")
+                let sheetEnded = Mutex(false)
+                let didEnd = NotificationCenter.default.addObserver(forName: NSWindow.didEndSheetNotification, object: nil, queue: .main) { [weak window] notification in
+                    guard let owner = notification.object as? NSWindow, owner === window else { return }
+                    sheetEnded.withLock { $0 = true }
+                }
+                defer { NotificationCenter.default.removeObserver(didEnd) }
+                autoreleasepool { window.endSheet(confirmation, returnCode: .alertFirstButtonReturn) }
+                await waitUntil { sheetEnded.withLock { $0 } }
+                await waitUntil { origin.gate.writer.isPending }
+                XCTAssertEqual(controller.errors.count, 0)
             }
-            await waitUntil { origin.gate.writer.isPending }
+            try await admitRemovalAndCloseOwner()
             // This real dirty-checkout refusal would offer Remove Anyway in a live owner.
             XCTAssertEqual(sheetBegins.withLock { $0 }, 1, "The observer must see the original Remove confirmation")
             let refused = try fixture.gitFailure(removeArguments)
             XCTAssertTrue(WorktreePolicy.offersForcedRemoval(gitMessage: String(decoding: refused.data, as: UTF8.self)))
-            XCTAssertEqual(controller?.errors.count, 0)
-            autoreleasepool {
-                controller?.close()
-                controller = nil
-                originalWindow = nil
-            }
-            await waitUntil { releasedController == nil }
+            await waitUntil { autoreleasepool { releasedController == nil } }
             XCTAssertNil(releasedController, "The in-flight Remove callback must not retain its original controller")
             XCTAssertTrue(origin.gate.writer.isPending, "The first Remove must still await its delayed Git failure")
             XCTAssertFalse(origin.gate.writer.wasCancelled, "An admitted writer drains after its window closes")
@@ -2191,7 +2204,7 @@ func establishHandledWorktreeRepairOffer(_ owner: NSWindowController) -> Bool {
             try FileManager.default.removeItem(at: gitfile)
             origin.service.refresh()
             await waitUntil { origin.service.worktrees.first { WorktreePaths.identity($0.path) == WorktreePaths.identity(fixture.linked.path) }?.hasBrokenLink == true }
-            let style = try await waitForSheet(in: window, containing: "Absolute Paths")
+            let style = try await waitForSheet(in: window, containing: "Absolute Paths", restoreForeground: true)
             window.endSheet(style, returnCode: .alertFirstButtonReturn)
             let initialConsent = try await waitForSheet(in: window, containing: "Reclaim")
             XCTAssertFalse(origin.gate.commands.contains { $0.starts(with: ["worktree", "repair"]) })

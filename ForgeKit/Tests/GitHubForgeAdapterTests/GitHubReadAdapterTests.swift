@@ -8,6 +8,28 @@ final class GitHubReadAdapterTests: XCTestCase {
         super.tearDown()
     }
 
+    func testGraphQLThrottleUsesAnApplicableResetEvenWithPointsRemaining() async throws {
+        let reset = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down) + 3000)
+        GitHubStubURLProtocol.setHandler { _ in
+            StubResponse(
+                status: 200,
+                headers: ["X-RateLimit-Remaining": "5", "X-RateLimit-Reset": String(Int(reset.timeIntervalSince1970))],
+                body: Data(#"{"errors":[{"message":"limit detail","extensions":{"type":"RATE_LIMITED"}}]}"#.utf8)
+            )
+        }
+        let authentication = try makeAuthentication()
+        let gate = GitHubMutationSessionGate()
+        let adapter = GitHubReadAdapter(
+            expectedCredential: authentication.credential.reference,
+            credentialAuthority: TestGitHubReadCredentialAuthority(authentication: authentication),
+            sessionConfiguration: stubConfiguration(),
+            sessionGate: gate
+        )
+        await XCTAssertThrowsRateLimit { try await adapter.repositoryFacts(repository: self.makeRepository()) }
+        let environment = await gate.environment(for: authentication.credential.reference, at: Date())
+        XCTAssertEqual(environment, .rateLimited(until: reset))
+    }
+
     func testAttentionViewerWithoutNodeIdentityThrowsMalformedResponse() throws {
         let repository = try makeRepository()
 
@@ -476,12 +498,14 @@ final class GitHubReadAdapterTests: XCTestCase {
                 _ = try await adapter.repositoryFacts(repository: makeRepository())
                 XCTFail("Expected status \(status) to fail")
             } catch let error as GitHubReadError {
-                if case .samlAuthorizationRequired = expected {
-                    guard case let .samlAuthorizationRequired(value) = error else {
-                        return XCTFail("Unexpected \(error)")
-                    }
+                switch (expected, error) {
+                case let (.samlAuthorizationRequired, .samlAuthorizationRequired(value)):
                     XCTAssertEqual(value.saml?.authorizationURL?.host, "github.com")
-                } else {
+                case let (.rateLimited, .rateLimited(actual)), let (.permissionDenied, .permissionDenied(actual)):
+                    let receivedAt = try XCTUnwrap(actual.rateLimit.observedAt)
+                    XCTAssertEqual(actual.statusCode, status)
+                    XCTAssertEqual(actual.rateLimit, GitHubRateLimitParser.parse(statusCode: status, headers: headers, receivedAt: receivedAt))
+                default:
                     XCTAssertEqual(error, expected)
                 }
             }

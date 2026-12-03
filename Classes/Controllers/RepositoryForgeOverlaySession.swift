@@ -604,10 +604,11 @@ actor RepositoryForgeOverlayLoader {
         context: RepositoryForgeOverlayContext
     ) async -> Error {
         if case let GitHubReadError.rateLimited(metadata) = error {
-            let deadline = metadata.rateLimit.cooldownDeadline(
+            guard let deadline = metadata.rateLimit.cooldownDeadline(
                 statusCode: metadata.statusCode,
-                now: now()
-            ) ?? now().addingTimeInterval(60)
+                now: now(),
+                confirmed: true
+            ) else { return error }
             if let credential = context.credential {
                 await context.cooldowns.register(ForgeCredentialCooldown(
                     credential: credential,
