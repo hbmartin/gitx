@@ -1017,6 +1017,34 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
         XCTAssertEqual(reader.stepReads, 2)
     }
 
+    func testLaterStepFailureOffersManualRetryAndKeepsCompletedRows() throws {
+        let reader = FakeReader()
+        let job = try WorkflowFixture.job("build", .running)
+        let suite = try WorkflowFixture.suite("ci", .failed, jobs: [job])
+        let step = try ForgeWorkflowStep(number: 1, name: "Compile", outcome: .succeeded)
+        reader.snapshots = try [.success(WorkflowFixture.snapshot([suite]))]
+        reader.stepPage = try ForgeWorkflowPage(items: [step], nextCursor: ForgePageCursor("next"))
+        reader.moreStepsFailure = ForgeWorkflowInspectionError.readFailed("Second step page failed")
+        let service = WorkflowFixture.service(reader)
+        let view = try ForgeWorkflowChecksView(service: service, pullRequest: WorkflowFixture.pullRequest())
+        let window = host(view)
+        defer { window.close() }
+        view.start()
+        waitUntil { view.inspection != nil }
+        let node = try XCTUnwrap(view.roots.first?.children.first)
+        view.outlineView.expandItem(node)
+        waitUntil { node.loadsStepsOnExpand && node.stepChildren.count == 1 }
+        guard case let .message(hint) = node.children.last?.kind else { return XCTFail("Missing retry hint") }
+        XCTAssertEqual(hint, "Collapse and reopen to try again.")
+        try attachScreenshot(of: view, named: "Workflow Checks - Retry Later Step Page")
+        reader.moreStepsFailure = nil
+        reader.moreStepPages = try [ForgeWorkflowPage(items: [])]
+        view.outlineView.collapseItem(node)
+        view.outlineView.expandItem(node)
+        waitUntil { service.cachedSteps(of: job) != nil }
+        XCTAssertEqual(service.cachedSteps(of: job)?.steps, [step])
+    }
+
     func testLaterStepRateLimitPreservesCompletedRowsAndUsesTheSharedDeadline() throws {
         let reader = FakeReader()
         let job = try WorkflowFixture.job("build", .running)

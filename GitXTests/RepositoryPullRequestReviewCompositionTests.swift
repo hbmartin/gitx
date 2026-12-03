@@ -953,6 +953,32 @@ final class RepositoryPullRequestReviewCompositionTests: XCTestCase {
         }
     }
 
+    func testThrottledReviewPreflightCanBeRetriedWithoutDispatchingTheFirstMutation() async throws {
+        let fixture = try ReviewCompositionFixture()
+        let harness = try ReviewCompositionHarness(fixture: fixture)
+        _ = try await harness.service.loadWorkspace(identity: fixture.identity)
+        let reply = try ForgeReviewThreadReplyPublication(
+            accountID: fixture.accountID,
+            repository: fixture.repository,
+            pullRequest: fixture.number,
+            threadID: fixture.threadID,
+            bodyMarkdown: "Keep this reply"
+        )
+        await harness.dependencies.rejectNextMutationContext(.rateLimitedRetryAvailable)
+        do {
+            _ = try await harness.service.replyToReviewThread(reply)
+            XCTFail("Expected a retryable throttle")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, "GitHub rate limited this request. You can try again.")
+        }
+        let beforeRetry = await harness.mutation.mutationOperations()
+        XCTAssertTrue(beforeRetry.isEmpty)
+
+        _ = try await harness.service.replyToReviewThread(reply)
+        let afterRetry = await harness.mutation.mutationOperations()
+        XCTAssertEqual(afterRetry, [.replyToReviewThread])
+    }
+
     func testAuthorizationRecoveryErrorsRemainTypedAcrossReviewComposition() async throws {
         let fixture = try ReviewCompositionFixture()
         let cases = [
@@ -1746,6 +1772,7 @@ private actor ReviewDependencyProviderStub: ForgeGitHubPullRequestReviewDependen
     private let read: ReviewReadAdapterStub
     private let mutation: ReviewMutationAdapterStub
     private let allowedOperations: Set<ForgeOperation>
+    private var nextMutationContextError: ForgeGitHubPullRequestCompositionError?
     private var mutationOperations: [ForgeOperation] = []
     private var successes = 0
     private var failures = 0
@@ -1782,6 +1809,10 @@ private actor ReviewDependencyProviderStub: ForgeGitHubPullRequestReviewDependen
         operation: ForgeOperation
     ) async throws -> ForgeGitHubPullRequestReviewMutationContext {
         mutationOperations.append(operation)
+        if let error = nextMutationContextError {
+            nextMutationContextError = nil
+            throw error
+        }
         return try ForgeGitHubPullRequestReviewMutationContext(
             account: fixture.account,
             credential: fixture.credential,
@@ -1803,6 +1834,10 @@ private actor ReviewDependencyProviderStub: ForgeGitHubPullRequestReviewDependen
         context _: ForgeGitHubPullRequestReviewMutationContext
     ) async {
         failures += 1
+    }
+
+    func rejectNextMutationContext(_ error: ForgeGitHubPullRequestCompositionError) {
+        nextMutationContextError = error
     }
 
     func requestedMutationOperations() -> [ForgeOperation] {

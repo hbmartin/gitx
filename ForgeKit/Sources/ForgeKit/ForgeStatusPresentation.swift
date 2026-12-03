@@ -31,6 +31,7 @@ public enum ForgeStatusDiagnostic: Hashable, Sendable {
     case offline
     case authenticationRequired
     case rateLimited(until: Date)
+    case rateLimitedRetryAvailable
     case unavailable(ForgeUnavailableReason)
 }
 
@@ -64,6 +65,7 @@ public enum ForgeStatusDetailsAction: String, CaseIterable, Hashable, Sendable {
     case explainOffline
     case authenticate
     case explainRateLimit
+    case explainRateLimitRetryAvailable
     case recoverForgeData
     case configureRepositoryAccess
     case explainUnavailable
@@ -220,6 +222,8 @@ public enum ForgeRepositoryStatusPresenter {
                 .authenticate,
                 nil
             )
+        case .rateLimitedRetryAvailable:
+            return ("Rate Limited · Retry Available", true, nil, nil, false, .explainRateLimitRetryAvailable, nil)
         case let .rateLimited(until):
             guard until > now else {
                 return ("Rate Limit Reset", true, nil, nil, false, .explainRateLimit, nil)

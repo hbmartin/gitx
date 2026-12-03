@@ -226,6 +226,7 @@ nonisolated enum RepositoryPullRequestReviewServiceError: Error, Equatable, Loca
     case unavailable
     case offline
     case rateLimited(until: Date)
+    case rateLimitedRetryAvailable
     case authoritative(String)
     case outcomeUnknown
     case stalePullRequest
@@ -240,6 +241,8 @@ nonisolated enum RepositoryPullRequestReviewServiceError: Error, Equatable, Loca
             "Half Dark is offline. The mutation was not queued."
         case let .rateLimited(until):
             "Rate limited until \(until.formatted(date: .abbreviated, time: .shortened))."
+        case .rateLimitedRetryAvailable:
+            "GitHub rate limited this request. You can try again."
         case let .authoritative(message):
             message
         case .outcomeUnknown:

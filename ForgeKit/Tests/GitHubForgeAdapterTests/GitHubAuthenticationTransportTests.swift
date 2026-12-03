@@ -646,6 +646,28 @@ final class GitHubAuthenticationTransportTests: XCTestCase {
         }
     }
 
+    func testBadCredentialsRemainAnAuthenticationFailureWithQuotaHeaders() async throws {
+        let entry = try GitHubPersonalAccessTokenEntry(token: GitHubSecret("github_pat_secret"), kind: .classic)
+        for reset in [nil, "900", "4000"] as [String?] {
+            var headers = ["X-RateLimit-Remaining": "0"]
+            headers["X-RateLimit-Reset"] = reset
+            let client = GitHubAuthenticationHTTPClientStub(responses: [
+                .success(response(
+                    endpoint: GitHubAuthenticatedUserRequest.endpoint,
+                    statusCode: 401,
+                    headers: headers,
+                    data: json(["message": "Bad credentials"])
+                )),
+            ])
+            await XCTAssertThrowsErrorAsync(
+                try await GitHubAuthenticationTransport(httpClient: client)
+                    .introspectPersonalAccessToken(entry, receivedAt: now)
+            ) {
+                XCTAssertEqual($0 as? GitHubAuthenticationTransportError, .authorizationFailure(.badCredentials))
+            }
+        }
+    }
+
     func testPATIntrospectionRejectsInvalidClockAndUnexpectedHTTPStatusWithoutNetworkFallback() async throws {
         let entry = try GitHubPersonalAccessTokenEntry(
             token: GitHubSecret("github_pat_secret"),

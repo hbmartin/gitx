@@ -859,6 +859,11 @@ nonisolated enum RepositoryPullRequestDraftPolicy {
 // MARK: - Explicit Forge clone catalog
 
 nonisolated struct RepositoryForgeCloneCatalog: Hashable, Sendable {
+    enum Completeness: Hashable, Sendable {
+        case complete
+        case rateLimited(until: Date?)
+    }
+
     struct Entry: Hashable, Sendable {
         let repository: ForgeRepositoryIdentity
         let relationship: ForgeCloneRepositoryRelationship
@@ -875,8 +880,14 @@ nonisolated struct RepositoryForgeCloneCatalog: Hashable, Sendable {
     let accountID: ForgeAccountID
     let accountDisplayName: String
     let repositories: [Entry]
+    let completeness: Completeness
 
-    init(accountID: ForgeAccountID, accountDisplayName: String, repositories: [Entry]) throws {
+    init(
+        accountID: ForgeAccountID,
+        accountDisplayName: String,
+        repositories: [Entry],
+        completeness: Completeness = .complete
+    ) throws {
         guard Self.isNonemptyPrintable(accountDisplayName),
               repositories.allSatisfy({ $0.repository.forge == accountID.forge })
         else {
@@ -884,6 +895,7 @@ nonisolated struct RepositoryForgeCloneCatalog: Hashable, Sendable {
         }
         self.accountID = accountID
         self.accountDisplayName = accountDisplayName
+        self.completeness = completeness
         self.repositories = repositories.sorted {
             let left = ($0.repository.ownerPathComponents + [$0.repository.name]).joined(separator: "/")
             let right = ($1.repository.ownerPathComponents + [$1.repository.name]).joined(separator: "/")

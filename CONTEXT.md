@@ -122,7 +122,7 @@ The single current authorization for a Forge Account, sourced from a GitHub App,
 _Avoid_: Account, identity
 
 **Credential Cooldown**:
-A temporary pause on requests made with one Credential after the Forge reports throttling or exhausted quota. A throttle can also leave manual retry available immediately.
+A temporary pause on future requests made with one Credential after the Forge reports throttling or exhausted quota. A successful response can exhaust the quota, and a throttle can leave manual retry available immediately.
 _Avoid_: Repository cooldown, permission denial
 
 **Unverified Write**:

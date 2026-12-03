@@ -1599,7 +1599,7 @@ actor RepositoryPullRequestReviewProductionService: RepositoryPullRequestReviewM
         case let .rateLimited(response):
             response.rateLimit.cooldownDeadline(statusCode: response.statusCode, now: now(), confirmed: true)
                 .map(RepositoryPullRequestReviewServiceError.rateLimited(until:))
-                ?? RepositoryPullRequestReviewServiceError.authoritative(error.localizedDescription)
+                ?? RepositoryPullRequestReviewServiceError.rateLimitedRetryAvailable
         case let .authoritative(problems, _):
             RepositoryPullRequestReviewServiceError.authoritative(
                 problems.first?.authoritativeMessage ?? error.localizedDescription
@@ -1624,6 +1624,8 @@ actor RepositoryPullRequestReviewProductionService: RepositoryPullRequestReviewM
             RepositoryPullRequestReviewServiceError.offline
         case let .rateLimited(until):
             RepositoryPullRequestReviewServiceError.rateLimited(until: until)
+        case .rateLimitedRetryAvailable:
+            RepositoryPullRequestReviewServiceError.rateLimitedRetryAvailable
         case .outcomeUnknown:
             RepositoryPullRequestReviewServiceError.outcomeUnknown
         case let .authoritative(message):

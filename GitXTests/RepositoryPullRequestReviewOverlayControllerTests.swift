@@ -4,6 +4,56 @@ import XCTest
 
 @MainActor
 final class RepositoryPullRequestReviewOverlayControllerTests: XCTestCase {
+    func testThrottledReplyKeepsTheDraftAndCanBeManuallyResubmitted() async throws {
+        let fixture = try ReviewAppFixture()
+        let workspace = try fixture.workspace()
+        let service = FakeReviewMutationService(workspaces: [workspace], mutationWorkspace: workspace)
+        let drafts = FakeReviewDraftStore()
+        let session = RepositoryPullRequestReviewSession(identity: fixture.identity, service: service, drafts: drafts)
+        await service.failNextReply(with: RepositoryPullRequestReviewServiceError.rateLimitedRetryAvailable)
+        let controller = RepositoryPullRequestReviewOverlayController(session: session, router: OverlayRecordingRouter())
+        let overlay = controller.reviewOverlayView
+        let container = NSStackView(views: [controller.view, overlay])
+        container.orientation = .vertical
+        let window = makeWindow(content: container)
+        window.isReleasedWhenClosed = false
+        NSLayoutConstraint.activate([
+            controller.view.widthAnchor.constraint(equalTo: container.widthAnchor),
+            overlay.widthAnchor.constraint(equalTo: container.widthAnchor),
+        ])
+        defer {
+            controller.detach()
+            window.close()
+        }
+        controller.start()
+        await service.waitForLoadCalls(1)
+
+        let replyID = RepositoryPullRequestReviewAccessibility.threadPrefix + fixture.threadID.value + ".Reply"
+        await waitUntil("reply editor ready") {
+            (self.descendant(identifier: replyID, in: overlay) as? NSTextView)?.isEditable == true
+        }
+        let draft = "Keep this exact reply"
+        let editor = try XCTUnwrap(descendant(identifier: replyID, in: overlay) as? NSTextView)
+        editor.string = draft
+        let publish = try XCTUnwrap(descendant(identifier: replyID + ".Publish", in: overlay) as? NSButton)
+        publish.performClick(nil)
+
+        await waitUntil("throttle message and restored draft") {
+            self.allText(in: controller.view).contains("GitHub rate limited this request. You can try again.")
+                && (self.descendant(identifier: replyID, in: overlay) as? NSTextView)?.string == draft
+        }
+        let discarded = await drafts.deleteCount()
+        XCTAssertEqual(discarded, 0)
+        try attachScreenshot(of: window, named: "Pull Request Review - Rate Limit Retry Available")
+
+        let retry = try XCTUnwrap(descendant(identifier: replyID + ".Publish", in: overlay) as? NSButton)
+        retry.performClick(nil)
+        await service.waitForReplyCalls(2)
+        await drafts.waitForDeleteCalls(1)
+        let replies = await service.replyPublications()
+        XCTAssertEqual(replies.map(\.bodyMarkdown), [draft, draft])
+    }
+
     func testDestructiveConfirmationStateRejectsOverlapAndMakesRecoveryGenerationsSingleUse() throws {
         var state = RepositoryDestructiveConfirmationState()
 

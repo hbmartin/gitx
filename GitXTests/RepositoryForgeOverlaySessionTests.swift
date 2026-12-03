@@ -1,3 +1,4 @@
+import AppKit
 import ForgeKit
 import Foundation
 import GitHubForgeAdapter
@@ -1022,6 +1023,56 @@ final class RepositoryForgeOverlaySessionTests: XCTestCase, @unchecked Sendable 
         }
     }
 
+    func testImmediateThrottleKeepsCachedFactsAndOffersRefresh() async throws {
+        let metadata = GitHubResponseMetadata(
+            statusCode: 403,
+            rateLimit: GitHubRateLimitParser.parse(
+                statusCode: 403, headers: ["Retry-After": "0"], receivedAt: now
+            )
+        )
+        let cachedFacts = try facts(description: "Cached")
+        let reader = OverlayReaderDouble(factsMode: .rateLimited(metadata), history: [:])
+        let session = makeSession(
+            reader: reader,
+            cache: OverlayCacheDouble(facts: snapshot(cachedFacts, fetchedAt: now))
+        )
+        defer { session.invalidate() }
+        let stale = expectation(description: "A failed refresh keeps cached facts")
+        session.inputDidChange = { input in
+            if input.freshness == .stale(cachedAt: self.now) {
+                stale.fulfill()
+            }
+        }
+        session.start()
+        await fulfillment(of: [stale], timeout: 1)
+        XCTAssertEqual(session.factsState.snapshot?.value, cachedFacts)
+        let presentation = ForgeRepositoryStatusPresenter.present(session.currentInput, now: now)
+        XCTAssertEqual(presentation.diagnosticText, "Rate Limited · Retry Available")
+        XCTAssertTrue(presentation.isRefreshEnabled)
+        XCTAssertNil(presentation.rateLimitResetAt)
+        let details = try RepositoryForgeDiagnosticDetailsPresenter.present(XCTUnwrap(presentation.detailsAction))
+        XCTAssertEqual(details.title, "GitHub Rate Limit")
+        XCTAssertEqual(details.message, "GitHub rate limited the last refresh. You can try again now.")
+        let statusBar = RepositoryStatusBarView(frame: NSRect(x: 0, y: 0, width: 1080, height: 37))
+        statusBar.apply(forge: presentation)
+        XCTAssertTrue(statusBar.forgeRefreshButton.isEnabled)
+        try attachScreenshot(of: statusBar, named: "Repository Status - Rate Limit Retry Available")
+
+        let updatedFacts = try facts(description: "Refreshed")
+        await reader.setFactsMode(.success(remote(updatedFacts)))
+        let refreshed = expectation(description: "A manual retry refreshes the overlay")
+        session.inputDidChange = { input in
+            if input.freshness == .current(fetchedAt: self.now) {
+                refreshed.fulfill()
+            }
+        }
+        session.requestManualRefresh()
+        await fulfillment(of: [refreshed], timeout: 1)
+        XCTAssertEqual(session.factsState.snapshot?.value, updatedFacts)
+        let reasons = await reader.factsRemoteRequests().map(\.reason)
+        XCTAssertEqual(reasons, [.repositoryOpened, .manual])
+    }
+
     func testSessionMapsEveryRemainingRefreshFailureToAnActionableDiagnostic() async throws {
         let metadata = GitHubResponseMetadata(
             statusCode: 403,
@@ -1472,6 +1523,7 @@ private actor OverlayReaderDouble: RepositoryForgeOverlayReading {
     enum FactsMode: Sendable {
         case success(RepositoryForgeRemoteSnapshot<ForgeRepositoryFacts>)
         case offline
+        case rateLimited(GitHubResponseMetadata)
     }
 
     enum HistoryMode: Sendable {
@@ -1479,7 +1531,7 @@ private actor OverlayReaderDouble: RepositoryForgeOverlayReading {
         case offline
     }
 
-    private let factsMode: FactsMode
+    private var factsMode: FactsMode
     private let history: [ForgeCommitID: HistoryMode]
     private var factsRequests = 0
     private var historyRequests: [ForgeCommitID: Int] = [:]
@@ -1500,7 +1552,12 @@ private actor OverlayReaderDouble: RepositoryForgeOverlayReading {
         return switch factsMode {
         case let .success(snapshot): snapshot
         case .offline: throw GitHubReadError.transportFailure
+        case let .rateLimited(metadata): throw GitHubReadError.rateLimited(metadata)
         }
+    }
+
+    func setFactsMode(_ mode: FactsMode) {
+        factsMode = mode
     }
 
     func historyOverlay(

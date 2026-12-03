@@ -262,18 +262,23 @@ public struct GitHubRateLimitMetadata: Equatable, Sendable {
     var throttleEvidence: GitHubThrottleEvidence = .headers
 
     public func throttleDisposition(statusCode: Int, now: Date, confirmed: Bool = false) -> GitHubThrottleDisposition {
-        guard GitHubCheckedTime.isFinite(now) else { return .notThrottled }
-        let reportedThrottle = confirmed || throttleEvidence != .headers || statusCode == 429 || statusCode == 403 && remaining == 0
-        guard reportedThrottle || remaining == 0 || retryAt != nil else { return .notThrottled }
+        guard GitHubCheckedTime.isFinite(now), statusCode != 401 else { return .notThrottled }
+        let quotaEvidence = remaining == 0 || retryAt != nil
+        let reportedThrottle = confirmed || throttleEvidence != .headers || statusCode == 429 || statusCode == 403 && quotaEvidence
+        let successfulQuotaResponse = (200 ... 299).contains(statusCode) && quotaEvidence
+        guard reportedThrottle || successfulQuotaResponse else { return .notThrottled }
         // An explicit Retry-After also covers an immediate retry. A GraphQL
         // reset is a fallback when the provider hasn't identified a secondary throttle.
         let useReset = remaining == 0 || throttleEvidence == .graphQL && retryAt == nil
         if let deadline = [retryAt, useReset ? resetAt : nil].compactMap({ $0 })
             .filter(GitHubCheckedTime.isFinite).max()
         {
-            return deadline > now ? .cooldown(until: deadline) : .retryAvailable
+            if deadline > now {
+                return .cooldown(until: deadline)
+            }
+            return reportedThrottle ? .retryAvailable : .notThrottled
         }
-        guard reportedThrottle else { return .retryAvailable }
+        guard reportedThrottle else { return .notThrottled }
         let fallback = GitHubCheckedTime.adding(60, to: observedAt ?? now)
         guard let fallback, fallback > now else { return .retryAvailable }
         return .cooldown(until: fallback)

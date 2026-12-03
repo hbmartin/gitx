@@ -367,6 +367,7 @@ actor ForgeCredentialCooldownRegistry {
 
 nonisolated enum RepositoryForgeOverlayLoadError: Error, Equatable, Sendable {
     case rateLimited(until: Date)
+    case rateLimitedRetryAvailable
 }
 
 nonisolated struct RepositoryForgeOverlayContext: Sendable {
@@ -604,18 +605,23 @@ actor RepositoryForgeOverlayLoader {
         context: RepositoryForgeOverlayContext
     ) async -> Error {
         if case let GitHubReadError.rateLimited(metadata) = error {
-            guard let deadline = metadata.rateLimit.cooldownDeadline(
+            let reportedDeadline = metadata.rateLimit.cooldownDeadline(
                 statusCode: metadata.statusCode,
                 now: now(),
                 confirmed: true
-            ) else { return error }
+            )
+            var activeDeadline = reportedDeadline
             if let credential = context.credential {
-                await context.cooldowns.register(ForgeCredentialCooldown(
-                    credential: credential,
-                    deadline: deadline
-                ))
+                if let reportedDeadline {
+                    await context.cooldowns.register(ForgeCredentialCooldown(credential: credential, deadline: reportedDeadline))
+                }
+                activeDeadline = await context.cooldowns.activeDeadline(for: credential, at: now())
             }
-            return RepositoryForgeOverlayLoadError.rateLimited(until: deadline)
+            if let activeDeadline {
+                return RepositoryForgeOverlayLoadError.rateLimited(until: activeDeadline)
+            }
+            logger.notice("Repository Forge overlay was throttled with manual retry available")
+            return RepositoryForgeOverlayLoadError.rateLimitedRetryAvailable
         }
         switch error {
         case let GitHubAnonymousRESTError.cooldown(until):
@@ -1347,6 +1353,8 @@ final class RepositoryForgeOverlaySession: RepositoryForgeStatusCoordinating {
         switch error {
         case let RepositoryForgeOverlayLoadError.rateLimited(until):
             diagnostic = .rateLimited(until: until)
+        case RepositoryForgeOverlayLoadError.rateLimitedRetryAvailable:
+            diagnostic = .rateLimitedRetryAvailable
         case GitHubReadError.authenticationRequired:
             diagnostic = .authenticationRequired
         case GitHubReadError.permissionDenied:

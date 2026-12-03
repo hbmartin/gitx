@@ -83,15 +83,17 @@ final class ForgeRepositoryCloneSheetController: NSWindowController, NSTableView
     private let catalogs: [RepositoryForgeCloneCatalog]
     private let accountPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let repositoryTable = NSTableView()
+    private let catalogStatus = NSTextField(wrappingLabelWithString: "")
     private let sshButton = NSButton(checkboxWithTitle: "Use SSH", target: nil, action: nil)
     private let destinationField = NSTextField()
     private let cloneButton = NSButton(title: "Clone", target: nil, action: nil)
     private let logger = Logger(subsystem: "com.gitx.gitx", category: "ForgeClone")
 
     init(catalogs: [RepositoryForgeCloneCatalog]) {
-        self.catalogs = catalogs.filter { !$0.repositories.isEmpty }
+        self.catalogs = catalogs.filter { !$0.repositories.isEmpty || $0.completeness != .complete }
+        let hasIncompleteCatalog = catalogs.contains { $0.completeness != .complete }
         let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 620, height: 460),
+            contentRect: NSRect(x: 0, y: 0, width: 620, height: hasIncompleteCatalog ? 492 : 460),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -132,18 +134,28 @@ final class ForgeRepositoryCloneSheetController: NSWindowController, NSTableView
         return try RepositoryForgeCloneChoice(request: request, destinationDirectory: destination)
     }
 
+    private var selectedCatalog: RepositoryForgeCloneCatalog? {
+        let index = accountPopup.indexOfSelectedItem
+        guard catalogs.indices.contains(index) else { return nil }
+        return catalogs[index]
+    }
+
     private var currentEntries: [RepositoryForgeCloneCatalog.Entry] {
-        guard accountPopup.indexOfSelectedItem >= 0, accountPopup.indexOfSelectedItem < catalogs.count else {
-            return []
-        }
-        return catalogs[accountPopup.indexOfSelectedItem].repositories
+        selectedCatalog?.repositories ?? []
     }
 
     private func configure() { // swiftlint:disable:this function_body_length
         guard let contentView = window?.contentView else { return }
 
         let accountLabel = NSTextField(labelWithString: "Account:")
-        accountPopup.addItems(withTitles: catalogs.map(\.accountDisplayName))
+        accountPopup.addItems(withTitles: catalogs.map { catalog in
+            catalog.completeness == .complete ? catalog.accountDisplayName : "\(catalog.accountDisplayName) (Incomplete)"
+        })
+        if let firstWithRows = catalogs.firstIndex(where: { !$0.repositories.isEmpty }) {
+            accountPopup.selectItem(at: firstWithRows)
+        }
+        catalogStatus.textColor = .secondaryLabelColor
+        catalogStatus.setAccessibilityIdentifier("GitX.Clone.CatalogStatus")
         accountPopup.target = self
         accountPopup.action = #selector(accountChanged(_:))
         accountPopup.setAccessibilityIdentifier("GitX.Clone.Account")
@@ -192,7 +204,7 @@ final class ForgeRepositoryCloneSheetController: NSWindowController, NSTableView
         let buttons = NSStackView(views: [NSView(), cancelButton, cloneButton])
         buttons.orientation = .horizontal
         buttons.spacing = 8
-        let stack = NSStackView(views: [accountRow, scrollView, destinationRow, buttons])
+        let stack = NSStackView(views: [accountRow, catalogStatus, scrollView, destinationRow, buttons])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 12
@@ -205,17 +217,14 @@ final class ForgeRepositoryCloneSheetController: NSWindowController, NSTableView
             stack.topAnchor.constraint(equalTo: contentView.topAnchor),
             stack.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
             accountRow.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -36),
+            catalogStatus.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -36),
             scrollView.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -36),
             scrollView.heightAnchor.constraint(greaterThanOrEqualToConstant: 300),
             destinationRow.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -36),
             destinationField.widthAnchor.constraint(greaterThanOrEqualToConstant: 320),
             buttons.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -36),
         ])
-        repositoryTable.reloadData()
-        if !currentEntries.isEmpty {
-            repositoryTable.selectRowIndexes([0], byExtendingSelection: false)
-        }
-        updateEligibility()
+        applyCatalogSelection()
     }
 
     func numberOfRows(in _: NSTableView) -> Int {
@@ -239,7 +248,26 @@ final class ForgeRepositoryCloneSheetController: NSWindowController, NSTableView
     }
 
     @objc private func accountChanged(_: Any?) {
+        applyCatalogSelection()
+    }
+
+    private func applyCatalogSelection() {
+        let message: String
+        switch selectedCatalog?.completeness {
+        case let .rateLimited(until):
+            if let until, until > Date() {
+                let reset = until.formatted(date: .abbreviated, time: .shortened)
+                message = "Repository list incomplete. Reopen the clone picker after \(reset) to load the full list."
+            } else {
+                message = "Repository list incomplete. Reopen the clone picker to try again."
+            }
+        case .complete, nil:
+            message = ""
+        }
+        catalogStatus.stringValue = message
+        catalogStatus.isHidden = message.isEmpty
         repositoryTable.reloadData()
+        repositoryTable.deselectAll(nil)
         if !currentEntries.isEmpty {
             repositoryTable.selectRowIndexes([0], byExtendingSelection: false)
         }

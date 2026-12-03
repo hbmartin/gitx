@@ -3303,6 +3303,37 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         XCTAssertEqual(try controller.selectedChoice(destinationDirectory: destination).request.transport, .https)
     }
 
+    func testPartialCloneCatalogShowsAvailableRowsAndMarksIncompleteAccounts() throws {
+        let fixture = try PullRequestAppFixture()
+        let entry = try RepositoryForgeCloneCatalog.Entry(repository: fixture.repository, relationship: .owned)
+        let otherID = try ForgeAccountID(forge: fixture.repository.forge, value: "other-account")
+        let catalogs = try [
+            RepositoryForgeCloneCatalog(
+                accountID: otherID, accountDisplayName: "Paused", repositories: [], completeness: .rateLimited(until: nil)
+            ),
+            RepositoryForgeCloneCatalog(
+                accountID: fixture.accountID, accountDisplayName: "Partial", repositories: [entry],
+                completeness: .rateLimited(until: Date(timeIntervalSince1970: 4_100_000_000))
+            ),
+        ]
+        let controller = ForgeRepositoryCloneSheetController(catalogs: catalogs)
+        let window = try XCTUnwrap(controller.window)
+        let view = try XCTUnwrap(window.contentView)
+        let accounts = try XCTUnwrap(descendant("GitX.Clone.Account", in: view) as? NSPopUpButton)
+        let status = try XCTUnwrap(descendant("GitX.Clone.CatalogStatus", in: view) as? NSTextField)
+        let rows = try XCTUnwrap(descendant("GitX.Clone.Repositories", in: view) as? NSTableView)
+        XCTAssertEqual(accounts.itemTitles, ["Paused (Incomplete)", "Partial (Incomplete)"])
+        XCTAssertEqual(accounts.indexOfSelectedItem, 1)
+        XCTAssertEqual(rows.numberOfRows, 1)
+        XCTAssertTrue(status.stringValue.contains("Reopen the clone picker after"))
+        try attachScreenshot(of: window, named: "GitHub Clone - Partial Catalog")
+
+        accounts.selectItem(at: 0)
+        try NSApp.sendAction(XCTUnwrap(accounts.action), to: accounts.target, from: accounts)
+        XCTAssertEqual(rows.numberOfRows, 0)
+        XCTAssertTrue(status.stringValue.contains("Reopen the clone picker to try again."))
+    }
+
     @MainActor
     func testPartialPatchCopyWarningUsesDismissibleMessageSheet() throws {
         let result = CommitPatchCopyResult(patches: ["first", nil, "last"])
