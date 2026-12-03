@@ -2080,13 +2080,14 @@ func establishHandledWorktreeRepairOffer(_ owner: NSWindowController) -> Bool {
                 let window = try XCTUnwrap(originalWindow)
                 autoreleasepool { _ = controller?.removeWorktree(item) }
                 let confirmation = try await waitForSheet(in: window, containing: "Remove")
-                let didEnd = XCTNSNotificationExpectation(name: NSWindow.didEndSheetNotification, object: nil)
-                didEnd.handler = { [weak originalWindow] notification in
-                    guard let owner = notification.object as? NSWindow else { return false }
-                    return owner === originalWindow
+                let sheetEnded = Mutex(false)
+                let didEnd = NotificationCenter.default.addObserver(forName: NSWindow.didEndSheetNotification, object: nil, queue: .main) { [weak window] notification in
+                    guard let owner = notification.object as? NSWindow, owner === window else { return }
+                    sheetEnded.withLock { $0 = true }
                 }
+                defer { NotificationCenter.default.removeObserver(didEnd) }
                 window.endSheet(confirmation, returnCode: .alertFirstButtonReturn)
-                await fulfillment(of: [didEnd], timeout: 5)
+                await waitUntil { sheetEnded.withLock { $0 } }
             }
             await waitUntil { origin.gate.writer.isPending }
             // This real dirty-checkout refusal would offer Remove Anyway in a live owner.
