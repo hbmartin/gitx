@@ -408,6 +408,18 @@ final class GitHubAuthorizationTests: XCTestCase {
         XCTAssertEqual(secondary.throttleDisposition(statusCode: 200, now: fallback), .retryAvailable)
     }
 
+    func testQuotaHeadersCannotTurnOrdinaryResponsesIntoRetryableThrottles() {
+        let elapsed = ["X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "900"]
+        for status in [200, 401, 404, 503] {
+            let quota = GitHubRateLimitParser.parse(statusCode: status, headers: elapsed, receivedAt: now)
+            XCTAssertEqual(quota.throttleDisposition(statusCode: status, now: now), .notThrottled, "HTTP \(status)")
+        }
+        for status in [403, 429] {
+            let quota = GitHubRateLimitParser.parse(statusCode: status, headers: elapsed, receivedAt: now)
+            XCTAssertEqual(quota.throttleDisposition(statusCode: status, now: now), .retryAvailable, "HTTP \(status)")
+        }
+    }
+
     func testRateLimitParserFailsIndividualMalformedFieldsClosed() {
         let metadata = GitHubRateLimitParser.parse(
             statusCode: 429,

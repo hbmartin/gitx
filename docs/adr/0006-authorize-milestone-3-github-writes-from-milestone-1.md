@@ -22,3 +22,5 @@ GitX will still derive each feature's availability from the credential's effecti
 The Attention Inbox does not request notification permission because it derives actionable state from accessible Pull Requests, reviews, checks, mentions, and assignments rather than using GitHub's classic-PAT-only Notifications API. Selected-repository installation access, one Credential per Forge Account, per-account Keychain storage, and explicit mutation confirmation constrain the broader authorization.
 
 ADR 0015 adds Actions: read to this envelope for read-only Workflow Run inspection; it does not change the write permissions above.
+
+A successful GitHub response remains usable when it consumes the last quota unit. GitX retains verified scope evidence and repositories already returned. Any pause applies to future requests made with that exact Credential. The clone picker offers the repositories already available, identifies an incomplete account list, and lets the user reopen the picker to load a fresh list. Other Forge Accounts can finish loading with their own Credentials.

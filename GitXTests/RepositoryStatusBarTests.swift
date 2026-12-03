@@ -339,6 +339,10 @@ final class RepositoryStatusBarTests: XCTestCase {
                 title: "GitHub Rate Limit",
                 message: "Cached data remains visible. Forge requests resume after GitHub's reset time."
             ),
+            .explainRateLimitRetryAvailable: RepositoryForgeDiagnosticDetails(
+                title: "GitHub Rate Limit",
+                message: "GitHub rate limited the last refresh. You can try again now."
+            ),
             .recoverForgeData: RepositoryForgeDiagnosticDetails(
                 title: "Forge Data Unavailable",
                 message: "Open Settings to retry recovery or reset Forge data. Local Git is unaffected."

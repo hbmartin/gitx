@@ -155,12 +155,9 @@ private struct ForgeWorkflowStepPresentation {
             allowsRetry = !value.isComplete
             if !value.isComplete {
                 let summary = value.failure.map { "Some steps could not be loaded: \(Self.detail(for: $0))" } ?? "Some steps could not be loaded."
-                messages = switch value.failure {
-                case .rateLimited:
-                    [summary, Self.retryAfterCooldown]
-                case .rateLimitedRetryAvailable:
-                    [summary, "Collapse and reopen to try again."]
-                default:
+                messages = if let failure = value.failure {
+                    [summary, Self.retryHint(for: failure)]
+                } else {
                     [summary]
                 }
             } else {

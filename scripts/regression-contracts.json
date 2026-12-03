@@ -4349,12 +4349,14 @@
     {
       "id": "FORGE-001",
       "family": "Credential cooldown and Checks presentation",
-      "invariant": "A Checks throttle preserves classification and registers only a future deadline for the same credential. An exhausted quota honors the applicable reset. With quota remaining, explicit Retry-After takes precedence, including zero for immediate manual retry. A GraphQL RATE_LIMITED response without Retry-After or secondary evidence honors a usable quota reset. Other confirmed throttles without a deadline use a fallback anchored to receipt. Elapsed deadlines never rearm. Rate limits and supersession from capability discovery stop the inspection. Shared status owns the live deadline. Partial steps survive a throttle and explain when manual retry is possible.",
+      "invariant": "A Checks throttle preserves classification and registers only a future deadline for the same credential. An exhausted quota honors the applicable reset. With quota remaining, explicit Retry-After takes precedence, including zero for immediate manual retry. A GraphQL RATE_LIMITED response without Retry-After or secondary evidence honors a usable quota reset. Other confirmed throttles without a deadline use a fallback anchored to receipt. Elapsed deadlines never rearm. Rate limits and supersession from capability discovery stop the inspection. Shared status owns the live deadline. Partial steps survive a later page failure and explain when manual retry is possible. Overlay and review preserve manual retry, authentication failures retain their classification, and successful REST pages remain usable when they exhaust quota. Clone catalog paging preserves completed rows and independently loads other credentials.",
       "rootCause": "A primary reset header can outlast a brief secondary throttle, but ignoring it for an ambiguous GraphQL throttle can cause repeated failed requests. A zero Retry-After can be misclassified as a permission failure. Capability fallback can consume control-flow errors, and independent reads can extend a cooldown after a step error is rendered.",
       "sourcePaths": [
         "Classes/Controllers/ForgeWorkflowInspectionService.swift",
         "Classes/Controllers/GitHubPullRequestComposition.swift",
         "Classes/Controllers/RepositoryForgeOverlaySession.swift",
+        "Classes/Controllers/RepositoryPullRequestReviewComposition.swift",
+        "Classes/Views/ForgeRepositoryCloneSheetController.swift",
         "Classes/Views/ForgeWorkflowChecksView.swift",
         "ForgeKit/Sources/GitHubForgeAdapter/GitHubAuthenticationTransport.swift",
         "ForgeKit/Sources/GitHubForgeAdapter/GitHubMutationSessionGate.swift",
@@ -4392,7 +4394,32 @@
           "source": "GitXTests/Milestone2CompositionCoverageHarnessTests.swift",
           "identifier": "GitXTests/Milestone2CompositionCoverageHarnessTests/testShippedAsyncCompositionCoverageProof",
           "role": "failure",
-          "oracle": "Return an ordinary permission 403 and a zero Retry-After 403 during classic scope lookup. Preserve distinct outcomes and leave the credential gate open. A manual retry with scope evidence must verify the operation."
+          "oracle": "Return an ordinary permission 403 and a zero Retry-After 403 during classic scope lookup. Preserve distinct outcomes and leave the credential gate open. A manual retry that exhausts quota must retain verified scope evidence. Keep completed clone pages available, pause further requests only for the exhausted credential, and complete the catalog on reopen after expiry."
+        },
+        {
+          "source": "ForgeKit/Tests/GitHubForgeAdapterTests/GitHubAuthenticationTransportTests.swift",
+          "identifier": "GitHubForgeAdapterTests/GitHubAuthenticationTransportTests/testBadCredentialsRemainAnAuthenticationFailureWithQuotaHeaders",
+          "role": "failure",
+          "check": "forgekit",
+          "oracle": "An HTTP 401 retains the authentication failure even with exhausted quota metadata and an elapsed, missing, or future reset."
+        },
+        {
+          "source": "GitXTests/RepositoryForgeOverlaySessionTests.swift",
+          "identifier": "GitXTests/RepositoryForgeOverlaySessionTests/testImmediateThrottleKeepsCachedFactsAndOffersRefresh",
+          "role": "failure",
+          "oracle": "Preserve cached facts and expose enabled Refresh after a throttle with no active deadline."
+        },
+        {
+          "source": "GitXTests/RepositoryPullRequestReviewCompositionTests.swift",
+          "identifier": "GitXTests/RepositoryPullRequestReviewCompositionTests/testThrottledReviewPreflightCanBeRetriedWithoutDispatchingTheFirstMutation",
+          "role": "failure",
+          "oracle": "A throttled preflight explains manual retry and dispatches the write only after the user retries."
+        },
+        {
+          "source": "GitXTests/ForgeWorkflowInspectionTests.swift",
+          "identifier": "GitXTests/ForgeWorkflowInspectionTests/testLaterStepFailureOffersManualRetryAndKeepsCompletedRows",
+          "role": "failure",
+          "oracle": "Preserve completed steps through a later page failure, show the retry hint, and complete on explicit re-expansion."
         },
         {
           "source": "GitXTests/ForgeWorkflowInspectionTests.swift",

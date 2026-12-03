@@ -630,6 +630,16 @@ final nonisolated class ForgeGitHubPullRequestDependencyProvider:
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
         request.setValue("GitX-ForgeKit", forHTTPHeaderField: "User-Agent")
+        let gate = services.githubMutationState.sessionGate
+        let permit: GitHubCredentialRequestPermit
+        switch await gate.admitRequest(for: credential, at: now()) {
+        case let .allowed(admission):
+            permit = admission
+        case .offline:
+            throw ForgeGitHubPullRequestCompositionError.offline
+        case let .rateLimited(until):
+            throw ForgeGitHubPullRequestCompositionError.rateLimited(until: until)
+        }
         request = try await services.githubReadAdapterFactory.authorizedRequest(request, for: credential)
         let session = URLSession(configuration: sessionConfiguration())
         defer { session.finishTasksAndInvalidate() }
@@ -637,34 +647,14 @@ final nonisolated class ForgeGitHubPullRequestDependencyProvider:
         guard let http = response as? HTTPURLResponse else {
             throw ForgeGitHubPullRequestCompositionError.authorizationEvidenceUnavailable
         }
-        let headers = http.allHeaderFields.reduce(into: [String: String]()) { result, pair in
-            guard let key = pair.key as? String, let value = pair.value as? String else { return }
-            result[key] = value
-        }
-        let metadata = GitHubResponseMetadata(
-            statusCode: http.statusCode,
-            requestID: http.value(forHTTPHeaderField: "x-github-request-id"),
-            rateLimit: GitHubRateLimitParser.parse(
-                statusCode: http.statusCode,
-                headers: headers,
-                receivedAt: now(),
-                body: body
-            )
-        )
-        await services.githubMutationState.record(
-            response: metadata,
-            credential: credential,
-            now: now()
-        )
-        let throttle = metadata.rateLimit.throttleDisposition(statusCode: http.statusCode, now: now())
-        if http.statusCode != 200 || throttle.deadline != nil,
-           let error = ForgeGitHubPullRequestCompositionError.throttled(throttle)
-        {
-            throw error
-        }
+        let receivedAt = now()
+        let metadata = githubRESTMetadata(http, body: body, receivedAt: receivedAt)
+        let throttle = await gate.recordRESTQuota(metadata, for: credential, at: receivedAt)
         guard http.statusCode == 200 else {
-            throw ForgeGitHubPullRequestCompositionError.authorizationEvidenceUnavailable
+            throw ForgeGitHubPullRequestCompositionError.throttled(throttle)
+                ?? ForgeGitHubPullRequestCompositionError.authorizationEvidenceUnavailable
         }
+        await gate.recordSuccessfulRequest(permit)
         let value = http.value(forHTTPHeaderField: "x-oauth-scopes") ?? ""
         let scopes = Set(value.split(separator: ",").map {
             $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1219,6 +1209,41 @@ nonisolated struct ForgeLazySQLitePullRequestDraftStore: RepositoryPullRequestDr
     }
 }
 
+private nonisolated func githubRESTMetadata(
+    _ response: HTTPURLResponse,
+    body: Data,
+    receivedAt: Date
+) -> GitHubResponseMetadata {
+    let headers = response.allHeaderFields.reduce(into: [String: String]()) { result, pair in
+        guard let key = pair.key as? String, let value = pair.value as? String else { return }
+        result[key] = value
+    }
+    return GitHubResponseMetadata(
+        statusCode: response.statusCode,
+        requestID: response.value(forHTTPHeaderField: "X-GitHub-Request-Id"),
+        rateLimit: GitHubRateLimitParser.parse(
+            statusCode: response.statusCode, headers: headers, receivedAt: receivedAt, body: body
+        )
+    )
+}
+
+private extension GitHubMutationSessionGate {
+    func recordRESTQuota(
+        _ response: GitHubResponseMetadata,
+        for credential: ForgeCredentialReference,
+        at date: Date
+    ) -> GitHubThrottleDisposition {
+        let throttle = response.rateLimit.throttleDisposition(statusCode: response.statusCode, now: date)
+        if let deadline = throttle.deadline {
+            recordCooldown(for: credential, until: deadline)
+        }
+        if throttle != .notThrottled, case let .rateLimited(until) = environment(for: credential, at: date) {
+            return .cooldown(until: until)
+        }
+        return throttle
+    }
+}
+
 // MARK: - Owned and organization clone catalogs
 
 nonisolated protocol ForgeGitHubCloneCatalogLoading: Sendable {
@@ -1230,7 +1255,7 @@ nonisolated protocol ForgeGitHubCloneCatalogLoading: Sendable {
 
 nonisolated struct ForgeGitHubCloneCatalogLoad: Sendable {
     let entries: [RepositoryForgeCloneCatalog.Entry]
-    let responses: [GitHubResponseMetadata]
+    let completeness: RepositoryForgeCloneCatalog.Completeness
 }
 
 final nonisolated class ForgeGitHubCloneCatalogLoader: ForgeGitHubCloneCatalogLoading, Sendable {
@@ -1246,12 +1271,16 @@ final nonisolated class ForgeGitHubCloneCatalogLoader: ForgeGitHubCloneCatalogLo
 
     private let adapterFactory: ForgeGitHubReadAdapterFactory
     private let session: URLSession
+    private let now: @Sendable () -> Date
+    private let logger = Logger(subsystem: "com.gitx.gitx", category: "ForgeCloneCatalog")
 
     init(
         adapterFactory: ForgeGitHubReadAdapterFactory,
-        sessionConfiguration: URLSessionConfiguration = .ephemeral
+        sessionConfiguration: URLSessionConfiguration = .ephemeral,
+        now: @escaping @Sendable () -> Date = Date.init
     ) {
         self.adapterFactory = adapterFactory
+        self.now = now
         session = URLSession(configuration: sessionConfiguration)
     }
 
@@ -1262,94 +1291,112 @@ final nonisolated class ForgeGitHubCloneCatalogLoader: ForgeGitHubCloneCatalogLo
         guard account.currentCredential.reference == credential else {
             throw ForgeGitHubPullRequestCompositionError.currentCredentialRequired
         }
-        var entries: [RepositoryForgeCloneCatalog.Entry] = []
-        var responses: [GitHubResponseMetadata] = []
+        let gate = adapterFactory.sessionGate
+        var entries = Set<RepositoryForgeCloneCatalog.Entry>()
         var page = 1
         while true {
-            var components = URLComponents(string: "https://api.github.com/user/repos")!
-            components.queryItems = [
-                URLQueryItem(name: "affiliation", value: "owner,organization_member"),
-                URLQueryItem(name: "direction", value: "asc"),
-                URLQueryItem(name: "page", value: String(page)),
-                URLQueryItem(name: "per_page", value: "100"),
-                URLQueryItem(name: "sort", value: "full_name"),
-                URLQueryItem(name: "visibility", value: "all"),
-            ]
-            guard let url = components.url else {
-                throw ForgeGitHubPullRequestCompositionError.malformedCloneCatalog
+            try Task.checkCancellation()
+            let permit: GitHubCredentialRequestPermit
+            switch await gate.admitRequest(for: credential, at: now()) {
+            case let .allowed(admission):
+                permit = admission
+            case .offline:
+                throw ForgeGitHubPullRequestCompositionError.offline
+            case let .rateLimited(until):
+                logger.notice("Paused clone catalog pagination before page \(page, privacy: .public)")
+                return ForgeGitHubCloneCatalogLoad(entries: Array(entries), completeness: .rateLimited(until: until))
             }
-            var request = URLRequest(url: url)
-            request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-            request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
-            request.setValue("GitX-ForgeKit", forHTTPHeaderField: "User-Agent")
-            request = try await adapterFactory.authorizedRequest(request, for: credential)
-            let (data, response) = try await session.data(for: request)
-            guard let http = response as? HTTPURLResponse else {
-                throw ForgeGitHubPullRequestCompositionError.malformedCloneCatalog
-            }
-            let metadata = Self.metadata(http)
-            responses.append(metadata)
-            let throttle = metadata.rateLimit.throttleDisposition(statusCode: http.statusCode, now: Date())
-            if throttle.deadline != nil || (http.statusCode != 200 && throttle != .notThrottled) {
-                throw GitHubReadError.rateLimited(metadata)
-            }
-            guard http.statusCode == 200 else {
+            let (data, response) = try await readPage(page, credential: credential)
+            let receivedAt = now()
+            let metadata = githubRESTMetadata(response, body: data, receivedAt: receivedAt)
+            let throttle = await gate.recordRESTQuota(metadata, for: credential, at: receivedAt)
+            guard response.statusCode == 200 else {
+                if throttle != .notThrottled {
+                    logger.notice("Clone catalog page \(page, privacy: .public) was throttled")
+                    return ForgeGitHubCloneCatalogLoad(entries: Array(entries), completeness: .rateLimited(until: throttle.deadline))
+                }
                 throw ForgeGitHubPullRequestCompositionError.capabilityUnavailable(.listCloneRepositories)
             }
-            let payload = try JSONDecoder().decode([RepositoryPayload].self, from: data)
-            for repository in payload {
-                let identity = try ForgeRepositoryIdentity(
-                    forge: account.id.forge,
-                    owner: repository.owner.login,
-                    name: repository.name
-                )
-                let relationship: ForgeCloneRepositoryRelationship
-                switch repository.owner.type.lowercased() {
-                case "user": relationship = .owned
-                case "organization": relationship = .organization
-                default: throw ForgeGitHubPullRequestCompositionError.malformedCloneCatalog
-                }
-                try entries.append(RepositoryForgeCloneCatalog.Entry(
-                    repository: identity,
-                    relationship: relationship
-                ))
+            try entries.formUnion(Self.decodeEntries(data, forge: account.id.forge))
+            await gate.recordSuccessfulRequest(permit)
+            guard Self.hasNextPage(response) else {
+                return ForgeGitHubCloneCatalogLoad(entries: Array(entries), completeness: .complete)
             }
-            guard payload.count == 100 else { break }
             page += 1
         }
-        return ForgeGitHubCloneCatalogLoad(entries: Array(Set(entries)), responses: responses)
     }
 
-    private static func metadata(_ response: HTTPURLResponse) -> GitHubResponseMetadata {
-        let headers = response.allHeaderFields.reduce(into: [String: String]()) { result, pair in
-            guard let key = pair.key as? String, let value = pair.value as? String else { return }
-            result[key] = value
+    private func readPage(
+        _ page: Int,
+        credential: ForgeCredentialReference
+    ) async throws -> (Data, HTTPURLResponse) {
+        var components = URLComponents(string: "https://api.github.com/user/repos")!
+        components.queryItems = [
+            URLQueryItem(name: "affiliation", value: "owner,organization_member"),
+            URLQueryItem(name: "direction", value: "asc"),
+            URLQueryItem(name: "page", value: String(page)),
+            URLQueryItem(name: "per_page", value: "100"),
+            URLQueryItem(name: "sort", value: "full_name"),
+            URLQueryItem(name: "visibility", value: "all"),
+        ]
+        guard let url = components.url else {
+            throw ForgeGitHubPullRequestCompositionError.malformedCloneCatalog
         }
-        return GitHubResponseMetadata(
-            statusCode: response.statusCode,
-            requestID: headers.first { $0.key.caseInsensitiveCompare("x-github-request-id") == .orderedSame }?.value,
-            rateLimit: GitHubRateLimitParser.parse(
-                statusCode: response.statusCode,
-                headers: headers,
-                receivedAt: Date()
+        var request = URLRequest(url: url)
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
+        request.setValue("GitX-ForgeKit", forHTTPHeaderField: "User-Agent")
+        request = try await adapterFactory.authorizedRequest(request, for: credential)
+        let (data, response) = try await session.data(for: request)
+        guard let response = response as? HTTPURLResponse else {
+            throw ForgeGitHubPullRequestCompositionError.malformedCloneCatalog
+        }
+        return (data, response)
+    }
+
+    private static func hasNextPage(_ response: HTTPURLResponse) -> Bool {
+        // Read only the relationship. Request URLs are always constructed locally.
+        response.value(forHTTPHeaderField: "Link")?.split(separator: ",").contains { link in
+            link.split(separator: ";").dropFirst().contains {
+                $0.trimmingCharacters(in: .whitespaces) == #"rel="next""#
+            }
+        } == true
+    }
+
+    private static func decodeEntries(_ data: Data, forge: ForgeIdentity) throws -> [RepositoryForgeCloneCatalog.Entry] {
+        try JSONDecoder().decode([RepositoryPayload].self, from: data).map { repository in
+            let identity = try ForgeRepositoryIdentity(
+                forge: forge,
+                owner: repository.owner.login,
+                name: repository.name
             )
-        )
+            let relationship: ForgeCloneRepositoryRelationship
+            switch repository.owner.type.lowercased() {
+            case "user": relationship = .owned
+            case "organization": relationship = .organization
+            default: throw ForgeGitHubPullRequestCompositionError.malformedCloneCatalog
+            }
+            return try RepositoryForgeCloneCatalog.Entry(repository: identity, relationship: relationship)
+        }
     }
 }
 
 actor RepositoryForgeCloneProductionService: RepositoryForgeCloneCatalogServing {
     private let loader: ForgeApplicationServiceLoader
     private let loaderFactory: @Sendable (ForgeApplicationServices) -> any ForgeGitHubCloneCatalogLoading
+    private let now: @Sendable () -> Date
     private let logger = Logger(subsystem: "com.gitx.gitx", category: "ForgeCloneCatalog")
 
     init(
         loader: ForgeApplicationServiceLoader,
         loaderFactory: @escaping @Sendable (ForgeApplicationServices) -> any ForgeGitHubCloneCatalogLoading = {
             ForgeGitHubCloneCatalogLoader(adapterFactory: $0.githubReadAdapterFactory)
-        }
+        },
+        now: @escaping @Sendable () -> Date = Date.init
     ) {
         self.loader = loader
         self.loaderFactory = loaderFactory
+        self.now = now
     }
 
     func cloneCatalogs() async throws -> [RepositoryForgeCloneCatalog] {
@@ -1361,41 +1408,33 @@ actor RepositoryForgeCloneProductionService: RepositoryForgeCloneCatalogServing 
         var catalogs: [RepositoryForgeCloneCatalog] = []
         for account in accounts {
             try Task.checkCancellation()
-            let credential = account.currentCredential.reference
-            switch await services.githubMutationState.environment(for: credential, now: Date()) {
-            case .available:
-                break
-            case .offline:
-                throw ForgeGitHubPullRequestCompositionError.offline
-            case let .rateLimited(until):
-                throw ForgeGitHubPullRequestCompositionError.rateLimited(until: until)
-            }
-            do {
-                let load = try await catalogLoader.repositories(account: account, credential: credential)
-                for response in load.responses {
-                    await services.githubMutationState.record(
-                        response: response,
-                        credential: credential,
-                        now: Date()
-                    )
-                }
-                try catalogs.append(RepositoryForgeCloneCatalog(
-                    accountID: account.id,
-                    accountDisplayName: account.login,
-                    repositories: load.entries
-                ))
-            } catch let GitHubReadError.rateLimited(response) {
-                await services.githubMutationState.record(
-                    response: response,
-                    credential: credential,
-                    now: Date()
-                )
-                let throttle = response.rateLimit.throttleDisposition(statusCode: response.statusCode, now: Date(), confirmed: true)
-                throw ForgeGitHubPullRequestCompositionError.throttled(throttle)
-                    ?? ForgeGitHubPullRequestCompositionError.rateLimitedRetryAvailable
-            }
+            let load = try await catalogLoader.repositories(account: account, credential: account.currentCredential.reference)
+            try catalogs.append(RepositoryForgeCloneCatalog(
+                accountID: account.id,
+                accountDisplayName: account.login,
+                repositories: load.entries,
+                completeness: load.completeness
+            ))
+        }
+        if !catalogs.contains(where: { !$0.repositories.isEmpty }),
+           let error = Self.emptyCatalogThrottle(catalogs, now: now())
+        {
+            throw error
         }
         logger.notice("Loaded exact-account owned/organization clone catalogs accounts=\(catalogs.count, privacy: .public)")
         return catalogs
+    }
+
+    private static func emptyCatalogThrottle(
+        _ catalogs: [RepositoryForgeCloneCatalog],
+        now: Date
+    ) -> ForgeGitHubPullRequestCompositionError? {
+        var earliest: Date?
+        for catalog in catalogs {
+            guard case let .rateLimited(until) = catalog.completeness else { continue }
+            guard let until, until > now else { return .rateLimitedRetryAvailable }
+            earliest = min(earliest ?? until, until)
+        }
+        return earliest.map(ForgeGitHubPullRequestCompositionError.rateLimited(until:))
     }
 }

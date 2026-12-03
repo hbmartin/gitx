@@ -502,7 +502,7 @@ enum RepositoryForgeDiagnosticDetailsPresenter {
         let title = switch action {
         case .explainOffline: "Forge is Offline"
         case .authenticate: "Sign In Required"
-        case .explainRateLimit: "GitHub Rate Limit"
+        case .explainRateLimit, .explainRateLimitRetryAvailable: "GitHub Rate Limit"
         case .recoverForgeData: "Forge Data Unavailable"
         case .configureRepositoryAccess: "Repository Access Required"
         case .explainUnavailable: "Forge Unavailable"
@@ -511,6 +511,7 @@ enum RepositoryForgeDiagnosticDetailsPresenter {
         case .explainOffline: "Local Git remains available. Reconnect to refresh the cached Forge Overlay."
         case .authenticate: "Choose a Forge Account in Settings, then refresh this repository."
         case .explainRateLimit: "Cached data remains visible. Forge requests resume after GitHub's reset time."
+        case .explainRateLimitRetryAvailable: "GitHub rate limited the last refresh. You can try again now."
         case .recoverForgeData: "Open Settings to retry recovery or reset Forge data. Local Git is unaffected."
         case .configureRepositoryAccess: "Configure the GitHub App installation and repository selection, then retry."
         case .explainUnavailable: "The Forge Overlay is unavailable. Local Git remains fully usable."

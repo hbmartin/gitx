@@ -123,6 +123,18 @@ final class ForgeStatusPresentationTests: XCTestCase {
         XCTAssertNil(presentation.toolbarPersistentFailureText)
     }
 
+    func testImmediateThrottleExplainsRetryAndLeavesRefreshAvailable() {
+        let presentation = ForgeRepositoryStatusPresenter.present(
+            input(diagnostic: .rateLimitedRetryAvailable),
+            now: now
+        )
+        XCTAssertEqual(presentation.diagnosticText, "Rate Limited · Retry Available")
+        XCTAssertEqual(presentation.detailsAction, .explainRateLimitRetryAvailable)
+        XCTAssertTrue(presentation.isRefreshEnabled)
+        XCTAssertNil(presentation.rateLimitResetAt)
+        XCTAssertFalse(presentation.requiresClockUpdates)
+    }
+
     func testExpiredRateLimitPermitsExplicitRefresh() {
         for deadline in [now, now.addingTimeInterval(-1)] {
             let presentation = rateLimited(until: deadline)
@@ -158,7 +170,7 @@ final class ForgeStatusPresentationTests: XCTestCase {
     }
 
     func testAllDetailsActionsAndUnavailableReasonsRemainStable() {
-        XCTAssertEqual(Set(ForgeStatusDetailsAction.allCases.map(\.rawValue)).count, 6)
+        XCTAssertEqual(Set(ForgeStatusDetailsAction.allCases.map(\.rawValue)).count, 7)
         XCTAssertEqual(Set(ForgeUnavailableReason.allCases.map(\.rawValue)).count, 5)
     }
 
