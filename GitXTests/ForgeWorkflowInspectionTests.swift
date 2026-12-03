@@ -1037,6 +1037,17 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
         guard case let .message(hint) = node.children.last?.kind else { return XCTFail("Missing retry hint") }
         XCTAssertEqual(hint, "Collapse and reopen to try again.")
         try attachScreenshot(of: view, named: "Workflow Checks - Retry Later Step Page")
+
+        reader.beforeReturningSteps = { throw ForgeWorkflowInspectionError.readFailed("Retry failed before the first page") }
+        view.outlineView.collapseItem(node)
+        view.outlineView.expandItem(node)
+        waitUntil { reader.stepReads == 2 && node.loadsStepsOnExpand }
+        guard case let .step(retained) = node.stepChildren.first?.kind else {
+            return XCTFail("A failed retry must keep completed steps from the earlier page")
+        }
+        XCTAssertEqual(retained, step)
+
+        reader.beforeReturningSteps = nil
         reader.moreStepsFailure = nil
         reader.moreStepPages = try [ForgeWorkflowPage(items: [])]
         view.outlineView.collapseItem(node)
