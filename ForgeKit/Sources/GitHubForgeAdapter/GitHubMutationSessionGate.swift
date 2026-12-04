@@ -116,6 +116,15 @@ public actor GitHubMutationSessionGate {
         return .retryPending(deadline: cooldown.deadline)
     }
 
+    /// The current quota pause, independent of network availability.
+    public func waitingCooldownDeadline(
+        for credential: ForgeCredentialReference,
+        at date: Date
+    ) -> Date? {
+        guard case let .waiting(until) = retainedCooldownState(for: credential, at: date) else { return nil }
+        return until
+    }
+
     public func cooldownChanges() -> AsyncStream<ForgeCredentialReference> {
         let id = UUID()
         return AsyncStream { continuation in

@@ -1022,31 +1022,25 @@
             }
 
             CompositionCoverageURLProtocol.setHTTP(statusCode: 503, body: Data("[]".utf8))
-            let unavailable = await throwsCompositionAsync(.capabilityUnavailable(.listCloneRepositories)) {
-                _ = try await ForgeGitHubCloneCatalogLoader(
-                    adapterFactory: factory,
-                    sessionConfiguration: CompositionCoverageURLProtocol.configuration()
-                ).repositories(account: fixture.account, credential: fixture.credential)
-            }
+            let unavailable = try await ForgeGitHubCloneCatalogLoader(
+                adapterFactory: factory,
+                sessionConfiguration: CompositionCoverageURLProtocol.configuration()
+            ).repositories(account: fixture.account, credential: fixture.credential)
 
             CompositionCoverageURLProtocol.setHTTP(
                 statusCode: 200,
                 body: Data("[{\"name\":\"bad\",\"owner\":{\"login\":\"bot\",\"type\":\"Bot\"}}]".utf8)
             )
-            let badOwner = await throwsCompositionAsync(.malformedCloneCatalog) {
-                _ = try await ForgeGitHubCloneCatalogLoader(
-                    adapterFactory: factory,
-                    sessionConfiguration: CompositionCoverageURLProtocol.configuration()
-                ).repositories(account: fixture.account, credential: fixture.credential)
-            }
+            let badOwner = try await ForgeGitHubCloneCatalogLoader(
+                adapterFactory: factory,
+                sessionConfiguration: CompositionCoverageURLProtocol.configuration()
+            ).repositories(account: fixture.account, credential: fixture.credential)
 
             CompositionCoverageURLProtocol.setNonHTTP(body: Data("[]".utf8))
-            let nonHTTP = await throwsCompositionAsync(.malformedCloneCatalog) {
-                _ = try await ForgeGitHubCloneCatalogLoader(
-                    adapterFactory: factory,
-                    sessionConfiguration: CompositionCoverageURLProtocol.configuration()
-                ).repositories(account: fixture.account, credential: fixture.credential)
-            }
+            let nonHTTP = try await ForgeGitHubCloneCatalogLoader(
+                adapterFactory: factory,
+                sessionConfiguration: CompositionCoverageURLProtocol.configuration()
+            ).repositories(account: fixture.account, credential: fixture.credential)
 
             CompositionCoverageURLProtocol.setHTTP(
                 statusCode: 429,
@@ -1060,7 +1054,8 @@
             ).repositories(account: fixture.account, credential: fixture.credential)
             await factory.sessionGate.recordCooldown(for: fixture.credential, until: nil)
             return normal.entries.count == 2 && relationships == [.owned, .organization]
-                && completed && wrongCredential && unavailable && badOwner && nonHTTP
+                && completed && wrongCredential
+                && [unavailable, badOwner, nonHTTP].allSatisfy { $0.entries.isEmpty && $0.completeness == .loadFailed }
                 && rateLimited.entries.isEmpty
                 && rateLimited.completeness == .rateLimited(until: fixture.now.addingTimeInterval(60))
         }
@@ -1101,9 +1096,7 @@
             CompositionCoverageURLProtocol.setHTTP(
                 statusCode: 403, headers: ["Retry-After": "0"], body: Data("{}".utf8)
             )
-            let fallback = await throwsCompositionAsync(.rateLimitedRetryAvailable) {
-                _ = try await normalService.cloneCatalogs()
-            }
+            let fallback = await unavailableCloneCatalog(normalService) == [.rateLimited(until: nil)]
 
             CompositionCoverageURLProtocol.setHTTP(
                 statusCode: 429,
@@ -1119,27 +1112,33 @@
                     )
                 }
             )
-            let rateFailure = await throwsRateLimitedComposition {
-                _ = try await rateService.cloneCatalogs()
-            }
-            let preflightRateLimit = await throwsRateLimitedComposition {
-                _ = try await rateService.cloneCatalogs()
-            }
+            let rateFailure = await unavailableCloneCatalog(rateService)
+            let preflightRateLimit = await unavailableCloneCatalog(rateService)
+            let ratePaused = rateFailure == preflightRateLimit && rateFailure?.count == 1 &&
+                rateFailure?.first.map {
+                    if case .rateLimited(.some) = $0 {
+                        true
+                    } else {
+                        false
+                    }
+                } == true
 
             await services.githubMutationState.sessionGate.recordCooldown(for: fixture.credential, until: nil)
             await services.githubMutationState.sessionGate.setOffline(true)
-            let offline = await throwsCompositionAsync(.offline) {
-                _ = try await normalService.cloneCatalogs()
-            }
+            let offline = await unavailableCloneCatalog(normalService) == [.offline]
             await services.githubMutationState.sessionGate.setOffline(false)
             CompositionCoverageURLProtocol.setHTTP(
                 statusCode: 403,
                 headers: ["X-RateLimit-Remaining": "5"],
                 body: Data(#"{"message":"You have exceeded a secondary rate limit."}"#.utf8)
             )
-            let bodyThrottle = await throwsRateLimitedComposition {
-                _ = try await rateService.cloneCatalogs()
-            }
+            let bodyThrottle = await unavailableCloneCatalog(rateService)?.first.map {
+                if case .rateLimited(.some) = $0 {
+                    true
+                } else {
+                    false
+                }
+            } == true
             await services.githubMutationState.sessionGate.recordCooldown(for: fixture.credential, until: nil)
             let terminalPage = (1 ... 100).map { index in
                 #"{"name":"repo-\#(index)","owner":{"login":"hbmartin","type":"User"}}"#
@@ -1154,15 +1153,27 @@
             await services.githubMutationState.sessionGate.recordCooldown(for: fixture.credential, until: nil)
             CompositionCoverageURLProtocol.setHandler(nil)
             NSLog(
-                "[M2CompositionCoverage] clone-service normal=%d fallback=%d rateFailure=%d preflight=%d offline=%d",
+                "[M2CompositionCoverage] clone-service normal=%d fallback=%d ratePaused=%d offline=%d",
                 normal,
                 fallback,
-                rateFailure,
-                preflightRateLimit,
+                ratePaused,
                 offline
             )
             let partial = try await partialCloneCatalogProof(fixture, environment: environment)
-            return normal && fallback && rateFailure && preflightRateLimit && offline && bodyThrottle && acceptedLastPage && partial
+            return normal && fallback && ratePaused && offline && bodyThrottle && acceptedLastPage && partial
+        }
+
+        private static func unavailableCloneCatalog(
+            _ service: RepositoryForgeCloneProductionService
+        ) async -> [RepositoryForgeCloneCatalog.Completeness]? {
+            do {
+                _ = try await service.cloneCatalogs()
+                return nil
+            } catch let error as RepositoryForgeCloneCatalogUnavailable {
+                return error.catalogs.map(\.completeness)
+            } catch {
+                return nil
+            }
         }
 
         private static func partialCloneCatalogProof(
@@ -1179,6 +1190,24 @@
                 token: Data("clone-other-token".utf8),
                 expiresAt: nil
             )
+            let passed: Bool
+            do {
+                passed = try await verifyPartialCloneCatalogs(fixture, environment: environment, otherAccount: otherAccount)
+            } catch {
+                try await services.accountStore.removeAccount(otherID)
+                throw error
+            }
+            try await services.accountStore.removeAccount(otherID)
+            return passed
+        }
+
+        private static func verifyPartialCloneCatalogs(
+            _ fixture: CompositionCoverageFixture,
+            environment: CompositionCoverageEnvironment,
+            otherAccount: ForgeAccount
+        ) async throws -> Bool {
+            let services = environment.services
+            let otherID = otherAccount.id
             let reset = fixture.now.addingTimeInterval(60)
             let next = #"<https://api.github.com/user/repos?page=2>; rel="next""#
             defer { CompositionCoverageURLProtocol.setHandler(nil) }
@@ -1236,10 +1265,86 @@
             let reopened = try await service(at: reset).cloneCatalogs()
             let complete = reopened.first { $0.accountID == fixture.accountID }
             let retained = await services.githubMutationState.sessionGate.retainedCooldownDeadline(for: fixture.credential)
-            try await services.accountStore.removeAccount(otherID)
-            return complete?.repositories.map(\.repository.name) == ["page-1", "page-2"]
+            let fullCatalog = complete?.repositories.map(\.repository.name) == ["page-1", "page-2"]
                 && complete?.completeness == .complete
                 && retained == nil
+            let failures = try await verifyFailedClonePages(
+                service: service(at: reset), fixture: fixture, otherID: otherID
+            )
+            let isolated = try await verifyCloneCatalogAccountFailures(
+                fixture: fixture, environment: environment, otherID: otherID
+            )
+            return fullCatalog && failures && isolated
+        }
+
+        private static func verifyFailedClonePages(
+            service: RepositoryForgeCloneProductionService,
+            fixture: CompositionCoverageFixture,
+            otherID: ForgeAccountID
+        ) async throws -> Bool {
+            let next = #"<https://api.github.com/user/repos?page=2>; rel="next""#
+            let repository = Data(#"[{"name":"retained","owner":{"login":"octocat","type":"User"}}]"#.utf8)
+            let failures: [(Int?, RepositoryForgeCloneCatalog.Completeness)] = [
+                (503, RepositoryForgeCloneCatalog.Completeness.loadFailed),
+                (200, .loadFailed),
+                (401, .accessRejected),
+                (nil, .offline),
+            ]
+            for (status, expected) in failures {
+                CompositionCoverageURLProtocol.setHandler { request in
+                    guard let url = request.url,
+                          let page = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                          .queryItems?.first(where: { $0.name == "page" })?.value
+                    else { throw CompositionCoverageError.expected }
+                    let independent = request.value(forHTTPHeaderField: "Authorization") == "Bearer clone-other-token"
+                    let failed = !independent && page == "2"
+                    if failed && status == nil {
+                        throw URLError(.notConnectedToInternet)
+                    }
+                    let headers = !failed && !independent ? ["Link": next] : [:]
+                    guard let response = HTTPURLResponse(
+                        url: url, statusCode: failed ? status ?? 200 : 200, httpVersion: "HTTP/1.1", headerFields: headers
+                    ) else { throw CompositionCoverageError.expected }
+                    return (failed ? Data("malformed response".utf8) : repository, response)
+                }
+                let catalogs = try await service.cloneCatalogs()
+                let affected = catalogs.first { $0.accountID == fixture.accountID }
+                let independent = catalogs.first { $0.accountID == otherID }
+                guard affected?.completeness == expected,
+                      affected?.repositories.map(\.repository.name) == (status == 401 ? [] : ["retained"]),
+                      independent?.completeness == .complete,
+                      independent?.repositories.map(\.repository.name) == ["retained"]
+                else { return false }
+            }
+            return true
+        }
+
+        private static func verifyCloneCatalogAccountFailures(
+            fixture: CompositionCoverageFixture,
+            environment: CompositionCoverageEnvironment,
+            otherID: ForgeAccountID
+        ) async throws -> Bool {
+            let entry = try RepositoryForgeCloneCatalog.Entry(repository: fixture.repository, relationship: .owned)
+            let isolated = RepositoryForgeCloneProductionService(loader: environment.loader, loaderFactory: { _ in
+                CompositionCloneCatalogLoader { account in
+                    guard account.id == otherID else { throw URLError(.timedOut) }
+                    return ForgeGitHubCloneCatalogLoad(entries: [entry], completeness: .complete)
+                }
+            })
+            let catalogs = try await isolated.cloneCatalogs()
+            guard catalogs.first(where: { $0.accountID == fixture.accountID })?.completeness == .loadFailed,
+                  catalogs.first(where: { $0.accountID == otherID })?.repositories == [entry]
+            else { return false }
+
+            let cancelled = RepositoryForgeCloneProductionService(loader: environment.loader, loaderFactory: { _ in
+                CompositionCloneCatalogLoader { _ in throw CancellationError() }
+            })
+            do {
+                _ = try await cancelled.cloneCatalogs()
+                return false
+            } catch is CancellationError {
+                return true
+            }
         }
 
         // MARK: Proof helpers
@@ -1325,19 +1430,6 @@
                 return false
             } catch {
                 return error as? ForgeGitHubPullRequestCompositionError == expected
-            }
-        }
-
-        private static func throwsRateLimitedComposition(
-            operation: () async throws -> Void
-        ) async -> Bool {
-            do {
-                try await operation()
-                return false
-            } catch ForgeGitHubPullRequestCompositionError.rateLimited {
-                return true
-            } catch {
-                return false
             }
         }
 
@@ -1537,6 +1629,17 @@
 
     private nonisolated enum CompositionCoverageError: Error {
         case expected
+    }
+
+    private nonisolated struct CompositionCloneCatalogLoader: ForgeGitHubCloneCatalogLoading {
+        let load: @Sendable (ForgeAccount) throws -> ForgeGitHubCloneCatalogLoad
+
+        func repositories(
+            account: ForgeAccount,
+            credential _: ForgeCredentialReference
+        ) async throws -> ForgeGitHubCloneCatalogLoad {
+            try load(account)
+        }
     }
 
     // swift6-safety-justification: The lock serializes every in-memory fake Keychain operation.

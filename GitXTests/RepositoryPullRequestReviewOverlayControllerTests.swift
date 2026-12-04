@@ -5,12 +5,28 @@ import XCTest
 @MainActor
 final class RepositoryPullRequestReviewOverlayControllerTests: XCTestCase {
     func testThrottledReplyKeepsTheDraftAndCanBeManuallyResubmitted() async throws {
+        try await verifyThrottledReply(
+            .rateLimitedRetryAvailable, screenshotName: "Pull Request Review - Rate Limit Retry Available"
+        )
+    }
+
+    func testReplyShowsSharedRateLimitDeadlineAndKeepsDraft() async throws {
+        try await verifyThrottledReply(
+            .rateLimited(until: Date(timeIntervalSince1970: 4_100_000_000)),
+            screenshotName: "Pull Request Review - Shared Rate Limit"
+        )
+    }
+
+    private func verifyThrottledReply(
+        _ error: RepositoryPullRequestReviewServiceError,
+        screenshotName: String
+    ) async throws {
         let fixture = try ReviewAppFixture()
         let workspace = try fixture.workspace()
         let service = FakeReviewMutationService(workspaces: [workspace], mutationWorkspace: workspace)
         let drafts = FakeReviewDraftStore()
         let session = RepositoryPullRequestReviewSession(identity: fixture.identity, service: service, drafts: drafts)
-        await service.failNextReply(with: RepositoryPullRequestReviewServiceError.rateLimitedRetryAvailable)
+        await service.failNextReply(with: error)
         let controller = RepositoryPullRequestReviewOverlayController(session: session, router: OverlayRecordingRouter())
         let overlay = controller.reviewOverlayView
         let container = NSStackView(views: [controller.view, overlay])
@@ -39,12 +55,18 @@ final class RepositoryPullRequestReviewOverlayControllerTests: XCTestCase {
         publish.performClick(nil)
 
         await waitUntil("throttle message and restored draft") {
-            self.allText(in: controller.view).contains("GitHub rate limited this request. You can try again.")
+            self.allText(in: controller.view).contains(error.localizedDescription)
                 && (self.descendant(identifier: replyID, in: overlay) as? NSTextView)?.string == draft
         }
         let discarded = await drafts.deleteCount()
         XCTAssertEqual(discarded, 0)
-        try attachScreenshot(of: window, named: "Pull Request Review - Rate Limit Retry Available")
+        try attachScreenshot(of: window, named: screenshotName)
+
+        if case .rateLimited = error {
+            let replies = await service.replyPublications()
+            XCTAssertEqual(replies.map(\.bodyMarkdown), [draft])
+            return
+        }
 
         let retry = try XCTUnwrap(descendant(identifier: replyID + ".Publish", in: overlay) as? NSButton)
         retry.performClick(nil)

@@ -499,11 +499,13 @@ private extension GitHubReadAdapter {
             store: store
         )
         let startedAt = ContinuousClock.now
+        var receivedResponse: GitHubResponseMetadata?
         do {
             let graphQLResponse = try await client.fetch(query: query, cachePolicy: .networkOnly)
             guard let metadata = metadataBox.take() else { throw GitHubReadError.malformedResponse }
             let problems = graphQLResponse.errors?.map(\.gitXProblem) ?? []
             let response = metadata.recognizingThrottle(graphQL: problems.contains { $0.classification == "RATE_LIMITED" })
+            receivedResponse = response
             guard let data = graphQLResponse.data else {
                 if let authorizationError = authorizationError(
                     response: response,
@@ -548,7 +550,7 @@ private extension GitHubReadAdapter {
         } catch is CancellationError {
             throw CancellationError()
         } catch let error as GitHubReadError {
-            await recordResponseMetadata(from: error)
+            await recordResponseMetadata(from: error, fallback: receivedResponse)
             logger.error("operation=\(Query.operationName, privacy: .public) failure=\(error.errorDescription ?? "unknown", privacy: .public)")
             throw error
         } catch {
@@ -557,7 +559,7 @@ private extension GitHubReadAdapter {
                 metadata: metadata,
                 credentialSource: credential.source
             )
-            await recordResponseMetadata(from: classified)
+            await recordResponseMetadata(from: classified, fallback: metadata)
             logger.error("operation=\(Query.operationName, privacy: .public) failure=transport status=\(metadata?.statusCode ?? 0)")
             throw classified
         }
@@ -672,7 +674,7 @@ private extension GitHubReadAdapter {
         await sessionGate.recordSuccessfulRequest(permit)
     }
 
-    func recordResponseMetadata(from error: GitHubReadError) async {
+    func recordResponseMetadata(from error: GitHubReadError, fallback: GitHubResponseMetadata? = nil) async {
         let metadata: GitHubResponseMetadata?
         let assumesThrottle: Bool
         switch error {
@@ -687,7 +689,7 @@ private extension GitHubReadAdapter {
             metadata = response
             assumesThrottle = false
         default:
-            metadata = nil
+            metadata = fallback
             assumesThrottle = false
         }
         guard let metadata, let expectedCredential else { return }

@@ -363,6 +363,10 @@ actor ForgeCredentialCooldownRegistry {
     func register(_ cooldown: ForgeCredentialCooldown) async {
         await sessionGate.recordCooldown(for: cooldown.credential, until: cooldown.deadline)
     }
+
+    func waitingDeadline(for credential: ForgeCredentialReference, at date: Date) async -> Date? {
+        await sessionGate.waitingCooldownDeadline(for: credential, at: date)
+    }
 }
 
 nonisolated enum RepositoryForgeOverlayLoadError: Error, Equatable, Sendable {
@@ -615,7 +619,7 @@ actor RepositoryForgeOverlayLoader {
                 if let reportedDeadline {
                     await context.cooldowns.register(ForgeCredentialCooldown(credential: credential, deadline: reportedDeadline))
                 }
-                activeDeadline = await context.cooldowns.activeDeadline(for: credential, at: now())
+                activeDeadline = await context.cooldowns.waitingDeadline(for: credential, at: now())
             }
             if let activeDeadline {
                 return RepositoryForgeOverlayLoadError.rateLimited(until: activeDeadline)

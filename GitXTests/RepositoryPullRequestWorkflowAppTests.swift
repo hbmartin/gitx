@@ -3307,7 +3307,9 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         let fixture = try PullRequestAppFixture()
         let entry = try RepositoryForgeCloneCatalog.Entry(repository: fixture.repository, relationship: .owned)
         let otherID = try ForgeAccountID(forge: fixture.repository.forge, value: "other-account")
+        let completeID = try ForgeAccountID(forge: fixture.repository.forge, value: "complete-account")
         let catalogs = try [
+            RepositoryForgeCloneCatalog(accountID: completeID, accountDisplayName: "Complete", repositories: [entry]),
             RepositoryForgeCloneCatalog(
                 accountID: otherID, accountDisplayName: "Paused", repositories: [], completeness: .rateLimited(until: nil)
             ),
@@ -3322,16 +3324,61 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         let accounts = try XCTUnwrap(descendant("GitX.Clone.Account", in: view) as? NSPopUpButton)
         let status = try XCTUnwrap(descendant("GitX.Clone.CatalogStatus", in: view) as? NSTextField)
         let rows = try XCTUnwrap(descendant("GitX.Clone.Repositories", in: view) as? NSTableView)
-        XCTAssertEqual(accounts.itemTitles, ["Paused (Incomplete)", "Partial (Incomplete)"])
-        XCTAssertEqual(accounts.indexOfSelectedItem, 1)
+        let destination = try XCTUnwrap(descendant("GitX.Clone.Destination", in: view) as? NSTextField)
+        let clone = try XCTUnwrap(descendant("GitX.Clone.Submit", in: view) as? NSButton)
+        destination.stringValue = NSTemporaryDirectory()
+        XCTAssertEqual(accounts.itemTitles, ["Complete", "Paused (Incomplete)", "Partial (Incomplete)"])
+        XCTAssertEqual(accounts.indexOfSelectedItem, 0)
+        XCTAssertTrue(status.isHidden)
+        accounts.selectItem(at: 2)
+        try NSApp.sendAction(XCTUnwrap(accounts.action), to: accounts.target, from: accounts)
+        view.layoutSubtreeIfNeeded()
+        XCTAssertFalse(status.isHidden)
+        XCTAssertGreaterThan(status.frame.width, 500)
+        XCTAssertGreaterThanOrEqual(status.frame.height, status.fittingSize.height)
         XCTAssertEqual(rows.numberOfRows, 1)
+        XCTAssertTrue(clone.isEnabled)
         XCTAssertTrue(status.stringValue.contains("Reopen the clone picker after"))
         try attachScreenshot(of: window, named: "GitHub Clone - Partial Catalog")
 
-        accounts.selectItem(at: 0)
+        accounts.selectItem(at: 1)
         try NSApp.sendAction(XCTUnwrap(accounts.action), to: accounts.target, from: accounts)
         XCTAssertEqual(rows.numberOfRows, 0)
+        XCTAssertEqual(rows.selectedRow, -1)
+        XCTAssertFalse(clone.isEnabled)
         XCTAssertTrue(status.stringValue.contains("Reopen the clone picker to try again."))
+    }
+
+    func testEmptyCloneCatalogExplainsEachAccountsNextStep() throws {
+        let fixture = try PullRequestAppFixture()
+        let otherID = try ForgeAccountID(forge: fixture.repository.forge, value: "other-account")
+        let now = Date(timeIntervalSince1970: 1000)
+        let deadline = now.addingTimeInterval(60)
+        let catalogs = try [
+            RepositoryForgeCloneCatalog(
+                accountID: fixture.accountID, accountDisplayName: "Paused", repositories: [], completeness: .rateLimited(until: deadline)
+            ),
+            RepositoryForgeCloneCatalog(
+                accountID: otherID, accountDisplayName: "Work", repositories: [], completeness: .accessRejected
+            ),
+        ]
+        let error = RepositoryForgeCloneCatalogUnavailable(catalogs: catalogs, evaluatedAt: now)
+        let reason = try XCTUnwrap(error.recoverySuggestion)
+        XCTAssertTrue(reason.contains("Paused — Repository list incomplete. Reopen the clone picker after"))
+        XCTAssertTrue(reason.contains("Work — GitX couldn’t access repositories"))
+        XCTAssertTrue(reason.contains("in Settings"))
+        let alert = NSAlert(error: error)
+        alert.layout()
+        XCTAssertEqual(alert.informativeText, reason)
+        try attachScreenshot(of: alert.window, named: "GitHub Clone - Account Failures")
+        XCTAssertEqual(
+            RepositoryForgeCloneCatalogPresenter.notice(for: .rateLimited(until: deadline), at: deadline),
+            RepositoryForgeCloneCatalogPresenter.notice(for: .rateLimited(until: nil), at: now)
+        )
+        let offline = try XCTUnwrap(RepositoryForgeCloneCatalogPresenter.notice(for: .offline, at: now))
+        XCTAssertTrue(offline.contains("Reconnect"))
+        let failed = try XCTUnwrap(RepositoryForgeCloneCatalogPresenter.notice(for: .loadFailed, at: now))
+        XCTAssertTrue(failed.contains("Reopen the clone picker to try again"))
     }
 
     @MainActor

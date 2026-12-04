@@ -285,7 +285,14 @@ public struct GitHubRateLimitMetadata: Equatable, Sendable {
     }
 
     public func cooldownDeadline(statusCode: Int, now: Date, confirmed: Bool = false) -> Date? {
-        throttleDisposition(statusCode: statusCode, now: now, confirmed: confirmed).deadline
+        if let deadline = throttleDisposition(statusCode: statusCode, now: now, confirmed: confirmed).deadline {
+            return deadline
+        }
+        // Quota metadata governs the next request independently of this response's outcome.
+        guard statusCode != 401, remaining == 0, GitHubCheckedTime.isFinite(now),
+              let resetAt, GitHubCheckedTime.isFinite(resetAt), resetAt > now
+        else { return nil }
+        return resetAt
     }
 
     public func credentialCooldown(

@@ -420,6 +420,21 @@ final class GitHubAuthorizationTests: XCTestCase {
         }
     }
 
+    func testOrdinaryFailuresPreserveClassificationAndRecordOnlyFutureExhaustion() {
+        let reset = Date(timeIntervalSince1970: 4000)
+        for status in [401, 404, 422, 503] {
+            for resetHeader in [nil, "900", "4000"] as [String?] {
+                var headers = ["X-RateLimit-Remaining": "0"]
+                headers["X-RateLimit-Reset"] = resetHeader
+                let quota = GitHubRateLimitParser.parse(statusCode: status, headers: headers, receivedAt: now)
+                XCTAssertEqual(quota.throttleDisposition(statusCode: status, now: now), .notThrottled)
+                XCTAssertEqual(quota.cooldownDeadline(statusCode: status, now: now), status != 401 && resetHeader == "4000" ? reset : nil)
+            }
+        }
+        let maintenance = GitHubRateLimitParser.parse(statusCode: 503, headers: ["Retry-After": "60"], receivedAt: now)
+        XCTAssertNil(maintenance.cooldownDeadline(statusCode: 503, now: now))
+    }
+
     func testRateLimitParserFailsIndividualMalformedFieldsClosed() {
         let metadata = GitHubRateLimitParser.parse(
             statusCode: 429,

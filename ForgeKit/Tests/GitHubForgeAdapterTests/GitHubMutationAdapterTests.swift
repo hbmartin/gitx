@@ -984,6 +984,29 @@ final class GitHubMutationAdapterTests: XCTestCase {
         )
     }
 
+    func testWaitingCooldownDeadlineRemainsVisibleOfflineUntilExpiry() async throws {
+        let credential = try makeAuthentication().credential.reference
+        let other = try ForgeCredentialReference(
+            accountID: credential.accountID,
+            credentialID: ForgeCredentialID("independent-quota"),
+            generation: ForgeCredentialGeneration(1)
+        )
+        let gate = GitHubMutationSessionGate()
+        let now = Date(timeIntervalSince1970: 100)
+        let deadline = now.addingTimeInterval(60)
+        await gate.recordCooldown(for: credential, until: deadline)
+        await gate.setOffline(true)
+
+        let current = await gate.waitingCooldownDeadline(for: credential, at: now)
+        let independent = await gate.waitingCooldownDeadline(for: other, at: now)
+        let expired = await gate.waitingCooldownDeadline(for: credential, at: deadline)
+        let admitted = await gate.admitRequest(for: credential, at: now)
+        XCTAssertEqual(current, deadline)
+        XCTAssertNil(independent)
+        XCTAssertNil(expired)
+        XCTAssertEqual(admitted, .offline)
+    }
+
     func testCredentialSessionGatePublishesExactCredentialCooldownTransitions() async throws {
         let credential = try makeAuthentication().credential.reference
         let gate = GitHubMutationSessionGate()
@@ -3508,7 +3531,12 @@ final class GitHubMutationAdapterTests: XCTestCase {
             }
         }
 
-        for status in [408, 503] {
+        let reset = Date(timeIntervalSince1970: 4_100_000_000)
+        for (status, quotaHeaders, expected) in [
+            (408, [:], ForgeMutationEnvironment.available),
+            (503, ["Retry-After": "60"], .available),
+            (503, ["X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "4100000000"], .rateLimited(until: reset)),
+        ] {
             let gate = GitHubMutationSessionGate()
             install(MutationResponseQueue([
                 .graphQL("GitHubPullRequestCreationPreflight", fixtures.creationPreflight()),
@@ -3516,7 +3544,7 @@ final class GitHubMutationAdapterTests: XCTestCase {
                     "GitHubCreatePullRequest",
                     ["message": "ambiguous"],
                     statusCode: status,
-                    headers: ["Content-Type": "application/json"]
+                    headers: quotaHeaders.merging(["Content-Type": "application/json"]) { original, _ in original }
                 ),
             ]))
 
@@ -3534,7 +3562,7 @@ final class GitHubMutationAdapterTests: XCTestCase {
                 for: authentication.credential.reference,
                 at: Date()
             )
-            XCTAssertEqual(environment, .available)
+            XCTAssertEqual(environment, expected)
         }
     }
 
