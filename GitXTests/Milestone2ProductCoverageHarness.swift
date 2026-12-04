@@ -267,8 +267,27 @@
                 let immediate = await matchesCompositionError(.rateLimitedRetryAvailable) {
                     _ = try await service.editPullRequest(accountID: fixture.accountID, edit: edit)
                 }
-                return create && update && sync && immediate
+                return try create && update && sync && immediate && multipleTemplateChoicesArePreserved(fixture)
             }
+        }
+
+        private static func multipleTemplateChoicesArePreserved(_ fixture: HarnessPullRequestFixture) throws -> Bool {
+            let templates = try [
+                ForgePullRequestTemplate(path: ForgeFilePath(".github/PULL_REQUEST_TEMPLATE/feature.md"), bodyMarkdown: "Feature"),
+                ForgePullRequestTemplate(path: ForgeFilePath(".github/PULL_REQUEST_TEMPLATE/bug_fix.md"), bodyMarkdown: "Bug fix"),
+            ]
+            let preparation = try RepositoryPullRequestCreationPreparation(
+                accountID: fixture.accountID,
+                repository: fixture.repository,
+                base: fixture.base,
+                head: fixture.head,
+                branchAlreadyPushed: true,
+                templates: templates
+            )
+            let choices = try preparation.initialForms()
+            return choices.selectedTemplateIndex == 0
+                && choices.templateNames == ["bug fix", "feature"]
+                && choices.forms.map(\.bodyMarkdown) == ["Bug fix", "Feature"]
         }
 
         private static func matchesCompositionError(

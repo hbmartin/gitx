@@ -908,14 +908,7 @@
                 && mutationContext.sessionGate === services.githubMutationState.sessionGate
 
             let success = metadata(statusCode: 200, receivedAt: fixture.now)
-            let rejected = GitHubMutationError.authoritative(
-                [GitHubMutationProblem(authoritativeMessage: "Review is no longer actionable")], success
-            )
-            let displayedFailure = await RepositoryPullRequestReviewProductionService.mutationFailure(
-                rejected, context: mutationContext, at: fixture.now
-            )
-            guard displayedFailure as? RepositoryPullRequestReviewServiceError == .authoritative("Review is no longer actionable")
-            else { return false }
+            guard await reviewMutationFailuresArePreserved(context: mutationContext, at: fixture.now) else { return false }
             await provider.recordSuccess(success, context: mutationContext)
             let promotionLedger = await services.githubMutationState
                 .promotionLedger(for: fixture.account)
@@ -1399,6 +1392,31 @@
 
         // MARK: Proof helpers
 
+        private static func reviewMutationFailuresArePreserved(
+            context: ForgeGitHubPullRequestReviewMutationContext,
+            at date: Date
+        ) async -> Bool {
+            let response = metadata(statusCode: 422, receivedAt: date)
+            let rejected = GitHubMutationError.authoritative(
+                [GitHubMutationProblem(authoritativeMessage: "Review is no longer actionable")], response
+            )
+            let missingProblem = GitHubMutationError.authoritative([], response)
+            let immediateRetry = metadata(statusCode: 429, headers: ["Retry-After": "0"], receivedAt: date)
+            let cases: [(GitHubMutationError, RepositoryPullRequestReviewServiceError)] = [
+                (rejected, .authoritative("Review is no longer actionable")),
+                (missingProblem, .authoritative(missingProblem.localizedDescription)),
+                (.rateLimited(immediateRetry), .rateLimitedRetryAvailable),
+                (.authorizationMismatch, .stalePullRequest),
+                (.capabilityUnavailable, .unavailable),
+                (.transportFailure, .authoritative(GitHubMutationError.transportFailure.localizedDescription)),
+            ]
+            for (error, expected) in cases {
+                let mapped = await RepositoryPullRequestReviewProductionService.mutationFailure(error, context: context, at: date)
+                guard mapped as? RepositoryPullRequestReviewServiceError == expected else { return false }
+            }
+            return true
+        }
+
         private static func cancelledCloneResponseQuotaProof(
             _ fixture: CompositionCoverageFixture,
             environment: CompositionCoverageEnvironment
@@ -1431,6 +1449,16 @@
         ) async throws -> Bool {
             let keychain = environment.keychain
             let entry = try RepositoryForgeCloneCatalog.Entry(repository: fixture.repository, relationship: .owned)
+            do {
+                let alternateForge = try ForgeIdentity(kind: .gitLab, origin: ForgeOrigin(host: "gitlab.example"))
+                let unrelatedID = try ForgeAccountID(forge: alternateForge, value: "unrelated")
+                _ = try RepositoryForgeCloneCatalog(
+                    accountID: unrelatedID, accountDisplayName: "Unrelated", repositories: [entry], requiresCredentialVerification: true
+                )
+                return false
+            } catch ForgePullRequestWorkflowError.mismatchedForge {
+                // Read-only display still requires the catalog and its rows to belong to the same Forge.
+            }
             let store = environment.services.accountStore
             let otherID = try ForgeAccountID(forge: fixture.accountID.forge, value: "unaffected-keychain-account")
             let deadline = fixture.now.addingTimeInterval(60)
