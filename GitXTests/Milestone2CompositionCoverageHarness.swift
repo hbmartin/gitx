@@ -49,8 +49,17 @@
                 let scopeRetry = await loggedProof("classic-credential-scope-retry") {
                     try await classicCredentialScopeRetryProof(fixture, environment: environment)
                 }
+                let cancelledQuota = await loggedProof("cancelled-clone-response-quota") {
+                    try await cancelledCloneResponseQuotaProof(fixture, environment: environment)
+                }
+                let pageFailures = await loggedProof("clone-page-failure-causes") {
+                    try await clonePageFailureCauseProof(fixture, environment: environment)
+                }
+                let keychainRecheck = await loggedProof("clone-keychain-recheck") {
+                    try await cloneKeychainRecheckProof(fixture, environment: environment)
+                }
                 await environment.cleanup()
-                return bitProof([state, provider, loader, service, classic, scopeRetry])
+                return bitProof([state, provider, loader, service, classic, scopeRetry, cancelledQuota, keychainRecheck, pageFailures])
             } catch {
                 NSLog("[M2CompositionCoverage] setup failed: %@", error.localizedDescription)
                 return 0
@@ -77,6 +86,7 @@
                     } catch let error as RepositoryForgeCloneCatalogUnavailable {
                         return error.catalogs.map(\.accountID) == [fixture.accountID]
                             && error.catalogs.allSatisfy { $0.repositories.isEmpty }
+                            && error.catalogs.first?.completeness == .credentialChanged
                     }
                 }
                 await environment.cleanup()
@@ -720,7 +730,8 @@
                 credential: fixture.credential,
                 authorization: authorization,
                 readAdapter: readAdapter,
-                mutationAdapter: mutationAdapter
+                mutationAdapter: mutationAdapter,
+                sessionGate: services.githubMutationState.sessionGate
             )
             let success = metadata(statusCode: 200, receivedAt: fixture.now)
             await provider.recordSuccess(success, context: context)
@@ -894,6 +905,7 @@
                 && authorization.explicitConfirmation != nil
                 && mutationContext.readAdapter is GitHubReadAdapter
                 && mutationContext.mutationAdapter is GitHubMutationAdapter
+                && mutationContext.sessionGate === services.githubMutationState.sessionGate
 
             let success = metadata(statusCode: 200, receivedAt: fixture.now)
             await provider.recordSuccess(success, context: mutationContext)
@@ -1379,6 +1391,126 @@
 
         // MARK: Proof helpers
 
+        private static func cancelledCloneResponseQuotaProof(
+            _ fixture: CompositionCoverageFixture,
+            environment: CompositionCoverageEnvironment
+        ) async throws -> Bool {
+            let factory = environment.services.githubReadAdapterFactory
+            let loader = ForgeGitHubCloneCatalogLoader(adapterFactory: factory, now: { fixture.now }) { _, request in
+                guard let url = request.url,
+                      let response = HTTPURLResponse(url: url, statusCode: 429, httpVersion: nil, headerFields: ["Retry-After": "60"])
+                else { throw CompositionCoverageError.expected }
+                withUnsafeCurrentTask { $0?.cancel() }
+                return (Data(), response)
+            }
+            let task = Task { try await loader.repositories(account: fixture.account, credential: fixture.credential) }
+            do {
+                _ = try await task.value
+                return false
+            } catch is CancellationError {
+                let retry = ForgeGitHubCloneCatalogLoader(adapterFactory: factory, now: { fixture.now }) { _, _ in
+                    throw CompositionCoverageError.expected
+                }
+                let load = try await retry.repositories(account: fixture.account, credential: fixture.credential)
+                await factory.sessionGate.recordCooldown(for: fixture.credential, until: nil)
+                return load.entries.isEmpty && load.completeness == .rateLimited(until: fixture.now.addingTimeInterval(60))
+            }
+        }
+
+        private static func cloneKeychainRecheckProof(
+            _ fixture: CompositionCoverageFixture,
+            environment: CompositionCoverageEnvironment
+        ) async throws -> Bool {
+            let keychain = environment.keychain
+            let entry = try RepositoryForgeCloneCatalog.Entry(repository: fixture.repository, relationship: .owned)
+            let store = environment.services.accountStore
+            let otherID = try ForgeAccountID(forge: fixture.accountID.forge, value: "unaffected-keychain-account")
+            try await store.addPersonalAccessToken(
+                accountID: otherID, login: "other", credentialID: ForgeCredentialID("other-keychain-account"),
+                kind: .fineGrained, token: Data("other-test-token".utf8), expiresAt: nil
+            )
+            let service = RepositoryForgeCloneProductionService(loader: environment.loader, loaderFactory: { _ in
+                CompositionCloneCatalogLoader { account in
+                    if account.id == fixture.accountID {
+                        keychain.setUnavailableRead(for: fixture.accountID)
+                    }
+                    return ForgeGitHubCloneCatalogLoad(entries: [entry], completeness: .complete)
+                }
+            })
+            defer { keychain.setUnavailableRead(for: nil) }
+            let catalogs = try await service.cloneCatalogs()
+            let affected = catalogs.first { $0.accountID == fixture.accountID }
+            let independent = catalogs.first { $0.accountID == otherID }
+            guard affected?.repositories == [entry], affected?.requiresCredentialVerification == true,
+                  independent?.repositories == [entry], independent?.requiresCredentialVerification == false
+            else { return false }
+
+            keychain.setUnavailableRead(for: nil)
+            let recoveredService = RepositoryForgeCloneProductionService(loader: environment.loader, loaderFactory: { _ in
+                CompositionCloneCatalogLoader { _ in ForgeGitHubCloneCatalogLoad(entries: [entry], completeness: .complete) }
+            })
+            let recovered = try await recoveredService.cloneCatalogs().first { $0.accountID == fixture.accountID }
+            guard recovered?.repositories == [entry], recovered?.requiresCredentialVerification == false else { return false }
+
+            let replacedService = RepositoryForgeCloneProductionService(loader: environment.loader, loaderFactory: { _ in
+                CompositionCloneCatalogLoader { account in
+                    if account.id == fixture.accountID {
+                        try await store.replaceCredential(
+                            expectedReference: fixture.credential, credentialID: ForgeCredentialID("replacement-keychain-token"),
+                            source: .fineGrainedPersonalAccessToken, expiresAt: nil,
+                            secrets: ForgeCredentialSecretMaterial(accessToken: Data("replacement-token".utf8))
+                        )
+                    }
+                    return ForgeGitHubCloneCatalogLoad(entries: [entry], completeness: .complete)
+                }
+            })
+            let replaced = try await replacedService.cloneCatalogs().first { $0.accountID == fixture.accountID }
+            return replaced?.repositories == [] && replaced?.completeness == .credentialChanged
+        }
+
+        private static func clonePageFailureCauseProof(
+            _ fixture: CompositionCoverageFixture,
+            environment: CompositionCoverageEnvironment
+        ) async throws -> Bool {
+            let factory = environment.services.githubReadAdapterFactory
+            let gate = factory.sessionGate
+            let deadline = fixture.now.addingTimeInterval(60)
+            let exhausted = ForgeGitHubCloneCatalogLoader(adapterFactory: factory, now: { fixture.now }) { _, request in
+                guard let url = request.url else { throw CompositionCoverageError.expected }
+                let isFirstPage = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains {
+                    $0.name == "page" && $0.value == "1"
+                } == true
+                let headers = isFirstPage ? ["Link": #"<https://api.github.com/user/repos?page=2>; rel="next""#] : [
+                    "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": String(Int(deadline.timeIntervalSince1970)),
+                ]
+                guard let response = HTTPURLResponse(url: url, statusCode: isFirstPage ? 200 : 503, httpVersion: nil, headerFields: headers)
+                else { throw CompositionCoverageError.expected }
+                let rows = isFirstPage ? Data(#"[{"name":"kept","owner":{"login":"octocat","type":"User"}}]"#.utf8) : Data()
+                return (rows, response)
+            }
+            let limited = try await exhausted.repositories(account: fixture.account, credential: fixture.credential)
+            let recorded = await gate.retainedCooldownDeadline(for: fixture.credential)
+            await gate.recordCooldown(for: fixture.credential, until: nil)
+            guard limited.entries.map(\.repository.name) == ["kept"], limited.completeness == .loadFailed,
+                  limited.retryNotBefore == deadline, recorded == deadline
+            else { return false }
+
+            let networkLoss = ForgeGitHubCloneCatalogLoader(adapterFactory: factory, loadResponse: { _, _ in
+                throw URLError(.networkConnectionLost)
+            })
+            let lost = try await networkLoss.repositories(account: fixture.account, credential: fixture.credential)
+            let malformed = ForgeGitHubCloneCatalogLoader(adapterFactory: factory, loadResponse: { _, request in
+                guard let url = request.url,
+                      let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)
+                else { throw CompositionCoverageError.expected }
+                await gate.setOffline(true)
+                return (Data("malformed catalog".utf8), response)
+            })
+            let failed = try await malformed.repositories(account: fixture.account, credential: fixture.credential)
+            await gate.setOffline(false)
+            return lost.completeness == .connectionLost && failed.completeness == .loadFailed
+        }
+
         private static func metadata(
             statusCode: Int,
             headers: [String: String] = [:],
@@ -1563,6 +1695,7 @@
     private struct CompositionCoverageEnvironment {
         let services: ForgeApplicationServices
         let loader: ForgeApplicationServiceLoader
+        let keychain: CompositionCoverageKeychain
         let root: URL
         let defaultsSuite: String
 
@@ -1644,6 +1777,7 @@
             return Self(
                 services: services,
                 loader: ForgeApplicationServiceLoader { services },
+                keychain: keychain,
                 root: root,
                 defaultsSuite: defaultsSuite
             )
@@ -1676,10 +1810,20 @@
     private final nonisolated class CompositionCoverageKeychain: ForgeCredentialKeychain, @unchecked Sendable {
         private let lock = NSLock()
         private var storage: [String: Data] = [:]
+        private var unavailableAccountKey: String?
+
+        func setUnavailableRead(for accountID: ForgeAccountID?) {
+            lock.lock()
+            defer { lock.unlock() }
+            unavailableAccountKey = accountID.flatMap { try? ForgeAccountStore.keychainAccountKey(for: $0) }
+        }
 
         func data(for accountKey: String) throws -> Data? {
             lock.lock()
             defer { lock.unlock() }
+            if unavailableAccountKey == accountKey {
+                throw ForgeKeychainError.authorizationFailed(operation: .read)
+            }
             return storage[accountKey]
         }
 

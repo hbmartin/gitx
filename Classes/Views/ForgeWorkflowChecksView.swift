@@ -540,7 +540,7 @@ final class ForgeWorkflowChecksView: NSView, NSOutlineViewDataSource, NSOutlineV
     }
 
     private func refreshCooldownState() async {
-        let deadline = await service.cooldowns.activeDeadline(for: service.credential, at: service.now())
+        let deadline = await service.cooldowns.waitingDeadline(for: service.credential, at: service.now())
         guard !Task.isCancelled, cooldownDeadline != deadline else { return }
         cooldownDeadline = deadline
         if deadline != nil {

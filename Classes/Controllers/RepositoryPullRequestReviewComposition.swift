@@ -1595,18 +1595,13 @@ actor RepositoryPullRequestReviewProductionService: RepositoryPullRequestReviewM
         _ error: GitHubMutationError,
         context: ForgeGitHubPullRequestReviewMutationContext
     ) async -> Error {
-        if case .rateLimited = error,
-           let deadline = await context.sessionGate.waitingCooldownDeadline(for: context.credential, at: now())
-        {
-            return RepositoryPullRequestReviewServiceError.rateLimited(until: deadline)
-        }
-        return switch error {
+        switch error {
         case .offline:
             RepositoryPullRequestReviewServiceError.offline
         case let .cooldown(until):
             RepositoryPullRequestReviewServiceError.rateLimited(until: until)
         case let .rateLimited(response):
-            response.rateLimit.cooldownDeadline(statusCode: response.statusCode, now: now(), confirmed: true)
+            await context.sessionGate.reportedThrottle(response, for: context.credential, at: now()).deadline
                 .map(RepositoryPullRequestReviewServiceError.rateLimited(until:))
                 ?? RepositoryPullRequestReviewServiceError.rateLimitedRetryAvailable
         case let .authoritative(problems, _):
