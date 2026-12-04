@@ -908,6 +908,14 @@
                 && mutationContext.sessionGate === services.githubMutationState.sessionGate
 
             let success = metadata(statusCode: 200, receivedAt: fixture.now)
+            let rejected = GitHubMutationError.authoritative(
+                [GitHubMutationProblem(authoritativeMessage: "Review is no longer actionable")], success
+            )
+            let displayedFailure = await RepositoryPullRequestReviewProductionService.mutationFailure(
+                rejected, context: mutationContext, at: fixture.now
+            )
+            guard displayedFailure as? RepositoryPullRequestReviewServiceError == .authoritative("Review is no longer actionable")
+            else { return false }
             await provider.recordSuccess(success, context: mutationContext)
             let promotionLedger = await services.githubMutationState
                 .promotionLedger(for: fixture.account)
@@ -1425,6 +1433,7 @@
             let entry = try RepositoryForgeCloneCatalog.Entry(repository: fixture.repository, relationship: .owned)
             let store = environment.services.accountStore
             let otherID = try ForgeAccountID(forge: fixture.accountID.forge, value: "unaffected-keychain-account")
+            let deadline = fixture.now.addingTimeInterval(60)
             try await store.addPersonalAccessToken(
                 accountID: otherID, login: "other", credentialID: ForgeCredentialID("other-keychain-account"),
                 kind: .fineGrained, token: Data("other-test-token".utf8), expiresAt: nil
@@ -1433,6 +1442,7 @@
                 CompositionCloneCatalogLoader { account in
                     if account.id == fixture.accountID {
                         keychain.setUnavailableRead(for: fixture.accountID)
+                        return ForgeGitHubCloneCatalogLoad(entries: [entry], completeness: .rateLimited(until: deadline))
                     }
                     return ForgeGitHubCloneCatalogLoad(entries: [entry], completeness: .complete)
                 }
@@ -1444,6 +1454,11 @@
             guard affected?.repositories == [entry], affected?.requiresCredentialVerification == true,
                   independent?.repositories == [entry], independent?.requiresCredentialVerification == false
             else { return false }
+            if let affected {
+                let notice = RepositoryForgeCloneCatalogPresenter.notice(for: affected, at: fixture.now)
+                guard notice?.contains("Reopen the clone picker after") == true, notice?.contains("Keychain") == true
+                else { return false }
+            }
 
             keychain.setUnavailableRead(for: nil)
             let recoveredService = RepositoryForgeCloneProductionService(loader: environment.loader, loaderFactory: { _ in
