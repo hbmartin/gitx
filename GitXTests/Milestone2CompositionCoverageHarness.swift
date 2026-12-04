@@ -57,6 +57,36 @@
             }
         }
 
+        @objc
+        static func removedCloneCredentialProof() async -> Bool {
+            do {
+                let fixture = try CompositionCoverageFixture()
+                let environment = try await CompositionCoverageEnvironment.make(fixture: fixture)
+                let result = await loggedProof("removed-clone-credential") {
+                    let store = environment.services.accountStore
+                    let entry = try RepositoryForgeCloneCatalog.Entry(repository: fixture.repository, relationship: .owned)
+                    let service = RepositoryForgeCloneProductionService(loader: environment.loader, loaderFactory: { _ in
+                        CompositionCloneCatalogLoader { account in
+                            try await store.removeAccount(account.id)
+                            return ForgeGitHubCloneCatalogLoad(entries: [entry], completeness: .complete)
+                        }
+                    })
+                    do {
+                        _ = try await service.cloneCatalogs()
+                        return false
+                    } catch let error as RepositoryForgeCloneCatalogUnavailable {
+                        return error.catalogs.map(\.accountID) == [fixture.accountID]
+                            && error.catalogs.allSatisfy { $0.repositories.isEmpty }
+                    }
+                }
+                await environment.cleanup()
+                return result
+            } catch {
+                NSLog("[M2CompositionCoverage] clone credential setup failed: %@", error.localizedDescription)
+                return false
+            }
+        }
+
         /// Runs the Milestone 3 read context in its own task frame. Xcode's
         /// optimized async code generator requires returned existential
         /// contexts to be released before the mutation-context proof begins.
@@ -1632,13 +1662,13 @@
     }
 
     private nonisolated struct CompositionCloneCatalogLoader: ForgeGitHubCloneCatalogLoading {
-        let load: @Sendable (ForgeAccount) throws -> ForgeGitHubCloneCatalogLoad
+        let load: @Sendable (ForgeAccount) async throws -> ForgeGitHubCloneCatalogLoad
 
         func repositories(
             account: ForgeAccount,
             credential _: ForgeCredentialReference
         ) async throws -> ForgeGitHubCloneCatalogLoad {
-            try load(account)
+            try await load(account)
         }
     }
 

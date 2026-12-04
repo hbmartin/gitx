@@ -4,6 +4,16 @@ import XCTest
 #if DEBUG
     @MainActor
     final class Milestone2CompositionCoverageHarnessTests: XCTestCase {
+        func testCloneCatalogDiscardsRowsAfterCredentialRemoval() async {
+            let proof = await withCheckedContinuation { continuation in
+                PBMilestone2CompositionCoverageHarness.removedCloneCredentialProof { proof in
+                    continuation.resume(returning: proof)
+                }
+            }
+
+            XCTAssertTrue(proof)
+        }
+
         func testShippedAsyncCompositionCoverageProof() async {
             let proof = await withCheckedContinuation { continuation in
                 PBMilestone2CompositionCoverageHarness.asynchronousProof { proof in

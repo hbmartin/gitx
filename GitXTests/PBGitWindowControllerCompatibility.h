@@ -133,6 +133,7 @@ NS_ASSUME_NONNULL_BEGIN
 @interface PBMilestone2CompositionCoverageHarness : NSObject
 + (uint64_t)synchronousProof;
 + (void)asynchronousProofWithCompletionHandler:(void (^)(uint64_t proof))completionHandler;
++ (void)removedCloneCredentialProofWithCompletionHandler:(void (^)(BOOL proof))completionHandler;
 + (void)reviewReadProofWithCompletionHandler:(void (^)(uint64_t proof))completionHandler;
 + (void)reviewMutationProofWithCompletionHandler:(void (^)(uint64_t proof))completionHandler;
 + (BOOL)reviewApplicationProofWithRepository:(PBGitRepository *)repository;
