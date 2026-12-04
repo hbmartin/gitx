@@ -53,6 +53,11 @@ final class ForgeIdentityTests: XCTestCase {
         for invalidPort in [0, -1, 65536] {
             XCTAssertThrowsError(try ForgeOrigin(host: "example.com", port: invalidPort))
         }
+        if let url = URL(string: "https://example.com%00.invalid") {
+            XCTAssertThrowsError(try ForgeOrigin(url: url)) {
+                XCTAssertEqual($0 as? ForgeIdentityError, .invalidHost)
+            }
+        }
     }
 
     func testEveryAcceptedOriginHasAReusableValidatedURL() throws {
