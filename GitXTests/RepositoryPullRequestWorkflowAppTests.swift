@@ -3349,7 +3349,7 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         XCTAssertTrue(status.stringValue.contains("Reopen the clone picker to try again."))
     }
 
-    func testEmptyCloneCatalogExplainsEachAccountsNextStep() throws {
+    func testEmptyCloneCatalogExplainsEachAccountsNextStep() async throws {
         let fixture = try PullRequestAppFixture()
         let otherID = try ForgeAccountID(forge: fixture.repository.forge, value: "other-account")
         let now = Date(timeIntervalSince1970: 1000)
@@ -3363,11 +3363,20 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
             ),
         ]
         let error = RepositoryForgeCloneCatalogUnavailable(catalogs: catalogs, evaluatedAt: now)
-        let reason = try XCTUnwrap(error.recoverySuggestion)
+        let presented = expectation(description: "The picker reports the account failures")
+        let controller = ForgeRepositoryCloneApplicationController()
+        var presentedError: Error?
+        controller.present(using: CloneCatalogPresentationFixture(result: .failure(error))) { failure in
+            presentedError = failure
+            presented.fulfill()
+        }
+        await fulfillment(of: [presented], timeout: 1)
+        let displayedError = try XCTUnwrap(presentedError as? RepositoryForgeCloneCatalogUnavailable)
+        let reason = try XCTUnwrap(displayedError.recoverySuggestion)
         XCTAssertTrue(reason.contains("Paused — Repository list incomplete. Reopen the clone picker after"))
         XCTAssertTrue(reason.contains("Work — GitX couldn’t access repositories"))
         XCTAssertTrue(reason.contains("in Settings"))
-        let alert = NSAlert(error: error)
+        let alert = NSAlert(error: displayedError)
         alert.layout()
         XCTAssertEqual(alert.informativeText, reason)
         try attachScreenshot(of: alert.window, named: "GitHub Clone - Account Failures")
@@ -3379,6 +3388,16 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         XCTAssertTrue(offline.contains("Reconnect"))
         let failed = try XCTUnwrap(RepositoryForgeCloneCatalogPresenter.notice(for: .loadFailed, at: now))
         XCTAssertTrue(failed.contains("Reopen the clone picker to try again"))
+    }
+
+    func testCompleteEmptyCloneCatalogReportsTheExistingUnavailableError() async {
+        let presented = expectation(description: "The picker reports that there are no repositories")
+        let controller = ForgeRepositoryCloneApplicationController()
+        controller.present(using: CloneCatalogPresentationFixture(result: .success([]))) { error in
+            XCTAssertEqual(error as? RepositoryPullRequestServiceError, .repositoryUnavailable)
+            presented.fulfill()
+        }
+        await fulfillment(of: [presented], timeout: 1)
     }
 
     @MainActor
@@ -4445,6 +4464,14 @@ private final class RecordingRepositoryRemoteActions: RepositoryRemoteActionCoor
             suppressesPostPushBrowserSuggestion: suppressesPostPushBrowserSuggestion
         ))
         events.forEach { completion?($0) }
+    }
+}
+
+private nonisolated struct CloneCatalogPresentationFixture: RepositoryForgeCloneCatalogServing {
+    let result: Result<[RepositoryForgeCloneCatalog], any Error>
+
+    func cloneCatalogs() async throws -> [RepositoryForgeCloneCatalog] {
+        try result.get()
     }
 }
 
