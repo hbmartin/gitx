@@ -737,12 +737,13 @@ extension ForgeGitHubPullRequestDependencyProvider: ForgeGitHubPullRequestReview
         else {
             throw ForgeGitHubPullRequestCompositionError.capabilityUnavailable(operation)
         }
-        return ForgeGitHubPullRequestReviewMutationContext(
+        return try ForgeGitHubPullRequestReviewMutationContext(
             account: context.account,
             credential: context.credential,
             authorization: context.authorization,
             readAdapter: readAdapter,
-            mutationAdapter: mutationAdapter
+            mutationAdapter: mutationAdapter,
+            sessionGate: await loader.services().githubMutationState.sessionGate
         )
     }
 
@@ -1234,10 +1235,10 @@ private extension GitHubMutationSessionGate {
         at date: Date
     ) -> GitHubThrottleDisposition {
         let throttle = response.rateLimit.throttleDisposition(statusCode: response.statusCode, now: date)
-        if let deadline = throttle.deadline {
+        if let deadline = response.rateLimit.cooldownDeadline(statusCode: response.statusCode, now: date) {
             recordCooldown(for: credential, until: deadline)
         }
-        if throttle != .notThrottled, case let .rateLimited(until) = environment(for: credential, at: date) {
+        if throttle != .notThrottled, let until = waitingCooldownDeadline(for: credential, at: date) {
             return .cooldown(until: until)
         }
         return throttle
@@ -1284,6 +1285,10 @@ final nonisolated class ForgeGitHubCloneCatalogLoader: ForgeGitHubCloneCatalogLo
         session = URLSession(configuration: sessionConfiguration)
     }
 
+    deinit {
+        session.finishTasksAndInvalidate()
+    }
+
     func repositories(
         account: ForgeAccount,
         credential: ForgeCredentialReference
@@ -1301,29 +1306,71 @@ final nonisolated class ForgeGitHubCloneCatalogLoader: ForgeGitHubCloneCatalogLo
             case let .allowed(admission):
                 permit = admission
             case .offline:
-                throw ForgeGitHubPullRequestCompositionError.offline
+                return ForgeGitHubCloneCatalogLoad(entries: Array(entries), completeness: .offline)
             case let .rateLimited(until):
                 logger.notice("Paused clone catalog pagination before page \(page, privacy: .public)")
                 return ForgeGitHubCloneCatalogLoad(entries: Array(entries), completeness: .rateLimited(until: until))
             }
-            let (data, response) = try await readPage(page, credential: credential)
-            let receivedAt = now()
-            let metadata = githubRESTMetadata(response, body: data, receivedAt: receivedAt)
-            let throttle = await gate.recordRESTQuota(metadata, for: credential, at: receivedAt)
-            guard response.statusCode == 200 else {
-                if throttle != .notThrottled {
-                    logger.notice("Clone catalog page \(page, privacy: .public) was throttled")
-                    return ForgeGitHubCloneCatalogLoad(entries: Array(entries), completeness: .rateLimited(until: throttle.deadline))
+            do {
+                let (data, response) = try await readPage(page, credential: credential)
+                try Task.checkCancellation()
+                let receivedAt = now()
+                let metadata = githubRESTMetadata(response, body: data, receivedAt: receivedAt)
+                let throttle = await gate.recordRESTQuota(metadata, for: credential, at: receivedAt)
+                if response.statusCode != 200 {
+                    return failedPage(status: response.statusCode, throttle: throttle, entries: entries)
                 }
-                throw ForgeGitHubPullRequestCompositionError.capabilityUnavailable(.listCloneRepositories)
+                try entries.formUnion(Self.decodeEntries(data, forge: account.id.forge))
+                await gate.recordSuccessfulRequest(permit)
+                guard Self.hasNextPage(response) else {
+                    return ForgeGitHubCloneCatalogLoad(entries: Array(entries), completeness: .complete)
+                }
+                page += 1
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try Task.checkCancellation()
+                let environment = await gate.environment(for: credential, at: now())
+                let completeness = Self.failure(for: error, environment: environment)
+                logger.notice("Clone catalog page \(page, privacy: .public) ended early: \(String(describing: completeness), privacy: .public)")
+                return ForgeGitHubCloneCatalogLoad(
+                    entries: completeness == .accessRejected ? [] : Array(entries),
+                    completeness: completeness
+                )
             }
-            try entries.formUnion(Self.decodeEntries(data, forge: account.id.forge))
-            await gate.recordSuccessfulRequest(permit)
-            guard Self.hasNextPage(response) else {
-                return ForgeGitHubCloneCatalogLoad(entries: Array(entries), completeness: .complete)
-            }
-            page += 1
         }
+    }
+
+    private func failedPage(
+        status: Int,
+        throttle: GitHubThrottleDisposition,
+        entries: Set<RepositoryForgeCloneCatalog.Entry>
+    ) -> ForgeGitHubCloneCatalogLoad {
+        logger.notice("Clone catalog response ended pagination with HTTP \(status, privacy: .public)")
+        if throttle != .notThrottled {
+            return ForgeGitHubCloneCatalogLoad(entries: Array(entries), completeness: .rateLimited(until: throttle.deadline))
+        }
+        if status == 401 || status == 403 {
+            return ForgeGitHubCloneCatalogLoad(entries: [], completeness: .accessRejected)
+        }
+        return ForgeGitHubCloneCatalogLoad(entries: Array(entries), completeness: .loadFailed)
+    }
+
+    static func failure(
+        for error: Error,
+        environment: ForgeMutationEnvironment
+    ) -> RepositoryForgeCloneCatalog.Completeness {
+        if error is ForgeGitHubReadCompositionError ||
+            (error as? ForgeGitHubPullRequestCompositionError) == .currentCredentialRequired
+        {
+            return .accessRejected
+        }
+        if environment == .offline || (error as? URLError)?.code == .notConnectedToInternet ||
+            (error as? ForgeGitHubPullRequestCompositionError) == .offline
+        {
+            return .offline
+        }
+        return .loadFailed
     }
 
     private func readPage(
@@ -1405,36 +1452,46 @@ actor RepositoryForgeCloneProductionService: RepositoryForgeCloneCatalogServing 
             ForgeGitHubReadCredentialAuthority.isGitHubDotCom($0.id.forge)
         }
         let catalogLoader = loaderFactory(services)
-        var catalogs: [RepositoryForgeCloneCatalog] = []
+        var loads: [(ForgeAccount, ForgeGitHubCloneCatalogLoad)] = []
         for account in accounts {
             try Task.checkCancellation()
-            let load = try await catalogLoader.repositories(account: account, credential: account.currentCredential.reference)
+            let credential = account.currentCredential.reference
+            do {
+                try loads.append((account, await catalogLoader.repositories(account: account, credential: credential)))
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try Task.checkCancellation()
+                let environment = await services.githubMutationState.environment(for: credential, now: now())
+                let completeness = ForgeGitHubCloneCatalogLoader.failure(for: error, environment: environment)
+                logger.notice("Continuing clone catalog load after a failed account")
+                loads.append((account, ForgeGitHubCloneCatalogLoad(entries: [], completeness: completeness)))
+            }
+        }
+
+        var catalogs: [RepositoryForgeCloneCatalog] = []
+        for (account, load) in loads {
+            try Task.checkCancellation()
+            let rejected = if load.entries.isEmpty {
+                false
+            } else {
+                (try? await services.accountStore.credentialChange(for: account.id).currentReference)
+                    != account.currentCredential.reference
+            }
             try catalogs.append(RepositoryForgeCloneCatalog(
                 accountID: account.id,
                 accountDisplayName: account.login,
-                repositories: load.entries,
-                completeness: load.completeness
+                repositories: rejected ? [] : load.entries,
+                completeness: rejected ? .accessRejected : load.completeness
             ))
         }
+        try Task.checkCancellation()
         if !catalogs.contains(where: { !$0.repositories.isEmpty }),
-           let error = Self.emptyCatalogThrottle(catalogs, now: now())
+           catalogs.contains(where: { $0.completeness != .complete })
         {
-            throw error
+            throw RepositoryForgeCloneCatalogUnavailable(catalogs: catalogs, evaluatedAt: now())
         }
         logger.notice("Loaded exact-account owned/organization clone catalogs accounts=\(catalogs.count, privacy: .public)")
         return catalogs
-    }
-
-    private static func emptyCatalogThrottle(
-        _ catalogs: [RepositoryForgeCloneCatalog],
-        now: Date
-    ) -> ForgeGitHubPullRequestCompositionError? {
-        var earliest: Date?
-        for catalog in catalogs {
-            guard case let .rateLimited(until) = catalog.completeness else { continue }
-            guard let until, until > now else { return .rateLimitedRetryAvailable }
-            earliest = min(earliest ?? until, until)
-        }
-        return earliest.map(ForgeGitHubPullRequestCompositionError.rateLimited(until:))
     }
 }

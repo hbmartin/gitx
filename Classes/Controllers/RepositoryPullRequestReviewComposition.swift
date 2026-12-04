@@ -204,6 +204,7 @@ nonisolated struct ForgeGitHubPullRequestReviewMutationContext: Sendable {
     let authorization: GitHubMutationAuthorization
     let readAdapter: any ForgeGitHubPullRequestReviewReading
     let mutationAdapter: any ForgeGitHubPullRequestReviewMutationExecuting
+    let sessionGate: GitHubMutationSessionGate
 }
 
 nonisolated protocol ForgeGitHubPullRequestReviewDependencyProviding: Sendable {
@@ -562,7 +563,7 @@ actor RepositoryPullRequestReviewProductionService: RepositoryPullRequestReviewM
             return snapshot
         } catch let error as GitHubMutationError {
             await dependencies.recordFailure(error, context: context)
-            throw map(error)
+            throw await map(error, context: context)
         }
     }
 
@@ -631,7 +632,7 @@ actor RepositoryPullRequestReviewProductionService: RepositoryPullRequestReviewM
             return snapshot
         } catch let error as GitHubMutationError {
             await dependencies.recordFailure(error, context: context)
-            throw map(error)
+            throw await map(error, context: context)
         }
     }
 
@@ -754,7 +755,7 @@ actor RepositoryPullRequestReviewProductionService: RepositoryPullRequestReviewM
             result = try await body(context)
         } catch let error as GitHubMutationError {
             await dependencies.recordFailure(error, context: context)
-            throw map(error)
+            throw await map(error, context: context)
         }
         guard result.ownership.credential == context.credential,
               result.ownership.repository == identity.repository,
@@ -764,7 +765,7 @@ actor RepositoryPullRequestReviewProductionService: RepositoryPullRequestReviewM
             // prove that GitHub rejected the write. Reconcile without retrying.
             let error = GitHubMutationError.outcomeUnknown(result.response)
             await dependencies.recordFailure(error, context: context)
-            throw map(error)
+            throw await map(error, context: context)
         }
         await dependencies.recordSuccess(result.response, context: context)
         return result
@@ -1590,8 +1591,16 @@ actor RepositoryPullRequestReviewProductionService: RepositoryPullRequestReviewM
         return lastWorkspace
     }
 
-    private func map(_ error: GitHubMutationError) -> Error {
-        switch error {
+    private func map(
+        _ error: GitHubMutationError,
+        context: ForgeGitHubPullRequestReviewMutationContext
+    ) async -> Error {
+        if case .rateLimited = error,
+           let deadline = await context.sessionGate.waitingCooldownDeadline(for: context.credential, at: now())
+        {
+            return RepositoryPullRequestReviewServiceError.rateLimited(until: deadline)
+        }
+        return switch error {
         case .offline:
             RepositoryPullRequestReviewServiceError.offline
         case let .cooldown(until):

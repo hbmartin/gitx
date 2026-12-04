@@ -1073,6 +1073,45 @@ final class RepositoryForgeOverlaySessionTests: XCTestCase, @unchecked Sendable 
         XCTAssertEqual(reasons, [.repositoryOpened, .manual])
     }
 
+    func testInFlightThrottleKeepsTheSharedCountdownWhenTheGateGoesOffline() async throws {
+        let credential = try credentialReference()
+        let gate = GitHubMutationSessionGate()
+        let laterDeadline = now.addingTimeInterval(180)
+        let metadata = GitHubResponseMetadata(
+            statusCode: 429,
+            rateLimit: GitHubRateLimitParser.parse(
+                statusCode: 429, headers: ["Retry-After": "60"], receivedAt: now
+            )
+        )
+        let cachedFacts = try facts(description: "Cached")
+        let reader = OverlayReaderDouble(factsMode: .rateLimited(metadata), history: [:]) {
+            await gate.recordCooldown(for: credential, until: laterDeadline)
+            await gate.setOffline(true)
+        }
+        let session = makeSession(
+            reader: reader,
+            cache: OverlayCacheDouble(facts: snapshot(cachedFacts, fetchedAt: now)),
+            cooldowns: ForgeCredentialCooldownRegistry(sessionGate: gate)
+        )
+        defer { session.invalidate() }
+        let stale = expectation(description: "In-flight throttle becomes visible")
+        session.inputDidChange = { input in
+            if input.freshness == .stale(cachedAt: self.now) {
+                stale.fulfill()
+            }
+        }
+        session.start()
+        await fulfillment(of: [stale], timeout: 1)
+
+        XCTAssertEqual(session.factsState.snapshot?.value, cachedFacts)
+        let presentation = ForgeRepositoryStatusPresenter.present(session.currentInput, now: now)
+        XCTAssertEqual(presentation.rateLimitResetAt, laterDeadline)
+        XCTAssertFalse(presentation.isRefreshEnabled)
+        let statusBar = RepositoryStatusBarView(frame: NSRect(x: 0, y: 0, width: 1080, height: 37))
+        statusBar.apply(forge: presentation)
+        try attachScreenshot(of: statusBar, named: "Repository Status - Shared Rate Limit While Offline")
+    }
+
     func testSessionMapsEveryRemainingRefreshFailureToAnActionableDiagnostic() async throws {
         let metadata = GitHubResponseMetadata(
             statusCode: 403,
@@ -1283,7 +1322,8 @@ final class RepositoryForgeOverlaySessionTests: XCTestCase, @unchecked Sendable 
         authentication: ForgeRefreshAuthentication? = nil,
         scheduler: (any RepositoryForgeOverlayScheduling)? = nil,
         networkMonitor: (any RepositoryForgeNetworkMonitoring)? = nil,
-        activity: ForgeOverlayActivity = .otherOpenRepository
+        activity: ForgeOverlayActivity = .otherOpenRepository,
+        cooldowns: ForgeCredentialCooldownRegistry = ForgeCredentialCooldownRegistry()
     ) -> RepositoryForgeOverlaySession {
         let fixedNow = now
         let resolvedAuthentication = authentication ?? .credential(try! credentialReference())
@@ -1292,7 +1332,7 @@ final class RepositoryForgeOverlaySessionTests: XCTestCase, @unchecked Sendable 
             authentication: resolvedAuthentication,
             reader: reader,
             cache: cache,
-            cooldowns: ForgeCredentialCooldownRegistry()
+            cooldowns: cooldowns
         )
         let loader = RepositoryForgeOverlayLoader(
             bootstrap: .ready(repository, context),
@@ -1533,12 +1573,18 @@ private actor OverlayReaderDouble: RepositoryForgeOverlayReading {
 
     private var factsMode: FactsMode
     private let history: [ForgeCommitID: HistoryMode]
+    private let beforeFactsResponse: (@Sendable () async -> Void)?
     private var factsRequests = 0
     private var historyRequests: [ForgeCommitID: Int] = [:]
 
-    init(factsMode: FactsMode, history: [ForgeCommitID: HistoryMode]) {
+    init(
+        factsMode: FactsMode,
+        history: [ForgeCommitID: HistoryMode],
+        beforeFactsResponse: (@Sendable () async -> Void)? = nil
+    ) {
         self.factsMode = factsMode
         self.history = history
+        self.beforeFactsResponse = beforeFactsResponse
     }
 
     private var recordedFactsRequests: [RepositoryForgeOverlayRemoteRequest] = []
@@ -1549,6 +1595,7 @@ private actor OverlayReaderDouble: RepositoryForgeOverlayReading {
     ) async throws -> RepositoryForgeRemoteSnapshot<ForgeRepositoryFacts> {
         factsRequests += 1
         recordedFactsRequests.append(request)
+        await beforeFactsResponse?()
         return switch factsMode {
         case let .success(snapshot): snapshot
         case .offline: throw GitHubReadError.transportFailure

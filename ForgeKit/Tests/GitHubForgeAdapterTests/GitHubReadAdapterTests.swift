@@ -8,6 +8,42 @@ final class GitHubReadAdapterTests: XCTestCase {
         super.tearDown()
     }
 
+    func testOrdinaryReadFailureStillPausesTheExhaustedCredential() async throws {
+        let capture = GitHubRequestCapture()
+        let reset = Date(timeIntervalSince1970: 4_100_000_000)
+        GitHubStubURLProtocol.setHandler { request in
+            _ = capture.record(request)
+            return StubResponse(
+                status: 404,
+                headers: ["X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "4100000000"],
+                body: Data()
+            )
+        }
+        let authentication = try makeAuthentication()
+        let credential = authentication.credential.reference
+        let gate = GitHubMutationSessionGate()
+        let adapter = GitHubReadAdapter(
+            expectedCredential: credential,
+            credentialAuthority: TestGitHubReadCredentialAuthority(authentication: authentication),
+            sessionConfiguration: stubConfiguration(),
+            sessionGate: gate
+        )
+        let repository = try makeRepository()
+
+        do {
+            _ = try await adapter.repositoryFacts(repository: repository)
+            XCTFail("Expected the original transport failure")
+        } catch let error as GitHubReadError {
+            XCTAssertEqual(error, .transportFailure)
+        }
+        let state = await gate.retainedCooldownState(for: credential, at: Date())
+        XCTAssertEqual(state, .waiting(until: reset))
+        await XCTAssertThrowsRateLimit {
+            try await adapter.repositoryFacts(repository: repository)
+        }
+        XCTAssertEqual(capture.requests.count, 1)
+    }
+
     func testGraphQLThrottleUsesAnApplicableResetEvenWithPointsRemaining() async throws {
         let reset = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down) + 3000)
         GitHubStubURLProtocol.setHandler { _ in

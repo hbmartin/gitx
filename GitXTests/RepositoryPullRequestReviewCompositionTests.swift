@@ -953,6 +953,25 @@ final class RepositoryPullRequestReviewCompositionTests: XCTestCase {
         }
     }
 
+    func testImmediateReviewThrottleUsesTheSharedPauseRecordedInFlight() async throws {
+        let fixture = try ReviewCompositionFixture()
+        let metadata = fixture.metadata(statusCode: 403, headers: ["Retry-After": "0"])
+        let deadline = fixture.now.addingTimeInterval(180)
+        let mutation = ReviewMutationAdapterStub(fixture: fixture, failures: [.resolveReviewThread: .rateLimited(metadata)])
+        let harness = try ReviewCompositionHarness(
+            fixture: fixture, mutation: mutation, concurrentCooldownOnFailure: deadline
+        )
+        _ = try await harness.service.loadWorkspace(identity: fixture.identity)
+
+        await assertThrows(RepositoryPullRequestReviewServiceError.rateLimited(until: deadline)) {
+            try await harness.service.setReviewThreadResolution(
+                identity: fixture.identity, threadID: fixture.threadID, mutation: .resolve
+            )
+        }
+        let operations = await mutation.mutationOperations()
+        XCTAssertEqual(operations, [.resolveReviewThread])
+    }
+
     func testThrottledReviewPreflightCanBeRetriedWithoutDispatchingTheFirstMutation() async throws {
         let fixture = try ReviewCompositionFixture()
         let harness = try ReviewCompositionHarness(fixture: fixture)
@@ -1094,6 +1113,7 @@ private struct ReviewCompositionHarness {
         lifecycle: MutationLifecycleSpy? = nil,
         unknownOutcomes: UnknownOutcomeSpy? = nil,
         allowedOperations: Set<ForgeOperation> = [],
+        concurrentCooldownOnFailure: Date? = nil,
         currentBinding: (@Sendable () -> ForgeRepositoryBinding?)? = nil
     ) throws {
         let read = try read ?? ReviewReadAdapterStub(fixture: fixture)
@@ -1102,7 +1122,8 @@ private struct ReviewCompositionHarness {
             fixture: fixture,
             read: read,
             mutation: mutation,
-            allowedOperations: allowedOperations
+            allowedOperations: allowedOperations,
+            concurrentCooldownOnFailure: concurrentCooldownOnFailure
         )
         service = try RepositoryPullRequestReviewProductionService(
             binding: fixture.binding(),
@@ -1772,6 +1793,8 @@ private actor ReviewDependencyProviderStub: ForgeGitHubPullRequestReviewDependen
     private let read: ReviewReadAdapterStub
     private let mutation: ReviewMutationAdapterStub
     private let allowedOperations: Set<ForgeOperation>
+    private let sessionGate = GitHubMutationSessionGate()
+    private let concurrentCooldownOnFailure: Date?
     private var nextMutationContextError: ForgeGitHubPullRequestCompositionError?
     private var mutationOperations: [ForgeOperation] = []
     private var successes = 0
@@ -1781,12 +1804,14 @@ private actor ReviewDependencyProviderStub: ForgeGitHubPullRequestReviewDependen
         fixture: ReviewCompositionFixture,
         read: ReviewReadAdapterStub,
         mutation: ReviewMutationAdapterStub,
-        allowedOperations: Set<ForgeOperation>
+        allowedOperations: Set<ForgeOperation>,
+        concurrentCooldownOnFailure: Date?
     ) {
         self.fixture = fixture
         self.read = read
         self.mutation = mutation
         self.allowedOperations = allowedOperations
+        self.concurrentCooldownOnFailure = concurrentCooldownOnFailure
     }
 
     func reviewReadContext(
@@ -1818,7 +1843,8 @@ private actor ReviewDependencyProviderStub: ForgeGitHubPullRequestReviewDependen
             credential: fixture.credential,
             authorization: fixture.authorization(operation),
             readAdapter: read,
-            mutationAdapter: mutation
+            mutationAdapter: mutation,
+            sessionGate: sessionGate
         )
     }
 
@@ -1834,6 +1860,9 @@ private actor ReviewDependencyProviderStub: ForgeGitHubPullRequestReviewDependen
         context _: ForgeGitHubPullRequestReviewMutationContext
     ) async {
         failures += 1
+        if let concurrentCooldownOnFailure {
+            await sessionGate.recordCooldown(for: fixture.credential, until: concurrentCooldownOnFailure)
+        }
     }
 
     func rejectNextMutationContext(_ error: ForgeGitHubPullRequestCompositionError) {

@@ -2,74 +2,79 @@ import AppKit
 import ForgeKit
 import OSLog // swiftlint:disable:this unused_import
 
-#if GITX_APP_TARGET
-    @MainActor
-    private final class ForgeRepositoryCloneApplicationController {
+@MainActor
+final class ForgeRepositoryCloneApplicationController {
+    #if GITX_APP_TARGET
         static let shared = ForgeRepositoryCloneApplicationController()
+    #endif
 
-        private var catalogTask: Task<Void, Never>?
-        private var cloneTask: Task<Void, Never>?
-        private var sheetController: ForgeRepositoryCloneSheetController?
+    private var catalogTask: Task<Void, Never>?
+    private var cloneTask: Task<Void, Never>?
+    private var sheetController: ForgeRepositoryCloneSheetController?
 
-        func present() {
-            catalogTask?.cancel()
-            let service = ApplicationComposition.shared.forgeCloneServices.service()
-            catalogTask = Task { [weak self] in
-                do {
-                    let catalogs = try await service.cloneCatalogs()
-                    guard let self, !Task.isCancelled else { return }
-                    guard catalogs.contains(where: { !$0.repositories.isEmpty }) else {
-                        throw RepositoryPullRequestServiceError.repositoryUnavailable
-                    }
-                    let controller = ForgeRepositoryCloneSheetController(catalogs: catalogs)
-                    controller.onClone = { [weak self] choice in self?.clone(choice) }
-                    sheetController = controller
-                    if let parent = NSApp.keyWindow {
-                        controller.beginSheet(for: parent)
-                    } else {
-                        controller.showWindow(nil)
-                        controller.window?.makeKeyAndOrderFront(nil)
-                    }
-                    NSApp.activate(ignoringOtherApps: true)
-                } catch is CancellationError {
-                    return
-                } catch {
-                    NSApp.presentError(error)
+    func present(
+        using service: any RepositoryForgeCloneCatalogServing,
+        reportError: @escaping @MainActor (Error) -> Void = { NSApp.presentError($0) }
+    ) {
+        catalogTask?.cancel()
+        catalogTask = Task { [weak self] in
+            do {
+                let catalogs = try await service.cloneCatalogs()
+                guard let self, !Task.isCancelled else { return }
+                guard catalogs.contains(where: { !$0.repositories.isEmpty }) else {
+                    throw RepositoryPullRequestServiceError.repositoryUnavailable
                 }
-            }
-        }
-
-        private func clone(_ choice: RepositoryForgeCloneChoice) {
-            cloneTask?.cancel()
-            let executor = RepositoryForgeCloneExecutor(runner: RepositoryForgeProcessGitRunner())
-            cloneTask = Task { [weak self] in
-                do {
-                    let receipt = try await Task.detached(priority: .userInitiated) {
-                        try executor.clone(choice)
-                    }.value
-                    guard !Task.isCancelled else { return }
-                    NSDocumentController.shared.openDocument(
-                        withContentsOf: receipt.destinationURL,
-                        display: true
-                    ) { _, _, error in
-                        if let error {
-                            NSApp.presentError(error)
-                        }
-                    }
-                    self?.sheetController = nil
-                } catch is CancellationError {
-                    return
-                } catch {
-                    NSApp.presentError(error)
+                let controller = ForgeRepositoryCloneSheetController(catalogs: catalogs)
+                controller.onClone = { [weak self] choice in self?.clone(choice) }
+                sheetController = controller
+                if let parent = NSApp.keyWindow {
+                    controller.beginSheet(for: parent)
+                } else {
+                    controller.showWindow(nil)
+                    controller.window?.makeKeyAndOrderFront(nil)
                 }
+                NSApp.activate(ignoringOtherApps: true)
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                reportError(error)
             }
         }
     }
 
+    private func clone(_ choice: RepositoryForgeCloneChoice) {
+        cloneTask?.cancel()
+        let executor = RepositoryForgeCloneExecutor(runner: RepositoryForgeProcessGitRunner())
+        cloneTask = Task { [weak self] in
+            do {
+                let receipt = try await Task.detached(priority: .userInitiated) {
+                    try executor.clone(choice)
+                }.value
+                guard !Task.isCancelled else { return }
+                NSDocumentController.shared.openDocument(
+                    withContentsOf: receipt.destinationURL,
+                    display: true
+                ) { _, _, error in
+                    if let error {
+                        NSApp.presentError(error)
+                    }
+                }
+                self?.sheetController = nil
+            } catch is CancellationError {
+                return
+            } catch {
+                NSApp.presentError(error)
+            }
+        }
+    }
+}
+
+#if GITX_APP_TARGET
     extension ApplicationController {
         @IBAction @objc(showForgeCloneRepositories:)
         func showForgeCloneRepositories(_: Any?) {
-            ForgeRepositoryCloneApplicationController.shared.present()
+            ForgeRepositoryCloneApplicationController.shared.present(using: ApplicationComposition.shared.forgeCloneServices.service())
         }
     }
 #endif
@@ -148,9 +153,7 @@ final class ForgeRepositoryCloneSheetController: NSWindowController, NSTableView
         guard let contentView = window?.contentView else { return }
 
         let accountLabel = NSTextField(labelWithString: "Account:")
-        accountPopup.addItems(withTitles: catalogs.map { catalog in
-            catalog.completeness == .complete ? catalog.accountDisplayName : "\(catalog.accountDisplayName) (Incomplete)"
-        })
+        accountPopup.addItems(withTitles: catalogs.map(RepositoryForgeCloneCatalogPresenter.accountTitle))
         if let firstWithRows = catalogs.firstIndex(where: { !$0.repositories.isEmpty }) {
             accountPopup.selectItem(at: firstWithRows)
         }
@@ -252,22 +255,12 @@ final class ForgeRepositoryCloneSheetController: NSWindowController, NSTableView
     }
 
     private func applyCatalogSelection() {
-        let message: String
-        switch selectedCatalog?.completeness {
-        case let .rateLimited(until):
-            if let until, until > Date() {
-                let reset = until.formatted(date: .abbreviated, time: .shortened)
-                message = "Repository list incomplete. Reopen the clone picker after \(reset) to load the full list."
-            } else {
-                message = "Repository list incomplete. Reopen the clone picker to try again."
-            }
-        case .complete, nil:
-            message = ""
+        let message = selectedCatalog.flatMap {
+            RepositoryForgeCloneCatalogPresenter.notice(for: $0.completeness, at: Date())
         }
-        catalogStatus.stringValue = message
-        catalogStatus.isHidden = message.isEmpty
+        catalogStatus.stringValue = message ?? ""
+        catalogStatus.isHidden = message == nil
         repositoryTable.reloadData()
-        repositoryTable.deselectAll(nil)
         if !currentEntries.isEmpty {
             repositoryTable.selectRowIndexes([0], byExtendingSelection: false)
         }

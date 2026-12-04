@@ -901,8 +901,12 @@ private extension GitHubMutationAdapter {
                 metadata: metadata,
                 credentialSource: authentication.credential.source
             )
-            if case .rateLimited = classified, let metadata {
-                await recordCooldown(metadata, assumeThrottled: true)
+            if let metadata {
+                if case .rateLimited = classified {
+                    await recordCooldown(metadata, assumeThrottled: true)
+                } else {
+                    await recordCooldown(metadata)
+                }
             }
             throw classified
         }
@@ -977,8 +981,12 @@ private extension GitHubMutationAdapter {
                 metadata: metadata,
                 credentialSource: authentication.credential.source
             )
-            if case .rateLimited = classified, let metadata {
-                await recordCooldown(metadata, assumeThrottled: true)
+            if let metadata {
+                if case .rateLimited = classified {
+                    await recordCooldown(metadata, assumeThrottled: true)
+                } else {
+                    await recordCooldown(metadata)
+                }
             }
             throw classified
         }

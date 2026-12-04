@@ -23,4 +23,6 @@ The Attention Inbox does not request notification permission because it derives 
 
 ADR 0015 adds Actions: read to this envelope for read-only Workflow Run inspection; it does not change the write permissions above.
 
-A successful GitHub response remains usable when it consumes the last quota unit. GitX retains verified scope evidence and repositories already returned. Any pause applies to future requests made with that exact Credential. The clone picker offers the repositories already available, identifies an incomplete account list, and lets the user reopen the picker to load a fresh list. Other Forge Accounts can finish loading with their own Credentials.
+A GitHub response retains its result when it reports exhausted quota. GitX retains verified scope evidence, and an applicable future reset pauses subsequent requests made with that exact Credential. A credential rejection retains its authentication meaning.
+
+A Clone Catalog can retain completed pages after rate limiting, lost connectivity, or a temporary failure. Other Forge Accounts can finish independently when connectivity permits. Confirmed access rejection or Credential replacement invalidates that account’s catalog. The picker explains incomplete lists and loads a fresh catalog when reopened. If no repositories are available after an incomplete load, one alert identifies the affected Forge Accounts and their next steps.

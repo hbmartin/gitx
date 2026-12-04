@@ -4349,7 +4349,7 @@
     {
       "id": "FORGE-001",
       "family": "Credential cooldown and Checks presentation",
-      "invariant": "A Checks throttle preserves classification and registers only a future deadline for the same credential. An exhausted quota honors the applicable reset. With quota remaining, explicit Retry-After takes precedence, including zero for immediate manual retry. A GraphQL RATE_LIMITED response without Retry-After or secondary evidence honors a usable quota reset. Other confirmed throttles without a deadline use a fallback anchored to receipt. Elapsed deadlines never rearm. Rate limits and supersession from capability discovery stop the inspection. Shared status owns the live deadline. Partial steps survive a later page failure and explain when manual retry is possible. Overlay and review preserve manual retry, authentication failures retain their classification, and successful REST pages remain usable when they exhaust quota. Clone catalog paging preserves completed rows and independently loads other credentials.",
+      "invariant": "A Checks throttle preserves classification and registers only a future deadline for the same credential. An exhausted quota honors the applicable reset. With quota remaining, explicit Retry-After takes precedence, including zero for immediate manual retry. A GraphQL RATE_LIMITED response without Retry-After or secondary evidence honors a usable quota reset. Other confirmed throttles without a deadline use a fallback anchored to receipt. Elapsed deadlines never rearm. Rate limits and supersession from capability discovery stop the inspection. Shared status owns the live deadline. Partial steps survive a later page failure and explain when manual retry is possible. Overlay and review preserve manual retry, authentication failures retain their classification, and successful REST pages remain usable when they exhaust quota. Ordinary responses with a future exhausted-quota reset preserve their original result and pause subsequent requests. The overlay and review use the exact Credential’s longest active deadline even when the gate is offline. Clone catalogs preserve completed rows after temporary failures and independently load other credentials.",
       "rootCause": "A primary reset header can outlast a brief secondary throttle, but ignoring it for an ambiguous GraphQL throttle can cause repeated failed requests. A zero Retry-After can be misclassified as a permission failure. Capability fallback can consume control-flow errors, and independent reads can extend a cooldown after a step error is rendered.",
       "sourcePaths": [
         "Classes/Controllers/ForgeWorkflowInspectionService.swift",
@@ -4402,6 +4402,25 @@
           "role": "failure",
           "check": "forgekit",
           "oracle": "An HTTP 401 retains the authentication failure even with exhausted quota metadata and an elapsed, missing, or future reset."
+        },
+        {
+          "source": "ForgeKit/Tests/GitHubForgeAdapterTests/GitHubReadAdapterTests.swift",
+          "identifier": "GitHubForgeAdapterTests/GitHubReadAdapterTests/testOrdinaryReadFailureStillPausesTheExhaustedCredential",
+          "role": "failure",
+          "check": "forgekit",
+          "oracle": "Return ordinary HTTP 404 with an exhausted quota and a future reset. Require the original read error, a shared pause, and no second network request."
+        },
+        {
+          "source": "GitXTests/RepositoryForgeOverlaySessionTests.swift",
+          "identifier": "GitXTests/RepositoryForgeOverlaySessionTests/testInFlightThrottleKeepsTheSharedCountdownWhenTheGateGoesOffline",
+          "role": "failure",
+          "oracle": "Record a longer shared pause and set the gate offline after a load begins. Keep cached facts, show the longer deadline, and disable Refresh."
+        },
+        {
+          "source": "GitXTests/RepositoryPullRequestReviewCompositionTests.swift",
+          "identifier": "GitXTests/RepositoryPullRequestReviewCompositionTests/testImmediateReviewThrottleUsesTheSharedPauseRecordedInFlight",
+          "role": "failure",
+          "oracle": "Record a shared pause before handling a write with Retry-After zero. Surface the active deadline with no automatic retry."
         },
         {
           "source": "GitXTests/RepositoryForgeOverlaySessionTests.swift",

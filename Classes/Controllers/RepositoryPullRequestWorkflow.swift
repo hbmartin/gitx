@@ -862,6 +862,9 @@ nonisolated struct RepositoryForgeCloneCatalog: Hashable, Sendable {
     enum Completeness: Hashable, Sendable {
         case complete
         case rateLimited(until: Date?)
+        case offline
+        case loadFailed
+        case accessRejected
     }
 
     struct Entry: Hashable, Sendable {
@@ -906,6 +909,48 @@ nonisolated struct RepositoryForgeCloneCatalog: Hashable, Sendable {
     private static func isNonemptyPrintable(_ value: String) -> Bool {
         !value.isEmpty && value.unicodeScalars.allSatisfy {
             !CharacterSet.controlCharacters.contains($0)
+        }
+    }
+}
+
+nonisolated struct RepositoryForgeCloneCatalogUnavailable: LocalizedError, Sendable {
+    let catalogs: [RepositoryForgeCloneCatalog]
+    let evaluatedAt: Date
+
+    var errorDescription: String? {
+        "No GitHub repositories are available to clone."
+    }
+
+    var recoverySuggestion: String? {
+        catalogs.compactMap { catalog in
+            RepositoryForgeCloneCatalogPresenter.notice(for: catalog.completeness, at: evaluatedAt).map {
+                "\(catalog.accountDisplayName) — \($0)"
+            }
+        }.joined(separator: "\n\n")
+    }
+}
+
+nonisolated enum RepositoryForgeCloneCatalogPresenter {
+    static func accountTitle(for catalog: RepositoryForgeCloneCatalog) -> String {
+        catalog.completeness == .complete ? catalog.accountDisplayName : "\(catalog.accountDisplayName) (Incomplete)"
+    }
+
+    static func notice(for completeness: RepositoryForgeCloneCatalog.Completeness, at date: Date) -> String? {
+        switch completeness {
+        case .complete:
+            return nil
+        case let .rateLimited(until):
+            if let until, until > date {
+                let reset = until.formatted(date: .abbreviated, time: .shortened)
+                return "Repository list incomplete. Reopen the clone picker after \(reset) to load the full list."
+            }
+            return "Repository list incomplete. Reopen the clone picker to try again."
+        case .offline:
+            return "GitX is offline. Reconnect, then reopen the clone picker to load repositories."
+        case .loadFailed:
+            return "GitX couldn’t load the full repository list. Reopen the clone picker to try again."
+        case .accessRejected:
+            return "GitX couldn’t access repositories for this account. Check its Credential and repository access in Settings, then reopen the clone picker."
         }
     }
 }
