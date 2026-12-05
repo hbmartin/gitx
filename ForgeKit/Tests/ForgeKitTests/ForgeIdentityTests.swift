@@ -61,9 +61,11 @@ final class ForgeIdentityTests: XCTestCase {
     }
 
     func testEveryAcceptedOriginHasAReusableValidatedURL() throws {
-        for host in ["github.com", "例え.テスト", "[::1]"] {
+        for host in ["GitHub.com.", "例え.テスト", "xn--r8jz45g.xn--zckzah", "[::1]"] {
             let origin = try ForgeOrigin(host: host, port: 8443)
             XCTAssertEqual(try ForgeOrigin(url: origin.url), origin)
+            let stored = try JSONEncoder().encode(origin)
+            XCTAssertEqual(try JSONDecoder().decode(ForgeOrigin.self, from: stored), origin)
         }
     }
 
