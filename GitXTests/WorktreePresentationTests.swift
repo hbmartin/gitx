@@ -511,6 +511,7 @@ func establishHandledWorktreeRepairOffer(_ owner: NSWindowController) -> Bool {
                 }
                 controller.close()
             }
+            try await requireForeground(of: window)
             let initial = try fixture.ownershipProof()
             let tree = try XCTUnwrap(origin.service.worktree(forBranch: "refs/heads/topic"))
             XCTAssertTrue(tree.isLocked)

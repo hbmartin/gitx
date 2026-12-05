@@ -1681,6 +1681,29 @@
                 && offline.completeness == .offline && offline.retryNotBefore == deadline
                 && offlineNotice?.contains("Reconnect, then reopen the clone picker after") == true
                 && lostNotice?.contains("Check your connection, then reopen the clone picker after") == true
+                && cloneCatalogNoticeVariants(at: fixture.now, deadline: deadline)
+        }
+
+        private static func cloneCatalogNoticeVariants(at now: Date, deadline: Date) -> Bool {
+            let cases: [(RepositoryForgeCloneCatalog.Completeness, String?)] = [
+                (.complete, nil),
+                (.rateLimited(until: deadline), "Reopen the clone picker after"),
+                (.rateLimited(until: now), "Reopen the clone picker to try again."),
+                (.offline, "Reconnect, then reopen the clone picker after"),
+                (.connectionLost, "Check your connection, then reopen the clone picker after"),
+                (.loadFailed, "couldn’t load the full repository list"),
+                (.accessRejected, "repository access in Settings"),
+                (.credentialChanged, "Credential changed"),
+                (.credentialRemoved, "Credential was removed"),
+                (.invalidStoredCredential, "stored Credential is invalid"),
+            ]
+            return cases.allSatisfy { completeness, expected in
+                let notice = RepositoryForgeCloneCatalogPresenter.notice(
+                    for: completeness, retryNotBefore: deadline, at: now
+                )
+                guard let expected else { return notice == nil }
+                return notice?.contains(expected) == true
+            }
         }
 
         private static func offlineOverlayCooldownProof(
