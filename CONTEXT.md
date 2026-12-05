@@ -122,11 +122,11 @@ The single current authorization for a Forge Account, sourced from a GitHub App,
 _Avoid_: Account, identity
 
 **Credential Cooldown**:
-A temporary pause on future requests made with one Credential after the Forge reports throttling or exhausted quota. The current response retains its own result, and a throttle can leave manual retry available immediately.
+A temporary pause on future requests made with one Credential after the Forge reports throttling or exhausted quota. The pause remains while GitX is offline and can outlast the operation that received the response. The current response retains its own result, and a throttle can leave manual retry available immediately.
 _Avoid_: Repository cooldown, permission denial
 
 **Clone Catalog**:
-A Forge Account’s list of owned and organization repositories available for cloning. An incomplete catalog identifies why some or all repositories could not be loaded.
+A Forge Account’s list of owned and organization repositories available for cloning. An incomplete catalog identifies why some or all repositories could not be loaded. Fetched rows are read-only when GitX cannot verify that the Credential is still current.
 
 **Unverified Write**:
 A repository capability whose write authority cannot be proven from Credential metadata but may be tested by an explicitly confirmed user operation. It is neither verified permission nor automatic authorization.

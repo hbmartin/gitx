@@ -223,6 +223,7 @@ nonisolated struct ForgeGitHubPullRequestMutationContext: Sendable {
     let authorization: GitHubMutationAuthorization
     let readAdapter: any ForgeGitHubPullRequestReading
     let mutationAdapter: any ForgeGitHubPullRequestMutationExecuting
+    let sessionGate: GitHubMutationSessionGate
 }
 
 nonisolated protocol ForgeGitHubPullRequestDependencyProviding: Sendable {
@@ -327,7 +328,8 @@ final nonisolated class ForgeGitHubPullRequestDependencyProvider:
             mutationAdapter: evaluation.services.githubReadAdapterFactory.makeMutationAdapter(
                 for: evaluation.resolution.account.currentCredential.reference,
                 sessionGate: evaluation.services.githubMutationState.sessionGate
-            )
+            ),
+            sessionGate: evaluation.services.githubMutationState.sessionGate
         )
     }
 
@@ -737,13 +739,13 @@ extension ForgeGitHubPullRequestDependencyProvider: ForgeGitHubPullRequestReview
         else {
             throw ForgeGitHubPullRequestCompositionError.capabilityUnavailable(operation)
         }
-        return try ForgeGitHubPullRequestReviewMutationContext(
+        return ForgeGitHubPullRequestReviewMutationContext(
             account: context.account,
             credential: context.credential,
             authorization: context.authorization,
             readAdapter: readAdapter,
             mutationAdapter: mutationAdapter,
-            sessionGate: await loader.services().githubMutationState.sessionGate
+            sessionGate: context.sessionGate
         )
     }
 
@@ -800,18 +802,21 @@ actor RepositoryPullRequestProductionService: RepositoryPullRequestMutationServi
     private let dependencies: any ForgeGitHubPullRequestDependencyProviding
     private let localPreparation: any RepositoryPullRequestLocalPreparationProviding
     private let mutationLifecycle: (any ForgeMutationLifecycleCoordinating)?
+    private let now: @Sendable () -> Date
     private let logger = Logger(subsystem: "com.gitx.gitx", category: "PullRequestApplicationService")
 
     init(
         binding: ForgeRepositoryBinding,
         dependencies: any ForgeGitHubPullRequestDependencyProviding,
         localPreparation: any RepositoryPullRequestLocalPreparationProviding,
-        mutationLifecycle: (any ForgeMutationLifecycleCoordinating)? = nil
+        mutationLifecycle: (any ForgeMutationLifecycleCoordinating)? = nil,
+        now: @escaping @Sendable () -> Date = Date.init
     ) {
         self.binding = binding
         self.dependencies = dependencies
         self.localPreparation = localPreparation
         self.mutationLifecycle = mutationLifecycle
+        self.now = now
     }
 
     func prepareCreation(
@@ -898,7 +903,7 @@ actor RepositoryPullRequestProductionService: RepositoryPullRequestMutationServi
             if let reconciled = try await reconcileCreate(form: form, error: error, context: context) {
                 return reconciled
             }
-            throw Self.map(error)
+            throw await map(error, context: context)
         }
     }
 
@@ -939,7 +944,7 @@ actor RepositoryPullRequestProductionService: RepositoryPullRequestMutationServi
             {
                 return reconciled
             }
-            throw Self.map(error)
+            throw await map(error, context: context)
         }
     }
 
@@ -981,7 +986,7 @@ actor RepositoryPullRequestProductionService: RepositoryPullRequestMutationServi
             return RepositorySyncForkOutcome(plan: plan, serverSummary: summary)
         } catch let error as GitHubMutationError {
             await dependencies.recordFailure(error, context: context)
-            throw Self.map(error)
+            throw await map(error, context: context)
         }
     }
 
@@ -1152,13 +1157,13 @@ actor RepositoryPullRequestProductionService: RepositoryPullRequestMutationServi
         return false
     }
 
-    private static func map(_ error: GitHubMutationError) -> Error {
+    private func map(_ error: GitHubMutationError, context: ForgeGitHubPullRequestMutationContext) async -> Error {
         switch error {
         case .offline:
             ForgeGitHubPullRequestCompositionError.offline
         case let .rateLimited(response):
             ForgeGitHubPullRequestCompositionError.throttled(
-                response.rateLimit.throttleDisposition(statusCode: response.statusCode, now: Date(), confirmed: true)
+                await context.sessionGate.reportedThrottle(response, for: context.credential, at: now())
             ) ?? error
         case let .authoritative(problems, _):
             ForgeGitHubPullRequestCompositionError.authoritative(
@@ -1228,8 +1233,21 @@ private nonisolated func githubRESTMetadata(
     )
 }
 
-private extension GitHubMutationSessionGate {
-    func recordRESTQuota(
+extension GitHubMutationSessionGate {
+    func reportedThrottle(
+        _ response: GitHubResponseMetadata,
+        for credential: ForgeCredentialReference,
+        at date: Date
+    ) -> GitHubThrottleDisposition {
+        let responseDeadline = response.rateLimit.cooldownDeadline(statusCode: response.statusCode, now: date, confirmed: true)
+        let sharedDeadline = waitingCooldownDeadline(for: credential, at: date)
+        if let deadline = [responseDeadline, sharedDeadline].compactMap({ $0 }).max() {
+            return .cooldown(until: deadline)
+        }
+        return .retryAvailable
+    }
+
+    fileprivate func recordRESTQuota(
         _ response: GitHubResponseMetadata,
         for credential: ForgeCredentialReference,
         at date: Date
@@ -1257,9 +1275,22 @@ nonisolated protocol ForgeGitHubCloneCatalogLoading: Sendable {
 nonisolated struct ForgeGitHubCloneCatalogLoad: Sendable {
     let entries: [RepositoryForgeCloneCatalog.Entry]
     let completeness: RepositoryForgeCloneCatalog.Completeness
+    let retryNotBefore: Date?
+
+    init(
+        entries: [RepositoryForgeCloneCatalog.Entry],
+        completeness: RepositoryForgeCloneCatalog.Completeness,
+        retryNotBefore: Date? = nil
+    ) {
+        self.entries = entries
+        self.completeness = completeness
+        self.retryNotBefore = retryNotBefore
+    }
 }
 
 final nonisolated class ForgeGitHubCloneCatalogLoader: ForgeGitHubCloneCatalogLoading, Sendable {
+    typealias PageTransport = @Sendable (URLSession, URLRequest) async throws -> (Data, URLResponse)
+
     private struct RepositoryPayload: Decodable {
         struct Owner: Decodable {
             let login: String
@@ -1273,15 +1304,18 @@ final nonisolated class ForgeGitHubCloneCatalogLoader: ForgeGitHubCloneCatalogLo
     private let adapterFactory: ForgeGitHubReadAdapterFactory
     private let session: URLSession
     private let now: @Sendable () -> Date
+    private let loadResponse: PageTransport
     private let logger = Logger(subsystem: "com.gitx.gitx", category: "ForgeCloneCatalog")
 
     init(
         adapterFactory: ForgeGitHubReadAdapterFactory,
         sessionConfiguration: URLSessionConfiguration = .ephemeral,
-        now: @escaping @Sendable () -> Date = Date.init
+        now: @escaping @Sendable () -> Date = Date.init,
+        loadResponse: @escaping PageTransport = { try await $0.data(for: $1) }
     ) {
         self.adapterFactory = adapterFactory
         self.now = now
+        self.loadResponse = loadResponse
         session = URLSession(configuration: sessionConfiguration)
     }
 
@@ -1313,12 +1347,14 @@ final nonisolated class ForgeGitHubCloneCatalogLoader: ForgeGitHubCloneCatalogLo
             }
             do {
                 let (data, response) = try await readPage(page, credential: credential)
-                try Task.checkCancellation()
                 let receivedAt = now()
                 let metadata = githubRESTMetadata(response, body: data, receivedAt: receivedAt)
                 let throttle = await gate.recordRESTQuota(metadata, for: credential, at: receivedAt)
+                try Task.checkCancellation()
                 if response.statusCode != 200 {
-                    return failedPage(status: response.statusCode, throttle: throttle, entries: entries)
+                    let retryNotBefore = await gate.waitingCooldownDeadline(for: credential, at: now())
+                    try Task.checkCancellation()
+                    return failedPage(status: response.statusCode, throttle: throttle, entries: entries, retryNotBefore: retryNotBefore)
                 }
                 try entries.formUnion(Self.decodeEntries(data, forge: account.id.forge))
                 await gate.recordSuccessfulRequest(permit)
@@ -1330,8 +1366,7 @@ final nonisolated class ForgeGitHubCloneCatalogLoader: ForgeGitHubCloneCatalogLo
                 throw CancellationError()
             } catch {
                 try Task.checkCancellation()
-                let environment = await gate.environment(for: credential, at: now())
-                let completeness = Self.failure(for: error, environment: environment)
+                let completeness = Self.failure(for: error)
                 logger.notice("Clone catalog page \(page, privacy: .public) ended early: \(String(describing: completeness), privacy: .public)")
                 return ForgeGitHubCloneCatalogLoad(
                     entries: completeness == .accessRejected ? [] : Array(entries),
@@ -1344,7 +1379,8 @@ final nonisolated class ForgeGitHubCloneCatalogLoader: ForgeGitHubCloneCatalogLo
     private func failedPage(
         status: Int,
         throttle: GitHubThrottleDisposition,
-        entries: Set<RepositoryForgeCloneCatalog.Entry>
+        entries: Set<RepositoryForgeCloneCatalog.Entry>,
+        retryNotBefore: Date?
     ) -> ForgeGitHubCloneCatalogLoad {
         logger.notice("Clone catalog response ended pagination with HTTP \(status, privacy: .public)")
         if throttle != .notThrottled {
@@ -1353,22 +1389,21 @@ final nonisolated class ForgeGitHubCloneCatalogLoader: ForgeGitHubCloneCatalogLo
         if status == 401 || status == 403 {
             return ForgeGitHubCloneCatalogLoad(entries: [], completeness: .accessRejected)
         }
-        return ForgeGitHubCloneCatalogLoad(entries: Array(entries), completeness: .loadFailed)
+        return ForgeGitHubCloneCatalogLoad(entries: Array(entries), completeness: .loadFailed, retryNotBefore: retryNotBefore)
     }
 
-    static func failure(
-        for error: Error,
-        environment: ForgeMutationEnvironment
-    ) -> RepositoryForgeCloneCatalog.Completeness {
+    static func failure(for error: Error) -> RepositoryForgeCloneCatalog.Completeness {
         if error is ForgeGitHubReadCompositionError ||
             (error as? ForgeGitHubPullRequestCompositionError) == .currentCredentialRequired
         {
             return .accessRejected
         }
-        if environment == .offline || (error as? URLError)?.code == .notConnectedToInternet ||
-            (error as? ForgeGitHubPullRequestCompositionError) == .offline
-        {
+        let networkError = (error as? URLError)?.code
+        if networkError == .notConnectedToInternet || (error as? ForgeGitHubPullRequestCompositionError) == .offline {
             return .offline
+        }
+        if networkError == .networkConnectionLost {
+            return .connectionLost
         }
         return .loadFailed
     }
@@ -1394,7 +1429,7 @@ final nonisolated class ForgeGitHubCloneCatalogLoader: ForgeGitHubCloneCatalogLo
         request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
         request.setValue("GitX-ForgeKit", forHTTPHeaderField: "User-Agent")
         request = try await adapterFactory.authorizedRequest(request, for: credential)
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await loadResponse(session, request)
         guard let response = response as? HTTPURLResponse else {
             throw ForgeGitHubPullRequestCompositionError.malformedCloneCatalog
         }
@@ -1462,8 +1497,7 @@ actor RepositoryForgeCloneProductionService: RepositoryForgeCloneCatalogServing 
                 throw CancellationError()
             } catch {
                 try Task.checkCancellation()
-                let environment = await services.githubMutationState.environment(for: credential, now: now())
-                let completeness = ForgeGitHubCloneCatalogLoader.failure(for: error, environment: environment)
+                let completeness = ForgeGitHubCloneCatalogLoader.failure(for: error)
                 logger.notice("Continuing clone catalog load after a failed account")
                 loads.append((account, ForgeGitHubCloneCatalogLoad(entries: [], completeness: completeness)))
             }
@@ -1472,18 +1506,7 @@ actor RepositoryForgeCloneProductionService: RepositoryForgeCloneCatalogServing 
         var catalogs: [RepositoryForgeCloneCatalog] = []
         for (account, load) in loads {
             try Task.checkCancellation()
-            let rejected = if load.entries.isEmpty {
-                false
-            } else {
-                (try? await services.accountStore.credentialChange(for: account.id).currentReference)
-                    != account.currentCredential.reference
-            }
-            try catalogs.append(RepositoryForgeCloneCatalog(
-                accountID: account.id,
-                accountDisplayName: account.login,
-                repositories: rejected ? [] : load.entries,
-                completeness: rejected ? .accessRejected : load.completeness
-            ))
+            try catalogs.append(await catalog(for: account, load: load, accountStore: services.accountStore))
         }
         try Task.checkCancellation()
         if !catalogs.contains(where: { !$0.repositories.isEmpty }),
@@ -1493,5 +1516,38 @@ actor RepositoryForgeCloneProductionService: RepositoryForgeCloneCatalogServing 
         }
         logger.notice("Loaded exact-account owned/organization clone catalogs accounts=\(catalogs.count, privacy: .public)")
         return catalogs
+    }
+
+    private func catalog(
+        for account: ForgeAccount,
+        load: ForgeGitHubCloneCatalogLoad,
+        accountStore: ForgeAccountStore
+    ) async throws -> RepositoryForgeCloneCatalog {
+        var entries = load.entries
+        var completeness = load.completeness
+        var needsVerification = false
+        if !entries.isEmpty {
+            do {
+                let change = try await accountStore.credentialChange(for: account.id)
+                if change.currentReference != account.currentCredential.reference {
+                    logger.notice("Discarded clone catalog after the local Credential changed")
+                    entries = []
+                    completeness = .credentialChanged
+                }
+            } catch {
+                try Task.checkCancellation()
+                logger.notice("Kept clone catalog read-only after its Credential could not be rechecked")
+                needsVerification = true
+            }
+        }
+        try Task.checkCancellation()
+        return try RepositoryForgeCloneCatalog(
+            accountID: account.id,
+            accountDisplayName: account.login,
+            repositories: entries,
+            completeness: completeness,
+            requiresCredentialVerification: needsVerification,
+            retryNotBefore: completeness == .credentialChanged ? nil : load.retryNotBefore
+        )
     }
 }

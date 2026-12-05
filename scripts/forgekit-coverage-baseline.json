@@ -24,7 +24,7 @@
     "ForgeKit/Sources/ForgeKit/ForgePullRequestWorkflow.swift": 1.0,
     "ForgeKit/Sources/ForgeKit/ForgeReadModels.swift": 1.0,
     "ForgeKit/Sources/ForgeKit/ForgeRefreshPolicy.swift": 0.9927,
-    "ForgeKit/Sources/ForgeKit/ForgeRemoteParser.swift": 0.982,
+    "ForgeKit/Sources/ForgeKit/ForgeRemoteParser.swift": 0.9881,
     "ForgeKit/Sources/ForgeKit/ForgeReviewMutationPolicy.swift": 1.0,
     "ForgeKit/Sources/ForgeKit/ForgeRouting.swift": 0.9849,
     "ForgeKit/Sources/ForgeKit/ForgeSQLitePersistence.swift": 0.9966,

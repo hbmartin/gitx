@@ -420,7 +420,7 @@ final class ForgeWorkflowInspectionService {
 
     private func read<Value>(_ operation: () async throws -> Value) async throws -> Value {
         try Task.checkCancellation()
-        let deadline = await cooldowns.activeDeadline(for: credential, at: now())
+        let deadline = await cooldowns.waitingDeadline(for: credential, at: now())
         try Task.checkCancellation()
         if let deadline {
             throw ForgeWorkflowInspectionError.rateLimited(until: deadline)
