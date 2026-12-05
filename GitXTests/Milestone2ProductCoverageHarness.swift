@@ -267,8 +267,40 @@
                 let immediate = await matchesCompositionError(.rateLimitedRetryAvailable) {
                     _ = try await service.editPullRequest(accountID: fixture.accountID, edit: edit)
                 }
-                return try create && update && sync && immediate && multipleTemplateChoicesArePreserved(fixture)
+                let localRefusal = try await localMutationCooldownProof(
+                    fixture: fixture, preparation: local, now: now, deadline: deadline
+                )
+                return try create && update && sync && immediate && localRefusal && multipleTemplateChoicesArePreserved(fixture)
             }
+        }
+
+        private static func localMutationCooldownProof(
+            fixture: HarnessPullRequestFixture, preparation: HarnessLocalPreparation, now: Date, deadline: Date
+        ) async throws -> Bool {
+            let dependencies = try fixture.dependencies(.failure(.cooldown(until: now.addingTimeInterval(60))))
+            await dependencies.recordConcurrentCooldownOnFailure(until: deadline)
+            let service = try RepositoryPullRequestProductionService(
+                binding: fixture.binding(), dependencies: dependencies, localPreparation: preparation, now: { now }
+            )
+            let forkService = try RepositoryPullRequestProductionService(
+                binding: fixture.forkBinding(), dependencies: dependencies, localPreparation: preparation, now: { now }
+            )
+            let expected = ForgeGitHubPullRequestCompositionError.rateLimited(until: deadline)
+            let form = try fixture.preparation().initialForms().forms[0]
+            let create = await matchesCompositionError(expected) {
+                _ = try await service.createPullRequest(accountID: fixture.accountID, form: form)
+            }
+            let edit = try ForgePullRequestEdit(
+                snapshot: fixture.editableSnapshot(), title: "Updated title", bodyMarkdown: "Updated body"
+            )
+            let update = await matchesCompositionError(expected) {
+                _ = try await service.editPullRequest(accountID: fixture.accountID, edit: edit)
+            }
+            let plan = try fixture.syncPlan()
+            let sync = await matchesCompositionError(expected) {
+                _ = try await forkService.syncFork(accountID: fixture.accountID, plan: plan)
+            }
+            return create && update && sync
         }
 
         private static func multipleTemplateChoicesArePreserved(_ fixture: HarnessPullRequestFixture) throws -> Bool {

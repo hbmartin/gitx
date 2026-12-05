@@ -540,7 +540,7 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
             } catch {
                 XCTAssertEqual(error as? ForgeWorkflowInspectionError, expected.map { .rateLimited(until: $0) } ?? .rateLimitedRetryAvailable)
             }
-            let admittedDeadline = await service.cooldowns.activeDeadline(for: service.credential, at: now)
+            let admittedDeadline = await service.cooldowns.waitingDeadline(for: service.credential, at: now)
             XCTAssertEqual(admittedDeadline, expected)
         }
         XCTAssertEqual(reader.reads.count, 3)
@@ -1129,7 +1129,7 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
                 guard case let .message(message) = node.children.last?.kind else { return false }
                 return message == "Collapse and reopen to try again."
             }
-            let deadline = await service.cooldowns.activeDeadline(for: service.credential, at: now)
+            let deadline = await service.cooldowns.waitingDeadline(for: service.credential, at: now)
             XCTAssertNil(deadline)
             XCTAssertTrue(view.refreshButton.isEnabled)
             XCTAssertEqual(reader.stepReads, 1)

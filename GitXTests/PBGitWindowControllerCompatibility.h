@@ -164,6 +164,13 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)capture;
 @end
 
+@interface PBWelcomeWindowController : NSWindowController
+@property (class, nonatomic, readonly, strong) PBWelcomeWindowController *shared;
+- (void)show;
+- (void)searchChanged:(nullable id)sender;
+- (void)closeWelcome;
+@end
+
 @interface PBWelcomePresentationPolicy : NSObject
 + (BOOL)shouldPresentWithOpenDocumentCount:(NSInteger)openDocumentCount
 						   hasPendingOpens:(BOOL)hasPendingOpens

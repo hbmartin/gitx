@@ -82,7 +82,7 @@ final class ForgeRepositoryCloneApplicationController {
 /// Owned/organization-only GitHub clone browser. The selected account and SSH
 /// transport are always explicit; starred repositories never enter its model.
 @MainActor
-final class ForgeRepositoryCloneSheetController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate {
+final class ForgeRepositoryCloneSheetController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate {
     var onClone: ((RepositoryForgeCloneChoice) -> Void)?
 
     private let catalogs: [RepositoryForgeCloneCatalog]
@@ -121,13 +121,12 @@ final class ForgeRepositoryCloneSheetController: NSWindowController, NSTableView
 
     func selectedChoice(destinationDirectory: URL? = nil) throws -> RepositoryForgeCloneChoice {
         guard let catalog = selectedCatalog,
-              !catalog.requiresCredentialVerification,
-              catalog.repositories.indices.contains(repositoryTable.selectedRow)
+              let entry = selectedClonableEntry,
+              destinationDirectory != nil || !enteredDestination.isEmpty
         else {
             throw RepositoryPullRequestServiceError.repositoryUnavailable
         }
-        let entry = catalog.repositories[repositoryTable.selectedRow]
-        let destination = destinationDirectory ?? URL(fileURLWithPath: destinationField.stringValue, isDirectory: true)
+        let destination = destinationDirectory ?? URL(fileURLWithPath: enteredDestination, isDirectory: true)
         let request = try ForgeCloneRequest(
             accountID: catalog.accountID,
             repository: entry.repository,
@@ -147,13 +146,24 @@ final class ForgeRepositoryCloneSheetController: NSWindowController, NSTableView
         selectedCatalog?.repositories ?? []
     }
 
+    private var selectedClonableEntry: RepositoryForgeCloneCatalog.Entry? {
+        guard let catalog = selectedCatalog, !catalog.requiresCredentialVerification,
+              catalog.repositories.indices.contains(repositoryTable.selectedRow)
+        else { return nil }
+        return catalog.repositories[repositoryTable.selectedRow]
+    }
+
+    private var enteredDestination: String {
+        destinationField.currentEditor()?.string ?? destinationField.stringValue
+    }
+
     private func configure() { // swiftlint:disable:this function_body_length
         guard let contentView = window?.contentView else { return }
 
         let accountLabel = NSTextField(labelWithString: "Account:")
         accountPopup.addItems(withTitles: catalogs.map(RepositoryForgeCloneCatalogPresenter.accountTitle))
-        if let firstWithRows = catalogs.firstIndex(where: { !$0.repositories.isEmpty }) {
-            accountPopup.selectItem(at: firstWithRows)
+        if let initialCatalog = RepositoryForgeCloneCatalogPresenter.initialCatalogIndex(in: catalogs) {
+            accountPopup.selectItem(at: initialCatalog)
         }
         catalogStatus.textColor = .secondaryLabelColor
         catalogStatus.setAccessibilityIdentifier("GitX.Clone.CatalogStatus")
@@ -182,6 +192,7 @@ final class ForgeRepositoryCloneSheetController: NSWindowController, NSTableView
         sshButton.setAccessibilityLabel("Clone using SSH")
 
         let destinationLabel = NSTextField(labelWithString: "Clone into:")
+        destinationField.delegate = self
         destinationField.placeholderString = "Choose a destination folder"
         destinationField.setAccessibilityIdentifier("GitX.Clone.Destination")
         destinationField.setAccessibilityLabel("Clone destination folder")
@@ -248,6 +259,10 @@ final class ForgeRepositoryCloneSheetController: NSWindowController, NSTableView
         updateEligibility()
     }
 
+    func controlTextDidChange(_: Notification) {
+        updateEligibility()
+    }
+
     @objc private func accountChanged(_: Any?) {
         applyCatalogSelection()
     }
@@ -272,6 +287,7 @@ final class ForgeRepositoryCloneSheetController: NSWindowController, NSTableView
         panel.canCreateDirectories = true
         panel.prompt = "Choose"
         guard let window else { return }
+        window.makeFirstResponder(nil)
         panel.beginSheetModal(for: window) { [weak self] response in
             guard response == .OK, let url = panel.url else { return }
             self?.destinationField.stringValue = url.path
@@ -294,9 +310,7 @@ final class ForgeRepositoryCloneSheetController: NSWindowController, NSTableView
     }
 
     private func updateEligibility() {
-        cloneButton.isEnabled = selectedCatalog?.requiresCredentialVerification == false
-            && currentEntries.indices.contains(repositoryTable.selectedRow)
-            && !destinationField.stringValue.isEmpty
+        cloneButton.isEnabled = selectedClonableEntry != nil && !enteredDestination.isEmpty
     }
 
     private func closeSheet() {

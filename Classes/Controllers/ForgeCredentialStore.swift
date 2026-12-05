@@ -3,14 +3,14 @@ import Foundation
 import OSLog // swiftlint:disable:this unused_import
 import Security
 
-nonisolated enum ForgeKeychainOperation: String, Equatable, Sendable {
+nonisolated enum ForgeKeychainOperation: String, Hashable, Sendable {
     case read
     case list
     case write
     case remove
 }
 
-nonisolated enum ForgeKeychainError: Error, Equatable, LocalizedError, Sendable {
+nonisolated enum ForgeKeychainError: Error, Hashable, LocalizedError, Sendable {
     case interactionNotAllowed(operation: ForgeKeychainOperation)
     case authorizationFailed(operation: ForgeKeychainOperation)
     case unexpectedStatus(operation: ForgeKeychainOperation, status: OSStatus)

@@ -4349,9 +4349,10 @@
     {
       "id": "FORGE-001",
       "family": "Credential cooldown, Checks and clone catalogs",
-      "invariant": "A Checks throttle preserves classification and registers only a future deadline for the same credential. An exhausted quota honors the applicable reset. With quota remaining, explicit Retry-After takes precedence, including zero for immediate manual retry. A GraphQL RATE_LIMITED response without Retry-After or secondary evidence honors a usable quota reset. Other confirmed throttles without a deadline use a fallback anchored to receipt. Elapsed deadlines never rearm. Rate limits and supersession from capability discovery stop the inspection. Shared status owns the live deadline. Partial steps survive a later page failure and explain when manual retry is possible. Authentication failures retain their classification and successful REST pages remain usable when they exhaust quota. Ordinary responses with a future exhausted-quota reset preserve their original result and pause subsequent requests. The overlay, Checks, and mutation feedback use the exact Credential’s longest active deadline even while offline. Cancellation preserves quota evidence already received. Clone catalogs preserve completed rows and their retry deadline after temporary failures and independently load other credentials. A failed Keychain recheck makes rows read-only until the picker is reopened. Confirmed removal, replacement or access rejection discards those rows.",
+      "invariant": "A Checks throttle preserves classification and registers only a future deadline for the same credential. An exhausted quota honors the applicable reset. With quota remaining, explicit Retry-After takes precedence, including zero for immediate manual retry. A GraphQL RATE_LIMITED response without Retry-After or secondary evidence honors a usable quota reset. Other confirmed throttles without a deadline use a fallback anchored to receipt. Elapsed deadlines never rearm. Rate limits and supersession from capability discovery stop the inspection. Shared status owns the live deadline. Partial steps survive a later page failure and explain when manual retry is possible. Authentication failures retain their classification and successful REST pages remain usable when they exhaust quota. Ordinary responses with a future exhausted-quota reset preserve their original result and pause subsequent requests. The overlay, Checks, and mutation rate-limit feedback use the exact Credential’s longest active deadline even while offline. Cancellation preserves received quota evidence and permits a validated page to settle only its admitted cooldown generation. Cancelled loads cannot publish rows. Clone catalogs preserve completed rows, the original load failure, and the applicable retry deadline after temporary failures or offline admission. A Keychain read failure makes rows read-only until the picker is reopened. An invalid stored Credential, confirmed removal, replacement, or access rejection discards those rows.",
       "rootCause": "A primary reset header can outlast a brief secondary throttle, but ignoring it for an ambiguous GraphQL throttle can cause repeated failed requests. A zero Retry-After can be misclassified as a permission failure. Capability fallback can consume control-flow errors, and independent reads can extend a cooldown after a step error is rendered.",
       "sourcePaths": [
+        "Classes/Controllers/ForgeCredentialStore.swift",
         "Classes/Controllers/ForgeWorkflowInspectionService.swift",
         "Classes/Controllers/GitHubPullRequestComposition.swift",
         "Classes/Controllers/RepositoryForgeOverlaySession.swift",
@@ -4395,19 +4396,25 @@
           "source": "GitXTests/Milestone2CompositionCoverageHarnessTests.swift",
           "identifier": "GitXTests/Milestone2CompositionCoverageHarnessTests/testShippedAsyncCompositionCoverageProof",
           "role": "failure",
-          "oracle": "Preserve distinct authorization and quota outcomes during scope lookup. For clone pagination, cancel after receiving a 429 and require local refusal on the next request. Preserve completed rows and the retry deadline through an ordinary 503, keep the actual cause of network and decoding failures, and distinguish unavailable Keychain verification from replacement."
+          "oracle": "Preserve distinct authorization and quota outcomes during scope lookup. Cancel after receiving a 429 and require local refusal on the next request. Cancel after a valid 200 and require only its admitted expired pause to clear. Preserve the retry deadline through a 503, connection loss, malformed 200, or offline admission. Distinguish Keychain read failures, invalid records, and verified replacement."
         },
         {
           "source": "GitXTests/Milestone2CompositionCoverageHarnessTests.swift",
           "identifier": "GitXTests/Milestone2CompositionCoverageHarnessTests/testCreateEditAndSyncUseTheSharedCredentialCooldown",
           "role": "failure",
-          "oracle": "Deliver Retry-After zero to each mutation while the same Credential has a longer shared cooldown. Require create, edit and sync to report that deadline."
+          "oracle": "Deliver Retry-After zero and a local cooldown refusal to each mutation while the same Credential has a longer shared cooldown. Require create, edit and sync to report that deadline as a typed rate-limit error."
         },
         {
           "source": "GitXTests/RepositoryPullRequestWorkflowAppTests.swift",
           "identifier": "GitXTests/RepositoryPullRequestSheetAppTests/testClonePickerKeepsUnverifiedRowsReadOnlyAndShowsTheRetryDeadlineForFailedPages",
           "role": "failure",
-          "oracle": "Show fetched rows while verification is unavailable, disable Clone and reject clone request construction. Switch accounts and verify partial rows remain clonable with an applicable retry deadline."
+          "oracle": "Prefer verified rows initially. Show the incomplete-list reason and retry deadline alongside the Keychain notice on read-only rows, disable Clone, and reject clone request construction. Verify partial rows on a verified account remain clonable."
+        },
+        {
+          "source": "GitXTests/RepositoryForgeOverlaySessionTests.swift",
+          "identifier": "GitXTests/RepositoryForgeOverlaySessionTests/testOfflineOverlayReportsTheSharedCooldownBeforeConsultingTheReader",
+          "role": "boundary",
+          "oracle": "Before expiry, refuse an offline credential’s facts and History reads with the shared deadline. At expiry, return the reader’s offline transport error."
         },
         {
           "source": "GitXTests/ForgeWorkflowInspectionTests.swift",

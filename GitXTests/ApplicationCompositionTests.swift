@@ -258,70 +258,102 @@ final class ApplicationCompositionTests: XCTestCase {
 
     @MainActor
     func testUncleanSessionOffersRestoreAndCanDiscardSavedTopology() async throws {
+        try await withUncleanSessionRestorePrompt { welcome, restoreSheet in
+            attachScreenshot(
+                of: welcome.contentView,
+                named: "Welcome restore prompt after launch recovery"
+            )
+            welcome.endSheet(restoreSheet, returnCode: .alertSecondButtonReturn)
+            try await waitForRestoreSheetDismissal(on: welcome)
+
+            XCTAssertNil(UserDefaults.standard.object(forKey: "PBWindowSessionSnapshot"))
+            XCTAssertNil(welcome.attachedSheet)
+            XCTAssertFalse(UserDefaults.standard.bool(forKey: "PBWindowSessionCleanShutdown"))
+        }
+    }
+
+    @MainActor
+    func testUncleanSessionFixtureDismissesItsPromptAfterAnEarlyExit() async throws {
+        let welcome = try XCTUnwrap(PBWelcomeWindowController.shared.window)
+        let wasVisible = welcome.isVisible
+        let launch = Task {
+            try await withUncleanSessionRestorePrompt { _, _ in
+                withUnsafeCurrentTask { $0?.cancel() }
+                try Task.checkCancellation()
+            }
+        }
+        do {
+            try await launch.value
+            XCTFail("The fixture should rethrow cancellation")
+        } catch is CancellationError {
+            XCTAssertNil(welcome.attachedSheet)
+            XCTAssertEqual(welcome.isVisible, wasVisible)
+        }
+    }
+
+    @MainActor
+    private func withUncleanSessionRestorePrompt(
+        _ exercise: (NSWindow, NSWindow) async throws -> Void
+    ) async throws {
         let standard = UserDefaults.standard
         let snapshotKey = "PBWindowSessionSnapshot"
         let cleanShutdownKey = "PBWindowSessionCleanShutdown"
         let previousSnapshot = standard.object(forKey: snapshotKey)
         let previousCleanShutdown = standard.object(forKey: cleanShutdownKey)
-        let welcomeTitle = "Welcome to Half Dark"
-        let originalWelcome = NSApplication.shared.windows.first { $0.title == welcomeTitle }
-        let welcomeWasVisible = originalWelcome?.isVisible == true
-        var presentedWelcome: NSWindow?
+        let welcome = try XCTUnwrap(PBWelcomeWindowController.shared.window)
+        let welcomeWasVisible = welcome.isVisible
+        _ = try XCTUnwrap(welcome.attachedSheet == nil ? welcome : nil, "The fixture requires an idle Welcome window")
         defer {
             if !welcomeWasVisible {
-                presentedWelcome?.orderOut(nil)
+                welcome.orderOut(nil)
             }
             restore(previousSnapshot, forKey: snapshotKey, in: standard)
             restore(previousCleanShutdown, forKey: cleanShutdownKey, in: standard)
         }
 
-        if let existingWelcome = originalWelcome,
-           let existingSheet = existingWelcome.attachedSheet
-        {
-            existingWelcome.endSheet(
-                existingSheet,
-                returnCode: NSApplication.ModalResponse.alertSecondButtonReturn
-            )
-            let dismissalDeadline = ContinuousClock.now.advanced(by: .seconds(2))
-            while existingWelcome.attachedSheet != nil, ContinuousClock.now < dismissalDeadline {
+        let outcome: Result<Void, Error>
+        do {
+            XCTAssertNil(ProcessInfo.processInfo.environment["GITX_UITEST_REPO"])
+            XCTAssertTrue(NSDocumentController.shared.documents.isEmpty)
+            standard.set([["path": "/tmp/GitX-unrestored-session"]], forKey: snapshotKey)
+            standard.set(false, forKey: cleanShutdownKey)
+
+            PBWindowSessionCoordinator.shared.applicationDidFinishLaunching()
+
+            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+            while welcome.attachedSheet == nil, ContinuousClock.now < deadline {
                 try await Task.sleep(for: .milliseconds(10))
             }
+            let restoreSheet = try XCTUnwrap(welcome.attachedSheet)
+            XCTAssertTrue(isRestorePrompt(restoreSheet))
+            try await exercise(welcome, restoreSheet)
+            outcome = .success(())
+        } catch {
+            outcome = .failure(error)
         }
 
-        XCTAssertNil(ProcessInfo.processInfo.environment["GITX_UITEST_REPO"])
-        XCTAssertTrue(NSDocumentController.shared.documents.isEmpty)
-        standard.set([["path": "/tmp/GitX-unrestored-session"]], forKey: snapshotKey)
-        standard.set(false, forKey: cleanShutdownKey)
+        // Dismiss this fixture's prompt even if the test task was cancelled.
+        try await Task { @MainActor in
+            if let sheet = welcome.attachedSheet, isRestorePrompt(sheet) {
+                welcome.endSheet(sheet, returnCode: .alertSecondButtonReturn)
+            }
+            try await waitForRestoreSheetDismissal(on: welcome)
+        }.value
+        try outcome.get()
+    }
 
-        PBWindowSessionCoordinator.shared.applicationDidFinishLaunching()
+    @MainActor
+    private func isRestorePrompt(_ sheet: NSWindow) -> Bool {
+        descendantText(in: sheet.contentView).contains("Restore Windows from the Previous Session?")
+    }
 
+    @MainActor
+    private func waitForRestoreSheetDismissal(on welcome: NSWindow) async throws {
         let deadline = ContinuousClock.now.advanced(by: .seconds(2))
-        while !NSApplication.shared.windows.contains(where: {
-            $0.title == welcomeTitle && $0.attachedSheet != nil
-        }),
-            ContinuousClock.now < deadline
-        {
+        while welcome.attachedSheet != nil, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(10))
         }
-        presentedWelcome = NSApplication.shared.windows.first { $0.title == welcomeTitle }
-        let welcome = try XCTUnwrap(presentedWelcome)
-        let restoreSheet = try XCTUnwrap(welcome.attachedSheet)
-        let promptIsVisible = descendantText(in: restoreSheet.contentView)
-            .contains("Restore Windows from the Previous Session?")
-        XCTAssertTrue(promptIsVisible)
-        attachScreenshot(
-            of: welcome.contentView,
-            named: "Welcome restore prompt after launch recovery"
-        )
-        welcome.endSheet(restoreSheet, returnCode: NSApplication.ModalResponse.alertSecondButtonReturn)
-        let dismissalDeadline = ContinuousClock.now.advanced(by: .seconds(2))
-        while welcome.attachedSheet != nil, ContinuousClock.now < dismissalDeadline {
-            try await Task.sleep(for: .milliseconds(10))
-        }
-
-        XCTAssertNil(standard.object(forKey: snapshotKey))
-        XCTAssertNil(welcome.attachedSheet)
-        XCTAssertFalse(standard.bool(forKey: cleanShutdownKey))
+        XCTAssertNil(welcome.attachedSheet, "The restore prompt should detach before fixture teardown")
     }
 
     func testLegacyGeneralDefaultsExcludeCommitGuidesAndForwardRemainingToggles() {
