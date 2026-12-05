@@ -40,6 +40,7 @@ import XCTest
             XCTAssertEqual(proof & 0b1000000, 0b1000000, "A cancelled clone response must still pause the Credential")
             XCTAssertEqual(proof & 0b1000_0000, 0b1000_0000, "A Keychain read failure must retain rows for read-only display")
             XCTAssertEqual(proof & 0b1_0000_0000, 0b1_0000_0000, "Clone page failures must retain their cause and any retry deadline")
+            XCTAssertEqual(proof & 0b10_0000_0000, 0b10_0000_0000, "Overlay refresh must preserve an offline pause and recover on explicit retry")
         }
 
         func testShippedReviewReadCompositionCoverageProof() async {

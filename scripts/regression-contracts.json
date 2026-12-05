@@ -4396,13 +4396,13 @@
           "source": "GitXTests/Milestone2CompositionCoverageHarnessTests.swift",
           "identifier": "GitXTests/Milestone2CompositionCoverageHarnessTests/testShippedAsyncCompositionCoverageProof",
           "role": "failure",
-          "oracle": "Preserve distinct authorization and quota outcomes during scope lookup. Cancel after receiving a 429 and require local refusal on the next request. Cancel after a valid 200 and require only its admitted expired pause to clear. Preserve the retry deadline through a 503, connection loss, malformed 200, or offline admission. Distinguish Keychain read failures, invalid records, and verified replacement."
+          "oracle": "Preserve distinct authorization and quota outcomes during scope lookup. Cancel after receiving a 429 and require local refusal on the next request. Cancel after a valid 200 and require only its admitted expired pause to clear. Preserve the retry deadline through a 503, connection loss, malformed 200, or offline admission. Distinguish Keychain read failures, invalid records, and verified replacement. Keep the native overlay cooldown while offline and cache a fresh result after explicit retry."
         },
         {
           "source": "GitXTests/Milestone2CompositionCoverageHarnessTests.swift",
           "identifier": "GitXTests/Milestone2CompositionCoverageHarnessTests/testCreateEditAndSyncUseTheSharedCredentialCooldown",
           "role": "failure",
-          "oracle": "Deliver Retry-After zero and a local cooldown refusal to each mutation while the same Credential has a longer shared cooldown. Require create, edit and sync to report that deadline as a typed rate-limit error."
+          "oracle": "Deliver Retry-After zero and a local cooldown refusal to each mutation while the same Credential has a longer shared cooldown. Require create, edit and sync to report that deadline as a typed rate-limit error. When no shared pause remains, preserve the original local refusal deadline."
         },
         {
           "source": "GitXTests/RepositoryPullRequestWorkflowAppTests.swift",

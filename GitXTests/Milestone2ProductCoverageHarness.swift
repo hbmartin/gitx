@@ -300,7 +300,14 @@
             let sync = await matchesCompositionError(expected) {
                 _ = try await forkService.syncFork(accountID: fixture.accountID, plan: plan)
             }
-            return create && update && sync
+            await dependencies.recordConcurrentCooldownOnFailure(until: nil)
+            let credential = try fixture.credentialReference()
+            await dependencies.sessionGate.recordCooldown(for: credential, until: nil)
+            let originalDeadline = ForgeGitHubPullRequestCompositionError.rateLimited(until: now.addingTimeInterval(60))
+            let singleRefusal = await matchesCompositionError(originalDeadline) {
+                _ = try await service.editPullRequest(accountID: fixture.accountID, edit: edit)
+            }
+            return create && update && sync && singleRefusal
         }
 
         private static func multipleTemplateChoicesArePreserved(_ fixture: HarnessPullRequestFixture) throws -> Bool {

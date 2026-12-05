@@ -58,8 +58,14 @@
                 let keychainRecheck = await loggedProof("clone-keychain-recheck") {
                     try await cloneKeychainRecheckProof(fixture, environment: environment)
                 }
+                let offlineOverlay = await loggedProof("offline-overlay-cooldown") {
+                    try await offlineOverlayCooldownProof(fixture, environment: environment)
+                }
                 await environment.cleanup()
-                return bitProof([state, provider, loader, service, classic, scopeRetry, cancelledQuota, keychainRecheck, pageFailures])
+                return bitProof([
+                    state, provider, loader, service, classic, scopeRetry, cancelledQuota, keychainRecheck, pageFailures,
+                    offlineOverlay,
+                ])
             } catch {
                 NSLog("[M2CompositionCoverage] setup failed: %@", error.localizedDescription)
                 return 0
@@ -1664,9 +1670,68 @@
             }
             let failed = try await malformed.repositories(account: fixture.account, credential: fixture.credential)
             let offline = try await malformed.repositories(account: fixture.account, credential: fixture.credential)
+            let offlineNotice = RepositoryForgeCloneCatalogPresenter.notice(
+                for: offline.completeness, retryNotBefore: offline.retryNotBefore, at: fixture.now
+            )
+            let lostNotice = RepositoryForgeCloneCatalogPresenter.notice(
+                for: lost.completeness, retryNotBefore: lost.retryNotBefore, at: fixture.now
+            )
             return lost.completeness == .connectionLost && lost.retryNotBefore == deadline
                 && failed.completeness == .loadFailed && failed.retryNotBefore == deadline
                 && offline.completeness == .offline && offline.retryNotBefore == deadline
+                && offlineNotice?.contains("Reconnect, then reopen the clone picker after") == true
+                && lostNotice?.contains("Check your connection, then reopen the clone picker after") == true
+        }
+
+        private static func offlineOverlayCooldownProof(
+            _ fixture: CompositionCoverageFixture, environment: CompositionCoverageEnvironment
+        ) async throws -> Bool {
+            guard let database = environment.services.database,
+                  let account = try await environment.services.accountStore.credential(for: fixture.accountID)?.account
+            else { return false }
+            let credential = account.currentCredential.reference
+            let factory = isolatedCloneAdapterFactory(fixture: fixture, environment: environment)
+            let gate = factory.sessionGate
+            let deadline = fixture.now.addingTimeInterval(60)
+            await gate.recordCooldown(for: credential, until: deadline)
+            await gate.setOffline(true)
+            let adapter = try factory.makeAdapter(
+                for: credential, sessionConfiguration: CompositionCoverageURLProtocol.configuration()
+            )
+            let partition = try ForgeRepositoryPartitionKey(
+                cachePartition: .account(fixture.accountID), repository: fixture.repository
+            )
+            let context = RepositoryForgeOverlayContext(
+                access: .account(login: account.login),
+                authentication: .credential(credential),
+                reader: GitHubRepositoryForgeOverlayReader(repository: fixture.repository, adapter: adapter, now: { deadline }),
+                cache: SQLiteRepositoryForgeOverlayCache(database: database, partition: partition),
+                cooldowns: ForgeCredentialCooldownRegistry(sessionGate: gate)
+            )
+            let bootstrap = RepositoryForgeOverlayBootstrap.ready(fixture.repository, context)
+            let paused = RepositoryForgeOverlayLoader(bootstrap: bootstrap, now: { fixture.now })
+            let request = RepositoryForgeOverlayRemoteRequest(reason: .manual, cycle: 1)
+            do {
+                _ = try await paused.refreshRepositoryFacts(request: request)
+                return false
+            } catch RepositoryForgeOverlayLoadError.rateLimited(until: deadline) {}
+
+            let expired = RepositoryForgeOverlayLoader(bootstrap: bootstrap, now: { deadline })
+            do {
+                _ = try await expired.refreshRepositoryFacts(request: request)
+                return false
+            } catch GitHubReadError.transportFailure {}
+
+            defer { CompositionCoverageURLProtocol.setHandler(nil) }
+            try CompositionCoverageURLProtocol.setHTTP(statusCode: 200, body: repositoryFactsBody())
+            await gate.setOffline(false)
+            let refreshed = try await expired.refreshRepositoryFacts(
+                request: RepositoryForgeOverlayRemoteRequest(reason: .manual, cycle: 2)
+            )
+            let retained = await gate.retainedCooldownDeadline(for: credential)
+            let cached = try await expired.cachedRepositoryFacts()
+            return refreshed.value.description == .available("GitX")
+                && cached?.value == refreshed.value && retained == nil
         }
 
         private static func metadata(
