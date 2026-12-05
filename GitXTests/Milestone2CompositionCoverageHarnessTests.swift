@@ -4,6 +4,26 @@ import XCTest
 #if DEBUG
     @MainActor
     final class Milestone2CompositionCoverageHarnessTests: XCTestCase {
+        func testCreateEditAndSyncUseTheSharedCredentialCooldown() async {
+            let proof = await withCheckedContinuation { continuation in
+                PBMilestone2ProductCoverageHarness.sharedMutationCooldownProof { proof in
+                    continuation.resume(returning: proof)
+                }
+            }
+
+            XCTAssertTrue(proof)
+        }
+
+        func testCloneCatalogDiscardsRowsAfterCredentialRemoval() async {
+            let proof = await withCheckedContinuation { continuation in
+                PBMilestone2CompositionCoverageHarness.removedCloneCredentialProof { proof in
+                    continuation.resume(returning: proof)
+                }
+            }
+
+            XCTAssertTrue(proof)
+        }
+
         func testShippedAsyncCompositionCoverageProof() async {
             let proof = await withCheckedContinuation { continuation in
                 PBMilestone2CompositionCoverageHarness.asynchronousProof { proof in
@@ -17,6 +37,9 @@ import XCTest
             XCTAssertEqual(proof & 0b1000, 0b1000, "Clone-service composition proof failed")
             XCTAssertEqual(proof & 0b10000, 0b10000, "Classic-credential composition proof failed")
             XCTAssertEqual(proof & 0b100000, 0b100000, "Classic-credential scope retry proof failed")
+            XCTAssertEqual(proof & 0b1000000, 0b1000000, "A cancelled clone response must still pause the Credential")
+            XCTAssertEqual(proof & 0b1000_0000, 0b1000_0000, "A Keychain read failure must retain rows for read-only display")
+            XCTAssertEqual(proof & 0b1_0000_0000, 0b1_0000_0000, "Clone page failures must retain their cause and any retry deadline")
         }
 
         func testShippedReviewReadCompositionCoverageProof() async {

@@ -67,6 +67,9 @@ public struct ForgeOrigin: Hashable, Sendable {
         guard components.query == nil, components.fragment == nil else {
             throw ForgeIdentityError.originContainsQueryOrFragment
         }
+        guard !Self.hasEncodedHostControlCharacters(components.percentEncodedHost) else {
+            throw ForgeIdentityError.invalidHost
+        }
         let validated = try Self.validate(host: components.host, port: components.port)
         host = validated.host
         port = validated.port
@@ -92,9 +95,15 @@ public struct ForgeOrigin: Hashable, Sendable {
         host == other.host && effectivePort == other.effectivePort
     }
 
+    /// Check the original spelling before Foundation normalizes the authority.
+    static func hasEncodedHostControlCharacters(_ host: String?) -> Bool {
+        host?.removingPercentEncoding?.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) == true
+    }
+
     private static func validate(host input: String?, port: Int?) throws -> (host: String, port: Int?, url: URL) {
         guard let input, !input.isEmpty,
               input == input.trimmingCharacters(in: .whitespacesAndNewlines),
+              !hasEncodedHostControlCharacters(input),
               !input.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
         else {
             throw ForgeIdentityError.invalidHost
@@ -109,12 +118,9 @@ public struct ForgeOrigin: Hashable, Sendable {
         components.port = port
         guard let url = components.url,
               let parsed = URLComponents(url: url, resolvingAgainstBaseURL: false)?.host,
-              !parsed.isEmpty
+              !parsed.isEmpty,
+              !parsed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
         else {
-            throw ForgeIdentityError.invalidHost
-        }
-
-        guard !parsed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
             throw ForgeIdentityError.invalidHost
         }
         let lowered = parsed.lowercased()

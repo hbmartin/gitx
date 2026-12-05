@@ -227,6 +227,81 @@
 
         // MARK: Provider-neutral workflow
 
+        @objc static func sharedMutationCooldownProof() async -> Bool {
+            await loggedProof("shared-mutation-cooldown") {
+                let fixture = try HarnessPullRequestFixture()
+                let preparation = try fixture.preparation()
+                let local = HarnessLocalPreparation(preparation: preparation)
+                let now = Date(timeIntervalSince1970: 1_800_000_000)
+                let deadline = now.addingTimeInterval(180)
+                let response = GitHubResponseMetadata(
+                    statusCode: 403,
+                    rateLimit: GitHubRateLimitParser.parse(statusCode: 403, headers: ["Retry-After": "0"], receivedAt: now)
+                )
+                let dependencies = try fixture.dependencies(.failure(.rateLimited(response)))
+                await dependencies.recordConcurrentCooldownOnFailure(until: deadline)
+                let service = try RepositoryPullRequestProductionService(
+                    binding: fixture.binding(), dependencies: dependencies, localPreparation: local, now: { now }
+                )
+                let forkService = try RepositoryPullRequestProductionService(
+                    binding: fixture.forkBinding(), dependencies: dependencies, localPreparation: local, now: { now }
+                )
+                let expected = ForgeGitHubPullRequestCompositionError.rateLimited(until: deadline)
+                let form = try preparation.initialForms().forms[0]
+                let edit = try ForgePullRequestEdit(snapshot: fixture.editableSnapshot(), title: "Updated title", bodyMarkdown: "Updated body")
+                let plan = try fixture.syncPlan()
+                let create = await matchesCompositionError(expected) {
+                    _ = try await service.createPullRequest(accountID: fixture.accountID, form: form)
+                }
+                let credential = try fixture.credentialReference()
+                await dependencies.sessionGate.recordCooldown(for: credential, until: nil)
+                let update = await matchesCompositionError(expected) {
+                    _ = try await service.editPullRequest(accountID: fixture.accountID, edit: edit)
+                }
+                await dependencies.sessionGate.recordCooldown(for: credential, until: nil)
+                let sync = await matchesCompositionError(expected) {
+                    _ = try await forkService.syncFork(accountID: fixture.accountID, plan: plan)
+                }
+                await dependencies.sessionGate.recordCooldown(for: credential, until: nil)
+                await dependencies.recordConcurrentCooldownOnFailure(until: nil)
+                let immediate = await matchesCompositionError(.rateLimitedRetryAvailable) {
+                    _ = try await service.editPullRequest(accountID: fixture.accountID, edit: edit)
+                }
+                return try create && update && sync && immediate && multipleTemplateChoicesArePreserved(fixture)
+            }
+        }
+
+        private static func multipleTemplateChoicesArePreserved(_ fixture: HarnessPullRequestFixture) throws -> Bool {
+            let templates = try [
+                ForgePullRequestTemplate(path: ForgeFilePath(".github/PULL_REQUEST_TEMPLATE/feature.md"), bodyMarkdown: "Feature"),
+                ForgePullRequestTemplate(path: ForgeFilePath(".github/PULL_REQUEST_TEMPLATE/bug_fix.md"), bodyMarkdown: "Bug fix"),
+            ]
+            let preparation = try RepositoryPullRequestCreationPreparation(
+                accountID: fixture.accountID,
+                repository: fixture.repository,
+                base: fixture.base,
+                head: fixture.head,
+                branchAlreadyPushed: true,
+                templates: templates
+            )
+            let choices = try preparation.initialForms()
+            return choices.selectedTemplateIndex == 0
+                && choices.templateNames == ["bug fix", "feature"]
+                && choices.forms.map(\.bodyMarkdown) == ["Bug fix", "Feature"]
+        }
+
+        private static func matchesCompositionError(
+            _ expected: ForgeGitHubPullRequestCompositionError,
+            operation: () async throws -> Void
+        ) async -> Bool {
+            do {
+                try await operation()
+                return false
+            } catch {
+                return error as? ForgeGitHubPullRequestCompositionError == expected
+            }
+        }
+
         private static func workflowProof(_ fixture: HarnessPullRequestFixture) throws -> Bool {
             _ = ForgeGitHubAppConfiguration.bundled()
             let preparation = try fixture.preparation(branchAlreadyPushed: false)
@@ -2729,6 +2804,8 @@
         let behavior: HarnessMutationBehavior
         let read: HarnessReadAdapter
         let mutation: HarnessMutationAdapter
+        let sessionGate = GitHubMutationSessionGate()
+        private var concurrentCooldown: Date?
         private(set) var successes = 0
         private(set) var failures = 0
         private(set) var capabilityRequests: [Set<ForgeOperation>] = []
@@ -2800,7 +2877,8 @@
                     capability: capability
                 ),
                 readAdapter: read,
-                mutationAdapter: mutation
+                mutationAdapter: mutation,
+                sessionGate: sessionGate
             )
         }
 
@@ -2813,9 +2891,16 @@
 
         func recordFailure(
             _: GitHubMutationError,
-            context _: ForgeGitHubPullRequestMutationContext
+            context: ForgeGitHubPullRequestMutationContext
         ) async {
             failures += 1
+            if let concurrentCooldown {
+                await sessionGate.recordCooldown(for: context.credential, until: concurrentCooldown)
+            }
+        }
+
+        func recordConcurrentCooldownOnFailure(until deadline: Date?) {
+            concurrentCooldown = deadline
         }
     }
 

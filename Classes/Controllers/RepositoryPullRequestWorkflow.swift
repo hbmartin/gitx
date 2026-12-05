@@ -863,8 +863,10 @@ nonisolated struct RepositoryForgeCloneCatalog: Hashable, Sendable {
         case complete
         case rateLimited(until: Date?)
         case offline
+        case connectionLost
         case loadFailed
         case accessRejected
+        case credentialChanged
     }
 
     struct Entry: Hashable, Sendable {
@@ -884,12 +886,16 @@ nonisolated struct RepositoryForgeCloneCatalog: Hashable, Sendable {
     let accountDisplayName: String
     let repositories: [Entry]
     let completeness: Completeness
+    let requiresCredentialVerification: Bool
+    let retryNotBefore: Date?
 
     init(
         accountID: ForgeAccountID,
         accountDisplayName: String,
         repositories: [Entry],
-        completeness: Completeness = .complete
+        completeness: Completeness = .complete,
+        requiresCredentialVerification: Bool = false,
+        retryNotBefore: Date? = nil
     ) throws {
         guard Self.isNonemptyPrintable(accountDisplayName),
               repositories.allSatisfy({ $0.repository.forge == accountID.forge })
@@ -899,6 +905,8 @@ nonisolated struct RepositoryForgeCloneCatalog: Hashable, Sendable {
         self.accountID = accountID
         self.accountDisplayName = accountDisplayName
         self.completeness = completeness
+        self.requiresCredentialVerification = requiresCredentialVerification
+        self.retryNotBefore = retryNotBefore
         self.repositories = repositories.sorted {
             let left = ($0.repository.ownerPathComponents + [$0.repository.name]).joined(separator: "/")
             let right = ($1.repository.ownerPathComponents + [$1.repository.name]).joined(separator: "/")
@@ -923,7 +931,7 @@ nonisolated struct RepositoryForgeCloneCatalogUnavailable: LocalizedError, Senda
 
     var recoverySuggestion: String? {
         catalogs.compactMap { catalog in
-            RepositoryForgeCloneCatalogPresenter.notice(for: catalog.completeness, at: evaluatedAt).map {
+            RepositoryForgeCloneCatalogPresenter.notice(for: catalog, at: evaluatedAt).map {
                 "\(catalog.accountDisplayName) — \($0)"
             }
         }.joined(separator: "\n\n")
@@ -932,10 +940,30 @@ nonisolated struct RepositoryForgeCloneCatalogUnavailable: LocalizedError, Senda
 
 nonisolated enum RepositoryForgeCloneCatalogPresenter {
     static func accountTitle(for catalog: RepositoryForgeCloneCatalog) -> String {
-        catalog.completeness == .complete ? catalog.accountDisplayName : "\(catalog.accountDisplayName) (Incomplete)"
+        if catalog.requiresCredentialVerification {
+            return "\(catalog.accountDisplayName) (Read Only)"
+        }
+        return catalog.completeness == .complete ? catalog.accountDisplayName : "\(catalog.accountDisplayName) (Incomplete)"
     }
 
-    static func notice(for completeness: RepositoryForgeCloneCatalog.Completeness, at date: Date) -> String? {
+    static func notice(for catalog: RepositoryForgeCloneCatalog, at date: Date) -> String? {
+        if catalog.requiresCredentialVerification {
+            let deadline: Date? = if case let .rateLimited(until) = catalog.completeness {
+                until
+            } else {
+                catalog.retryNotBefore
+            }
+            let retry = reopenInstruction(until: deadline, at: date)
+            return "GitX couldn’t verify the Credential in Keychain. Cloning is disabled. \(retry) when Keychain is available."
+        }
+        return notice(for: catalog.completeness, retryNotBefore: catalog.retryNotBefore, at: date)
+    }
+
+    static func notice(
+        for completeness: RepositoryForgeCloneCatalog.Completeness,
+        retryNotBefore: Date? = nil,
+        at date: Date
+    ) -> String? {
         switch completeness {
         case .complete:
             return nil
@@ -947,11 +975,20 @@ nonisolated enum RepositoryForgeCloneCatalogPresenter {
             return "Repository list incomplete. Reopen the clone picker to try again."
         case .offline:
             return "GitX is offline. Reconnect, then reopen the clone picker to load repositories."
+        case .connectionLost:
+            return "The connection was lost while loading repositories. Check your connection, then reopen the clone picker."
         case .loadFailed:
-            return "GitX couldn’t load the full repository list. Reopen the clone picker to try again."
+            return "GitX couldn’t load the full repository list. \(reopenInstruction(until: retryNotBefore, at: date)) to try again."
         case .accessRejected:
             return "GitX couldn’t access repositories for this account. Check its Credential and repository access in Settings, then reopen the clone picker."
+        case .credentialChanged:
+            return "This account’s Credential changed while the repository list was loading. Reopen the clone picker for the current list."
         }
+    }
+
+    private static func reopenInstruction(until deadline: Date?, at date: Date) -> String {
+        guard let deadline, deadline > date else { return "Reopen the clone picker" }
+        return "Reopen the clone picker after \(deadline.formatted(date: .abbreviated, time: .shortened))"
     }
 }
 

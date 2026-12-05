@@ -3349,6 +3349,54 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         XCTAssertTrue(status.stringValue.contains("Reopen the clone picker to try again."))
     }
 
+    func testClonePickerKeepsUnverifiedRowsReadOnlyAndShowsTheRetryDeadlineForFailedPages() throws {
+        let fixture = try PullRequestAppFixture()
+        let entry = try RepositoryForgeCloneCatalog.Entry(repository: fixture.repository, relationship: .owned)
+        let otherID = try ForgeAccountID(forge: fixture.repository.forge, value: "verified-account")
+        let deadline = Date(timeIntervalSince1970: 4_100_000_000)
+        let catalogs = try [
+            RepositoryForgeCloneCatalog(
+                accountID: fixture.accountID, accountDisplayName: "Personal", repositories: [entry],
+                requiresCredentialVerification: true
+            ),
+            RepositoryForgeCloneCatalog(
+                accountID: otherID, accountDisplayName: "Work", repositories: [entry],
+                completeness: .loadFailed, retryNotBefore: deadline
+            ),
+        ]
+        let controller = ForgeRepositoryCloneSheetController(catalogs: catalogs)
+        let window = try XCTUnwrap(controller.window)
+        let view = try XCTUnwrap(window.contentView)
+        let accounts = try XCTUnwrap(descendant("GitX.Clone.Account", in: view) as? NSPopUpButton)
+        let status = try XCTUnwrap(descendant("GitX.Clone.CatalogStatus", in: view) as? NSTextField)
+        let rows = try XCTUnwrap(descendant("GitX.Clone.Repositories", in: view) as? NSTableView)
+        let destination = try XCTUnwrap(descendant("GitX.Clone.Destination", in: view) as? NSTextField)
+        let clone = try XCTUnwrap(descendant("GitX.Clone.Submit", in: view) as? NSButton)
+        destination.stringValue = NSTemporaryDirectory()
+        let destinationURL = URL(fileURLWithPath: destination.stringValue, isDirectory: true)
+        try NSApp.sendAction(XCTUnwrap(accounts.action), to: accounts.target, from: accounts)
+
+        XCTAssertEqual(accounts.itemTitle(at: 0), "Personal (Read Only)")
+        XCTAssertEqual(rows.numberOfRows, 1)
+        XCTAssertEqual(rows.selectedRow, 0)
+        XCTAssertTrue(status.stringValue.contains("Keychain"))
+        XCTAssertFalse(clone.isEnabled)
+        XCTAssertThrowsError(try controller.selectedChoice(destinationDirectory: destinationURL))
+        view.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThanOrEqual(status.frame.height, status.fittingSize.height)
+        try attachScreenshot(of: window, named: "GitHub Clone - Keychain Recheck Required")
+
+        accounts.selectItem(at: 1)
+        try NSApp.sendAction(XCTUnwrap(accounts.action), to: accounts.target, from: accounts)
+        XCTAssertTrue(clone.isEnabled)
+        XCTAssertEqual(try controller.selectedChoice(destinationDirectory: destinationURL).request.accountID, otherID)
+        XCTAssertTrue(status.stringValue.contains("couldn’t load the full repository list"))
+        XCTAssertTrue(status.stringValue.contains("Reopen the clone picker after"))
+        try attachScreenshot(of: window, named: "GitHub Clone - Failed Page Retry Deadline")
+        let expired = RepositoryForgeCloneCatalogPresenter.notice(for: catalogs[1], at: deadline)
+        XCTAssertTrue(expired?.contains("Reopen the clone picker to try again") == true)
+    }
+
     func testEmptyCloneCatalogExplainsEachAccountsNextStep() async throws {
         let fixture = try PullRequestAppFixture()
         let otherID = try ForgeAccountID(forge: fixture.repository.forge, value: "other-account")
@@ -3388,6 +3436,10 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         XCTAssertTrue(offline.contains("Reconnect"))
         let failed = try XCTUnwrap(RepositoryForgeCloneCatalogPresenter.notice(for: .loadFailed, at: now))
         XCTAssertTrue(failed.contains("Reopen the clone picker to try again"))
+        let changed = try XCTUnwrap(RepositoryForgeCloneCatalogPresenter.notice(for: .credentialChanged, at: now))
+        XCTAssertTrue(changed.contains("Credential changed"))
+        let lost = try XCTUnwrap(RepositoryForgeCloneCatalogPresenter.notice(for: .connectionLost, at: now))
+        XCTAssertTrue(lost.contains("connection was lost"))
     }
 
     func testCompleteEmptyCloneCatalogReportsTheExistingUnavailableError() async {

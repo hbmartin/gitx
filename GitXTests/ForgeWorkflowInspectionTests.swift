@@ -236,6 +236,14 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
         XCTAssertTrue(condition(), "Timed out waiting for an observable state")
     }
 
+    private func waitForAsyncState(_ description: String, until condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !condition(), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(condition(), description)
+    }
+
     private func host(_ view: NSView, size: NSSize = NSSize(width: 560, height: 320)) -> NSWindow {
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -1400,6 +1408,76 @@ final class ForgeWorkflowInspectionTests: XCTestCase {
         XCTAssertEqual(reader.reads.count, 1, "Expiry makes Retry available without starting a read")
         XCTAssertNil(view.inspection)
         try attachScreenshot(of: view, named: "Workflow Checks - Refresh Available After Cooldown")
+    }
+
+    func testChecksKeepTheSharedPauseWhileOfflineUntilItExpires() async throws {
+        let reader = FakeReader()
+        let gate = GitHubMutationSessionGate()
+        let registry = ForgeCredentialCooldownRegistry(sessionGate: gate)
+        var now = Date(timeIntervalSince1970: 1_800_000_000)
+        let deadline = now.addingTimeInterval(60)
+        let pullRequest = try WorkflowFixture.pullRequest()
+        let cachedJob = try WorkflowFixture.job("cached", .failed)
+        let uncachedJob = try WorkflowFixture.job("uncached", .failed, job: 556)
+        let suite = try WorkflowFixture.suite("ci", .failed, jobs: [cachedJob, uncachedJob])
+        reader.snapshots = try [.success(WorkflowFixture.snapshot([suite], next: ForgePageCursor("more")))]
+        reader.stepPage = try ForgeWorkflowPage(items: [ForgeWorkflowStep(number: 1, name: "Cached step", outcome: .failed)])
+        let service = WorkflowFixture.service(reader, registry: registry, now: { now })
+        _ = try await service.inspect(pullRequest)
+        _ = try await service.steps(of: cachedJob)
+        await gate.setOffline(true)
+        await registry.register(ForgeCredentialCooldown(credential: service.credential, deadline: deadline))
+
+        var sleep: CheckedContinuation<Void, Never>?
+        let inspector = ForgeWorkflowChecksView(service: service, pullRequest: pullRequest) { _ in
+            await withCheckedContinuation { sleep = $0 }
+        }
+        let attention = ForgeWorkflowChecksSheet(service: service, pullRequest: pullRequest)
+        let window = host(inspector)
+        defer {
+            now = deadline
+            sleep?.resume()
+            attention.panel.orderOut(nil)
+            window.close()
+        }
+        inspector.start()
+        attention.checks.start()
+        try await waitForAsyncState("Both Checks surfaces should show the offline cooldown") {
+            sleep != nil && !inspector.refreshButton.isEnabled && !attention.checks.refreshButton.isEnabled
+        }
+        guard sleep != nil else { return }
+
+        for view in [inspector, attention.checks] {
+            XCTAssertTrue(view.statusLabel.stringValue.hasPrefix("Rate limited until"))
+            XCTAssertFalse(view.loadMoreButton.isEnabled)
+            let jobs = try XCTUnwrap(view.roots.first?.children)
+            let cached = try XCTUnwrap(jobs.first)
+            let uncached = try XCTUnwrap(jobs.last)
+            view.outlineView.expandItem(cached)
+            view.outlineView.expandItem(uncached)
+            guard case let .step(step) = cached.children.first?.kind else {
+                return XCTFail("Cached steps should remain available while offline and paused")
+            }
+            XCTAssertEqual(step.name, "Cached step")
+        }
+        XCTAssertEqual(reader.stepReads, 1)
+        do {
+            _ = try await service.steps(of: uncachedJob)
+            XCTFail("A fresh read should be blocked by the shared pause")
+        } catch {
+            XCTAssertEqual(error as? ForgeWorkflowInspectionError, .rateLimited(until: deadline))
+        }
+        XCTAssertEqual(reader.stepReads, 1)
+        try attachScreenshot(of: window, named: "Workflow Checks - Shared Cooldown While Offline")
+
+        now = deadline
+        let resume = try XCTUnwrap(sleep)
+        sleep = nil
+        resume.resume()
+        try await waitForAsyncState("Refresh should become available at expiry") { inspector.refreshButton.isEnabled }
+        XCTAssertEqual(reader.reads.count, 1)
+        let environment = await gate.environment(for: service.credential, at: now)
+        XCTAssertEqual(environment, .offline)
     }
 
     @MainActor

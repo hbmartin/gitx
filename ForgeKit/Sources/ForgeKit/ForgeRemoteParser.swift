@@ -100,7 +100,9 @@ public enum ForgeRemoteParser {
         guard components.password == nil else {
             throw ForgeRemoteParseError.credentialsNotAllowed
         }
-        guard let host = components.host, !host.isEmpty else {
+        guard !ForgeOrigin.hasEncodedHostControlCharacters(components.percentEncodedHost),
+              let host = components.host, !host.isEmpty
+        else {
             throw ForgeRemoteParseError.missingHost
         }
         return RemoteParts(

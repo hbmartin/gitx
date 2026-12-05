@@ -96,9 +96,9 @@ final class ForgeRepositoryCloneSheetController: NSWindowController, NSTableView
 
     init(catalogs: [RepositoryForgeCloneCatalog]) {
         self.catalogs = catalogs.filter { !$0.repositories.isEmpty || $0.completeness != .complete }
-        let hasIncompleteCatalog = catalogs.contains { $0.completeness != .complete }
+        let hasCatalogNotice = catalogs.contains { $0.completeness != .complete || $0.requiresCredentialVerification }
         let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 620, height: hasIncompleteCatalog ? 492 : 460),
+            contentRect: NSRect(x: 0, y: 0, width: 620, height: hasCatalogNotice ? 492 : 460),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -120,15 +120,13 @@ final class ForgeRepositoryCloneSheetController: NSWindowController, NSTableView
     }
 
     func selectedChoice(destinationDirectory: URL? = nil) throws -> RepositoryForgeCloneChoice {
-        guard accountPopup.indexOfSelectedItem >= 0,
-              accountPopup.indexOfSelectedItem < catalogs.count,
-              repositoryTable.selectedRow >= 0,
-              repositoryTable.selectedRow < currentEntries.count
+        guard let catalog = selectedCatalog,
+              !catalog.requiresCredentialVerification,
+              catalog.repositories.indices.contains(repositoryTable.selectedRow)
         else {
             throw RepositoryPullRequestServiceError.repositoryUnavailable
         }
-        let catalog = catalogs[accountPopup.indexOfSelectedItem]
-        let entry = currentEntries[repositoryTable.selectedRow]
+        let entry = catalog.repositories[repositoryTable.selectedRow]
         let destination = destinationDirectory ?? URL(fileURLWithPath: destinationField.stringValue, isDirectory: true)
         let request = try ForgeCloneRequest(
             accountID: catalog.accountID,
@@ -256,7 +254,7 @@ final class ForgeRepositoryCloneSheetController: NSWindowController, NSTableView
 
     private func applyCatalogSelection() {
         let message = selectedCatalog.flatMap {
-            RepositoryForgeCloneCatalogPresenter.notice(for: $0.completeness, at: Date())
+            RepositoryForgeCloneCatalogPresenter.notice(for: $0, at: Date())
         }
         catalogStatus.stringValue = message ?? ""
         catalogStatus.isHidden = message == nil
@@ -296,7 +294,9 @@ final class ForgeRepositoryCloneSheetController: NSWindowController, NSTableView
     }
 
     private func updateEligibility() {
-        cloneButton.isEnabled = repositoryTable.selectedRow >= 0 && !destinationField.stringValue.isEmpty
+        cloneButton.isEnabled = selectedCatalog?.requiresCredentialVerification == false
+            && currentEntries.indices.contains(repositoryTable.selectedRow)
+            && !destinationField.stringValue.isEmpty
     }
 
     private func closeSheet() {

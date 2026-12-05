@@ -263,16 +263,19 @@ final class ApplicationCompositionTests: XCTestCase {
         let cleanShutdownKey = "PBWindowSessionCleanShutdown"
         let previousSnapshot = standard.object(forKey: snapshotKey)
         let previousCleanShutdown = standard.object(forKey: cleanShutdownKey)
-        let originalWindows = Set(NSApplication.shared.windows.map(ObjectIdentifier.init))
+        let welcomeTitle = "Welcome to Half Dark"
+        let originalWelcome = NSApplication.shared.windows.first { $0.title == welcomeTitle }
+        let welcomeWasVisible = originalWelcome?.isVisible == true
+        var presentedWelcome: NSWindow?
         defer {
-            for window in NSApplication.shared.windows where !originalWindows.contains(ObjectIdentifier(window)) {
-                window.close()
+            if !welcomeWasVisible {
+                presentedWelcome?.orderOut(nil)
             }
             restore(previousSnapshot, forKey: snapshotKey, in: standard)
             restore(previousCleanShutdown, forKey: cleanShutdownKey, in: standard)
         }
 
-        if let existingWelcome = NSApplication.shared.windows.first(where: { $0.title == "Welcome to Half Dark" }),
+        if let existingWelcome = originalWelcome,
            let existingSheet = existingWelcome.attachedSheet
         {
             existingWelcome.endSheet(
@@ -294,13 +297,14 @@ final class ApplicationCompositionTests: XCTestCase {
 
         let deadline = ContinuousClock.now.advanced(by: .seconds(2))
         while !NSApplication.shared.windows.contains(where: {
-            $0.title == "Welcome to Half Dark" && $0.attachedSheet != nil
+            $0.title == welcomeTitle && $0.attachedSheet != nil
         }),
             ContinuousClock.now < deadline
         {
             try await Task.sleep(for: .milliseconds(10))
         }
-        let welcome = try XCTUnwrap(NSApplication.shared.windows.first { $0.title == "Welcome to Half Dark" })
+        presentedWelcome = NSApplication.shared.windows.first { $0.title == welcomeTitle }
+        let welcome = try XCTUnwrap(presentedWelcome)
         let restoreSheet = try XCTUnwrap(welcome.attachedSheet)
         let promptIsVisible = descendantText(in: restoreSheet.contentView)
             .contains("Restore Windows from the Previous Session?")

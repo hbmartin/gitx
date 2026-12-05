@@ -90,6 +90,7 @@ final class ForgeRemoteParserTests: XCTestCase {
             ("https://github.com/acme%2Frepo/name", .unsafePathComponent),
             ("https://github.com/acme/%ZZ", .unsafePathComponent),
             ("https://github.com:99999/acme/repo", .malformedURL),
+            ("https://example.com%00.invalid/acme/repo", .missingHost),
             ("git@github.com%00.evil:acme/repo.git", .missingHost),
             ("git@%2egithub.com:acme/repo.git", .missingHost),
         ]
