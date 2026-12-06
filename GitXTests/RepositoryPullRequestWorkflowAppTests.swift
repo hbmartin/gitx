@@ -3316,6 +3316,10 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
     func testPartialCloneCatalogShowsAvailableRowsAndMarksIncompleteAccounts() throws {
         let fixture = try PullRequestAppFixture()
         let entry = try RepositoryForgeCloneCatalog.Entry(repository: fixture.repository, relationship: .owned)
+        let partialRepository = try ForgeRepositoryIdentity(
+            forge: fixture.repository.forge, owner: "partial", name: "catalog-repository"
+        )
+        let partialEntry = try RepositoryForgeCloneCatalog.Entry(repository: partialRepository, relationship: .organization)
         let otherID = try ForgeAccountID(forge: fixture.repository.forge, value: "other-account")
         let completeID = try ForgeAccountID(forge: fixture.repository.forge, value: "complete-account")
         let catalogs = try [
@@ -3324,7 +3328,7 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
                 accountID: otherID, accountDisplayName: "Paused", repositories: [], completeness: .rateLimited(until: nil)
             ),
             RepositoryForgeCloneCatalog(
-                accountID: fixture.accountID, accountDisplayName: "Partial", repositories: [entry],
+                accountID: fixture.accountID, accountDisplayName: "Partial", repositories: [partialEntry],
                 completeness: .rateLimited(until: Date(timeIntervalSince1970: 4_100_000_000))
             ),
         ]
@@ -3340,6 +3344,9 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         XCTAssertEqual(accounts.itemTitles, ["Complete", "Paused (Incomplete)", "Partial (Incomplete)"])
         XCTAssertEqual(accounts.indexOfSelectedItem, 0)
         XCTAssertTrue(status.isHidden)
+        let completeChoice = try controller.selectedChoice()
+        XCTAssertEqual(completeChoice.request.accountID, completeID)
+        XCTAssertEqual(completeChoice.request.repository, fixture.repository)
         accounts.selectItem(at: 2)
         try NSApp.sendAction(XCTUnwrap(accounts.action), to: accounts.target, from: accounts)
         view.layoutSubtreeIfNeeded()
@@ -3349,6 +3356,10 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         XCTAssertEqual(rows.numberOfRows, 1)
         XCTAssertTrue(clone.isEnabled)
         XCTAssertTrue(status.stringValue.contains("Reopen the clone picker after"))
+        let partialChoice = try controller.selectedChoice()
+        XCTAssertEqual(partialChoice.request.accountID, fixture.accountID)
+        XCTAssertEqual(partialChoice.request.repository, partialRepository)
+        XCTAssertEqual(partialChoice.request.relationship, .organization)
         try attachScreenshot(of: window, named: "GitHub Clone - Partial Catalog")
 
         accounts.selectItem(at: 1)
@@ -3356,6 +3367,7 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         XCTAssertEqual(rows.numberOfRows, 0)
         XCTAssertEqual(rows.selectedRow, -1)
         XCTAssertFalse(clone.isEnabled)
+        XCTAssertThrowsError(try controller.selectedChoice())
         XCTAssertTrue(status.stringValue.contains("Reopen the clone picker to try again."))
     }
 
