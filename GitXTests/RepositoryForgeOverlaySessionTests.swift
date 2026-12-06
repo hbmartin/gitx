@@ -239,9 +239,9 @@ final class RepositoryForgeOverlaySessionTests: XCTestCase, @unchecked Sendable 
         await registry.register(ForgeCredentialCooldown(credential: credential, deadline: deadline))
 
         let changedCredential = await changeIterator.next()
-        let activeDeadline = await registry.activeDeadline(for: credential, at: now)
-        let deadlineBoundary = await registry.activeDeadline(for: credential, at: deadline)
-        let expiredDeadline = await registry.activeDeadline(for: credential, at: deadline.addingTimeInterval(1))
+        let activeDeadline = await registry.waitingDeadline(for: credential, at: now)
+        let deadlineBoundary = await registry.waitingDeadline(for: credential, at: deadline)
+        let expiredDeadline = await registry.waitingDeadline(for: credential, at: deadline.addingTimeInterval(1))
         let retainedDeadline = await registry.retainedDeadline(for: credential)
         let waitingState = await registry.retainedState(for: credential, at: now)
         let retryPendingState = await registry.retainedState(for: credential, at: deadline)
@@ -909,6 +909,36 @@ final class RepositoryForgeOverlaySessionTests: XCTestCase, @unchecked Sendable 
         XCTAssertFalse(deferredDidRun)
     }
 
+    func testOfflineOverlayReportsTheSharedCooldownBeforeConsultingTheReader() async throws {
+        let fixedNow = now
+        let deadline = fixedNow.addingTimeInterval(120)
+        let credential = try credentialReference()
+        let gate = GitHubMutationSessionGate()
+        let registry = ForgeCredentialCooldownRegistry(sessionGate: gate)
+        await gate.setOffline(true)
+        await registry.register(ForgeCredentialCooldown(credential: credential, deadline: deadline))
+        let context = RepositoryForgeOverlayContext(
+            access: .account(login: "octocat"),
+            authentication: .credential(credential),
+            reader: FailingOverlayReader(failure: .transportFailure),
+            cache: OverlayCacheDouble(facts: nil),
+            cooldowns: registry
+        )
+        let request = RepositoryForgeOverlayRemoteRequest(reason: .manual, cycle: 1)
+        let loader = RepositoryForgeOverlayLoader(bootstrap: .ready(repository, context), now: { fixedNow })
+        await XCTAssertThrowsErrorAsync(try await loader.refreshRepositoryFacts(request: request)) {
+            XCTAssertEqual($0 as? RepositoryForgeOverlayLoadError, .rateLimited(until: deadline))
+        }
+        await XCTAssertThrowsErrorAsync(try await loader.refreshHistoryOverlay(commit: commit, request: request)) {
+            XCTAssertEqual($0 as? RepositoryForgeOverlayLoadError, .rateLimited(until: deadline))
+        }
+
+        let expired = RepositoryForgeOverlayLoader(bootstrap: .ready(repository, context), now: { deadline })
+        await XCTAssertThrowsErrorAsync(try await expired.refreshRepositoryFacts(request: request)) {
+            XCTAssertEqual($0 as? GitHubReadError, .transportFailure)
+        }
+    }
+
     func testLoaderEnforcesBudgetsStoresCooldownsAndClassifiesRateLimits() async throws {
         let fixedNow = now
         let request = RepositoryForgeOverlayRemoteRequest(reason: .manual, cycle: 1)
@@ -988,7 +1018,7 @@ final class RepositoryForgeOverlaySessionTests: XCTestCase, @unchecked Sendable 
             bootstrap: .ready(repository, storingContext),
             now: { fixedNow }
         ).refreshRepositoryFacts(request: request)
-        let registeredDeadline = await storingRegistry.activeDeadline(for: credential, at: now)
+        let registeredDeadline = await storingRegistry.waitingDeadline(for: credential, at: now)
         XCTAssertEqual(registeredDeadline, storedDeadline)
 
         let rateMetadata = GitHubResponseMetadata(

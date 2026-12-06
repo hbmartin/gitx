@@ -336,13 +336,6 @@ actor ForgeCredentialCooldownRegistry {
         self.sessionGate = sessionGate
     }
 
-    func activeDeadline(for credential: ForgeCredentialReference, at date: Date) async -> Date? {
-        switch await sessionGate.environment(for: credential, at: date) {
-        case let .rateLimited(until): until
-        case .available, .offline: nil
-        }
-    }
-
     // Decision-level app-hosted tests verify that an expired cooldown remains retained until retry.
     // swiftlint:disable:next unused_declaration
     func retainedDeadline(for credential: ForgeCredentialReference) async -> Date? {
@@ -573,7 +566,7 @@ actor RepositoryForgeOverlayLoader {
 
     private func requireAvailableBudget(_ context: RepositoryForgeOverlayContext) async throws {
         guard let credential = context.credential else { return }
-        if let deadline = await context.cooldowns.activeDeadline(for: credential, at: now()) {
+        if let deadline = await context.cooldowns.waitingDeadline(for: credential, at: now()) {
             throw RepositoryForgeOverlayLoadError.rateLimited(until: deadline)
         }
     }

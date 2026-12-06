@@ -53,17 +53,29 @@ final class ForgeIdentityTests: XCTestCase {
         for invalidPort in [0, -1, 65536] {
             XCTAssertThrowsError(try ForgeOrigin(host: "example.com", port: invalidPort))
         }
-        if let url = URL(string: "https://example.com%00.invalid") {
-            XCTAssertThrowsError(try ForgeOrigin(url: url)) {
-                XCTAssertEqual($0 as? ForgeIdentityError, .invalidHost)
-            }
+        let url = try XCTUnwrap(URL(string: "https://example.com%00.invalid"))
+        XCTAssertThrowsError(try ForgeOrigin(url: url)) {
+            XCTAssertEqual($0 as? ForgeIdentityError, .invalidHost)
+        }
+    }
+
+    func testOriginRejectsNestedEncodedHostControls() throws {
+        let host = "example.com%2500"
+        let url = try XCTUnwrap(URL(string: "https://\(host)"))
+        XCTAssertThrowsError(try ForgeOrigin(host: host)) {
+            XCTAssertEqual($0 as? ForgeIdentityError, .invalidHost)
+        }
+        XCTAssertThrowsError(try ForgeOrigin(url: url)) {
+            XCTAssertEqual($0 as? ForgeIdentityError, .invalidHost)
         }
     }
 
     func testEveryAcceptedOriginHasAReusableValidatedURL() throws {
-        for host in ["github.com", "例え.テスト", "[::1]"] {
+        for host in ["GitHub.com.", "例え.テスト", "xn--r8jz45g.xn--zckzah", "[::1]"] {
             let origin = try ForgeOrigin(host: host, port: 8443)
             XCTAssertEqual(try ForgeOrigin(url: origin.url), origin)
+            let stored = try JSONEncoder().encode(origin)
+            XCTAssertEqual(try JSONDecoder().decode(ForgeOrigin.self, from: stored), origin)
         }
     }
 

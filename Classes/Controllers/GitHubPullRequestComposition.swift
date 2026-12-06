@@ -1161,6 +1161,10 @@ actor RepositoryPullRequestProductionService: RepositoryPullRequestMutationServi
         switch error {
         case .offline:
             ForgeGitHubPullRequestCompositionError.offline
+        case let .cooldown(until):
+            ForgeGitHubPullRequestCompositionError.rateLimited(until: max(
+                until, await context.sessionGate.waitingCooldownDeadline(for: context.credential, at: now()) ?? until
+            ))
         case let .rateLimited(response):
             ForgeGitHubPullRequestCompositionError.throttled(
                 await context.sessionGate.reportedThrottle(response, for: context.credential, at: now())
@@ -1340,8 +1344,13 @@ final nonisolated class ForgeGitHubCloneCatalogLoader: ForgeGitHubCloneCatalogLo
             case let .allowed(admission):
                 permit = admission
             case .offline:
-                return ForgeGitHubCloneCatalogLoad(entries: Array(entries), completeness: .offline)
+                let retryNotBefore = await gate.waitingCooldownDeadline(for: credential, at: now())
+                try Task.checkCancellation()
+                return ForgeGitHubCloneCatalogLoad(
+                    entries: Array(entries), completeness: .offline, retryNotBefore: retryNotBefore
+                )
             case let .rateLimited(until):
+                try Task.checkCancellation()
                 logger.notice("Paused clone catalog pagination before page \(page, privacy: .public)")
                 return ForgeGitHubCloneCatalogLoad(entries: Array(entries), completeness: .rateLimited(until: until))
             }
@@ -1350,14 +1359,17 @@ final nonisolated class ForgeGitHubCloneCatalogLoader: ForgeGitHubCloneCatalogLo
                 let receivedAt = now()
                 let metadata = githubRESTMetadata(response, body: data, receivedAt: receivedAt)
                 let throttle = await gate.recordRESTQuota(metadata, for: credential, at: receivedAt)
-                try Task.checkCancellation()
                 if response.statusCode != 200 {
+                    try Task.checkCancellation()
                     let retryNotBefore = await gate.waitingCooldownDeadline(for: credential, at: now())
                     try Task.checkCancellation()
                     return failedPage(status: response.statusCode, throttle: throttle, entries: entries, retryNotBefore: retryNotBefore)
                 }
-                try entries.formUnion(Self.decodeEntries(data, forge: account.id.forge))
+                let pageEntries = try Self.decodeEntries(data, forge: account.id.forge)
+                // A validated response can settle its admitted cooldown even if its caller cancelled.
                 await gate.recordSuccessfulRequest(permit)
+                try Task.checkCancellation()
+                entries.formUnion(pageEntries)
                 guard Self.hasNextPage(response) else {
                     return ForgeGitHubCloneCatalogLoad(entries: Array(entries), completeness: .complete)
                 }
@@ -1367,10 +1379,13 @@ final nonisolated class ForgeGitHubCloneCatalogLoader: ForgeGitHubCloneCatalogLo
             } catch {
                 try Task.checkCancellation()
                 let completeness = Self.failure(for: error)
+                let retryNotBefore = await gate.waitingCooldownDeadline(for: credential, at: now())
+                try Task.checkCancellation()
                 logger.notice("Clone catalog page \(page, privacy: .public) ended early: \(String(describing: completeness), privacy: .public)")
                 return ForgeGitHubCloneCatalogLoad(
                     entries: completeness == .accessRejected ? [] : Array(entries),
-                    completeness: completeness
+                    completeness: completeness,
+                    retryNotBefore: completeness == .accessRejected ? nil : retryNotBefore
                 )
             }
         }
@@ -1525,19 +1540,28 @@ actor RepositoryForgeCloneProductionService: RepositoryForgeCloneCatalogServing 
     ) async throws -> RepositoryForgeCloneCatalog {
         var entries = load.entries
         var completeness = load.completeness
-        var needsVerification = false
+        var credentialReadFailure: ForgeKeychainError?
+        var retryNotBefore = load.retryNotBefore
         if !entries.isEmpty {
             do {
                 let change = try await accountStore.credentialChange(for: account.id)
                 if change.currentReference != account.currentCredential.reference {
-                    logger.notice("Discarded clone catalog after the local Credential changed")
+                    logger.notice("Discarded clone catalog after the local Credential was removed or replaced")
                     entries = []
-                    completeness = .credentialChanged
+                    completeness = change.currentReference == nil ? .credentialRemoved : .credentialChanged
                 }
+            } catch let ForgeCredentialStoreError.keychain(failure) {
+                logger.notice("Kept clone catalog read-only after a Keychain read failure")
+                credentialReadFailure = failure
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
-                try Task.checkCancellation()
-                logger.notice("Kept clone catalog read-only after its Credential could not be rechecked")
-                needsVerification = true
+                logger.notice("Discarded clone catalog after stored Credential verification failed")
+                entries = []
+                completeness = error is ForgeCredentialStoreError ? .invalidStoredCredential : .loadFailed
+            }
+            if entries.isEmpty {
+                retryNotBefore = nil
             }
         }
         try Task.checkCancellation()
@@ -1546,8 +1570,8 @@ actor RepositoryForgeCloneProductionService: RepositoryForgeCloneCatalogServing 
             accountDisplayName: account.login,
             repositories: entries,
             completeness: completeness,
-            requiresCredentialVerification: needsVerification,
-            retryNotBefore: completeness == .credentialChanged ? nil : load.retryNotBefore
+            credentialReadFailure: credentialReadFailure,
+            retryNotBefore: retryNotBefore
         )
     }
 }

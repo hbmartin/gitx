@@ -95,7 +95,7 @@ public struct ForgeOrigin: Hashable, Sendable {
         host == other.host && effectivePort == other.effectivePort
     }
 
-    /// Check the original spelling before Foundation normalizes the authority.
+    /// Detect percent escapes that decode to host control characters.
     static func hasEncodedHostControlCharacters(_ host: String?) -> Bool {
         host?.removingPercentEncoding?.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) == true
     }
@@ -119,6 +119,7 @@ public struct ForgeOrigin: Hashable, Sendable {
         guard let url = components.url,
               let parsed = URLComponents(url: url, resolvingAgainstBaseURL: false)?.host,
               !parsed.isEmpty,
+              !hasEncodedHostControlCharacters(parsed),
               !parsed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
         else {
             throw ForgeIdentityError.invalidHost
@@ -140,7 +141,9 @@ public struct ForgeOrigin: Hashable, Sendable {
         normalizedComponents.scheme = "https"
         normalizedComponents.host = normalized
         normalizedComponents.port = normalizedPort
-        guard let normalizedURL = normalizedComponents.url else {
+        guard let normalizedURL = normalizedComponents.url,
+              URLComponents(url: normalizedURL, resolvingAgainstBaseURL: false)?.host == normalized
+        else {
             throw ForgeIdentityError.invalidHost
         }
         return (normalized, normalizedPort, normalizedURL)

@@ -234,13 +234,6 @@ typedef NS_ENUM(NSInteger, PBOpenDisposition) {
 - (NSArray<NSURL *> *)revealURLsFromRepresentedObject:(nullable id)object;
 @end
 
-@interface PBWelcomeWindowController : NSWindowController
-+ (instancetype)shared;
-- (void)show;
-- (void)searchChanged:(nullable id)sender;
-- (void)closeWelcome;
-@end
-
 @interface PBRepositoryUISettings : NSObject
 - (instancetype)initWithRepository:(PBGitRepository *)repository;
 @property (nonatomic) BOOL pushAfterCommit;

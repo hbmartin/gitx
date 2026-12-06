@@ -3349,6 +3349,36 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         XCTAssertTrue(status.stringValue.contains("Reopen the clone picker to try again."))
     }
 
+    func testTypingAndClearingACloneDestinationUpdatesSubmitEligibility() throws {
+        let fixture = try PullRequestAppFixture()
+        let entry = try RepositoryForgeCloneCatalog.Entry(repository: fixture.repository, relationship: .owned)
+        let catalog = try RepositoryForgeCloneCatalog(
+            accountID: fixture.accountID, accountDisplayName: "Personal", repositories: [entry]
+        )
+        let controller = ForgeRepositoryCloneSheetController(catalogs: [catalog])
+        let window = try XCTUnwrap(controller.window)
+        defer { window.orderOut(nil) }
+        let view = try XCTUnwrap(window.contentView)
+        let destination = try XCTUnwrap(descendant("GitX.Clone.Destination", in: view) as? NSTextField)
+        let clone = try XCTUnwrap(descendant("GitX.Clone.Submit", in: view) as? NSButton)
+        XCTAssertFalse(clone.isEnabled)
+        XCTAssertThrowsError(try controller.selectedChoice())
+        window.makeKeyAndOrderFront(nil)
+        XCTAssertTrue(window.makeFirstResponder(destination))
+        let editor = try XCTUnwrap(destination.currentEditor() as? NSTextView)
+        let path = NSTemporaryDirectory()
+        editor.insertText(path, replacementRange: NSRange(location: 0, length: 0))
+        XCTAssertTrue(clone.isEnabled)
+        XCTAssertEqual(
+            try controller.selectedChoice().destinationDirectory,
+            URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
+        )
+        try attachScreenshot(of: window, named: "GitHub Clone - Typed Destination")
+        editor.insertText("", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+        XCTAssertFalse(clone.isEnabled)
+        XCTAssertThrowsError(try controller.selectedChoice())
+    }
+
     func testClonePickerKeepsUnverifiedRowsReadOnlyAndShowsTheRetryDeadlineForFailedPages() throws {
         let fixture = try PullRequestAppFixture()
         let entry = try RepositoryForgeCloneCatalog.Entry(repository: fixture.repository, relationship: .owned)
@@ -3357,7 +3387,8 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         let catalogs = try [
             RepositoryForgeCloneCatalog(
                 accountID: fixture.accountID, accountDisplayName: "Personal", repositories: [entry],
-                requiresCredentialVerification: true
+                completeness: .connectionLost, credentialReadFailure: .interactionNotAllowed(operation: .read),
+                retryNotBefore: deadline
             ),
             RepositoryForgeCloneCatalog(
                 accountID: otherID, accountDisplayName: "Work", repositories: [entry],
@@ -3372,14 +3403,18 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         let rows = try XCTUnwrap(descendant("GitX.Clone.Repositories", in: view) as? NSTableView)
         let destination = try XCTUnwrap(descendant("GitX.Clone.Destination", in: view) as? NSTextField)
         let clone = try XCTUnwrap(descendant("GitX.Clone.Submit", in: view) as? NSButton)
+        XCTAssertEqual(accounts.indexOfSelectedItem, 1)
         destination.stringValue = NSTemporaryDirectory()
         let destinationURL = URL(fileURLWithPath: destination.stringValue, isDirectory: true)
+        accounts.selectItem(at: 0)
         try NSApp.sendAction(XCTUnwrap(accounts.action), to: accounts.target, from: accounts)
 
         XCTAssertEqual(accounts.itemTitle(at: 0), "Personal (Read Only)")
         XCTAssertEqual(rows.numberOfRows, 1)
         XCTAssertEqual(rows.selectedRow, 0)
         XCTAssertTrue(status.stringValue.contains("Keychain"))
+        XCTAssertTrue(status.stringValue.contains("connection was lost"))
+        XCTAssertTrue(status.stringValue.contains("Reopen the clone picker after"))
         XCTAssertFalse(clone.isEnabled)
         XCTAssertThrowsError(try controller.selectedChoice(destinationDirectory: destinationURL))
         view.layoutSubtreeIfNeeded()
@@ -3395,6 +3430,7 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         try attachScreenshot(of: window, named: "GitHub Clone - Failed Page Retry Deadline")
         let expired = RepositoryForgeCloneCatalogPresenter.notice(for: catalogs[1], at: deadline)
         XCTAssertTrue(expired?.contains("Reopen the clone picker to try again") == true)
+        XCTAssertEqual(RepositoryForgeCloneCatalogPresenter.initialCatalogIndex(in: [catalogs[0]]), 0)
     }
 
     func testEmptyCloneCatalogExplainsEachAccountsNextStep() async throws {
