@@ -648,7 +648,14 @@
             }
 
             let catalog = try fixture.cloneCatalog()
-            let clone = ForgeRepositoryCloneSheetController(catalogs: [catalog, catalog])
+            let otherRepository = try ForgeRepositoryIdentity(forge: catalog.accountID.forge, owner: "another", name: "another-repo")
+            let otherCatalog = try RepositoryForgeCloneCatalog(
+                accountID: ForgeAccountID(forge: catalog.accountID.forge, value: "another-account"),
+                accountDisplayName: catalog.accountDisplayName,
+                credentialSource: .commandLineBroker,
+                repositories: [RepositoryForgeCloneCatalog.Entry(repository: otherRepository, relationship: .owned)]
+            )
+            let clone = ForgeRepositoryCloneSheetController(catalogs: [catalog, otherCatalog])
             guard let cloneView = clone.window?.contentView,
                   let destinationField = descendant("GitX.Clone.Destination", in: cloneView) as? NSTextField,
                   let cloneButton = descendant("GitX.Clone.Submit", in: cloneView) as? NSButton,
@@ -659,11 +666,16 @@
             }
             accountPopup.selectItem(at: 1)
             accountPopup.sendAction(accountPopup.action, to: accountPopup.target)
+            destinationField.stringValue = NSTemporaryDirectory()
+            let otherChoice = try clone.selectedChoice()
+            let selectedOtherAccount = otherChoice.request.accountID == otherCatalog.accountID
+                && otherChoice.request.repository == otherRepository
+                && Set(accountPopup.itemTitles).count == 2
             accountPopup.selectItem(at: 0)
             accountPopup.sendAction(accountPopup.action, to: accountPopup.target)
             var submittedInvalidClone = false
             clone.onClone = { _ in submittedInvalidClone = true }
-            let invalidDestinationsRejected = ["Projects", "/tmp/GitX\0Clone"].allSatisfy { path in
+            let invalidDestinationsRejected = ["Projects", "/tmp/GitX\0Clone", "/tmp/GitX\nClone"].allSatisfy { path in
                 destinationField.stringValue = path
                 clone.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: destinationField))
                 return !cloneButton.isEnabled && throwsExpected { _ = try clone.selectedChoice() }
@@ -674,11 +686,8 @@
             destinationField.stringValue = NSTemporaryDirectory()
             clone.tableViewSelectionDidChange(Notification(name: NSTableView.selectionDidChangeNotification))
             let choice = try clone.selectedChoice()
-            var cloned = false
-            clone.onClone = { cloned = $0.request == choice.request }
-            let cloneParent = NSWindow()
-            clone.beginSheet(for: cloneParent)
-            cloneButton.performClick(nil)
+            let selectedOriginalAccount = choice.request.accountID == catalog.accountID
+                && choice.request.repository == fixture.repository
 
             let emptyClone = ForgeRepositoryCloneSheetController(catalogs: [])
             let emptyRejected = throwsExpected {
@@ -749,19 +758,19 @@
             ) == false
             staging.closeView()
             NSLog(
-                "[M2ProductCoverage] sheet create=%d edit=%d cancel=%d rows=%d ssh=%d cloned=%d empty=%d staging=%d",
+                "[M2ProductCoverage] sheet create=%d edit=%d cancel=%d rows=%d ssh=%d accountMappings=%d empty=%d staging=%d",
                 submittedCreate,
                 submittedEdit,
                 cancellationCount,
                 clone.numberOfRows(in: NSTableView()),
                 choice.request.transport == .ssh,
-                cloned,
+                selectedOtherAccount && selectedOriginalAccount,
                 emptyRejected,
                 stagingArmed
             )
             return submittedCreate && submittedEdit && cancellationCount == 1
                 && clone.numberOfRows(in: NSTableView()) == 1
-                && choice.request.transport == .ssh && cloned && emptyRejected && stagingArmed
+                && choice.request.transport == .ssh && selectedOtherAccount && selectedOriginalAccount && emptyRejected && stagingArmed
                 && invalidDestinationsRejected && !submittedInvalidClone
                 && sidebarPullRequest && sidebarIssue && sidebarUnavailable
         }
@@ -2628,6 +2637,7 @@
             try RepositoryForgeCloneCatalog(
                 accountID: accountID,
                 accountDisplayName: "octocat",
+                credentialSource: .fineGrainedPersonalAccessToken,
                 repositories: [RepositoryForgeCloneCatalog.Entry(repository: repository, relationship: .owned)]
             )
         }

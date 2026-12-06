@@ -388,23 +388,152 @@ nonisolated struct RepositorySyncForkCoordinator: Sendable {
 
 // MARK: - Owned and organization repository clone
 
-nonisolated struct RepositoryForgeCloneChoice: Hashable, Sendable {
-    let request: ForgeCloneRequest
-    let destinationDirectory: URL
+nonisolated enum RepositoryForgeCloneError: String, LocalizedError {
+    case accountRequired
+    case credentialVerificationRequired
+    case repositoryRequired
+    case destinationRequired
+    case absoluteDestinationRequired
+    case unsupportedPathCharacters
+    case destinationIsNotDirectory
+    case destinationParentRequired
+    case destinationUnavailable
+    case destinationNeedsApproval
+    case destinationCreationFailed
 
-    init(request: ForgeCloneRequest, destinationDirectory: URL) throws {
-        guard destinationDirectory.isFileURL else {
-            throw ForgePullRequestWorkflowError.invalidRemoteURL
+    var errorDescription: String? {
+        switch self {
+        case .accountRequired: "Choose a GitHub account."
+        case .credentialVerificationRequired: "Verify this account’s Credential before cloning."
+        case .repositoryRequired: "Choose a repository to clone."
+        case .destinationRequired: "Enter or choose a destination folder."
+        case .absoluteDestinationRequired: "Enter an absolute path or choose a folder."
+        case .unsupportedPathCharacters: "The path contains a line break, tab, or other control character."
+        case .destinationIsNotDirectory: "The destination is not a folder. Enter or choose a folder."
+        case .destinationParentRequired: "The parent folder must already exist. Choose an existing folder or create the parent first."
+        case .destinationUnavailable: "GitX couldn’t check the destination. Check the path and your permissions."
+        case .destinationNeedsApproval: "The destination folder no longer exists. Reopen the clone picker to choose or create it."
+        case .destinationCreationFailed: "GitX couldn’t create the destination folder. Check that its parent exists and is writable."
         }
-        self.request = request
-        self.destinationDirectory = destinationDirectory.standardizedFileURL
     }
 
-    static func destinationURL(forTypedPath path: String) -> URL? {
-        guard !path.utf8.contains(0) else { return nil }
+    var concernsDestination: Bool {
+        switch self {
+        case .accountRequired, .credentialVerificationRequired, .repositoryRequired: false
+        default: true
+        }
+    }
+}
+
+nonisolated struct RepositoryForgeCloneDestination: Hashable, Sendable {
+    enum Availability: Sendable {
+        case existingDirectory
+        case missingFinalFolder
+    }
+
+    private enum DirectoryStatus {
+        case directory
+        case missing
+        case other
+    }
+
+    let url: URL
+
+    init(path: String) throws(RepositoryForgeCloneError) {
+        guard !path.isEmpty else { throw .destinationRequired }
+        guard !path.unicodeScalars.contains(where: {
+            switch $0.properties.generalCategory {
+            case .control, .lineSeparator, .paragraphSeparator: true
+            default: false
+            }
+        }) else {
+            throw .unsupportedPathCharacters
+        }
         let expandedPath = (path as NSString).expandingTildeInPath
-        guard expandedPath.hasPrefix("/") else { return nil }
-        return URL(fileURLWithPath: expandedPath, isDirectory: true)
+        guard expandedPath.hasPrefix("/") else { throw .absoluteDestinationRequired }
+        url = URL(fileURLWithPath: expandedPath, isDirectory: true).standardizedFileURL
+    }
+
+    init(directoryURL: URL) throws(RepositoryForgeCloneError) {
+        guard directoryURL.isFileURL else { throw .absoluteDestinationRequired }
+        try self.init(path: directoryURL.path)
+    }
+
+    func availability() throws(RepositoryForgeCloneError) -> Availability {
+        switch try Self.directoryStatus(at: url) {
+        case .directory:
+            return .existingDirectory
+        case .other:
+            throw .destinationIsNotDirectory
+        case .missing:
+            guard try Self.directoryStatus(at: url.deletingLastPathComponent()) == .directory else {
+                throw .destinationParentRequired
+            }
+            return .missingFinalFolder
+        }
+    }
+
+    func prepare(allowCreation: Bool) throws(RepositoryForgeCloneError) {
+        guard try availability() == .missingFinalFolder else { return }
+        guard allowCreation else { throw .destinationNeedsApproval }
+        do {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+        } catch {
+            // Another process may have created the same folder after preflight.
+            guard (try? Self.directoryStatus(at: url)) == .directory else {
+                throw .destinationCreationFailed
+            }
+        }
+    }
+
+    private static func directoryStatus(at url: URL) throws(RepositoryForgeCloneError) -> DirectoryStatus {
+        let attributes: [FileAttributeKey: Any]
+        do {
+            attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            return .missing
+        } catch {
+            throw .destinationUnavailable
+        }
+        switch attributes[.type] as? FileAttributeType {
+        case .typeDirectory:
+            return .directory
+        case .typeSymbolicLink:
+            var isDirectory: ObjCBool = false
+            return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) && isDirectory.boolValue
+                ? .directory
+                : .other
+        default:
+            return .other
+        }
+    }
+}
+
+nonisolated struct RepositoryForgeCloneChoice: Hashable, Sendable {
+    let request: ForgeCloneRequest
+    let destination: RepositoryForgeCloneDestination
+    private let allowDestinationCreation: Bool
+
+    var destinationDirectory: URL {
+        destination.url
+    }
+
+    init(request: ForgeCloneRequest, destination: RepositoryForgeCloneDestination, allowDestinationCreation: Bool = false) {
+        self.request = request
+        self.destination = destination
+        self.allowDestinationCreation = allowDestinationCreation
+    }
+
+    init(request: ForgeCloneRequest, destinationDirectory: URL) throws {
+        try self.init(request: request, destination: RepositoryForgeCloneDestination(directoryURL: destinationDirectory))
+    }
+
+    func approvingDestinationCreation() -> Self {
+        Self(request: request, destination: destination, allowDestinationCreation: true)
+    }
+
+    func prepareDestination() throws {
+        try destination.prepare(allowCreation: allowDestinationCreation)
     }
 }
 
@@ -446,11 +575,15 @@ nonisolated struct RepositoryForgeCloneExecutor: Sendable {
 
     func clone(_ choice: RepositoryForgeCloneChoice) throws -> RepositoryForgeCloneReceipt {
         let remoteURL = try RepositoryForgeCloneURLPolicy.url(for: choice.request)
+        try choice.prepareDestination()
         let destination = choice.destinationDirectory.appendingPathComponent(
             choice.request.repository.name,
             isDirectory: true
         )
-        _ = try runner.run(["clone", "--origin", "origin", remoteURL.absoluteString, destination.path])
+        _ = try runner.run([
+            "-C", choice.destinationDirectory.path, "clone", "--origin", "origin", "--",
+            remoteURL.absoluteString, choice.request.repository.name,
+        ])
         return RepositoryForgeCloneReceipt(
             repository: choice.request.repository,
             destinationURL: destination,
