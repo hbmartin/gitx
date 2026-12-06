@@ -1,6 +1,16 @@
 import AppKit
 import ForgeKit
 import GitHubForgeAdapter
+@testable import class GitX.ForgeRepositoryCloneSheetController
+@testable import struct GitX.RepositoryForgeCloneCatalog
+@testable import enum GitX.RepositoryForgeCloneCatalogPresenter
+@testable import struct GitX.RepositoryForgeCloneChoice
+@testable import struct GitX.RepositoryForgeCloneDestination
+@testable import enum GitX.RepositoryForgeCloneError
+@testable import struct GitX.RepositoryForgeCloneExecutor
+@testable import enum GitX.RepositoryForgeCloneURLPolicy
+@testable import enum GitX.RepositoryForgeProcessError
+@testable import protocol GitX.RepositoryPullRequestGitCommandRunning
 import Synchronization
 import XCTest
 
@@ -570,15 +580,120 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
         )
     }
 
+    func testCloneExecutorCreatesOnlyAnApprovedFinalFolder() throws {
+        let fixture = try PullRequestAppFixture()
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GitX Clone Policy \(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let request = try ForgeCloneRequest(
+            accountID: fixture.accountID, repository: fixture.repository, relationship: .owned, transport: .https
+        )
+        let runner = RecordingPullRequestGitRunner(head: fixture.headCommit.value)
+        let executor = GitX.RepositoryForgeCloneExecutor(runner: runner)
+        let folder = root.appendingPathComponent("Projects ", isDirectory: true)
+        let choice = try GitX.RepositoryForgeCloneChoice(request: request, destinationDirectory: folder)
+
+        XCTAssertThrowsError(try executor.clone(choice)) {
+            XCTAssertEqual($0 as? GitX.RepositoryForgeCloneError, .destinationNeedsApproval)
+            XCTAssertTrue($0.localizedDescription.contains("Reopen the clone picker"))
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+        let missingParent = root.appendingPathComponent("missing", isDirectory: true)
+        let nested = try GitX.RepositoryForgeCloneChoice(
+            request: request, destinationDirectory: missingParent.appendingPathComponent("nested", isDirectory: true)
+        )
+        XCTAssertThrowsError(try executor.clone(nested.approvingDestinationCreation())) {
+            XCTAssertEqual($0 as? GitX.RepositoryForgeCloneError, .destinationParentRequired)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: missingParent.path))
+        let file = root.appendingPathComponent("existing-file")
+        try Data().write(to: file)
+        let fileChoice = try GitX.RepositoryForgeCloneChoice(request: request, destinationDirectory: file)
+        XCTAssertThrowsError(try executor.clone(fileChoice.approvingDestinationCreation())) {
+            XCTAssertEqual($0 as? GitX.RepositoryForgeCloneError, .destinationIsNotDirectory)
+            XCTAssertTrue($0.localizedDescription.contains("not a folder"))
+        }
+        XCTAssertTrue(runner.commands.isEmpty)
+
+        let receipt = try executor.clone(choice.approvingDestinationCreation())
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.path))
+        XCTAssertEqual(receipt.destinationURL, choice.destinationDirectory.appendingPathComponent("gitx", isDirectory: true))
+        XCTAssertEqual(runner.commands, [[
+            "-C", choice.destinationDirectory.path, "clone", "--origin", "origin", "--",
+            "https://github.com/gitx/gitx.git", "gitx",
+        ]])
+        try FileManager.default.removeItem(at: folder)
+        XCTAssertThrowsError(try executor.clone(choice)) {
+            XCTAssertEqual($0 as? GitX.RepositoryForgeCloneError, .destinationNeedsApproval)
+        }
+        XCTAssertEqual(runner.commands.count, 1)
+    }
+
+    func testCloneDestinationAllowsLiteralSpacesAndUnicodeFormatCharacters() throws {
+        let path = "/tmp/ Projects 👩‍💻 "
+        let destination = try GitX.RepositoryForgeCloneDestination(path: path)
+        XCTAssertEqual(destination.url.lastPathComponent, " Projects 👩‍💻 ")
+        for character in ["\0", "\t", "\n", "\r", "\u{2028}", "\u{2029}"] {
+            XCTAssertThrowsError(try GitX.RepositoryForgeCloneDestination(path: path + character)) {
+                XCTAssertEqual($0 as? GitX.RepositoryForgeCloneError, .unsupportedPathCharacters)
+            }
+            // NUL cannot be present in a folder selected by the system panel.
+            if character != "\0" {
+                let folderURL = URL(fileURLWithPath: path + character, isDirectory: true)
+                XCTAssertThrowsError(try GitX.RepositoryForgeCloneDestination(directoryURL: folderURL)) {
+                    XCTAssertEqual($0 as? GitX.RepositoryForgeCloneError, .unsupportedPathCharacters)
+                }
+            }
+        }
+    }
+
+    func testCloneDestinationDistinguishesDirectoryLinksFromFilesystemFailures() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GitX Clone Filesystem \(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let link = directory.appendingPathComponent("directory-link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: directory)
+        let linkedDirectory = try GitX.RepositoryForgeCloneDestination(directoryURL: link)
+        XCTAssertEqual(try linkedDirectory.availability(), .existingDirectory)
+
+        let missing = directory.appendingPathComponent("missing")
+        let brokenLink = directory.appendingPathComponent("dangling-link")
+        try FileManager.default.createSymbolicLink(at: brokenLink, withDestinationURL: missing)
+        let dangling = try GitX.RepositoryForgeCloneDestination(directoryURL: brokenLink)
+        XCTAssertThrowsError(try dangling.availability()) {
+            XCTAssertEqual($0 as? GitX.RepositoryForgeCloneError, .destinationIsNotDirectory)
+        }
+
+        let longName = directory.appendingPathComponent(String(repeating: "x", count: 300))
+        let unreadable = try GitX.RepositoryForgeCloneDestination(directoryURL: longName)
+        XCTAssertThrowsError(try unreadable.availability()) {
+            XCTAssertEqual($0 as? GitX.RepositoryForgeCloneError, .destinationUnavailable)
+            XCTAssertTrue($0.localizedDescription.contains("path and your permissions"))
+        }
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+        let uncreatable = try GitX.RepositoryForgeCloneDestination(directoryURL: missing)
+        XCTAssertThrowsError(try uncreatable.prepare(allowCreation: true)) {
+            XCTAssertEqual($0 as? GitX.RepositoryForgeCloneError, .destinationCreationFailed)
+            XCTAssertTrue($0.localizedDescription.contains("couldn’t create"))
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: missing.path))
+    }
+
     func testCloneCatalogExcludesStarredAndURLChoiceIsExact() throws {
         let fixture = try PullRequestAppFixture()
-        XCTAssertThrowsError(try RepositoryForgeCloneCatalog.Entry(
+        XCTAssertThrowsError(try GitX.RepositoryForgeCloneCatalog.Entry(
             repository: fixture.repository,
             relationship: .starred
         )) {
             XCTAssertEqual($0 as? ForgePullRequestWorkflowError, .unsupportedRepositoryRelationship)
         }
-        let organization = try RepositoryForgeCloneCatalog.Entry(
+        let organization = try GitX.RepositoryForgeCloneCatalog.Entry(
             repository: fixture.repository,
             relationship: .organization
         )
@@ -587,10 +702,11 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
             owner: "account",
             name: "aardvark"
         )
-        let owned = try RepositoryForgeCloneCatalog.Entry(repository: ownedRepository, relationship: .owned)
-        let catalog = try RepositoryForgeCloneCatalog(
+        let owned = try GitX.RepositoryForgeCloneCatalog.Entry(repository: ownedRepository, relationship: .owned)
+        let catalog = try GitX.RepositoryForgeCloneCatalog(
             accountID: fixture.accountID,
             accountDisplayName: "account",
+            credentialSource: .fineGrainedPersonalAccessToken,
             repositories: [organization, owned]
         )
         XCTAssertEqual(catalog.repositories.map(\.repository.name), ["aardvark", "gitx"])
@@ -607,8 +723,8 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
             relationship: .organization,
             transport: .https
         )
-        XCTAssertEqual(try RepositoryForgeCloneURLPolicy.url(for: ssh).absoluteString, "ssh://git@github.com/gitx/gitx.git")
-        XCTAssertEqual(try RepositoryForgeCloneURLPolicy.url(for: https).absoluteString, "https://github.com/gitx/gitx.git")
+        XCTAssertEqual(try GitX.RepositoryForgeCloneURLPolicy.url(for: ssh).absoluteString, "ssh://git@github.com/gitx/gitx.git")
+        XCTAssertEqual(try GitX.RepositoryForgeCloneURLPolicy.url(for: https).absoluteString, "https://github.com/gitx/gitx.git")
     }
 
     func testSyncForkRunsServerMutationThenFetchesExactBoundForkBranch() async throws {
@@ -3286,16 +3402,25 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         XCTAssertEqual(submittedEdit?.expectedUpdatedAt, updatedAt)
     }
 
-    func testCloneSheetRequiresExplicitAccountRepositoryDestinationAndSSHChoice() throws {
+    func testCloneSheetRequiresExplicitAccountRepositoryDestinationAndSSHChoice() async throws {
         let fixture = try PullRequestAppFixture()
-        let entry = try RepositoryForgeCloneCatalog.Entry(repository: fixture.repository, relationship: .owned)
-        let catalog = try RepositoryForgeCloneCatalog(
+        let entry = try GitX.RepositoryForgeCloneCatalog.Entry(repository: fixture.repository, relationship: .owned)
+        let catalog = try GitX.RepositoryForgeCloneCatalog(
             accountID: fixture.accountID,
             accountDisplayName: "account",
+            credentialSource: .fineGrainedPersonalAccessToken,
             repositories: [entry]
         )
-        let controller = ForgeRepositoryCloneSheetController(catalogs: [catalog])
-        let view = try XCTUnwrap(controller.window?.contentView)
+        let controller = GitX.ForgeRepositoryCloneSheetController(catalogs: [catalog])
+        let window = try XCTUnwrap(controller.window)
+        let previousKeyWindow = NSApp.keyWindow
+        defer {
+            window.close()
+            if let previousKeyWindow, previousKeyWindow.isVisible, NSApp.isActive {
+                previousKeyWindow.makeKey()
+            }
+        }
+        let view = try XCTUnwrap(window.contentView)
         XCTAssertNotNil(descendant("GitX.Clone.Account", in: view))
         XCTAssertNotNil(descendant("GitX.Clone.Repositories", in: view))
         let ssh = try XCTUnwrap(descendant("GitX.Clone.UseSSH", in: view) as? NSButton)
@@ -3309,26 +3434,45 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         let sshChoice = try controller.selectedChoice(destinationDirectory: destination)
         XCTAssertEqual(sshChoice.request.transport, .ssh)
         XCTAssertEqual(sshChoice.request.relationship, .owned)
-        ssh.state = .off
+        ssh.performClick(nil)
         XCTAssertEqual(try controller.selectedChoice(destinationDirectory: destination).request.transport, .https)
+
+        let field = try XCTUnwrap(descendant("GitX.Clone.Destination", in: view) as? NSTextField)
+        let clone = try XCTUnwrap(descendant("GitX.Clone.Submit", in: view) as? NSButton)
+        field.stringValue = destination.path
+        controller.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: field))
+        window.makeKeyAndOrderFront(nil)
+        let submitted = expectation(description: "An existing destination is submitted directly")
+        controller.onClone = {
+            XCTAssertEqual($0.request.transport, .https)
+            XCTAssertEqual($0.destinationDirectory, destination.standardizedFileURL)
+            XCTAssertNil(window.attachedSheet)
+            submitted.fulfill()
+        }
+        clone.performClick(nil)
+        await fulfillment(of: [submitted], timeout: 10)
     }
 
     func testPartialCloneCatalogShowsAvailableRowsAndMarksIncompleteAccounts() throws {
         let fixture = try PullRequestAppFixture()
-        let entry = try RepositoryForgeCloneCatalog.Entry(repository: fixture.repository, relationship: .owned)
+        let entry = try GitX.RepositoryForgeCloneCatalog.Entry(repository: fixture.repository, relationship: .owned)
+        let partialRepository = try ForgeRepositoryIdentity(
+            forge: fixture.repository.forge, owner: "partial", name: "catalog-repository"
+        )
+        let partialEntry = try GitX.RepositoryForgeCloneCatalog.Entry(repository: partialRepository, relationship: .organization)
         let otherID = try ForgeAccountID(forge: fixture.repository.forge, value: "other-account")
         let completeID = try ForgeAccountID(forge: fixture.repository.forge, value: "complete-account")
         let catalogs = try [
-            RepositoryForgeCloneCatalog(accountID: completeID, accountDisplayName: "Complete", repositories: [entry]),
-            RepositoryForgeCloneCatalog(
-                accountID: otherID, accountDisplayName: "Paused", repositories: [], completeness: .rateLimited(until: nil)
+            GitX.RepositoryForgeCloneCatalog(accountID: completeID, accountDisplayName: "Complete", credentialSource: .fineGrainedPersonalAccessToken, repositories: [entry]),
+            GitX.RepositoryForgeCloneCatalog(
+                accountID: otherID, accountDisplayName: "Paused", credentialSource: .fineGrainedPersonalAccessToken, repositories: [], completeness: .rateLimited(until: nil)
             ),
-            RepositoryForgeCloneCatalog(
-                accountID: fixture.accountID, accountDisplayName: "Partial", repositories: [entry],
+            GitX.RepositoryForgeCloneCatalog(
+                accountID: fixture.accountID, accountDisplayName: "Partial", credentialSource: .fineGrainedPersonalAccessToken, repositories: [partialEntry],
                 completeness: .rateLimited(until: Date(timeIntervalSince1970: 4_100_000_000))
             ),
         ]
-        let controller = ForgeRepositoryCloneSheetController(catalogs: catalogs)
+        let controller = GitX.ForgeRepositoryCloneSheetController(catalogs: catalogs)
         let window = try XCTUnwrap(controller.window)
         let view = try XCTUnwrap(window.contentView)
         let accounts = try XCTUnwrap(descendant("GitX.Clone.Account", in: view) as? NSPopUpButton)
@@ -3340,6 +3484,9 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         XCTAssertEqual(accounts.itemTitles, ["Complete", "Paused (Incomplete)", "Partial (Incomplete)"])
         XCTAssertEqual(accounts.indexOfSelectedItem, 0)
         XCTAssertTrue(status.isHidden)
+        let completeChoice = try controller.selectedChoice()
+        XCTAssertEqual(completeChoice.request.accountID, completeID)
+        XCTAssertEqual(completeChoice.request.repository, fixture.repository)
         accounts.selectItem(at: 2)
         try NSApp.sendAction(XCTUnwrap(accounts.action), to: accounts.target, from: accounts)
         view.layoutSubtreeIfNeeded()
@@ -3349,6 +3496,10 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         XCTAssertEqual(rows.numberOfRows, 1)
         XCTAssertTrue(clone.isEnabled)
         XCTAssertTrue(status.stringValue.contains("Reopen the clone picker after"))
+        let partialChoice = try controller.selectedChoice()
+        XCTAssertEqual(partialChoice.request.accountID, fixture.accountID)
+        XCTAssertEqual(partialChoice.request.repository, partialRepository)
+        XCTAssertEqual(partialChoice.request.relationship, .organization)
         try attachScreenshot(of: window, named: "GitHub Clone - Partial Catalog")
 
         accounts.selectItem(at: 1)
@@ -3356,23 +3507,69 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         XCTAssertEqual(rows.numberOfRows, 0)
         XCTAssertEqual(rows.selectedRow, -1)
         XCTAssertFalse(clone.isEnabled)
+        XCTAssertThrowsError(try controller.selectedChoice()) {
+            XCTAssertEqual($0 as? GitX.RepositoryForgeCloneError, .repositoryRequired)
+            XCTAssertEqual($0.localizedDescription, "Choose a repository to clone.")
+        }
         XCTAssertTrue(status.stringValue.contains("Reopen the clone picker to try again."))
+    }
+
+    func testClonePickerKeepsDistinctAccountsWithTheSameTitle() throws {
+        let fixture = try PullRequestAppFixture()
+        let forge = fixture.repository.forge
+        let catalogs = try ["first", "other", "second", "cli"].map { name in
+            let id = try ForgeAccountID(forge: forge, value: name)
+            let repository = try ForgeRepositoryIdentity(forge: forge, owner: "example", name: name)
+            return try GitX.RepositoryForgeCloneCatalog(
+                accountID: id,
+                accountDisplayName: name == "other" ? "Work" : "Personal",
+                credentialSource: name == "cli" ? .commandLineBroker : .forgeApplicationDeviceFlow,
+                repositories: [GitX.RepositoryForgeCloneCatalog.Entry(repository: repository, relationship: .owned)]
+            )
+        }
+        let controller = GitX.ForgeRepositoryCloneSheetController(catalogs: catalogs)
+        let window = try XCTUnwrap(controller.window)
+        let view = try XCTUnwrap(window.contentView)
+        let popup = try XCTUnwrap(descendant("GitX.Clone.Account", in: view) as? NSPopUpButton)
+        let destination = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        XCTAssertEqual(popup.numberOfItems, catalogs.count)
+        XCTAssertEqual(popup.itemTitles, [
+            "Personal — GitHub App (account first)", "Work", "Personal — GitHub App (account second)", "Personal — GitHub CLI",
+        ])
+        guard popup.numberOfItems == catalogs.count else { return }
+
+        for (index, catalog) in catalogs.enumerated() {
+            popup.selectItem(at: index)
+            try NSApp.sendAction(XCTUnwrap(popup.action), to: popup.target, from: popup)
+            let choice = try controller.selectedChoice(destinationDirectory: destination)
+            XCTAssertEqual(choice.request.accountID, catalog.accountID)
+            XCTAssertEqual(choice.request.repository, catalog.repositories.first?.repository)
+            if catalog.accountID.value == "second" {
+                try attachScreenshot(of: window, named: "GitHub Clone - Distinct Account IDs")
+            }
+        }
+        try attachScreenshot(of: window, named: "GitHub Clone - Credential Source in Account Title")
     }
 
     func testTypingAndClearingACloneDestinationUpdatesSubmitEligibility() throws {
         let fixture = try PullRequestAppFixture()
-        let entry = try RepositoryForgeCloneCatalog.Entry(repository: fixture.repository, relationship: .owned)
-        let catalog = try RepositoryForgeCloneCatalog(
-            accountID: fixture.accountID, accountDisplayName: "Personal", repositories: [entry]
+        let entry = try GitX.RepositoryForgeCloneCatalog.Entry(repository: fixture.repository, relationship: .owned)
+        let catalog = try GitX.RepositoryForgeCloneCatalog(
+            accountID: fixture.accountID, accountDisplayName: "Personal", credentialSource: .fineGrainedPersonalAccessToken, repositories: [entry]
         )
-        let controller = ForgeRepositoryCloneSheetController(catalogs: [catalog])
+        let controller = GitX.ForgeRepositoryCloneSheetController(catalogs: [catalog])
         let window = try XCTUnwrap(controller.window)
         defer { window.orderOut(nil) }
         let view = try XCTUnwrap(window.contentView)
         let destination = try XCTUnwrap(descendant("GitX.Clone.Destination", in: view) as? NSTextField)
+        let destinationStatus = try XCTUnwrap(descendant("GitX.Clone.DestinationStatus", in: view) as? NSTextField)
         let clone = try XCTUnwrap(descendant("GitX.Clone.Submit", in: view) as? NSButton)
+        XCTAssertTrue(destinationStatus.isHidden)
         XCTAssertFalse(clone.isEnabled)
-        XCTAssertThrowsError(try controller.selectedChoice())
+        XCTAssertThrowsError(try controller.selectedChoice()) {
+            XCTAssertEqual($0 as? GitX.RepositoryForgeCloneError, .destinationRequired)
+            XCTAssertEqual($0.localizedDescription, "Enter or choose a destination folder.")
+        }
         window.makeKeyAndOrderFront(nil)
         XCTAssertTrue(window.makeFirstResponder(destination))
         let editor = try XCTUnwrap(destination.currentEditor() as? NSTextView)
@@ -3391,12 +3588,16 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         XCTAssertEqual(try controller.selectedChoice().destinationDirectory.path, homeFolder.path)
         XCTAssertTrue(homeFolder.path.hasSuffix(" "))
 
-        for invalid in ["", "   ", "Projects", " /tmp/Projects"] {
+        for invalid in ["", "   ", "Projects", " /tmp/Projects", "/tmp/Projects\n", "/tmp/Pro\tjects"] {
             editor.insertText(invalid, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
             XCTAssertFalse(clone.isEnabled, "Unexpectedly enabled Clone for \(invalid.debugDescription)")
             XCTAssertThrowsError(try controller.selectedChoice())
         }
+        XCTAssertFalse(destinationStatus.isHidden)
+        XCTAssertEqual(destinationStatus.stringValue, GitX.RepositoryForgeCloneError.unsupportedPathCharacters.localizedDescription)
+        try attachScreenshot(of: window, named: "GitHub Clone - Invalid Destination")
         editor.insertText("", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+        XCTAssertTrue(destinationStatus.isHidden)
         window.makeFirstResponder(nil)
         try attachScreenshot(of: window, named: "GitHub Clone - Destination Path Hint")
         destination.stringValue = "/tmp/GitX\0Clone"
@@ -3405,30 +3606,137 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         XCTAssertThrowsError(try controller.selectedChoice())
     }
 
+    func testClonePickerRequiresConfirmationBeforeCreatingAFolder() async throws {
+        let fixture = try PullRequestAppFixture()
+        let entry = try GitX.RepositoryForgeCloneCatalog.Entry(repository: fixture.repository, relationship: .owned)
+        let catalog = try GitX.RepositoryForgeCloneCatalog(
+            accountID: fixture.accountID, accountDisplayName: "Personal", credentialSource: .fineGrainedPersonalAccessToken, repositories: [entry]
+        )
+        let controller = GitX.ForgeRepositoryCloneSheetController(catalogs: [catalog])
+        let window = try XCTUnwrap(controller.window)
+        let view = try XCTUnwrap(window.contentView)
+        let destination = try XCTUnwrap(descendant("GitX.Clone.Destination", in: view) as? NSTextField)
+        let destinationStatus = try XCTUnwrap(descendant("GitX.Clone.DestinationStatus", in: view) as? NSTextField)
+        let clone = try XCTUnwrap(descendant("GitX.Clone.Submit", in: view) as? NSButton)
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GitX Clone \(UUID())", isDirectory: true)
+        let parent = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 700, height: 500),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        parent.isReleasedWhenClosed = false
+        let previousKeyWindow = NSApp.keyWindow
+        defer {
+            if let sheet = window.attachedSheet {
+                window.endSheet(sheet, returnCode: .abort)
+            }
+            if parent.attachedSheet === window {
+                parent.endSheet(window)
+            }
+            window.close()
+            parent.close()
+            if let previousKeyWindow, previousKeyWindow.isVisible, NSApp.isActive {
+                previousKeyWindow.makeKey()
+            }
+            try? FileManager.default.removeItem(at: directory)
+        }
+        parent.makeKeyAndOrderFront(nil)
+        controller.beginSheet(for: parent)
+        let presented = expectation(for: NSPredicate { _, _ in
+            parent.attachedSheet === window && window.isVisible
+        }, evaluatedWith: nil)
+        await fulfillment(of: [presented], timeout: 10)
+        var submitted: [GitX.RepositoryForgeCloneChoice] = []
+        controller.onClone = { submitted.append($0) }
+        destination.stringValue = directory.appendingPathComponent("child", isDirectory: true).path
+        controller.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: destination))
+        clone.performClick(nil)
+        let invalidParent = expectation(for: NSPredicate { _, _ in
+            destinationStatus.stringValue.contains("The parent folder must already exist.")
+        }, evaluatedWith: nil)
+        await fulfillment(of: [invalidParent], timeout: 10)
+        XCTAssertNil(window.attachedSheet)
+        XCTAssertTrue(submitted.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+
+        destination.stringValue = directory.path
+        controller.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: destination))
+        XCTAssertTrue(clone.isEnabled)
+        clone.performClick(nil)
+        XCTAssertTrue(submitted.isEmpty, "A missing folder requires consent before submission")
+        let pending = expectation(for: NSPredicate { _, _ in window.attachedSheet != nil }, evaluatedWith: nil)
+        await fulfillment(of: [pending], timeout: 10)
+        let confirmation = try XCTUnwrap(window.attachedSheet)
+        XCTAssertTrue(submitted.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+        try attachScreenshot(of: confirmation, named: "GitHub Clone - Create Destination Folder")
+        let cancel = try XCTUnwrap(descendant("GitX.Clone.CancelCreateDestination", in: XCTUnwrap(confirmation.contentView)) as? NSButton)
+        cancel.performClick(nil)
+        let cancelled = expectation(for: NSPredicate { _, _ in clone.isEnabled }, evaluatedWith: nil)
+        await fulfillment(of: [cancelled], timeout: 10)
+        XCTAssertTrue(submitted.isEmpty)
+        XCTAssertTrue(window.isVisible)
+        XCTAssertEqual(destination.stringValue, directory.path)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+
+        clone.performClick(nil)
+        let pendingRetry = expectation(for: NSPredicate { _, _ in window.attachedSheet != nil }, evaluatedWith: nil)
+        await fulfillment(of: [pendingRetry], timeout: 10)
+        let retry = try XCTUnwrap(window.attachedSheet)
+        let approve = try XCTUnwrap(descendant("GitX.Clone.ConfirmDestination", in: XCTUnwrap(retry.contentView)) as? NSButton)
+        XCTAssertFalse(clone.isEnabled)
+        try NSApp.sendAction(XCTUnwrap(clone.action), to: clone.target, from: clone)
+        XCTAssertTrue(window.attachedSheet === retry)
+        approve.performClick(nil)
+        let approved = expectation(for: NSPredicate { _, _ in !submitted.isEmpty }, evaluatedWith: nil)
+        await fulfillment(of: [approved], timeout: 10)
+        XCTAssertEqual(submitted.count, 1)
+        let choice = try XCTUnwrap(submitted.first)
+        XCTAssertEqual(choice.request.accountID, fixture.accountID)
+        XCTAssertEqual(choice.request.repository, fixture.repository)
+        XCTAssertEqual(choice.destinationDirectory, directory.standardizedFileURL)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+        XCTAssertThrowsError(try GitX.RepositoryForgeCloneExecutor(runner: FailingCloneRunner()).clone(choice)) {
+            XCTAssertEqual($0 as? GitX.RepositoryForgeProcessError, .commandFailed(exitCode: 128))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: directory.path))
+    }
+
     func testClonePickerDistinguishesUnavailableCredentialsFromPausedLoading() throws {
         let fixture = try PullRequestAppFixture()
-        let entry = try RepositoryForgeCloneCatalog.Entry(repository: fixture.repository, relationship: .owned)
+        let entry = try GitX.RepositoryForgeCloneCatalog.Entry(repository: fixture.repository, relationship: .owned)
         let deadline = Date(timeIntervalSince1970: 4_100_000_000)
-        let readOnly = try RepositoryForgeCloneCatalog(
-            accountID: fixture.accountID, accountDisplayName: "Personal", repositories: [entry],
+        let readOnly = try GitX.RepositoryForgeCloneCatalog(
+            accountID: fixture.accountID, accountDisplayName: "Personal", credentialSource: .fineGrainedPersonalAccessToken, repositories: [entry],
             completeness: .rateLimited(until: deadline), credentialReadFailure: .interactionNotAllowed(operation: .read)
         )
         let unavailable = try [
-            RepositoryForgeCloneCatalog(
+            GitX.RepositoryForgeCloneCatalog(
                 accountID: ForgeAccountID(forge: fixture.repository.forge, value: "removed"),
-                accountDisplayName: "Old", repositories: [], completeness: .credentialRemoved
+                accountDisplayName: "Old", credentialSource: .fineGrainedPersonalAccessToken, repositories: [], completeness: .credentialRemoved
             ),
-            RepositoryForgeCloneCatalog(
+            GitX.RepositoryForgeCloneCatalog(
                 accountID: ForgeAccountID(forge: fixture.repository.forge, value: "invalid"),
-                accountDisplayName: "Work", repositories: [], completeness: .invalidStoredCredential
+                accountDisplayName: "Work", credentialSource: .fineGrainedPersonalAccessToken, repositories: [], completeness: .invalidStoredCredential
+            ),
+            GitX.RepositoryForgeCloneCatalog(
+                accountID: ForgeAccountID(forge: fixture.repository.forge, value: "rejected"),
+                accountDisplayName: "Restricted", credentialSource: .fineGrainedPersonalAccessToken, repositories: [], completeness: .accessRejected
+            ),
+            GitX.RepositoryForgeCloneCatalog(
+                accountID: ForgeAccountID(forge: fixture.repository.forge, value: "changed"),
+                accountDisplayName: "Changed", credentialSource: .commandLineBroker, repositories: [], completeness: .credentialChanged
             ),
         ]
-        let controller = ForgeRepositoryCloneSheetController(catalogs: [readOnly] + unavailable)
+        let controller = GitX.ForgeRepositoryCloneSheetController(catalogs: [readOnly] + unavailable)
         let window = try XCTUnwrap(controller.window)
         let view = try XCTUnwrap(window.contentView)
         let accounts = try XCTUnwrap(descendant("GitX.Clone.Account", in: view) as? NSPopUpButton)
         let status = try XCTUnwrap(descendant("GitX.Clone.CatalogStatus", in: view) as? NSTextField)
-        XCTAssertEqual(accounts.itemTitles, ["Personal (Read Only)", "Old (Credential Removed)", "Work (Invalid Credential)"])
+        XCTAssertEqual(accounts.itemTitles, [
+            "Personal (Read Only)", "Old (Credential Removed)", "Work (Invalid Credential)",
+            "Restricted (Access Denied)", "Changed (Credential Changed)",
+        ])
         XCTAssertTrue(status.stringValue.contains("Loading paused because of the Credential’s GitHub rate limit."))
         XCTAssertTrue(status.stringValue.contains(deadline.formatted(date: .abbreviated, time: .shortened)))
         try attachScreenshot(of: window, named: "GitHub Clone - Read Only During Credential Cooldown")
@@ -3436,25 +3744,31 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         try NSApp.sendAction(XCTUnwrap(accounts.action), to: accounts.target, from: accounts)
         XCTAssertTrue(status.stringValue.contains("stored Credential is invalid"))
         try attachScreenshot(of: window, named: "GitHub Clone - Invalid Credential")
+        accounts.selectItem(at: 3)
+        try NSApp.sendAction(XCTUnwrap(accounts.action), to: accounts.target, from: accounts)
+        XCTAssertTrue(status.stringValue.contains("Check its Credential and repository access in Settings"))
+        accounts.selectItem(at: 4)
+        try NSApp.sendAction(XCTUnwrap(accounts.action), to: accounts.target, from: accounts)
+        XCTAssertTrue(status.stringValue.contains("Credential changed while the repository list was loading"))
     }
 
     func testClonePickerKeepsUnverifiedRowsReadOnlyAndShowsTheRetryDeadlineForFailedPages() throws {
         let fixture = try PullRequestAppFixture()
-        let entry = try RepositoryForgeCloneCatalog.Entry(repository: fixture.repository, relationship: .owned)
+        let entry = try GitX.RepositoryForgeCloneCatalog.Entry(repository: fixture.repository, relationship: .owned)
         let otherID = try ForgeAccountID(forge: fixture.repository.forge, value: "verified-account")
         let deadline = Date(timeIntervalSince1970: 4_100_000_000)
         let catalogs = try [
-            RepositoryForgeCloneCatalog(
-                accountID: fixture.accountID, accountDisplayName: "Personal", repositories: [entry],
+            GitX.RepositoryForgeCloneCatalog(
+                accountID: fixture.accountID, accountDisplayName: "Personal", credentialSource: .fineGrainedPersonalAccessToken, repositories: [entry],
                 completeness: .connectionLost, credentialReadFailure: .interactionNotAllowed(operation: .read),
                 retryNotBefore: deadline
             ),
-            RepositoryForgeCloneCatalog(
-                accountID: otherID, accountDisplayName: "Work", repositories: [entry],
+            GitX.RepositoryForgeCloneCatalog(
+                accountID: otherID, accountDisplayName: "Work", credentialSource: .fineGrainedPersonalAccessToken, repositories: [entry],
                 completeness: .loadFailed, retryNotBefore: deadline
             ),
         ]
-        let controller = ForgeRepositoryCloneSheetController(catalogs: catalogs)
+        let controller = GitX.ForgeRepositoryCloneSheetController(catalogs: catalogs)
         let window = try XCTUnwrap(controller.window)
         let view = try XCTUnwrap(window.contentView)
         let accounts = try XCTUnwrap(descendant("GitX.Clone.Account", in: view) as? NSPopUpButton)
@@ -3487,9 +3801,9 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         XCTAssertTrue(status.stringValue.contains("couldn’t load the full repository list"))
         XCTAssertTrue(status.stringValue.contains("Reopen the clone picker after"))
         try attachScreenshot(of: window, named: "GitHub Clone - Failed Page Retry Deadline")
-        let expired = RepositoryForgeCloneCatalogPresenter.notice(for: catalogs[1], at: deadline)
+        let expired = GitX.RepositoryForgeCloneCatalogPresenter.notice(for: catalogs[1], at: deadline)
         XCTAssertTrue(expired?.contains("Reopen the clone picker to try again") == true)
-        XCTAssertEqual(RepositoryForgeCloneCatalogPresenter.initialCatalogIndex(in: [catalogs[0]]), 0)
+        XCTAssertEqual(GitX.RepositoryForgeCloneCatalogPresenter.initialCatalogIndex(in: [catalogs[0]]), 0)
     }
 
     func testEmptyCloneCatalogExplainsEachAccountsNextStep() async throws {
@@ -3499,10 +3813,10 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         let deadline = now.addingTimeInterval(60)
         let catalogs = try [
             RepositoryForgeCloneCatalog(
-                accountID: fixture.accountID, accountDisplayName: "Paused", repositories: [], completeness: .rateLimited(until: deadline)
+                accountID: fixture.accountID, accountDisplayName: "Paused", credentialSource: .fineGrainedPersonalAccessToken, repositories: [], completeness: .rateLimited(until: deadline)
             ),
             RepositoryForgeCloneCatalog(
-                accountID: otherID, accountDisplayName: "Work", repositories: [], completeness: .accessRejected
+                accountID: otherID, accountDisplayName: "Work", credentialSource: .fineGrainedPersonalAccessToken, repositories: [], completeness: .accessRejected
             ),
         ]
         let error = RepositoryForgeCloneCatalogUnavailable(catalogs: catalogs, evaluatedAt: now)
@@ -4173,8 +4487,14 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
     }
 }
 
+private nonisolated struct FailingCloneRunner: GitX.RepositoryPullRequestGitCommandRunning {
+    func run(_: [String]) throws -> String {
+        throw GitX.RepositoryForgeProcessError.commandFailed(exitCode: 128)
+    }
+}
+
 // swift6-safety-justification: the only mutable command log is serialized by `lock`, and tests read it after calls return.
-private final class RecordingPullRequestGitRunner: RepositoryPullRequestGitCommandRunning, @unchecked Sendable {
+private final class RecordingPullRequestGitRunner: RepositoryPullRequestGitCommandRunning, GitX.RepositoryPullRequestGitCommandRunning, @unchecked Sendable {
     private let lock = NSLock()
     private let head: String
     private let status: String

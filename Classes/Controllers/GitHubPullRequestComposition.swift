@@ -1576,6 +1576,7 @@ actor RepositoryForgeCloneProductionService: RepositoryForgeCloneCatalogServing 
         return try RepositoryForgeCloneCatalog(
             accountID: account.id,
             accountDisplayName: account.login,
+            credentialSource: account.currentCredential.source,
             repositories: entries,
             completeness: completeness,
             credentialReadFailure: credentialReadFailure,

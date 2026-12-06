@@ -886,6 +886,7 @@ nonisolated struct RepositoryForgeCloneCatalog: Hashable, Sendable {
 
     let accountID: ForgeAccountID
     let accountDisplayName: String
+    let credentialSource: ForgeCredentialSource
     let repositories: [Entry]
     let completeness: Completeness
     let credentialReadFailure: ForgeKeychainError?
@@ -898,6 +899,7 @@ nonisolated struct RepositoryForgeCloneCatalog: Hashable, Sendable {
     init(
         accountID: ForgeAccountID,
         accountDisplayName: String,
+        credentialSource: ForgeCredentialSource,
         repositories: [Entry],
         completeness: Completeness = .complete,
         credentialReadFailure: ForgeKeychainError? = nil,
@@ -910,6 +912,7 @@ nonisolated struct RepositoryForgeCloneCatalog: Hashable, Sendable {
         }
         self.accountID = accountID
         self.accountDisplayName = accountDisplayName
+        self.credentialSource = credentialSource
         self.completeness = completeness
         self.credentialReadFailure = credentialReadFailure
         self.retryNotBefore = retryNotBefore
@@ -956,9 +959,25 @@ nonisolated enum RepositoryForgeCloneCatalogPresenter {
         }
         return switch catalog.completeness {
         case .complete: catalog.accountDisplayName
+        case .accessRejected: "\(catalog.accountDisplayName) (Access Denied)"
+        case .credentialChanged: "\(catalog.accountDisplayName) (Credential Changed)"
         case .credentialRemoved: "\(catalog.accountDisplayName) (Credential Removed)"
         case .invalidStoredCredential: "\(catalog.accountDisplayName) (Invalid Credential)"
-        default: "\(catalog.accountDisplayName) (Incomplete)"
+        case .rateLimited, .offline, .connectionLost, .loadFailed: "\(catalog.accountDisplayName) (Incomplete)"
+        }
+    }
+
+    static func accountTitles(in catalogs: [RepositoryForgeCloneCatalog]) -> [String] {
+        let titles = catalogs.map(accountTitle)
+        let titleGroups = Dictionary(grouping: titles, by: { $0 })
+        let sourceTitles = zip(catalogs, titles).map { catalog, title in
+            guard let matches = titleGroups[title], matches.count > 1 else { return title }
+            return "\(title) — \(ForgeAccountPreferencesPresenter.credentialTitle(catalog.credentialSource))"
+        }
+        let sourceTitleGroups = Dictionary(grouping: sourceTitles, by: { $0 })
+        return zip(catalogs, sourceTitles).map { catalog, title in
+            guard let matches = sourceTitleGroups[title], matches.count > 1 else { return title }
+            return "\(title) (account \(catalog.accountID.value))"
         }
     }
 

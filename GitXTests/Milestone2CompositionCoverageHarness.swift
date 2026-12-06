@@ -1525,7 +1525,7 @@
                 let alternateForge = try ForgeIdentity(kind: .gitLab, origin: ForgeOrigin(host: "gitlab.example"))
                 let unrelatedID = try ForgeAccountID(forge: alternateForge, value: "unrelated")
                 _ = try RepositoryForgeCloneCatalog(
-                    accountID: unrelatedID, accountDisplayName: "Unrelated", repositories: [entry],
+                    accountID: unrelatedID, accountDisplayName: "Unrelated", credentialSource: .fineGrainedPersonalAccessToken, repositories: [entry],
                     credentialReadFailure: .interactionNotAllowed(operation: .read)
                 )
                 return false

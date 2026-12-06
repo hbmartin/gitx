@@ -271,7 +271,7 @@ nonisolated enum ForgeAccountPreferencesPresenter {
         "Remove the GitHub.com Forge Account \(row.login)? Its Credential and account-scoped Forge data will be deleted."
     }
 
-    private static func credentialTitle(_ source: ForgeCredentialSource) -> String {
+    static func credentialTitle(_ source: ForgeCredentialSource) -> String {
         switch source {
         case .forgeApplicationDeviceFlow:
             "GitHub App"
