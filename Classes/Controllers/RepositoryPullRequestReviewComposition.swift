@@ -1600,7 +1600,9 @@ actor RepositoryPullRequestReviewProductionService: RepositoryPullRequestReviewM
         case .offline:
             RepositoryPullRequestReviewServiceError.offline
         case let .cooldown(until):
-            RepositoryPullRequestReviewServiceError.rateLimited(until: until)
+            RepositoryPullRequestReviewServiceError.rateLimited(until: await context.sessionGate.mutationCooldownDeadline(
+                reported: until, for: context.credential, at: date
+            ))
         case let .rateLimited(response):
             await context.sessionGate.reportedThrottle(response, for: context.credential, at: date).deadline
                 .map(RepositoryPullRequestReviewServiceError.rateLimited(until:))

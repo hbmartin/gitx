@@ -3153,6 +3153,16 @@ private actor CompletionMutationService: RepositoryPullRequestMutationServing {
 
 @MainActor
 final class RepositoryPullRequestSheetAppTests: XCTestCase {
+    func testPullRequestCooldownAlertShowsTheLocalDeadline() throws {
+        let deadline = Date(timeIntervalSince1970: 1_800_000_000)
+        let error = ForgeGitHubPullRequestCompositionError.rateLimited(until: deadline)
+        let alert = NSAlert(error: error)
+        alert.layout()
+        let displayDeadline = deadline.formatted(date: .abbreviated, time: .shortened)
+        XCTAssertEqual(alert.messageText, "GitHub mutations are paused for this Credential until \(displayDeadline).")
+        try attachScreenshot(of: alert.window, named: "GitHub Mutation - Local Cooldown Deadline")
+    }
+
     func testCreateSheetHasStableAccessibilityAndDraftDefaultsOffAfterRestore() throws {
         let fixture = try PullRequestAppFixture()
         let preparation = try fixture.preparation()
@@ -3374,9 +3384,58 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
             URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
         )
         try attachScreenshot(of: window, named: "GitHub Clone - Typed Destination")
+        let homeFolder = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("GitX Clone ", isDirectory: true).standardizedFileURL
+        editor.insertText("~/GitX Clone ", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+        XCTAssertTrue(clone.isEnabled)
+        XCTAssertEqual(try controller.selectedChoice().destinationDirectory.path, homeFolder.path)
+        XCTAssertTrue(homeFolder.path.hasSuffix(" "))
+
+        for invalid in ["", "   ", "Projects", " /tmp/Projects"] {
+            editor.insertText(invalid, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+            XCTAssertFalse(clone.isEnabled, "Unexpectedly enabled Clone for \(invalid.debugDescription)")
+            XCTAssertThrowsError(try controller.selectedChoice())
+        }
         editor.insertText("", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+        window.makeFirstResponder(nil)
+        try attachScreenshot(of: window, named: "GitHub Clone - Destination Path Hint")
+        destination.stringValue = "/tmp/GitX\0Clone"
+        controller.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: destination))
         XCTAssertFalse(clone.isEnabled)
         XCTAssertThrowsError(try controller.selectedChoice())
+    }
+
+    func testClonePickerDistinguishesUnavailableCredentialsFromPausedLoading() throws {
+        let fixture = try PullRequestAppFixture()
+        let entry = try RepositoryForgeCloneCatalog.Entry(repository: fixture.repository, relationship: .owned)
+        let deadline = Date(timeIntervalSince1970: 4_100_000_000)
+        let readOnly = try RepositoryForgeCloneCatalog(
+            accountID: fixture.accountID, accountDisplayName: "Personal", repositories: [entry],
+            completeness: .rateLimited(until: deadline), credentialReadFailure: .interactionNotAllowed(operation: .read)
+        )
+        let unavailable = try [
+            RepositoryForgeCloneCatalog(
+                accountID: ForgeAccountID(forge: fixture.repository.forge, value: "removed"),
+                accountDisplayName: "Old", repositories: [], completeness: .credentialRemoved
+            ),
+            RepositoryForgeCloneCatalog(
+                accountID: ForgeAccountID(forge: fixture.repository.forge, value: "invalid"),
+                accountDisplayName: "Work", repositories: [], completeness: .invalidStoredCredential
+            ),
+        ]
+        let controller = ForgeRepositoryCloneSheetController(catalogs: [readOnly] + unavailable)
+        let window = try XCTUnwrap(controller.window)
+        let view = try XCTUnwrap(window.contentView)
+        let accounts = try XCTUnwrap(descendant("GitX.Clone.Account", in: view) as? NSPopUpButton)
+        let status = try XCTUnwrap(descendant("GitX.Clone.CatalogStatus", in: view) as? NSTextField)
+        XCTAssertEqual(accounts.itemTitles, ["Personal (Read Only)", "Old (Credential Removed)", "Work (Invalid Credential)"])
+        XCTAssertTrue(status.stringValue.contains("Loading paused because of the Credential’s GitHub rate limit."))
+        XCTAssertTrue(status.stringValue.contains(deadline.formatted(date: .abbreviated, time: .shortened)))
+        try attachScreenshot(of: window, named: "GitHub Clone - Read Only During Credential Cooldown")
+        accounts.selectItem(at: 2)
+        try NSApp.sendAction(XCTUnwrap(accounts.action), to: accounts.target, from: accounts)
+        XCTAssertTrue(status.stringValue.contains("stored Credential is invalid"))
+        try attachScreenshot(of: window, named: "GitHub Clone - Invalid Credential")
     }
 
     func testClonePickerKeepsUnverifiedRowsReadOnlyAndShowsTheRetryDeadlineForFailedPages() throws {

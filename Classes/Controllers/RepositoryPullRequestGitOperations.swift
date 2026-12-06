@@ -399,6 +399,13 @@ nonisolated struct RepositoryForgeCloneChoice: Hashable, Sendable {
         self.request = request
         self.destinationDirectory = destinationDirectory.standardizedFileURL
     }
+
+    static func destinationURL(forTypedPath path: String) -> URL? {
+        guard !path.utf8.contains(0) else { return nil }
+        let expandedPath = (path as NSString).expandingTildeInPath
+        guard expandedPath.hasPrefix("/") else { return nil }
+        return URL(fileURLWithPath: expandedPath, isDirectory: true)
+    }
 }
 
 nonisolated enum RepositoryForgeCloneURLPolicy {

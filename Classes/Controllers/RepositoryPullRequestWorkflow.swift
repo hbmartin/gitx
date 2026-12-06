@@ -954,7 +954,12 @@ nonisolated enum RepositoryForgeCloneCatalogPresenter {
         if catalog.requiresCredentialVerification {
             return "\(catalog.accountDisplayName) (Read Only)"
         }
-        return catalog.completeness == .complete ? catalog.accountDisplayName : "\(catalog.accountDisplayName) (Incomplete)"
+        return switch catalog.completeness {
+        case .complete: catalog.accountDisplayName
+        case .credentialRemoved: "\(catalog.accountDisplayName) (Credential Removed)"
+        case .invalidStoredCredential: "\(catalog.accountDisplayName) (Invalid Credential)"
+        default: "\(catalog.accountDisplayName) (Incomplete)"
+        }
     }
 
     static func notice(for catalog: RepositoryForgeCloneCatalog, at date: Date) -> String? {
@@ -1019,7 +1024,7 @@ nonisolated enum RepositoryForgeCloneCatalogPresenter {
     private static func incompleteExplanation(_ completeness: RepositoryForgeCloneCatalog.Completeness) -> String? {
         switch completeness {
         case .rateLimited:
-            "GitHub rate limited this request before GitX loaded the full repository list."
+            "Loading paused because of the Credential’s GitHub rate limit. The full repository list is unavailable."
         case .offline:
             "GitX is offline and the repository list is incomplete."
         case .connectionLost:

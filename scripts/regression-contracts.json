@@ -4349,13 +4349,14 @@
     {
       "id": "FORGE-001",
       "family": "Credential cooldown, Checks and clone catalogs",
-      "invariant": "A Checks throttle preserves classification and registers only a future deadline for the same credential. An exhausted quota honors the applicable reset. With quota remaining, explicit Retry-After takes precedence, including zero for immediate manual retry. A GraphQL RATE_LIMITED response without Retry-After or secondary evidence honors a usable quota reset. Other confirmed throttles without a deadline use a fallback anchored to receipt. Elapsed deadlines never rearm. Rate limits and supersession from capability discovery stop the inspection. Shared status owns the live deadline. Partial steps survive a later page failure and explain when manual retry is possible. Authentication failures retain their classification and successful REST pages remain usable when they exhaust quota. Ordinary responses with a future exhausted-quota reset preserve their original result and pause subsequent requests. The overlay, Checks, and mutation rate-limit feedback use the exact Credential’s longest active deadline even while offline. Cancellation preserves received quota evidence and permits a validated page to settle only its admitted cooldown generation. Cancelled loads cannot publish rows. Clone catalogs preserve completed rows, the original load failure, and the applicable retry deadline after temporary failures or offline admission. A Keychain read failure makes rows read-only until the picker is reopened. An invalid stored Credential, confirmed removal, replacement, or access rejection discards those rows.",
+      "invariant": "A Checks throttle preserves classification and registers only a future deadline for the same credential. An exhausted quota honors the applicable reset. With quota remaining, explicit Retry-After takes precedence, including zero for immediate manual retry. A GraphQL RATE_LIMITED response without Retry-After or secondary evidence honors a usable quota reset. Other confirmed throttles without a deadline use a fallback anchored to receipt. Elapsed deadlines never rearm. Rate limits and supersession from capability discovery stop the inspection. Shared status owns the live deadline. Partial steps survive a later page failure and explain when manual retry is possible. Authentication failures retain their classification and successful REST pages remain usable when they exhaust quota. Ordinary responses with a future exhausted-quota reset preserve their original result and pause subsequent requests. The overlay, Checks, and mutation rate-limit feedback use the exact Credential’s longest active deadline even while offline. Mutation alerts show the deadline in local time. Cancellation preserves received quota evidence and permits a validated page to settle only its admitted cooldown generation. Cancelled loads cannot publish rows. Clone catalogs preserve completed rows, the original load failure, and the applicable retry deadline after temporary failures or offline admission. A Keychain read failure makes rows read-only until the picker is reopened. An invalid stored Credential, confirmed removal, replacement, or access rejection discards those rows. The picker distinguishes invalid or removed Credentials from incomplete loads. Typed clone destinations resolve to absolute paths with literal folder-name spaces preserved.",
       "rootCause": "A primary reset header can outlast a brief secondary throttle, but ignoring it for an ambiguous GraphQL throttle can cause repeated failed requests. A zero Retry-After can be misclassified as a permission failure. Capability fallback can consume control-flow errors, and independent reads can extend a cooldown after a step error is rendered.",
       "sourcePaths": [
         "Classes/Controllers/ForgeCredentialStore.swift",
         "Classes/Controllers/ForgeWorkflowInspectionService.swift",
         "Classes/Controllers/GitHubPullRequestComposition.swift",
         "Classes/Controllers/RepositoryForgeOverlaySession.swift",
+        "Classes/Controllers/RepositoryPullRequestGitOperations.swift",
         "Classes/Controllers/RepositoryPullRequestReviewComposition.swift",
         "Classes/Controllers/RepositoryPullRequestWorkflow.swift",
         "Classes/Views/ForgeRepositoryCloneSheetController.swift",
@@ -4403,6 +4404,30 @@
           "identifier": "GitXTests/Milestone2CompositionCoverageHarnessTests/testCreateEditAndSyncUseTheSharedCredentialCooldown",
           "role": "failure",
           "oracle": "Deliver Retry-After zero and a local cooldown refusal to each mutation while the same Credential has a longer shared cooldown. Require create, edit and sync to report that deadline as a typed rate-limit error. When no shared pause remains, preserve the original local refusal deadline."
+        },
+        {
+          "source": "GitXTests/Milestone2CompositionCoverageHarnessTests.swift",
+          "identifier": "GitXTests/Milestone2CompositionCoverageHarnessTests/testShippedReviewMutationCompositionCoverageProof",
+          "role": "failure",
+          "oracle": "A review mutation retains a shorter local refusal deadline when only another Credential is paused and reports a longer deadline for the same Credential even while offline."
+        },
+        {
+          "source": "GitXTests/RepositoryPullRequestWorkflowAppTests.swift",
+          "identifier": "GitXTests/RepositoryPullRequestSheetAppTests/testPullRequestCooldownAlertShowsTheLocalDeadline",
+          "role": "failure",
+          "oracle": "The actual alert for a pull request mutation cooldown displays an abbreviated local date and short local time."
+        },
+        {
+          "source": "GitXTests/RepositoryPullRequestWorkflowAppTests.swift",
+          "identifier": "GitXTests/RepositoryPullRequestSheetAppTests/testTypingAndClearingACloneDestinationUpdatesSubmitEligibility",
+          "role": "boundary",
+          "oracle": "The live editor enables Clone and builds a file URL for absolute and home-relative paths with exact folder names. Blank, relative, and NUL-containing input disables Clone and rejects request construction."
+        },
+        {
+          "source": "GitXTests/RepositoryPullRequestWorkflowAppTests.swift",
+          "identifier": "GitXTests/RepositoryPullRequestSheetAppTests/testClonePickerDistinguishesUnavailableCredentialsFromPausedLoading",
+          "role": "failure",
+          "oracle": "The account popup labels removed and invalid Credentials separately. A read-only catalog with a quota pause describes the pause and shows the retry deadline."
         },
         {
           "source": "GitXTests/RepositoryPullRequestWorkflowAppTests.swift",

@@ -122,11 +122,10 @@ final class ForgeRepositoryCloneSheetController: NSWindowController, NSTableView
     func selectedChoice(destinationDirectory: URL? = nil) throws -> RepositoryForgeCloneChoice {
         guard let catalog = selectedCatalog,
               let entry = selectedClonableEntry,
-              destinationDirectory != nil || !enteredDestination.isEmpty
+              let destination = destinationDirectory ?? typedDestinationURL
         else {
             throw RepositoryPullRequestServiceError.repositoryUnavailable
         }
-        let destination = destinationDirectory ?? URL(fileURLWithPath: enteredDestination, isDirectory: true)
         let request = try ForgeCloneRequest(
             accountID: catalog.accountID,
             repository: entry.repository,
@@ -153,8 +152,9 @@ final class ForgeRepositoryCloneSheetController: NSWindowController, NSTableView
         return catalog.repositories[repositoryTable.selectedRow]
     }
 
-    private var enteredDestination: String {
-        destinationField.currentEditor()?.string ?? destinationField.stringValue
+    private var typedDestinationURL: URL? {
+        let path = destinationField.currentEditor()?.string ?? destinationField.stringValue
+        return RepositoryForgeCloneChoice.destinationURL(forTypedPath: path)
     }
 
     private func configure() { // swiftlint:disable:this function_body_length
@@ -193,7 +193,7 @@ final class ForgeRepositoryCloneSheetController: NSWindowController, NSTableView
 
         let destinationLabel = NSTextField(labelWithString: "Clone into:")
         destinationField.delegate = self
-        destinationField.placeholderString = "Choose a destination folder"
+        destinationField.placeholderString = "/path/to/folder or ~/folder"
         destinationField.setAccessibilityIdentifier("GitX.Clone.Destination")
         destinationField.setAccessibilityLabel("Clone destination folder")
         let chooseButton = NSButton(title: "Choose…", target: self, action: #selector(chooseDestination(_:)))
@@ -301,6 +301,7 @@ final class ForgeRepositoryCloneSheetController: NSWindowController, NSTableView
             closeSheet()
             onClone?(choice)
         } catch {
+            logger.notice("Clone picker refused an invalid selection or destination")
             NSSound.beep()
         }
     }
@@ -310,7 +311,7 @@ final class ForgeRepositoryCloneSheetController: NSWindowController, NSTableView
     }
 
     private func updateEligibility() {
-        cloneButton.isEnabled = selectedClonableEntry != nil && !enteredDestination.isEmpty
+        cloneButton.isEnabled = selectedClonableEntry != nil && typedDestinationURL != nil
     }
 
     private func closeSheet() {

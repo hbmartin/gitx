@@ -661,6 +661,16 @@
             accountPopup.sendAction(accountPopup.action, to: accountPopup.target)
             accountPopup.selectItem(at: 0)
             accountPopup.sendAction(accountPopup.action, to: accountPopup.target)
+            var submittedInvalidClone = false
+            clone.onClone = { _ in submittedInvalidClone = true }
+            let invalidDestinationsRejected = ["Projects", "/tmp/GitX\0Clone"].allSatisfy { path in
+                destinationField.stringValue = path
+                clone.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: destinationField))
+                return !cloneButton.isEnabled && throwsExpected { _ = try clone.selectedChoice() }
+            }
+            if let action = cloneButton.action {
+                NSApp.sendAction(action, to: cloneButton.target, from: cloneButton)
+            }
             destinationField.stringValue = NSTemporaryDirectory()
             clone.tableViewSelectionDidChange(Notification(name: NSTableView.selectionDidChangeNotification))
             let choice = try clone.selectedChoice()
@@ -752,6 +762,7 @@
             return submittedCreate && submittedEdit && cancellationCount == 1
                 && clone.numberOfRows(in: NSTableView()) == 1
                 && choice.request.transport == .ssh && cloned && emptyRejected && stagingArmed
+                && invalidDestinationsRejected && !submittedInvalidClone
                 && sidebarPullRequest && sidebarIssue && sidebarUnavailable
         }
 
