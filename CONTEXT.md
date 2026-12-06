@@ -126,7 +126,7 @@ A temporary pause on future requests made with one Credential after the Forge re
 _Avoid_: Repository cooldown, permission denial
 
 **Clone Catalog**:
-A Forge Account’s list of owned and organization repositories available for cloning. An incomplete catalog identifies why some or all repositories could not be loaded, and fetched rows are read-only when a Keychain read failure prevents verification of the Credential.
+A Forge Account’s list of owned and organization repositories available for cloning. An incomplete catalog identifies why some or all repositories could not be loaded. Fetched rows are read-only when a Keychain read failure prevents verification of the Credential. A removed or invalid stored Credential makes its catalog unavailable.
 
 **Unverified Write**:
 A repository capability whose write authority cannot be proven from Credential metadata but may be tested by an explicitly confirmed user operation. It is neither verified permission nor automatic authorization.

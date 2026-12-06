@@ -93,6 +93,7 @@
                         return error.catalogs.map(\.accountID) == [fixture.accountID]
                             && error.catalogs.allSatisfy { $0.repositories.isEmpty }
                             && error.catalogs.first?.completeness == .credentialRemoved
+                            && error.catalogs.first.map(RepositoryForgeCloneCatalogPresenter.accountTitle)?.hasSuffix(" (Credential Removed)") == true
                             && error.recoverySuggestion?.contains("was removed") == true
                     }
                 }
@@ -915,7 +916,7 @@
                 && mutationContext.sessionGate === services.githubMutationState.sessionGate
 
             let success = metadata(statusCode: 200, receivedAt: fixture.now)
-            guard await reviewMutationFailuresArePreserved(context: mutationContext, at: fixture.now) else { return false }
+            guard try await reviewMutationFailuresArePreserved(context: mutationContext, at: fixture.now) else { return false }
             await provider.recordSuccess(success, context: mutationContext)
             let promotionLedger = await services.githubMutationState
                 .promotionLedger(for: fixture.account)
@@ -1402,7 +1403,7 @@
         private static func reviewMutationFailuresArePreserved(
             context: ForgeGitHubPullRequestReviewMutationContext,
             at date: Date
-        ) async -> Bool {
+        ) async throws -> Bool {
             let response = metadata(statusCode: 422, receivedAt: date)
             let rejected = GitHubMutationError.authoritative(
                 [GitHubMutationProblem(authoritativeMessage: "Review is no longer actionable")], response
@@ -1421,7 +1422,25 @@
                 let mapped = await RepositoryPullRequestReviewProductionService.mutationFailure(error, context: context, at: date)
                 guard mapped as? RepositoryPullRequestReviewServiceError == expected else { return false }
             }
-            return true
+            let otherCredential = try ForgeCredentialReference(
+                accountID: ForgeAccountID(forge: context.account.id.forge, value: "unrelated-review-account"),
+                credentialID: context.credential.credentialID,
+                generation: context.credential.generation
+            )
+            let refusalDeadline = date.addingTimeInterval(60)
+            let sharedDeadline = date.addingTimeInterval(600)
+            let refusal = GitHubMutationError.cooldown(until: refusalDeadline)
+            let gate = context.sessionGate
+            await gate.recordCooldown(for: otherCredential, until: sharedDeadline.addingTimeInterval(60))
+            let isolatedRefusal = await RepositoryPullRequestReviewProductionService.mutationFailure(refusal, context: context, at: date)
+            await gate.recordCooldown(for: context.credential, until: sharedDeadline)
+            await gate.setOffline(true)
+            let sharedRefusal = await RepositoryPullRequestReviewProductionService.mutationFailure(refusal, context: context, at: date)
+            await gate.setOffline(false)
+            await gate.recordCooldown(for: context.credential, until: nil)
+            await gate.recordCooldown(for: otherCredential, until: nil)
+            return isolatedRefusal as? RepositoryPullRequestReviewServiceError == .rateLimited(until: refusalDeadline)
+                && sharedRefusal as? RepositoryPullRequestReviewServiceError == .rateLimited(until: sharedDeadline)
         }
 
         private static func cancelledCloneResponseQuotaProof(
@@ -1619,8 +1638,9 @@
                 guard let affected, affected.repositories.isEmpty, !affected.requiresCredentialVerification,
                       affected.completeness == .invalidStoredCredential,
                       independent?.repositories == [entry], independent?.requiresCredentialVerification == false,
+                      RepositoryForgeCloneCatalogPresenter.accountTitle(for: affected).hasSuffix(" (Invalid Credential)"),
                       let notice = RepositoryForgeCloneCatalogPresenter.notice(for: affected, at: fixture.now),
-                      notice.contains("Settings"), !notice.contains("when Keychain is available")
+                      notice.contains("stored Credential is invalid"), notice.contains("Settings")
                 else { return false }
             }
             return true

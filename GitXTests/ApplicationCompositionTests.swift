@@ -274,6 +274,11 @@ final class ApplicationCompositionTests: XCTestCase {
 
     @MainActor
     func testUncleanSessionFixtureDismissesItsPromptAfterAnEarlyExit() async throws {
+        let standard = UserDefaults.standard
+        let snapshotKey = "PBWindowSessionSnapshot"
+        let cleanShutdownKey = "PBWindowSessionCleanShutdown"
+        let previousSnapshot = standard.object(forKey: snapshotKey) as? NSObject
+        let previousCleanShutdown = standard.object(forKey: cleanShutdownKey) as? NSObject
         let welcome = try XCTUnwrap(PBWelcomeWindowController.shared.window)
         let wasVisible = welcome.isVisible
         let launch = Task {
@@ -288,6 +293,8 @@ final class ApplicationCompositionTests: XCTestCase {
         } catch is CancellationError {
             XCTAssertNil(welcome.attachedSheet)
             XCTAssertEqual(welcome.isVisible, wasVisible)
+            XCTAssertEqual(standard.object(forKey: snapshotKey) as? NSObject, previousSnapshot)
+            XCTAssertEqual(standard.object(forKey: cleanShutdownKey) as? NSObject, previousCleanShutdown)
         }
     }
 
@@ -302,7 +309,12 @@ final class ApplicationCompositionTests: XCTestCase {
         let previousCleanShutdown = standard.object(forKey: cleanShutdownKey)
         let welcome = try XCTUnwrap(PBWelcomeWindowController.shared.window)
         let welcomeWasVisible = welcome.isVisible
-        _ = try XCTUnwrap(welcome.attachedSheet == nil ? welcome : nil, "The fixture requires an idle Welcome window")
+        let attachedSheet = welcome.attachedSheet
+        let occupiedWindowDescription = attachedSheet.map { sheet in
+            let kind = isRestorePrompt(sheet) ? "restore prompt" : "unrelated sheet"
+            return "Welcome already has a \(kind) attached (window title \(sheet.title.debugDescription)). Check the preceding fixture for a leaked sheet."
+        }
+        _ = try XCTUnwrap(attachedSheet == nil ? welcome : nil, occupiedWindowDescription ?? "The fixture requires an idle Welcome window")
         defer {
             if !welcomeWasVisible {
                 welcome.orderOut(nil)

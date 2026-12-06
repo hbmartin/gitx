@@ -35,7 +35,7 @@ nonisolated enum ForgeGitHubPullRequestCompositionError: Error, Equatable, Local
         case .offline:
             "GitHub mutations are unavailable while offline."
         case let .rateLimited(until):
-            "GitHub mutations are paused for this Credential until \(until)."
+            "GitHub mutations are paused for this Credential until \(until.formatted(date: .abbreviated, time: .shortened))."
         case .rateLimitedRetryAvailable:
             "GitHub rate limited this request. You can try again."
         case let .authoritative(message):
@@ -1162,8 +1162,8 @@ actor RepositoryPullRequestProductionService: RepositoryPullRequestMutationServi
         case .offline:
             ForgeGitHubPullRequestCompositionError.offline
         case let .cooldown(until):
-            ForgeGitHubPullRequestCompositionError.rateLimited(until: max(
-                until, await context.sessionGate.waitingCooldownDeadline(for: context.credential, at: now()) ?? until
+            ForgeGitHubPullRequestCompositionError.rateLimited(until: await context.sessionGate.mutationCooldownDeadline(
+                reported: until, for: context.credential, at: now()
             ))
         case let .rateLimited(response):
             ForgeGitHubPullRequestCompositionError.throttled(
@@ -1238,6 +1238,14 @@ private nonisolated func githubRESTMetadata(
 }
 
 extension GitHubMutationSessionGate {
+    func mutationCooldownDeadline(
+        reported deadline: Date,
+        for credential: ForgeCredentialReference,
+        at date: Date
+    ) -> Date {
+        max(deadline, waitingCooldownDeadline(for: credential, at: date) ?? deadline)
+    }
+
     func reportedThrottle(
         _ response: GitHubResponseMetadata,
         for credential: ForgeCredentialReference,
