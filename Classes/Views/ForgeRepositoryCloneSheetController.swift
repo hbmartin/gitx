@@ -40,6 +40,12 @@ final class ForgeRepositoryCloneApplicationController {
         using service: any RepositoryForgeCloneCatalogServing,
         reportError: @escaping @MainActor (Error) -> Void = { NSApp.presentError($0) }
     ) {
+        if let sheetController {
+            // Replacing an open picker would leave its sheet attached with released targets.
+            logger.notice("Focused the open clone picker instead of presenting another")
+            sheetController.bringToFront()
+            return
+        }
         catalogTask?.cancel()
         catalogTask = Task { [weak self] in
             do {
@@ -141,6 +147,13 @@ final class ForgeRepositoryCloneSheetController: NSWindowController, NSWindowDel
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("ForgeRepositoryCloneSheetController is built in code")
+    }
+
+    /// Brings the open picker, or the window it is attached to, to the front.
+    func bringToFront() {
+        guard !finished, let window else { return }
+        (window.sheetParent ?? window).makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     func beginSheet(for parent: NSWindow) {

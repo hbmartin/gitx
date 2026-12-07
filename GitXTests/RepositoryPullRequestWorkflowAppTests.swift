@@ -6,6 +6,7 @@ import GitHubForgeAdapter
 @testable import class GitX.ForgeRepositoryCloneSheetController
 @testable import struct GitX.RepositoryForgeCloneCatalog
 @testable import enum GitX.RepositoryForgeCloneCatalogPresenter
+@testable import protocol GitX.RepositoryForgeCloneCatalogServing
 @testable import struct GitX.RepositoryForgeCloneCatalogUnavailable
 @testable import struct GitX.RepositoryForgeCloneChoice
 @testable import struct GitX.RepositoryForgeCloneDestination
@@ -4645,6 +4646,43 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         await fulfillment(of: [presented], timeout: 1)
     }
 
+    func testReopeningTheClonePickerFocusesTheOpenPicker() async throws {
+        let fixture = try PullRequestAppFixture()
+        let entry = try GitX.RepositoryForgeCloneCatalog.Entry(repository: fixture.repository, relationship: .owned)
+        let catalog = try GitX.RepositoryForgeCloneCatalog(
+            accountID: fixture.accountID, accountDisplayName: "Personal", credentialSource: .fineGrainedPersonalAccessToken, repositories: [entry]
+        )
+        let service = CountingCloneCatalogService(catalogs: [catalog])
+        let controller = GitX.ForgeRepositoryCloneApplicationController()
+        func pickers() -> [NSWindow] {
+            NSApp.windows.filter { $0.title == "Clone GitHub Repository" && $0.isVisible }
+        }
+        defer {
+            for window in pickers() {
+                window.sheetParent?.endSheet(window)
+                window.orderOut(nil)
+            }
+        }
+        controller.present(using: service) { XCTFail("Unexpected clone catalog error: \($0)") }
+        let presented = expectation(for: NSPredicate { _, _ in pickers().count == 1 }, evaluatedWith: nil)
+        await fulfillment(of: [presented], timeout: 10)
+        let picker = try XCTUnwrap(pickers().first)
+
+        controller.present(using: service) { XCTFail("Unexpected clone catalog error: \($0)") }
+        XCTAssertEqual(pickers().map(ObjectIdentifier.init), [ObjectIdentifier(picker)])
+        // The open picker stays owned, so its buttons still work.
+        let cancel = try XCTUnwrap(descendant("GitX.Clone.Cancel", in: XCTUnwrap(picker.contentView)) as? NSButton)
+        cancel.performClick(nil)
+        let closed = expectation(for: NSPredicate { _, _ in pickers().isEmpty }, evaluatedWith: nil)
+        await fulfillment(of: [closed], timeout: 10)
+        XCTAssertEqual(service.calls, 1, "Reopening focuses the open picker without loading catalogs again")
+
+        controller.present(using: service) { XCTFail("Unexpected clone catalog error: \($0)") }
+        let reopened = expectation(for: NSPredicate { _, _ in pickers().count == 1 && pickers().first !== picker }, evaluatedWith: nil)
+        await fulfillment(of: [reopened], timeout: 10)
+        XCTAssertEqual(service.calls, 2, "A closed picker no longer blocks a new one")
+    }
+
     @MainActor
     func testPartialPatchCopyWarningUsesDismissibleMessageSheet() throws {
         let result = CommitPatchCopyResult(patches: ["first", nil, "last"])
@@ -5715,6 +5753,24 @@ private final class RecordingRepositoryRemoteActions: RepositoryRemoteActionCoor
             suppressesPostPushBrowserSuggestion: suppressesPostPushBrowserSuggestion
         ))
         events.forEach { completion?($0) }
+    }
+}
+
+private final nonisolated class CountingCloneCatalogService: GitX.RepositoryForgeCloneCatalogServing {
+    private let catalogs: [GitX.RepositoryForgeCloneCatalog]
+    private let count = Mutex(0)
+
+    init(catalogs: [GitX.RepositoryForgeCloneCatalog]) {
+        self.catalogs = catalogs
+    }
+
+    var calls: Int {
+        count.withLock { $0 }
+    }
+
+    func cloneCatalogs() async throws -> [GitX.RepositoryForgeCloneCatalog] {
+        count.withLock { $0 += 1 }
+        return catalogs
     }
 }
 
