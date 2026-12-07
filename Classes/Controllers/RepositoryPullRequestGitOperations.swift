@@ -404,6 +404,7 @@ nonisolated enum RepositoryForgeCloneError: String, LocalizedError {
     case destinationCheckTimedOut
     case destinationCheckBusy
     case destinationCloneInProgress
+    case destinationNoLongerAvailable
 
     var errorDescription: String? {
         switch self {
@@ -421,6 +422,7 @@ nonisolated enum RepositoryForgeCloneError: String, LocalizedError {
         case .destinationCheckTimedOut: "GitX couldn’t check the destination in time. Make sure the volume is connected, then try again."
         case .destinationCheckBusy: "Earlier destination checks are still running. Reconnect any unavailable volumes or try again later."
         case .destinationCloneInProgress: "A clone is already using this destination. Wait for it to finish or choose another folder."
+        case .destinationNoLongerAvailable: "The destination folder is no longer available. Reconnect its volume or choose another folder, then clone again."
         }
     }
 
@@ -502,6 +504,19 @@ nonisolated struct RepositoryForgeCloneDestination: Hashable, Sendable {
                 throw .destinationParentRequired
             }
             return .missingFinalFolder
+        }
+    }
+
+    /// Confirms that the checked folder still exists when the write begins. Its volume
+    /// can be ejected, or the folder deleted, after the recheck.
+    fileprivate func requireExistingDirectory() throws(RepositoryForgeCloneError) {
+        switch try Self.directoryStatus(at: url) {
+        case .directory:
+            return
+        case .missing:
+            throw .destinationNoLongerAvailable
+        case .other:
+            throw .destinationIsNotDirectory
         }
     }
 
@@ -890,6 +905,7 @@ nonisolated struct RepositoryForgeCloneReceipt: Equatable, Sendable {
 }
 
 nonisolated struct RepositoryForgeCloneExecutor: Sendable {
+    private static let logger = Logger(subsystem: "com.gitx.gitx", category: "ForgeClone")
     private let runner: any RepositoryPullRequestGitCommandRunning
 
     init(runner: any RepositoryPullRequestGitCommandRunning) {
@@ -898,8 +914,15 @@ nonisolated struct RepositoryForgeCloneExecutor: Sendable {
 
     func clone(_ plan: RepositoryForgeCloneExecutionPlan) throws -> RepositoryForgeCloneReceipt {
         let remoteURL = try RepositoryForgeCloneURLPolicy.url(for: plan.request)
-        if plan.createsFinalFolder {
-            try plan.destination.createFinalFolder()
+        do throws(RepositoryForgeCloneError) {
+            if plan.createsFinalFolder {
+                try plan.destination.createFinalFolder()
+            } else {
+                try plan.destination.requireExistingDirectory()
+            }
+        } catch {
+            Self.logger.notice("Refused clone write before running Git reason=\(error.rawValue, privacy: .public)")
+            throw error
         }
         _ = try runner.run([
             "-C", plan.destinationDirectory.path, "clone", "--origin", "origin", "--",

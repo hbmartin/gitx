@@ -648,6 +648,34 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
         }
     }
 
+    func testCloneExecutorRefusesADestinationRemovedAfterTheRecheck() async throws {
+        let fixture = try PullRequestAppFixture()
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GitX Clone Removed \(UUID())", isDirectory: true)
+        let folder = root.appendingPathComponent("Projects", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let request = try ForgeCloneRequest(accountID: fixture.accountID, repository: fixture.repository, relationship: .owned, transport: .https)
+        let choice = try GitX.RepositoryForgeCloneChoice(request: request, destinationDirectory: folder)
+        let plan = try await GitX.RepositoryForgeCloneDestinationProbe.live.recheck(choice)
+        let runner = RecordingPullRequestGitRunner(head: fixture.headCommit.value)
+        let executor = GitX.RepositoryForgeCloneExecutor(runner: runner)
+
+        // The volume was ejected or the folder deleted between the recheck and the write.
+        try FileManager.default.removeItem(at: folder)
+        XCTAssertThrowsError(try executor.clone(plan)) {
+            XCTAssertEqual($0 as? GitX.RepositoryForgeCloneError, .destinationNoLongerAvailable)
+            XCTAssertTrue($0.localizedDescription.contains("no longer available"))
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path), "Only an approved plan may create the folder")
+        try Data().write(to: folder)
+        XCTAssertThrowsError(try executor.clone(plan)) {
+            XCTAssertEqual($0 as? GitX.RepositoryForgeCloneError, .destinationIsNotDirectory)
+        }
+        XCTAssertTrue(runner.commands.isEmpty, "Git never runs against a missing destination")
+        XCTAssertTrue(GitX.RepositoryForgeCloneError.destinationNoLongerAvailable.concernsDestination)
+    }
+
     func testCloneDestinationAllowsLiteralSpacesAndUnicodeFormatCharacters() throws {
         let path = "/tmp/ Projects 👩‍💻 "
         let destination = try GitX.RepositoryForgeCloneDestination(path: path)
