@@ -4382,6 +4382,47 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         XCTAssertEqual(outcomes, [second.repositoryDirectory])
     }
 
+    func testCloneWriteGuardTreatsCaseAndNormalizationVariantsAsOneFolder() async throws {
+        let fixture = try PullRequestAppFixture()
+        let request = try ForgeCloneRequest(accountID: fixture.accountID, repository: fixture.repository, relationship: .owned, transport: .https)
+        func plan(_ path: String) throws -> GitX.RepositoryForgeCloneExecutionPlan {
+            try GitX.RepositoryForgeCloneChoice(request: request, destinationDirectory: URL(fileURLWithPath: path, isDirectory: true))
+                .executionPlan(after: .existingDirectory)
+        }
+        let running = try plan("/Users/me/Café Projects")
+        let started = expectation(description: "The first write is running")
+        var deliveries = 0
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let controller = GitX.ForgeRepositoryCloneApplicationController { plan in
+            if plan.destinationDirectory == running.destinationDirectory {
+                started.fulfill()
+                release.wait()
+            }
+            return GitX.RepositoryForgeCloneReceipt(
+                repository: plan.request.repository, destinationURL: plan.repositoryDirectory, transport: plan.request.transport
+            )
+        } completeClone: { _ in
+            deliveries += 1
+        }
+        try controller.clone(running)
+        await fulfillment(of: [started], timeout: 10)
+        // A case-insensitive volume stores each of these spellings in the running clone's folder.
+        for variant in ["/users/me/café projects", "/Users/me/CAFÉ PROJECTS/", "/Users/me/Cafe\u{0301} Projects"] {
+            XCTAssertThrowsError(try controller.clone(plan(variant)), variant) {
+                XCTAssertEqual($0 as? GitX.RepositoryForgeCloneError, .destinationCloneInProgress)
+            }
+        }
+        try controller.clone(plan("/Users/me/Other Projects"))
+        release.signal()
+        let delivered = expectation(for: NSPredicate { _, _ in deliveries == 2 }, evaluatedWith: nil)
+        await fulfillment(of: [delivered], timeout: 10)
+        // The finished write frees its folder under every spelling.
+        try controller.clone(plan("/users/me/café projects"))
+        let reused = expectation(for: NSPredicate { _, _ in deliveries == 3 }, evaluatedWith: nil)
+        await fulfillment(of: [reused], timeout: 10)
+    }
+
     func testClonePickerDistinguishesUnavailableCredentialsFromPausedLoading() throws {
         let fixture = try PullRequestAppFixture()
         let entry = try GitX.RepositoryForgeCloneCatalog.Entry(repository: fixture.repository, relationship: .owned)
