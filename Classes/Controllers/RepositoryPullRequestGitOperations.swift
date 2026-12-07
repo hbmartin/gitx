@@ -1,6 +1,7 @@
 import ForgeKit
 import Foundation
 import OSLog // swiftlint:disable:this unused_import
+import Synchronization
 
 private nonisolated enum RepositoryPullRequestDiffCommandOptions {
     static var arguments: [String] {
@@ -400,6 +401,7 @@ nonisolated enum RepositoryForgeCloneError: String, LocalizedError {
     case destinationUnavailable
     case destinationNeedsApproval
     case destinationCreationFailed
+    case destinationCheckTimedOut
 
     var errorDescription: String? {
         switch self {
@@ -414,6 +416,7 @@ nonisolated enum RepositoryForgeCloneError: String, LocalizedError {
         case .destinationUnavailable: "GitX couldn’t check the destination. Check the path and your permissions."
         case .destinationNeedsApproval: "The destination folder doesn’t exist. Reopen the clone picker to choose or create it."
         case .destinationCreationFailed: "GitX couldn’t create the destination folder. Check that its parent exists and is writable."
+        case .destinationCheckTimedOut: "GitX couldn’t check the destination in time. Make sure the volume is connected, then try again."
         }
     }
 
@@ -517,6 +520,95 @@ nonisolated struct RepositoryForgeCloneDestination: Hashable, Sendable {
                 : .other
         default:
             return .other
+        }
+    }
+}
+
+/// Counts destination checks whose filesystem call has not returned, including
+/// checks the picker stopped waiting for. An unresponsive volume therefore pins
+/// at most `capacity` threads, however often the user retries.
+final nonisolated class RepositoryForgeCloneProbeGate: Sendable {
+    static let shared = RepositoryForgeCloneProbeGate(capacity: 4)
+
+    let capacity: Int
+    private let outstanding = Mutex(0)
+
+    init(capacity: Int) {
+        self.capacity = capacity
+    }
+
+    var outstandingCount: Int {
+        outstanding.withLock { $0 }
+    }
+
+    func admit() -> Bool {
+        outstanding.withLock { count in
+            guard count < capacity else { return false }
+            count += 1
+            return true
+        }
+    }
+
+    func release() {
+        outstanding.withLock { $0 -= 1 }
+    }
+}
+
+/// Checks a clone destination without blocking Swift's cooperative pool. A stat
+/// call on an unresponsive network volume cannot be cancelled, so the check runs
+/// on a Dispatch thread and the picker stops waiting after `timeout`.
+nonisolated struct RepositoryForgeCloneDestinationProbe: Sendable {
+    typealias Availability = RepositoryForgeCloneDestination.Availability
+    typealias Check = @Sendable (RepositoryForgeCloneDestination) throws(RepositoryForgeCloneError) -> Availability
+
+    static let live = Self(timeout: 15, gate: .shared) { destination throws(RepositoryForgeCloneError) in
+        try destination.availability()
+    }
+
+    private static let logger = Logger(subsystem: "com.gitx.gitx", category: "ForgeClone")
+
+    let timeout: TimeInterval
+    let gate: RepositoryForgeCloneProbeGate
+    let check: Check
+
+    func availability(of destination: RepositoryForgeCloneDestination) async -> Result<Availability, RepositoryForgeCloneError> {
+        guard gate.admit() else {
+            Self.logger.notice("Refused a clone destination check while earlier checks are still blocked")
+            return .failure(.destinationCheckTimedOut)
+        }
+        Self.logger.info("Started clone destination check outstanding=\(gate.outstandingCount, privacy: .public)")
+        return await withCheckedContinuation { continuation in
+            let delivery = Delivery(continuation)
+            DispatchQueue.global(qos: .userInitiated).async { [gate, check] in
+                let result = Result { () throws(RepositoryForgeCloneError) in try check(destination) }
+                gate.release()
+                if !delivery.deliver(result) {
+                    Self.logger.notice("A clone destination check returned after its timeout")
+                }
+            }
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeout) {
+                if delivery.deliver(.failure(.destinationCheckTimedOut)) {
+                    Self.logger.notice("Clone destination check timed out")
+                }
+            }
+        }
+    }
+
+    /// Resumes the waiting task exactly once, with whichever result arrives first.
+    private final class Delivery: Sendable {
+        private let continuation: Mutex<CheckedContinuation<Result<Availability, RepositoryForgeCloneError>, Never>?>
+
+        init(_ continuation: CheckedContinuation<Result<Availability, RepositoryForgeCloneError>, Never>) {
+            self.continuation = Mutex(continuation)
+        }
+
+        func deliver(_ result: Result<Availability, RepositoryForgeCloneError>) -> Bool {
+            let pending = continuation.withLock { pending in
+                defer { pending = nil }
+                return pending
+            }
+            pending?.resume(returning: result)
+            return pending != nil
         }
     }
 }

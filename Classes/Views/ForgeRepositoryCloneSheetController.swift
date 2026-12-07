@@ -84,6 +84,7 @@ final class ForgeRepositoryCloneApplicationController {
 @MainActor
 final class ForgeRepositoryCloneSheetController: NSWindowController, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate {
     var onClone: ((RepositoryForgeCloneChoice) -> Void)?
+    var destinationProbe = RepositoryForgeCloneDestinationProbe.live
 
     private let catalogs: [RepositoryForgeCloneCatalog]
     private let accountPopup = NSPopUpButton(frame: .zero, pullsDown: false)
@@ -335,10 +336,8 @@ final class ForgeRepositoryCloneSheetController: NSWindowController, NSWindowDel
         }
         destinationError = nil
         logger.info("Checking clone destination")
-        destinationCheck = Task { [weak self] in
-            let result = await Task.detached(priority: .userInitiated) {
-                Result { try choice.destination.availability() }
-            }.value
+        destinationCheck = Task { [weak self, destinationProbe] in
+            let result = await destinationProbe.availability(of: choice.destination)
             guard !Task.isCancelled, let self else { return }
             destinationCheck = nil
             switch result {
@@ -361,10 +360,9 @@ final class ForgeRepositoryCloneSheetController: NSWindowController, NSWindowDel
         alert.window.setAccessibilityIdentifier("GitX.Clone.CreateDestinationConfirmation")
         let create = alert.addButton(withTitle: "Create Folder and Clone")
         create.setAccessibilityIdentifier("GitX.Clone.ConfirmDestination")
-        create.keyEquivalent = ""
+        // NSAlert assigns Return to the first button and Esc to the Cancel button.
         let cancel = alert.addButton(withTitle: "Cancel")
         cancel.setAccessibilityIdentifier("GitX.Clone.CancelCreateDestination")
-        cancel.keyEquivalent = "\r"
         folderConfirmation = alert
         logger.notice("Requested consent to create the final clone destination folder")
         alert.beginSheetModal(for: window) { [weak self, weak alert] response in
@@ -389,11 +387,21 @@ final class ForgeRepositoryCloneSheetController: NSWindowController, NSWindowDel
     private func reportRefusal(_ error: Error) {
         let reason = error as? RepositoryForgeCloneError
         logger.notice("Clone picker refused submission reason=\(reason?.rawValue ?? "invalidRequest", privacy: .public)")
-        if reason?.concernsDestination == true {
-            destinationError = reason
+        let destinationReason = reason?.concernsDestination == true ? reason : nil
+        if let destinationReason {
+            destinationError = destinationReason
         }
         updateEligibility()
+        if let destinationReason {
+            announce(destinationReason.localizedDescription)
+        }
         NSSound.beep()
+    }
+
+    private func announce(_ message: String) {
+        #if GITX_APP_TARGET
+            AccessibilityAnnouncer.announce(message, from: destinationStatus)
+        #endif
     }
 
     @objc private func cancel(_: Any?) {
@@ -409,23 +417,29 @@ final class ForgeRepositoryCloneSheetController: NSWindowController, NSWindowDel
         finishPresentation()
     }
 
-    private func updateEligibility() {
-        let path = enteredDestination
-        let destination = Result { () throws(RepositoryForgeCloneError) in
-            try RepositoryForgeCloneDestination(path: path)
-        }
-        let message = if let destinationError {
-            destinationError.localizedDescription
-        } else if case let .failure(error) = destination, !path.isEmpty {
-            error.localizedDescription
+    private var submissionPhase: RepositoryForgeCloneDestinationPresenter.Phase {
+        if finished {
+            .finished
+        } else if destinationCheck != nil {
+            .checking
+        } else if folderConfirmation != nil {
+            .confirming
         } else {
-            ""
+            .editing
         }
-        destinationStatus.stringValue = message
-        destinationStatus.isHidden = message.isEmpty
-        destinationField.setAccessibilityHelp(message.isEmpty ? nil : message)
-        cloneButton.isEnabled = !finished && destinationCheck == nil && folderConfirmation == nil
-            && (try? selectedRepository()) != nil && (try? destination.get()) != nil
+    }
+
+    private func updateEligibility() {
+        let presentation = RepositoryForgeCloneDestinationPresenter.presentation(
+            path: enteredDestination,
+            refusal: destinationError,
+            phase: submissionPhase,
+            hasSelectedRepository: (try? selectedRepository()) != nil
+        )
+        destinationStatus.stringValue = presentation.message
+        destinationStatus.isHidden = presentation.message.isEmpty
+        destinationField.setAccessibilityHelp(presentation.message.isEmpty ? nil : presentation.message)
+        cloneButton.isEnabled = presentation.isCloneEnabled
     }
 
     private func invalidateSubmission() {

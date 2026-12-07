@@ -956,6 +956,47 @@ nonisolated struct RepositoryForgeCloneCatalogUnavailable: LocalizedError, Senda
     }
 }
 
+/// Decides the clone picker's destination feedback and whether Clone is available.
+nonisolated enum RepositoryForgeCloneDestinationPresenter {
+    enum Phase: Equatable, Sendable {
+        case editing
+        case checking
+        case confirming
+        case finished
+    }
+
+    struct Presentation: Equatable, Sendable {
+        let message: String
+        let isCloneEnabled: Bool
+    }
+
+    static let checkingMessage = "Checking destination…"
+
+    /// A refusal from the last check outranks progress and syntax feedback. An
+    /// empty path shows the field's placeholder rather than an error.
+    static func presentation(
+        path: String,
+        refusal: RepositoryForgeCloneError?,
+        phase: Phase,
+        hasSelectedRepository: Bool
+    ) -> Presentation {
+        let destination = Result { () throws(RepositoryForgeCloneError) in
+            try RepositoryForgeCloneDestination(path: path)
+        }
+        let message = if let refusal {
+            refusal.localizedDescription
+        } else if phase == .checking {
+            checkingMessage
+        } else if case let .failure(error) = destination, !path.isEmpty {
+            error.localizedDescription
+        } else {
+            ""
+        }
+        let isValid = (try? destination.get()) != nil
+        return Presentation(message: message, isCloneEnabled: phase == .editing && hasSelectedRepository && isValid)
+    }
+}
+
 nonisolated enum RepositoryForgeCloneCatalogPresenter {
     static func initialCatalogIndex(in catalogs: [RepositoryForgeCloneCatalog]) -> Int? {
         catalogs.firstIndex(where: { !$0.requiresCredentialVerification && !$0.repositories.isEmpty })
