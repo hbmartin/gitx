@@ -886,7 +886,7 @@ nonisolated struct RepositoryForgeCloneCatalog: Hashable, Sendable {
 
     let accountID: ForgeAccountID
     let accountDisplayName: String
-    let credentialSource: ForgeCredentialSource
+    private let credentialSource: ForgeCredentialSource?
     let repositories: [Entry]
     let completeness: Completeness
     let credentialReadFailure: ForgeKeychainError?
@@ -899,7 +899,7 @@ nonisolated struct RepositoryForgeCloneCatalog: Hashable, Sendable {
     init(
         accountID: ForgeAccountID,
         accountDisplayName: String,
-        credentialSource: ForgeCredentialSource,
+        credentialSource: ForgeCredentialSource?,
         repositories: [Entry],
         completeness: Completeness = .complete,
         credentialReadFailure: ForgeKeychainError? = nil,
@@ -926,8 +926,9 @@ nonisolated struct RepositoryForgeCloneCatalog: Hashable, Sendable {
     /// The Credential source that still describes the stored Credential. A load that
     /// found the Credential replaced or removed no longer knows the current source.
     var knownCredentialSource: ForgeCredentialSource? {
-        switch completeness {
-        case .credentialChanged, .credentialRemoved: nil
+        guard !requiresCredentialVerification else { return nil }
+        return switch completeness {
+        case .credentialChanged, .credentialRemoved, .invalidStoredCredential: nil
         default: credentialSource
         }
     }
@@ -948,11 +949,10 @@ nonisolated struct RepositoryForgeCloneCatalogUnavailable: LocalizedError, Senda
     }
 
     var recoverySuggestion: String? {
-        let notices = catalogs.compactMap { catalog in
-            RepositoryForgeCloneCatalogPresenter.notice(for: catalog, at: evaluatedAt).map { (catalog, $0) }
-        }
-        let names = RepositoryForgeCloneCatalogPresenter.accountNames(in: notices.map(\.0))
-        return zip(names, notices).map { name, notice in "\(name) — \(notice.1)" }.joined(separator: "\n\n")
+        let names = RepositoryForgeCloneCatalogPresenter.accountNames(in: catalogs)
+        return zip(names, catalogs).compactMap { name, catalog in
+            RepositoryForgeCloneCatalogPresenter.notice(for: catalog, at: evaluatedAt).map { "\(name) — \($0)" }
+        }.joined(separator: "\n\n")
     }
 }
 
@@ -981,7 +981,7 @@ nonisolated enum RepositoryForgeCloneDestinationPresenter {
         hasSelectedRepository: Bool
     ) -> Presentation {
         let destination = Result { () throws(RepositoryForgeCloneError) in
-            try RepositoryForgeCloneDestination(path: path)
+            try RepositoryForgeClonePath(path)
         }
         let message = if let refusal {
             refusal.localizedDescription

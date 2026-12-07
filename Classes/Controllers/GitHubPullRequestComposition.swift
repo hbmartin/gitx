@@ -1548,18 +1548,20 @@ actor RepositoryForgeCloneProductionService: RepositoryForgeCloneCatalogServing 
     ) async throws -> RepositoryForgeCloneCatalog {
         var entries = load.entries
         var completeness = load.completeness
+        var credentialSource: ForgeCredentialSource? = account.currentCredential.source
         var credentialReadFailure: ForgeKeychainError?
         var retryNotBefore = load.retryNotBefore
-        if !entries.isEmpty {
+        if !entries.isEmpty || completeness != .complete {
             do {
                 let change = try await accountStore.credentialChange(for: account.id)
                 if change.currentReference != account.currentCredential.reference {
-                    logger.notice("Discarded clone catalog after the local Credential was removed or replaced")
+                    logger.notice("Invalidated clone catalog after the local Credential was removed or replaced")
                     entries = []
                     completeness = change.currentReference == nil ? .credentialRemoved : .credentialChanged
+                    retryNotBefore = nil
                 }
             } catch let ForgeCredentialStoreError.keychain(failure) {
-                logger.notice("Kept clone catalog read-only after a Keychain read failure")
+                logger.notice("Could not verify clone catalog Credential in Keychain")
                 credentialReadFailure = failure
             } catch is CancellationError {
                 throw CancellationError()
@@ -1567,8 +1569,7 @@ actor RepositoryForgeCloneProductionService: RepositoryForgeCloneCatalogServing 
                 logger.notice("Discarded clone catalog after stored Credential verification failed")
                 entries = []
                 completeness = error is ForgeCredentialStoreError ? .invalidStoredCredential : .loadFailed
-            }
-            if entries.isEmpty {
+                credentialSource = nil
                 retryNotBefore = nil
             }
         }
@@ -1576,7 +1577,7 @@ actor RepositoryForgeCloneProductionService: RepositoryForgeCloneCatalogServing 
         return try RepositoryForgeCloneCatalog(
             accountID: account.id,
             accountDisplayName: account.login,
-            credentialSource: account.currentCredential.source,
+            credentialSource: credentialSource,
             repositories: entries,
             completeness: completeness,
             credentialReadFailure: credentialReadFailure,

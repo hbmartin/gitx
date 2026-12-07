@@ -402,6 +402,8 @@ nonisolated enum RepositoryForgeCloneError: String, LocalizedError {
     case destinationNeedsApproval
     case destinationCreationFailed
     case destinationCheckTimedOut
+    case destinationCheckBusy
+    case destinationCloneInProgress
 
     var errorDescription: String? {
         switch self {
@@ -414,9 +416,11 @@ nonisolated enum RepositoryForgeCloneError: String, LocalizedError {
         case .destinationIsNotDirectory: "The destination is not a folder. Enter or choose a folder."
         case .destinationParentRequired: "The parent folder doesn’t exist or isn’t a folder. Choose an existing folder or create the parent first."
         case .destinationUnavailable: "GitX couldn’t check the destination. Check the path and your permissions."
-        case .destinationNeedsApproval: "The destination folder doesn’t exist. Reopen the clone picker to choose or create it."
+        case .destinationNeedsApproval: "The destination folder doesn’t exist. Choose an existing folder or try Clone again to approve creating it."
         case .destinationCreationFailed: "GitX couldn’t create the destination folder. Check that its parent exists and is writable."
         case .destinationCheckTimedOut: "GitX couldn’t check the destination in time. Make sure the volume is connected, then try again."
+        case .destinationCheckBusy: "Earlier destination checks are still running. Reconnect any unavailable volumes or try again later."
+        case .destinationCloneInProgress: "A clone is already using this destination. Wait for it to finish or choose another folder."
         }
     }
 
@@ -425,6 +429,33 @@ nonisolated enum RepositoryForgeCloneError: String, LocalizedError {
         case .accountRequired, .credentialVerificationRequired, .repositoryRequired: false
         default: true
         }
+    }
+}
+
+/// The text field can validate this value without contacting a filesystem or account service.
+nonisolated struct RepositoryForgeClonePath: Sendable {
+    let value: String
+
+    init(_ value: String) throws(RepositoryForgeCloneError) {
+        guard !value.isEmpty else { throw .destinationRequired }
+        try Self.validateCharacters(in: value)
+        guard value.hasPrefix("/") || value.hasPrefix("~") else { throw .absoluteDestinationRequired }
+        self.value = value
+    }
+
+    init(directoryURL: URL) throws(RepositoryForgeCloneError) {
+        guard directoryURL.isFileURL else { throw .absoluteDestinationRequired }
+        try self.init(directoryURL.path)
+    }
+
+    static func validateCharacters(in path: String) throws(RepositoryForgeCloneError) {
+        // Bidi controls can change the displayed folder name. Joiners and other format characters remain valid.
+        guard !path.unicodeScalars.contains(where: {
+            switch $0.properties.generalCategory {
+            case .control, .lineSeparator, .paragraphSeparator: true
+            default: $0.properties.isBidiControl
+            }
+        }) else { throw .unsupportedPathCharacters }
     }
 }
 
@@ -445,25 +476,19 @@ nonisolated struct RepositoryForgeCloneDestination: Hashable, Sendable {
     let url: URL
 
     init(path: String) throws(RepositoryForgeCloneError) {
-        guard !path.isEmpty else { throw .destinationRequired }
-        // Bidi controls can make the confirmation alert show a different folder name
-        // than the one created. Joiners and other format characters remain valid.
-        guard !path.unicodeScalars.contains(where: {
-            switch $0.properties.generalCategory {
-            case .control, .lineSeparator, .paragraphSeparator: true
-            default: $0.properties.isBidiControl
-            }
-        }) else {
-            throw .unsupportedPathCharacters
-        }
-        let expandedPath = (path as NSString).expandingTildeInPath
+        try self.init(resolving: RepositoryForgeClonePath(path))
+    }
+
+    init(resolving path: RepositoryForgeClonePath) throws(RepositoryForgeCloneError) {
+        let expandedPath = (path.value as NSString).expandingTildeInPath
         guard expandedPath.hasPrefix("/") else { throw .absoluteDestinationRequired }
-        url = URL(fileURLWithPath: expandedPath, isDirectory: true).standardizedFileURL
+        let resolvedURL = URL(fileURLWithPath: expandedPath, isDirectory: true).standardizedFileURL
+        try RepositoryForgeClonePath.validateCharacters(in: resolvedURL.path)
+        url = resolvedURL
     }
 
     init(directoryURL: URL) throws(RepositoryForgeCloneError) {
-        guard directoryURL.isFileURL else { throw .absoluteDestinationRequired }
-        try self.init(path: directoryURL.path)
+        try self.init(resolving: RepositoryForgeClonePath(directoryURL: directoryURL))
     }
 
     func availability() throws(RepositoryForgeCloneError) -> Availability {
@@ -480,9 +505,7 @@ nonisolated struct RepositoryForgeCloneDestination: Hashable, Sendable {
         }
     }
 
-    func prepare(allowCreation: Bool) throws(RepositoryForgeCloneError) {
-        guard try availability() == .missingFinalFolder else { return }
-        guard allowCreation else { throw .destinationNeedsApproval }
+    fileprivate func createFinalFolder() throws(RepositoryForgeCloneError) {
         do {
             try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
         } catch {
@@ -531,26 +554,25 @@ final nonisolated class RepositoryForgeCloneProbeGate: Sendable {
     static let shared = RepositoryForgeCloneProbeGate(capacity: 4)
 
     let capacity: Int
-    private let outstanding = Mutex(0)
+    private let outstanding = Mutex(Set<Data>())
 
     init(capacity: Int) {
         self.capacity = capacity
     }
 
     var outstandingCount: Int {
-        outstanding.withLock { $0 }
+        outstanding.withLock { $0.count }
     }
 
-    func admit() -> Bool {
-        outstanding.withLock { count in
-            guard count < capacity else { return false }
-            count += 1
-            return true
+    func admit(_ path: Data) -> Bool {
+        outstanding.withLock { paths in
+            guard paths.count < capacity else { return false }
+            return paths.insert(path).inserted
         }
     }
 
-    func release() {
-        outstanding.withLock { $0 -= 1 }
+    func release(_ path: Data) {
+        _ = outstanding.withLock { $0.remove(path) }
     }
 }
 
@@ -559,56 +581,110 @@ final nonisolated class RepositoryForgeCloneProbeGate: Sendable {
 /// on a Dispatch thread and the picker stops waiting after `timeout`.
 nonisolated struct RepositoryForgeCloneDestinationProbe: Sendable {
     typealias Availability = RepositoryForgeCloneDestination.Availability
+    typealias Resolve = @Sendable (RepositoryForgeClonePath) throws(RepositoryForgeCloneError) -> RepositoryForgeCloneDestination
     typealias Check = @Sendable (RepositoryForgeCloneDestination) throws(RepositoryForgeCloneError) -> Availability
+    typealias ScheduleDeadline = @Sendable (TimeInterval, @escaping @Sendable () -> Void) -> Void
 
     static let live = Self(timeout: 15, gate: .shared) { destination throws(RepositoryForgeCloneError) in
         try destination.availability()
     }
 
     private static let logger = Logger(subsystem: "com.gitx.gitx", category: "ForgeClone")
+    private static let deadlineQueue = DispatchQueue(label: "com.gitx.gitx.clone-destination-deadline", qos: .userInitiated)
 
     let timeout: TimeInterval
     let gate: RepositoryForgeCloneProbeGate
-    let check: Check
+    private let resolve: Resolve
+    private let scheduleDeadline: ScheduleDeadline
+    private let check: Check
 
-    func availability(of destination: RepositoryForgeCloneDestination) async -> Result<Availability, RepositoryForgeCloneError> {
-        guard gate.admit() else {
-            Self.logger.notice("Refused a clone destination check while earlier checks are still blocked")
-            return .failure(.destinationCheckTimedOut)
-        }
-        Self.logger.info("Started clone destination check outstanding=\(gate.outstandingCount, privacy: .public)")
-        return await withCheckedContinuation { continuation in
-            let delivery = Delivery(continuation)
-            DispatchQueue.global(qos: .userInitiated).async { [gate, check] in
-                let result = Result { () throws(RepositoryForgeCloneError) in try check(destination) }
-                gate.release()
-                if !delivery.deliver(result) {
-                    Self.logger.notice("A clone destination check returned after its timeout")
-                }
-            }
-            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeout) {
-                if delivery.deliver(.failure(.destinationCheckTimedOut)) {
-                    Self.logger.notice("Clone destination check timed out")
-                }
-            }
+    init(
+        timeout: TimeInterval,
+        gate: RepositoryForgeCloneProbeGate,
+        resolve: @escaping Resolve = { path throws(RepositoryForgeCloneError) in try RepositoryForgeCloneDestination(resolving: path) },
+        scheduleDeadline: @escaping ScheduleDeadline = { timeout, action in
+            Self.deadlineQueue.asyncAfter(deadline: .now() + timeout, execute: action)
+        },
+        check: @escaping Check
+    ) {
+        self.timeout = timeout
+        self.gate = gate
+        self.resolve = resolve
+        self.scheduleDeadline = scheduleDeadline
+        self.check = check
+    }
+
+    func inspect(_ path: RepositoryForgeClonePath) async throws -> (destination: RepositoryForgeCloneDestination, availability: Availability) {
+        try await run(path: path.value) {
+            let destination = try resolve(path)
+            return try (destination, check(destination))
         }
     }
 
-    /// Resumes the waiting task exactly once, with whichever result arrives first.
-    private final class Delivery: Sendable {
-        private let continuation: Mutex<CheckedContinuation<Result<Availability, RepositoryForgeCloneError>, Never>?>
+    func recheck(_ choice: RepositoryForgeCloneChoice) async throws -> RepositoryForgeCloneExecutionPlan {
+        try await run(path: choice.destinationDirectory.path) {
+            try choice.executionPlan(after: check(choice.destination))
+        }
+    }
 
-        init(_ continuation: CheckedContinuation<Result<Availability, RepositoryForgeCloneError>, Never>) {
-            self.continuation = Mutex(continuation)
+    private func run<Value: Sendable>(path: String, operation: @escaping @Sendable () throws -> Value) async throws -> Value {
+        try Task.checkCancellation()
+        let key = Data(path.utf8)
+        guard gate.admit(key) else {
+            Self.logger.notice("Refused a clone destination check while earlier checks are still blocked")
+            throw RepositoryForgeCloneError.destinationCheckBusy
+        }
+        Self.logger.info("Started clone destination check outstanding=\(gate.outstandingCount, privacy: .public)")
+        let (results, producer) = AsyncStream<Result<Value, any Error>>.makeStream(bufferingPolicy: .bufferingOldest(1))
+        let delivery = Delivery<Value>(producer)
+        producer.onTermination = { [weak delivery] _ in delivery?.stopWaiting() }
+        scheduleDeadline(timeout) {
+            if delivery.deliver(.failure(RepositoryForgeCloneError.destinationCheckTimedOut)) {
+                Self.logger.notice("Clone destination check timed out")
+            }
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [gate] in
+            guard delivery.isWaiting else {
+                gate.release(key)
+                return
+            }
+            let result = Result(catching: operation)
+            if !delivery.deliver(result, beforeResuming: { gate.release(key) }) {
+                Self.logger.notice("Discarded a clone destination result after its waiter left")
+            }
+        }
+        var iterator = results.makeAsyncIterator()
+        guard let result = await iterator.next() else { throw CancellationError() }
+        try Task.checkCancellation()
+        return try result.get()
+    }
+
+    /// The deadline and the filesystem worker compete to publish one result.
+    private final class Delivery<Value: Sendable>: Sendable {
+        private let pending: Mutex<AsyncStream<Result<Value, any Error>>.Continuation?>
+
+        init(_ producer: AsyncStream<Result<Value, any Error>>.Continuation) {
+            pending = Mutex(producer)
         }
 
-        func deliver(_ result: Result<Availability, RepositoryForgeCloneError>) -> Bool {
-            let pending = continuation.withLock { pending in
+        var isWaiting: Bool {
+            pending.withLock { $0 != nil }
+        }
+
+        func stopWaiting() {
+            pending.withLock { $0 = nil }
+        }
+
+        func deliver(_ result: Result<Value, any Error>, beforeResuming: () -> Void = {}) -> Bool {
+            let producer = pending.withLock { pending in
                 defer { pending = nil }
                 return pending
             }
-            pending?.resume(returning: result)
-            return pending != nil
+            beforeResuming()
+            guard let producer else { return false }
+            producer.yield(result)
+            producer.finish()
+            return true
         }
     }
 }
@@ -636,8 +712,25 @@ nonisolated struct RepositoryForgeCloneChoice: Hashable, Sendable {
         Self(request: request, destination: destination, allowDestinationCreation: true)
     }
 
-    func prepareDestination() throws {
-        try destination.prepare(allowCreation: allowDestinationCreation)
+    func executionPlan(after availability: RepositoryForgeCloneDestination.Availability) throws(RepositoryForgeCloneError) -> RepositoryForgeCloneExecutionPlan {
+        let needsCreation = availability == .missingFinalFolder
+        guard !needsCreation || allowDestinationCreation else { throw .destinationNeedsApproval }
+        return RepositoryForgeCloneExecutionPlan(request: request, destination: destination, createsFinalFolder: needsCreation)
+    }
+}
+
+/// Carries the destination and creation authority from the submission recheck through the write.
+nonisolated struct RepositoryForgeCloneExecutionPlan: Sendable {
+    let request: ForgeCloneRequest
+    fileprivate let destination: RepositoryForgeCloneDestination
+    fileprivate let createsFinalFolder: Bool
+
+    var destinationDirectory: URL {
+        destination.url
+    }
+
+    var repositoryDirectory: URL {
+        destinationDirectory.appendingPathComponent(request.repository.name, isDirectory: true)
     }
 }
 
@@ -677,21 +770,19 @@ nonisolated struct RepositoryForgeCloneExecutor: Sendable {
         self.runner = runner
     }
 
-    func clone(_ choice: RepositoryForgeCloneChoice) throws -> RepositoryForgeCloneReceipt {
-        let remoteURL = try RepositoryForgeCloneURLPolicy.url(for: choice.request)
-        try choice.prepareDestination()
-        let destination = choice.destinationDirectory.appendingPathComponent(
-            choice.request.repository.name,
-            isDirectory: true
-        )
+    func clone(_ plan: RepositoryForgeCloneExecutionPlan) throws -> RepositoryForgeCloneReceipt {
+        let remoteURL = try RepositoryForgeCloneURLPolicy.url(for: plan.request)
+        if plan.createsFinalFolder {
+            try plan.destination.createFinalFolder()
+        }
         _ = try runner.run([
-            "-C", choice.destinationDirectory.path, "clone", "--origin", "origin", "--",
-            remoteURL.absoluteString, choice.request.repository.name,
+            "-C", plan.destinationDirectory.path, "clone", "--origin", "origin", "--",
+            remoteURL.absoluteString, plan.request.repository.name,
         ])
         return RepositoryForgeCloneReceipt(
-            repository: choice.request.repository,
-            destinationURL: destination,
-            transport: choice.request.transport
+            repository: plan.request.repository,
+            destinationURL: plan.repositoryDirectory,
+            transport: plan.request.transport
         )
     }
 }

@@ -503,7 +503,8 @@
                 destinationDirectory: URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
             )
             let cloneRunner = HarnessGitRunner(head: fixture.headCommit.value)
-            let clone = try RepositoryForgeCloneExecutor(runner: cloneRunner).clone(cloneChoice)
+            let clonePlan = try cloneChoice.executionPlan(after: cloneChoice.destination.availability())
+            let clone = try RepositoryForgeCloneExecutor(runner: cloneRunner).clone(clonePlan)
             let ssh = try RepositoryForgeCloneURLPolicy.url(for: ForgeCloneRequest(
                 accountID: fixture.accountID,
                 repository: fixture.repository,
@@ -667,7 +668,7 @@
             accountPopup.selectItem(at: 1)
             accountPopup.sendAction(accountPopup.action, to: accountPopup.target)
             destinationField.stringValue = NSTemporaryDirectory()
-            let otherChoice = try clone.selectedChoice()
+            let otherChoice = try clone.selectedSubmission()
             let selectedOtherAccount = otherChoice.request.accountID == otherCatalog.accountID
                 && otherChoice.request.repository == otherRepository
                 && Set(accountPopup.itemTitles).count == 2
@@ -678,20 +679,20 @@
             let invalidDestinationsRejected = ["Projects", "/tmp/GitX\0Clone", "/tmp/GitX\nClone"].allSatisfy { path in
                 destinationField.stringValue = path
                 clone.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: destinationField))
-                return !cloneButton.isEnabled && throwsExpected { _ = try clone.selectedChoice() }
+                return !cloneButton.isEnabled && throwsExpected { _ = try clone.selectedSubmission() }
             }
             if let action = cloneButton.action {
                 NSApp.sendAction(action, to: cloneButton.target, from: cloneButton)
             }
             destinationField.stringValue = NSTemporaryDirectory()
             clone.tableViewSelectionDidChange(Notification(name: NSTableView.selectionDidChangeNotification))
-            let choice = try clone.selectedChoice()
+            let choice = try clone.selectedSubmission()
             let selectedOriginalAccount = choice.request.accountID == catalog.accountID
                 && choice.request.repository == fixture.repository
 
             let emptyClone = ForgeRepositoryCloneSheetController(catalogs: [])
             let emptyRejected = throwsExpected {
-                _ = try emptyClone.selectedChoice()
+                _ = try emptyClone.selectedSubmission()
             }
             let cancelledClone = ForgeRepositoryCloneSheetController(catalogs: [catalog])
             guard let cancelButton = descendant(

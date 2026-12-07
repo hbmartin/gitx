@@ -2,6 +2,8 @@ import XCTest
 
 // The app intentionally includes these product harnesses only in Debug.
 #if DEBUG
+    @testable import class GitX.Milestone2CompositionCoverageHarness
+
     @MainActor
     final class Milestone2CompositionCoverageHarnessTests: XCTestCase {
         func testCreateEditAndSyncUseTheSharedCredentialCooldown() async {
@@ -22,6 +24,14 @@ import XCTest
             }
 
             XCTAssertTrue(proof)
+        }
+
+        func testFailedEmptyCloneCatalogRevalidatesTheExactCredential() async {
+            let proof = await Milestone2CompositionCoverageHarness.failedCloneCredentialProof()
+
+            XCTAssertEqual(proof & 0b001, 0b001, "Removal before the first page must suppress the retired source")
+            XCTAssertEqual(proof & 0b010, 0b010, "Replacement before the first page must suppress the old source")
+            XCTAssertEqual(proof & 0b100, 0b100, "A current credential must keep its access error or cooldown")
         }
 
         func testShippedAsyncCompositionCoverageProof() async {
