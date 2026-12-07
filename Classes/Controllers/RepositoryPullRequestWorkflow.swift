@@ -1058,7 +1058,7 @@ nonisolated enum RepositoryForgeCloneCatalogPresenter {
             }
             let retry = reopenInstruction(until: deadline, at: date)
             let explanation = readFailureExplanation(failure)
-            return [explanation, incompleteExplanation(catalog.completeness), "\(retry) to check the Credential again."]
+            return [explanation, loadExplanation(catalog.completeness), "\(retry) to check the Credential again."]
                 .compactMap { $0 }.joined(separator: " ")
         }
         return notice(for: catalog.completeness, retryNotBefore: catalog.retryNotBefore, at: date)
@@ -1108,7 +1108,9 @@ nonisolated enum RepositoryForgeCloneCatalogPresenter {
         }
     }
 
-    private static func incompleteExplanation(_ completeness: RepositoryForgeCloneCatalog.Completeness) -> String? {
+    /// Explains the load result alongside a Keychain read failure, which hides the
+    /// catalog's own notice.
+    private static func loadExplanation(_ completeness: RepositoryForgeCloneCatalog.Completeness) -> String? {
         switch completeness {
         case .rateLimited:
             "Loading paused because of the Credential’s GitHub rate limit. The full repository list is unavailable."
@@ -1118,7 +1120,9 @@ nonisolated enum RepositoryForgeCloneCatalogPresenter {
             "The connection was lost before GitX loaded the full repository list."
         case .loadFailed:
             "GitX couldn’t load the full repository list."
-        case .complete, .accessRejected, .credentialChanged, .credentialRemoved, .invalidStoredCredential:
+        case .accessRejected:
+            "GitHub also refused access to this account’s repositories. Check its Credential and repository access in Settings."
+        case .complete, .credentialChanged, .credentialRemoved, .invalidStoredCredential:
             nil
         }
     }

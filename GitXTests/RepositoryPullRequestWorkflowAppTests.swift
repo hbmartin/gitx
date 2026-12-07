@@ -6,6 +6,7 @@ import GitHubForgeAdapter
 @testable import class GitX.ForgeRepositoryCloneSheetController
 @testable import struct GitX.RepositoryForgeCloneCatalog
 @testable import enum GitX.RepositoryForgeCloneCatalogPresenter
+@testable import struct GitX.RepositoryForgeCloneCatalogUnavailable
 @testable import struct GitX.RepositoryForgeCloneChoice
 @testable import struct GitX.RepositoryForgeCloneDestination
 @testable import struct GitX.RepositoryForgeCloneDestinationKey
@@ -4525,6 +4526,43 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         let expired = GitX.RepositoryForgeCloneCatalogPresenter.notice(for: catalogs[1], at: deadline)
         XCTAssertTrue(expired?.contains("Reopen the clone picker to try again") == true)
         XCTAssertEqual(GitX.RepositoryForgeCloneCatalogPresenter.initialCatalogIndex(in: [catalogs[0]]), 0)
+    }
+
+    func testKeychainReadFailureKeepsAnAccessRejectionExplanation() throws {
+        let fixture = try PullRequestAppFixture()
+        let entry = try GitX.RepositoryForgeCloneCatalog.Entry(repository: fixture.repository, relationship: .owned)
+        let rejectedID = try ForgeAccountID(forge: fixture.repository.forge, value: "rejected-account")
+        let rejected = try GitX.RepositoryForgeCloneCatalog(
+            accountID: rejectedID, accountDisplayName: "Restricted", credentialSource: .fineGrainedPersonalAccessToken, repositories: [],
+            completeness: .accessRejected, credentialReadFailure: .authorizationFailed(operation: .read)
+        )
+        let accessAdvice = "Check its Credential and repository access in Settings"
+        let notice = try XCTUnwrap(GitX.RepositoryForgeCloneCatalogPresenter.notice(for: rejected, at: Date()))
+        XCTAssertTrue(notice.contains("could not read the Credential"), notice)
+        XCTAssertTrue(notice.contains("refused access to this account’s repositories"), notice)
+        XCTAssertTrue(notice.contains(accessAdvice), notice)
+        let unavailable = GitX.RepositoryForgeCloneCatalogUnavailable(catalogs: [rejected], evaluatedAt: Date())
+        XCTAssertTrue(unavailable.recoverySuggestion?.contains("Restricted — ") == true)
+        XCTAssertTrue(unavailable.recoverySuggestion?.contains(accessAdvice) == true)
+
+        let personal = try GitX.RepositoryForgeCloneCatalog(
+            accountID: fixture.accountID, accountDisplayName: "Personal", credentialSource: .fineGrainedPersonalAccessToken, repositories: [entry]
+        )
+        let controller = GitX.ForgeRepositoryCloneSheetController(catalogs: [personal, rejected])
+        let window = try XCTUnwrap(controller.window)
+        let view = try XCTUnwrap(window.contentView)
+        let accounts = try XCTUnwrap(descendant("GitX.Clone.Account", in: view) as? NSPopUpButton)
+        let status = try XCTUnwrap(descendant("GitX.Clone.CatalogStatus", in: view) as? NSTextField)
+        let clone = try XCTUnwrap(descendant("GitX.Clone.Submit", in: view) as? NSButton)
+        XCTAssertEqual(accounts.itemTitles, ["Personal", "Restricted (Read Only)"])
+        accounts.selectItem(at: 1)
+        try NSApp.sendAction(XCTUnwrap(accounts.action), to: accounts.target, from: accounts)
+        XCTAssertTrue(status.stringValue.contains("Keychain"))
+        XCTAssertTrue(status.stringValue.contains(accessAdvice))
+        XCTAssertFalse(clone.isEnabled)
+        view.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThanOrEqual(status.frame.height, status.fittingSize.height)
+        try attachScreenshot(of: window, named: "GitHub Clone - Read Only Access Rejection")
     }
 
     func testEmptyCloneCatalogExplainsEachAccountsNextStep() async throws {
