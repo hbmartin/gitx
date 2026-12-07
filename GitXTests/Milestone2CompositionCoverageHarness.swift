@@ -105,6 +105,68 @@
             }
         }
 
+        static func failedCloneCredentialProof() async -> UInt64 {
+            let removed = await loggedProof("empty-clone-credential-removed") {
+                try await failedCloneCredentialCase(changing: .credentialRemoved)
+            }
+            let replaced = await loggedProof("empty-clone-credential-replaced") {
+                try await failedCloneCredentialCase(changing: .credentialChanged)
+            }
+            let rejected = await loggedProof("empty-clone-credential-rejected") {
+                try await failedCloneCredentialCase(changing: .accessRejected)
+            }
+            return bitProof([removed, replaced, rejected])
+        }
+
+        private static func failedCloneCredentialCase(changing expected: RepositoryForgeCloneCatalog.Completeness) async throws -> Bool {
+            let fixture = try CompositionCoverageFixture()
+            let environment = try await CompositionCoverageEnvironment.make(fixture: fixture)
+            let store = environment.services.accountStore
+            let pausedID = try ForgeAccountID(forge: fixture.accountID.forge, value: "paused-account")
+            let deadline = fixture.now.addingTimeInterval(60)
+            let result = await loggedProof("empty-clone-catalog-revalidation") {
+                try await store.addPersonalAccessToken(
+                    accountID: pausedID, login: fixture.account.login, credentialID: ForgeCredentialID("paused-credential"),
+                    kind: .fineGrained, token: Data("paused-test-token".utf8), expiresAt: nil
+                )
+                let service = RepositoryForgeCloneProductionService(loader: environment.loader, loaderFactory: { services in
+                    let realLoader = ForgeGitHubCloneCatalogLoader(adapterFactory: services.githubReadAdapterFactory, now: { fixture.now }) { _, request in
+                        guard let url = request.url,
+                              let response = HTTPURLResponse(url: url, statusCode: 401, httpVersion: nil, headerFields: nil)
+                        else { throw CompositionCoverageError.expected }
+                        return (Data(), response)
+                    }
+                    return CompositionCloneCatalogLoader { account in
+                        if account.id == pausedID {
+                            return ForgeGitHubCloneCatalogLoad(entries: [], completeness: .offline, retryNotBefore: deadline)
+                        }
+                        if expected == .credentialRemoved {
+                            try await store.removeAccount(account.id)
+                        } else if expected == .credentialChanged {
+                            try await store.replaceCredential(
+                                expectedReference: fixture.credential, credentialID: ForgeCredentialID("new-clone-credential"),
+                                source: .classicPersonalAccessToken, expiresAt: nil,
+                                secrets: ForgeCredentialSecretMaterial(accessToken: Data("new-clone-token".utf8))
+                            )
+                        }
+                        return try await realLoader.repositories(account: account, credential: account.currentCredential.reference)
+                    }
+                }, now: { fixture.now })
+                do {
+                    _ = try await service.cloneCatalogs()
+                    return false
+                } catch let error as RepositoryForgeCloneCatalogUnavailable {
+                    let changed = error.catalogs.first { $0.accountID == fixture.accountID }
+                    let paused = error.catalogs.first { $0.accountID == pausedID }
+                    let expectedSource = expected == .accessRejected ? fixture.account.currentCredential.source : nil
+                    return changed?.completeness == expected && changed?.knownCredentialSource == expectedSource
+                        && changed?.retryNotBefore == nil && paused?.retryNotBefore == deadline
+                }
+            }
+            await environment.cleanup()
+            return result
+        }
+
         /// Runs the Milestone 3 read context in its own task frame. Xcode's
         /// optimized async code generator requires returned existential
         /// contexts to be released before the mutation-context proof begins.

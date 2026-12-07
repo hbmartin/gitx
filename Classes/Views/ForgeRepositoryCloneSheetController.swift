@@ -9,8 +9,32 @@ final class ForgeRepositoryCloneApplicationController {
     #endif
 
     private var catalogTask: Task<Void, Never>?
-    private var cloneTask: Task<Void, Never>?
     private var sheetController: ForgeRepositoryCloneSheetController?
+    private var activeClones: Set<Data> = []
+    private let performClone: @Sendable (RepositoryForgeCloneExecutionPlan) throws -> RepositoryForgeCloneReceipt
+    private let completeClone: @MainActor (Result<RepositoryForgeCloneReceipt, any Error>) -> Void
+    private let logger = Logger(subsystem: "com.gitx.gitx", category: "ForgeClone")
+
+    init(
+        performClone: @escaping @Sendable (RepositoryForgeCloneExecutionPlan) throws -> RepositoryForgeCloneReceipt = {
+            try RepositoryForgeCloneExecutor(runner: RepositoryForgeProcessGitRunner()).clone($0)
+        },
+        completeClone: @escaping @MainActor (Result<RepositoryForgeCloneReceipt, any Error>) -> Void = { result in
+            switch result {
+            case let .success(receipt):
+                NSDocumentController.shared.openDocument(withContentsOf: receipt.destinationURL, display: true) { _, _, error in
+                    if let error {
+                        NSApp.presentError(error)
+                    }
+                }
+            case let .failure(error):
+                NSApp.presentError(error)
+            }
+        }
+    ) {
+        self.performClone = performClone
+        self.completeClone = completeClone
+    }
 
     func present(
         using service: any RepositoryForgeCloneCatalogServing,
@@ -25,7 +49,12 @@ final class ForgeRepositoryCloneApplicationController {
                     throw RepositoryPullRequestServiceError.repositoryUnavailable
                 }
                 let controller = ForgeRepositoryCloneSheetController(catalogs: catalogs)
-                controller.onClone = { [weak self] choice in self?.clone(choice) }
+                controller.onClone = { [weak self] plan in try self?.clone(plan) }
+                controller.onFinish = { [weak self, weak controller] in
+                    if let self, sheetController === controller {
+                        sheetController = nil
+                    }
+                }
                 sheetController = controller
                 if let parent = NSApp.keyWindow {
                     controller.beginSheet(for: parent)
@@ -43,28 +72,16 @@ final class ForgeRepositoryCloneApplicationController {
         }
     }
 
-    private func clone(_ choice: RepositoryForgeCloneChoice) {
-        cloneTask?.cancel()
-        let executor = RepositoryForgeCloneExecutor(runner: RepositoryForgeProcessGitRunner())
-        cloneTask = Task { [weak self] in
-            do {
-                let receipt = try await Task.detached(priority: .userInitiated) {
-                    try executor.clone(choice)
-                }.value
-                guard !Task.isCancelled else { return }
-                NSDocumentController.shared.openDocument(
-                    withContentsOf: receipt.destinationURL,
-                    display: true
-                ) { _, _, error in
-                    if let error {
-                        NSApp.presentError(error)
-                    }
-                }
-                self?.sheetController = nil
-            } catch is CancellationError {
-                return
-            } catch {
-                NSApp.presentError(error)
+    func clone(_ plan: RepositoryForgeCloneExecutionPlan) throws(RepositoryForgeCloneError) {
+        let target = Data(plan.repositoryDirectory.path.utf8)
+        guard activeClones.insert(target).inserted else { throw .destinationCloneInProgress }
+        logger.notice("Admitted clone write")
+        DispatchQueue.global(qos: .userInitiated).async { [self, performClone] in
+            let result = Result { try performClone(plan) }
+            Task { @MainActor in
+                activeClones.remove(target)
+                logger.notice("Finished clone write")
+                completeClone(result)
             }
         }
     }
@@ -83,7 +100,8 @@ final class ForgeRepositoryCloneApplicationController {
 /// transport are always explicit; starred repositories never enter its model.
 @MainActor
 final class ForgeRepositoryCloneSheetController: NSWindowController, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate {
-    var onClone: ((RepositoryForgeCloneChoice) -> Void)?
+    var onClone: ((RepositoryForgeCloneExecutionPlan) throws -> Void)?
+    var onFinish: (() -> Void)?
     var destinationProbe = RepositoryForgeCloneDestinationProbe.live
 
     private let catalogs: [RepositoryForgeCloneCatalog]
@@ -126,12 +144,12 @@ final class ForgeRepositoryCloneSheetController: NSWindowController, NSWindowDel
         logger.notice("Presented owned/organization GitHub clone browser")
     }
 
-    func selectedChoice(destinationDirectory: URL? = nil) throws -> RepositoryForgeCloneChoice {
+    func selectedSubmission(destinationDirectory: URL? = nil) throws -> (request: ForgeCloneRequest, path: RepositoryForgeClonePath) {
         let (catalog, entry) = try selectedRepository()
         let destination = if let destinationDirectory {
-            try RepositoryForgeCloneDestination(directoryURL: destinationDirectory)
+            try RepositoryForgeClonePath(directoryURL: destinationDirectory)
         } else {
-            try RepositoryForgeCloneDestination(path: enteredDestination)
+            try RepositoryForgeClonePath(enteredDestination)
         }
         let request = try ForgeCloneRequest(
             accountID: catalog.accountID,
@@ -139,7 +157,7 @@ final class ForgeRepositoryCloneSheetController: NSWindowController, NSWindowDel
             relationship: entry.relationship,
             transport: sshButton.state == .on ? .ssh : .https
         )
-        return RepositoryForgeCloneChoice(request: request, destination: destination)
+        return (request, destination)
     }
 
     private var selectedCatalog: RepositoryForgeCloneCatalog? {
@@ -327,29 +345,49 @@ final class ForgeRepositoryCloneSheetController: NSWindowController, NSWindowDel
 
     @objc private func clone(_: Any?) {
         guard !finished, destinationCheck == nil, folderConfirmation == nil, window?.attachedSheet == nil else { return }
-        let choice: RepositoryForgeCloneChoice
         do {
-            choice = try selectedChoice()
+            let submission = try selectedSubmission()
+            checkDestination({ [destinationProbe] in try await destinationProbe.inspect(submission.path) }) { controller, check in
+                let choice = RepositoryForgeCloneChoice(request: submission.request, destination: check.destination)
+                switch check.availability {
+                case .existingDirectory:
+                    controller.recheck(choice)
+                case .missingFinalFolder:
+                    controller.confirmFolderCreation(for: choice)
+                }
+            }
         } catch {
             reportRefusal(error)
-            return
         }
+    }
+
+    private func checkDestination<Value: Sendable>(
+        _ operation: @escaping @Sendable () async throws -> Value,
+        onSuccess: @escaping (ForgeRepositoryCloneSheetController, Value) throws -> Void
+    ) {
         destinationError = nil
         logger.info("Checking clone destination")
-        destinationCheck = Task { [weak self, destinationProbe] in
-            let result = await destinationProbe.availability(of: choice.destination)
-            guard !Task.isCancelled, let self else { return }
-            destinationCheck = nil
-            switch result {
-            case .success(.existingDirectory):
-                submit(choice)
-            case .success(.missingFinalFolder):
-                confirmFolderCreation(for: choice)
-            case let .failure(error):
+        destinationCheck = Task { [weak self] in
+            do {
+                let result = try await operation()
+                guard !Task.isCancelled, let self else { return }
+                destinationCheck = nil
+                try onSuccess(self, result)
+            } catch {
+                guard !Task.isCancelled, let self else { return }
+                destinationCheck = nil
                 reportRefusal(error)
             }
         }
         updateEligibility()
+    }
+
+    private func recheck(_ choice: RepositoryForgeCloneChoice) {
+        logger.info("Rechecking clone destination before handing off the write")
+        checkDestination({ [destinationProbe] in try await destinationProbe.recheck(choice) }) { controller, plan in
+            try controller.onClone?(plan)
+            controller.closeSheet()
+        }
     }
 
     private func confirmFolderCreation(for choice: RepositoryForgeCloneChoice) {
@@ -370,18 +408,13 @@ final class ForgeRepositoryCloneSheetController: NSWindowController, NSWindowDel
             folderConfirmation = nil
             if response == .alertFirstButtonReturn {
                 logger.notice("Approved creation of the final clone destination folder")
-                submit(choice.approvingDestinationCreation())
+                recheck(choice.approvingDestinationCreation())
             } else {
                 logger.info("Declined creation of the clone destination folder")
                 updateEligibility()
             }
         }
         updateEligibility()
-    }
-
-    private func submit(_ choice: RepositoryForgeCloneChoice) {
-        closeSheet()
-        onClone?(choice)
     }
 
     private func reportRefusal(_ error: Error) {
@@ -452,8 +485,10 @@ final class ForgeRepositoryCloneSheetController: NSWindowController, NSWindowDel
     }
 
     private func finishPresentation() {
+        guard !finished else { return }
         finished = true
         invalidateSubmission()
+        onFinish?()
     }
 
     private func closeSheet() {

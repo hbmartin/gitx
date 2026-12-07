@@ -4349,7 +4349,7 @@
     {
       "id": "FORGE-001",
       "family": "Credential cooldown, Checks and clone catalogs",
-      "invariant": "A Checks throttle preserves classification and registers only a future deadline for the same credential. An exhausted quota honors the applicable reset. With quota remaining, explicit Retry-After takes precedence, including zero for immediate manual retry. A GraphQL RATE_LIMITED response without Retry-After or secondary evidence honors a usable quota reset. Other confirmed throttles without a deadline use a fallback anchored to receipt. Elapsed deadlines never rearm. Rate limits and supersession from capability discovery stop the inspection. Shared status owns the live deadline. Partial steps survive a later page failure and explain when manual retry is possible. Authentication failures retain their classification and successful REST pages remain usable when they exhaust quota. Ordinary responses with a future exhausted-quota reset preserve their original result and pause subsequent requests. The overlay, Checks, and mutation rate-limit feedback use the exact Credential\u2019s longest active deadline even while offline. Mutation alerts show the deadline in local time. Cancellation preserves received quota evidence and permits a validated page to settle only its admitted cooldown generation. Cancelled loads cannot publish rows. Clone catalogs preserve completed rows, the original load failure, and the applicable retry deadline after temporary failures or offline admission. A Keychain read failure makes rows read-only until the picker is reopened. An invalid stored Credential, confirmed removal, replacement, or access rejection discards those rows. The picker distinguishes access rejection and invalid, removed, or replaced Credentials from incomplete loads. Catalog selection uses the exact Forge Account ID even when visible names collide. Clone destinations resolve to absolute paths with literal folder-name spaces preserved and control and text-direction characters rejected. A path through a file reports an unusable parent. A missing destination requires affirmative consent to create only the final folder under an existing parent; Return approves and Esc cancels. Destination refusals are announced to VoiceOver. A destination check that does not finish in time is abandoned with actionable feedback, and blocked checks cannot accumulate without bound. Same-name accounts stay distinguishable in the popup and in the unavailable-catalog error, without naming a replaced or removed Credential's stale source.",
+      "invariant": "A Checks throttle preserves classification and registers only a future deadline for the same credential. An exhausted quota honors the applicable reset. With quota remaining, explicit Retry-After takes precedence, including zero for immediate manual retry. A GraphQL RATE_LIMITED response without Retry-After or secondary evidence honors a usable quota reset. Other confirmed throttles without a deadline use a fallback anchored to receipt. Elapsed deadlines never rearm. Rate limits and supersession from capability discovery stop the inspection. Shared status owns the live deadline. Partial steps survive a later page failure and explain when manual retry is possible. Authentication failures retain their classification and successful REST pages remain usable when they exhaust quota. Ordinary responses with a future exhausted-quota reset preserve their original result and pause subsequent requests. The overlay, Checks, and mutation rate-limit feedback use the exact Credential\u2019s longest active deadline even while offline. Mutation alerts show the deadline in local time. Cancellation preserves received quota evidence and permits a validated page to settle only its admitted cooldown generation. Cancelled loads cannot publish rows. Clone catalogs preserve completed rows, the original load failure, and the applicable retry deadline after temporary failures or offline admission. A Keychain read failure makes rows read-only until the picker is reopened. An invalid stored Credential, confirmed removal, replacement, or access rejection discards those rows. The picker distinguishes access rejection and invalid, removed, or replaced Credentials from incomplete loads. Catalog selection uses the exact Forge Account ID even when visible names collide. Clone destinations resolve to absolute paths with literal folder-name spaces preserved and control and text-direction characters rejected. A path through a file reports an unusable parent. A missing destination requires affirmative consent to create only the final folder under an existing parent; Return approves and Esc cancels. Destination refusals are announced to VoiceOver. Destination normalization and both read-only checks run off the main actor. Both checks have a deadline, and an identical path cannot occupy multiple worker slots. Gate saturation reports busy. Cancellation or late results cannot submit an outdated destination. Writes start only after a successful fresh check, and an admitted write delivers its result. Reject unsafe characters in both the input and resolved path. Verify failed empty catalogs before naming their Credential source, and include complete empty catalogs in account label disambiguation.",
       "rootCause": "A primary reset header can outlast a brief secondary throttle, but ignoring it for an ambiguous GraphQL throttle can cause repeated failed requests. A zero Retry-After can be misclassified as a permission failure. Capability fallback can consume control-flow errors, and independent reads can extend a cooldown after a step error is rendered.",
       "sourcePaths": [
         "Classes/Controllers/ForgeCredentialStore.swift",
@@ -4361,6 +4361,7 @@
         "Classes/Controllers/RepositoryPullRequestWorkflow.swift",
         "Classes/Views/ForgeRepositoryCloneSheetController.swift",
         "Classes/Views/ForgeWorkflowChecksView.swift",
+        "GitXTests/Milestone2ProductCoverageHarness.swift",
         "ForgeKit/Sources/GitHubForgeAdapter/GitHubAuthenticationTransport.swift",
         "ForgeKit/Sources/GitHubForgeAdapter/GitHubMutationSessionGate.swift",
         "ForgeKit/Sources/GitHubForgeAdapter/GitHubAuthorization.swift",
@@ -4433,13 +4434,25 @@
           "source": "GitXTests/RepositoryPullRequestWorkflowAppTests.swift",
           "identifier": "GitXTests/RepositoryPullRequestSheetAppTests/testClonePickerRequiresConfirmationBeforeCreatingAFolder",
           "role": "failure",
-          "oracle": "A missing final folder requires explicit approval, with Return on Create and Esc on Cancel. A missing parent is refused inline and announced. Cancelling preserves the selection and leaves the filesystem untouched. Approving submits once and a failed Git command leaves the approved folder in place."
+          "oracle": "A missing final folder requires explicit approval, with AppKit routing Return to Create and Esc to Cancel. A missing parent is refused inline and announced. Cancelling preserves the selection and leaves the filesystem untouched. Approving submits once after a fresh check, and a failed Git command leaves the approved folder in place."
         },
         {
           "source": "GitXTests/RepositoryPullRequestWorkflowAppTests.swift",
           "identifier": "GitXTests/RepositoryPullRequestSheetAppTests/testClonePickerStopsWaitingForAStalledDestinationCheck",
           "role": "failure",
-          "oracle": "Inject a destination probe whose filesystem call blocks. The picker shows that the check is running and disables Clone, then reports and announces the timeout, re-enables Clone, refuses a retry at once while the call is still blocked, and never submits a late result."
+          "oracle": "Block the initial filesystem check and expire its deadline. The picker reports and announces the timeout, re-enables Clone, reports busy separately if retried, and never submits a late result."
+        },
+        {
+          "source": "GitXTests/RepositoryPullRequestWorkflowAppTests.swift",
+          "identifier": "GitXTests/RepositoryPullRequestSheetAppTests/testClonePickerKeepsTheSheetOpenIfTheApprovedDestinationRecheckStalls",
+          "role": "failure",
+          "oracle": "After approving an absent folder, block the fresh read-only check. The picker stays open, announces the timeout, allows a valid replacement path to submit, and never creates the timed-out folder."
+        },
+        {
+          "source": "GitXTests/RepositoryPullRequestWorkflowAppTests.swift",
+          "identifier": "GitXTests/RepositoryPullRequestSheetAppTests/testStartedCloneRetainsItsResultWhileAnotherTargetCompletes",
+          "role": "failure",
+          "oracle": "Hold one admitted clone write and verify a retry to the same target is rejected. Another target can finish, and the first write still delivers its result."
         },
         {
           "source": "GitXTests/RepositoryPullRequestWorkflowAppTests.swift",
@@ -4452,6 +4465,12 @@
           "identifier": "GitXTests/RepositoryPullRequestWorkflowAppTests/testCloneDestinationAllowsLiteralSpacesAndUnicodeFormatCharacters",
           "role": "boundary",
           "oracle": "Spaces, joiners and emoji survive in folder names. Control, line and paragraph separators and every bidi control character are rejected for typed paths and chosen folders."
+        },
+        {
+          "source": "GitXTests/RepositoryPullRequestWorkflowAppTests.swift",
+          "identifier": "GitXTests/RepositoryPullRequestWorkflowAppTests/testCloneDestinationChecksCharactersIntroducedByPathResolution",
+          "role": "boundary",
+          "oracle": "Resolve a symlink and parent component on a real filesystem. Reject the destination if resolution introduces a forbidden bidi character."
         },
         {
           "source": "GitXTests/RepositoryPullRequestWorkflowAppTests.swift",
@@ -4469,13 +4488,25 @@
           "source": "GitXTests/RepositoryPullRequestWorkflowAppTests.swift",
           "identifier": "GitXTests/RepositoryPullRequestWorkflowAppTests/testCloneDestinationProbeStopsWaitingForAStalledVolumeAndBoundsBlockedChecks",
           "role": "failure",
-          "oracle": "A blocked filesystem call times out while keeping its gate slot, a full gate refuses without starting another call, the slot returns when the call finishes, and ordinary checks return their real result."
+          "oracle": "A repeat to a blocked path takes no slot and a healthy path can proceed. A full gate reports busy. Timed-out and cancelled waits leave their slots with the workers until those calls return."
+        },
+        {
+          "source": "GitXTests/RepositoryPullRequestWorkflowAppTests.swift",
+          "identifier": "GitXTests/RepositoryPullRequestWorkflowAppTests/testCloneDestinationDeadlineCanExpireBeforeTheWorkerStarts",
+          "role": "boundary",
+          "oracle": "A deadline that expires before the worker starts releases the slot without resolving or inspecting the path."
         },
         {
           "source": "GitXTests/RepositoryPullRequestWorkflowAppTests.swift",
           "identifier": "GitXTests/RepositoryPullRequestSheetAppTests/testEmptyCloneCatalogExplainsEachAccountsNextStep",
           "role": "failure",
-          "oracle": "Each failing account explains its next step. Same-name accounts are distinguished by Credential source, and complete empty accounts add no paragraph."
+          "oracle": "Each failing account explains its next step. Calculate same-login labels across all accounts, using the stable account ID when a complete empty account shares its source, and omit that account's paragraph."
+        },
+        {
+          "source": "GitXTests/Milestone2CompositionCoverageHarnessTests.swift",
+          "identifier": "GitXTests/Milestone2CompositionCoverageHarnessTests/testFailedEmptyCloneCatalogRevalidatesTheExactCredential",
+          "role": "failure",
+          "oracle": "Remove or replace credentials before the first repository page and assert the production catalog omits the stale source. A genuine rejection and a current paused Credential retain their failure and deadline."
         },
         {
           "source": "GitXTests/RepositoryPullRequestWorkflowAppTests.swift",
