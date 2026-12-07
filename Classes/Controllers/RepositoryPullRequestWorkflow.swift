@@ -923,6 +923,15 @@ nonisolated struct RepositoryForgeCloneCatalog: Hashable, Sendable {
         }
     }
 
+    /// The Credential source that still describes the stored Credential. A load that
+    /// found the Credential replaced or removed no longer knows the current source.
+    var knownCredentialSource: ForgeCredentialSource? {
+        switch completeness {
+        case .credentialChanged, .credentialRemoved: nil
+        default: credentialSource
+        }
+    }
+
     private static func isNonemptyPrintable(_ value: String) -> Bool {
         !value.isEmpty && value.unicodeScalars.allSatisfy {
             !CharacterSet.controlCharacters.contains($0)
@@ -939,11 +948,11 @@ nonisolated struct RepositoryForgeCloneCatalogUnavailable: LocalizedError, Senda
     }
 
     var recoverySuggestion: String? {
-        catalogs.compactMap { catalog in
-            RepositoryForgeCloneCatalogPresenter.notice(for: catalog, at: evaluatedAt).map {
-                "\(catalog.accountDisplayName) — \($0)"
-            }
-        }.joined(separator: "\n\n")
+        let notices = catalogs.compactMap { catalog in
+            RepositoryForgeCloneCatalogPresenter.notice(for: catalog, at: evaluatedAt).map { (catalog, $0) }
+        }
+        let names = RepositoryForgeCloneCatalogPresenter.accountNames(in: notices.map(\.0))
+        return zip(names, notices).map { name, notice in "\(name) — \(notice.1)" }.joined(separator: "\n\n")
     }
 }
 
@@ -968,17 +977,35 @@ nonisolated enum RepositoryForgeCloneCatalogPresenter {
     }
 
     static func accountTitles(in catalogs: [RepositoryForgeCloneCatalog]) -> [String] {
-        let titles = catalogs.map(accountTitle)
+        disambiguated(catalogs.map(accountTitle), for: catalogs)
+    }
+
+    /// Account display names without catalog state, disambiguated like the popup titles.
+    static func accountNames(in catalogs: [RepositoryForgeCloneCatalog]) -> [String] {
+        disambiguated(catalogs.map(\.accountDisplayName), for: catalogs)
+    }
+
+    /// Adds the Credential source to colliding titles, then the stable account
+    /// identifier to titles that still collide. A replaced or removed Credential's
+    /// source is stale, so those titles use the account identifier directly.
+    private static func disambiguated(_ titles: [String], for catalogs: [RepositoryForgeCloneCatalog]) -> [String] {
         let titleGroups = Dictionary(grouping: titles, by: { $0 })
         let sourceTitles = zip(catalogs, titles).map { catalog, title in
             guard let matches = titleGroups[title], matches.count > 1 else { return title }
-            return "\(title) — \(ForgeAccountPreferencesPresenter.credentialTitle(catalog.credentialSource))"
+            guard let source = catalog.knownCredentialSource else {
+                return accountIDTitle(title, for: catalog)
+            }
+            return "\(title) — \(ForgeAccountPreferencesPresenter.credentialTitle(source))"
         }
         let sourceTitleGroups = Dictionary(grouping: sourceTitles, by: { $0 })
         return zip(catalogs, sourceTitles).map { catalog, title in
             guard let matches = sourceTitleGroups[title], matches.count > 1 else { return title }
-            return "\(title) (account \(catalog.accountID.value))"
+            return accountIDTitle(title, for: catalog)
         }
+    }
+
+    private static func accountIDTitle(_ title: String, for catalog: RepositoryForgeCloneCatalog) -> String {
+        "\(title) (account \(catalog.accountID.value))"
     }
 
     static func notice(for catalog: RepositoryForgeCloneCatalog, at date: Date) -> String? {

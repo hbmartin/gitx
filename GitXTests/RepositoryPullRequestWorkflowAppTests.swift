@@ -3566,6 +3566,30 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
             }
         }
         try attachScreenshot(of: window, named: "GitHub Clone - Credential Source in Account Title")
+
+        let replaced = try [
+            ("app", ForgeCredentialSource.forgeApplicationDeviceFlow, GitX.RepositoryForgeCloneCatalog.Completeness.credentialChanged),
+            ("token", .fineGrainedPersonalAccessToken, .credentialChanged),
+            ("current", .commandLineBroker, .complete),
+            ("removed", .classicPersonalAccessToken, .credentialRemoved),
+        ].map { name, source, completeness in
+            try GitX.RepositoryForgeCloneCatalog(
+                accountID: ForgeAccountID(forge: forge, value: name),
+                accountDisplayName: "Personal",
+                credentialSource: source,
+                repositories: [],
+                completeness: completeness
+            )
+        }
+        XCTAssertNil(replaced[0].knownCredentialSource)
+        XCTAssertEqual(replaced[2].knownCredentialSource, .commandLineBroker)
+        XCTAssertEqual(GitX.RepositoryForgeCloneCatalogPresenter.accountTitles(in: replaced), [
+            "Personal (Credential Changed) (account app)", "Personal (Credential Changed) (account token)",
+            "Personal", "Personal (Credential Removed)",
+        ])
+        XCTAssertEqual(GitX.RepositoryForgeCloneCatalogPresenter.accountNames(in: replaced), [
+            "Personal (account app)", "Personal (account token)", "Personal — GitHub CLI", "Personal (account removed)",
+        ])
     }
 
     func testTypingAndClearingACloneDestinationUpdatesSubmitEligibility() throws {
@@ -3866,6 +3890,31 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         XCTAssertTrue(changed.contains("Credential changed"))
         let lost = try XCTUnwrap(RepositoryForgeCloneCatalogPresenter.notice(for: .connectionLost, at: now))
         XCTAssertTrue(lost.contains("connection was lost"))
+
+        let sameName = try [
+            RepositoryForgeCloneCatalog(
+                accountID: ForgeAccountID(forge: fixture.repository.forge, value: "cli"), accountDisplayName: "Personal",
+                credentialSource: .commandLineBroker, repositories: [], completeness: .accessRejected
+            ),
+            RepositoryForgeCloneCatalog(
+                accountID: ForgeAccountID(forge: fixture.repository.forge, value: "app"), accountDisplayName: "Personal",
+                credentialSource: .forgeApplicationDeviceFlow, repositories: [], completeness: .offline
+            ),
+            RepositoryForgeCloneCatalog(
+                accountID: ForgeAccountID(forge: fixture.repository.forge, value: "empty"), accountDisplayName: "Personal",
+                credentialSource: .forgeApplicationDeviceFlow, repositories: []
+            ),
+        ]
+        let sameNameReason = try XCTUnwrap(
+            RepositoryForgeCloneCatalogUnavailable(catalogs: sameName, evaluatedAt: now).recoverySuggestion
+        )
+        let paragraphs = sameNameReason.components(separatedBy: "\n\n")
+        XCTAssertEqual(paragraphs.count, 2, "A complete empty account has no next step")
+        XCTAssertTrue(paragraphs.first?.hasPrefix("Personal — GitHub CLI — GitX couldn’t access repositories") == true)
+        XCTAssertTrue(paragraphs.last?.hasPrefix("Personal — GitHub App — ") == true)
+        let sameNameAlert = NSAlert(error: RepositoryForgeCloneCatalogUnavailable(catalogs: sameName, evaluatedAt: now))
+        sameNameAlert.layout()
+        try attachScreenshot(of: sameNameAlert.window, named: "GitHub Clone - Same-Name Account Failures")
     }
 
     func testCompleteEmptyCloneCatalogReportsTheExistingUnavailableError() async {
