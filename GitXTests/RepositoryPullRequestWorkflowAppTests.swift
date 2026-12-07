@@ -597,6 +597,7 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
         XCTAssertThrowsError(try executor.clone(choice)) {
             XCTAssertEqual($0 as? GitX.RepositoryForgeCloneError, .destinationNeedsApproval)
             XCTAssertTrue($0.localizedDescription.contains("Reopen the clone picker"))
+            XCTAssertTrue($0.localizedDescription.contains("doesn’t exist"), "A never-created folder did not vanish")
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
         let missingParent = root.appendingPathComponent("missing", isDirectory: true)
@@ -634,7 +635,10 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
         let path = "/tmp/ Projects 👩‍💻 "
         let destination = try GitX.RepositoryForgeCloneDestination(path: path)
         XCTAssertEqual(destination.url.lastPathComponent, " Projects 👩‍💻 ")
-        for character in ["\0", "\t", "\n", "\r", "\u{2028}", "\u{2029}"] {
+        XCTAssertNoThrow(try GitX.RepositoryForgeCloneDestination(path: "/tmp/Pro\u{200D}jects\u{200B}"))
+        let bidiControls = [0x061C, 0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2067, 0x2068, 0x2069]
+            .compactMap(Unicode.Scalar.init).map { String(Character($0)) }
+        for character in ["\0", "\t", "\n", "\r", "\u{2028}", "\u{2029}"] + bidiControls {
             XCTAssertThrowsError(try GitX.RepositoryForgeCloneDestination(path: path + character)) {
                 XCTAssertEqual($0 as? GitX.RepositoryForgeCloneError, .unsupportedPathCharacters)
             }
@@ -667,6 +671,19 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
         let dangling = try GitX.RepositoryForgeCloneDestination(directoryURL: brokenLink)
         XCTAssertThrowsError(try dangling.availability()) {
             XCTAssertEqual($0 as? GitX.RepositoryForgeCloneError, .destinationIsNotDirectory)
+        }
+
+        let file = directory.appendingPathComponent("notes.txt")
+        try Data().write(to: file)
+        for throughFile in [file.appendingPathComponent("child"), file.appendingPathComponent("a").appendingPathComponent("b")] {
+            let destination = try GitX.RepositoryForgeCloneDestination(directoryURL: throughFile)
+            XCTAssertThrowsError(try destination.availability(), throughFile.path) {
+                XCTAssertEqual($0 as? GitX.RepositoryForgeCloneError, .destinationParentRequired)
+                XCTAssertTrue($0.localizedDescription.contains("isn’t a folder"))
+            }
+            XCTAssertThrowsError(try destination.prepare(allowCreation: true)) {
+                XCTAssertEqual($0 as? GitX.RepositoryForgeCloneError, .destinationParentRequired)
+            }
         }
 
         let longName = directory.appendingPathComponent(String(repeating: "x", count: 300))
@@ -3652,7 +3669,7 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         controller.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: destination))
         clone.performClick(nil)
         let invalidParent = expectation(for: NSPredicate { _, _ in
-            destinationStatus.stringValue.contains("The parent folder must already exist.")
+            destinationStatus.stringValue.contains("The parent folder doesn’t exist or isn’t a folder.")
         }, evaluatedWith: nil)
         await fulfillment(of: [invalidParent], timeout: 10)
         XCTAssertNil(window.attachedSheet)

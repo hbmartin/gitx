@@ -408,11 +408,11 @@ nonisolated enum RepositoryForgeCloneError: String, LocalizedError {
         case .repositoryRequired: "Choose a repository to clone."
         case .destinationRequired: "Enter or choose a destination folder."
         case .absoluteDestinationRequired: "Enter an absolute path or choose a folder."
-        case .unsupportedPathCharacters: "The path contains a line break, tab, or other control character."
+        case .unsupportedPathCharacters: "The path contains a line break, tab, text-direction mark, or other control character."
         case .destinationIsNotDirectory: "The destination is not a folder. Enter or choose a folder."
-        case .destinationParentRequired: "The parent folder must already exist. Choose an existing folder or create the parent first."
+        case .destinationParentRequired: "The parent folder doesn’t exist or isn’t a folder. Choose an existing folder or create the parent first."
         case .destinationUnavailable: "GitX couldn’t check the destination. Check the path and your permissions."
-        case .destinationNeedsApproval: "The destination folder no longer exists. Reopen the clone picker to choose or create it."
+        case .destinationNeedsApproval: "The destination folder doesn’t exist. Reopen the clone picker to choose or create it."
         case .destinationCreationFailed: "GitX couldn’t create the destination folder. Check that its parent exists and is writable."
         }
     }
@@ -437,14 +437,18 @@ nonisolated struct RepositoryForgeCloneDestination: Hashable, Sendable {
         case other
     }
 
+    private static let logger = Logger(subsystem: "com.gitx.gitx", category: "ForgeClone")
+
     let url: URL
 
     init(path: String) throws(RepositoryForgeCloneError) {
         guard !path.isEmpty else { throw .destinationRequired }
+        // Bidi controls can make the confirmation alert show a different folder name
+        // than the one created. Joiners and other format characters remain valid.
         guard !path.unicodeScalars.contains(where: {
             switch $0.properties.generalCategory {
             case .control, .lineSeparator, .paragraphSeparator: true
-            default: false
+            default: $0.properties.isBidiControl
             }
         }) else {
             throw .unsupportedPathCharacters
@@ -492,7 +496,15 @@ nonisolated struct RepositoryForgeCloneDestination: Hashable, Sendable {
             attributes = try FileManager.default.attributesOfItem(atPath: url.path)
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
             return .missing
+        } catch let error as CocoaError where (error.underlying as? POSIXError)?.code == .ENOTDIR {
+            // An ancestor is a file; the parent check reports it as an unusable parent.
+            logger.info("Clone destination path passes through a file")
+            return .missing
         } catch {
+            let error = error as NSError
+            logger.notice(
+                "Clone destination check failed domain=\(error.domain, privacy: .public) code=\(error.code, privacy: .public)"
+            )
             throw .destinationUnavailable
         }
         switch attributes[.type] as? FileAttributeType {
