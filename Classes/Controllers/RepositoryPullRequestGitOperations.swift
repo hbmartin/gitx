@@ -555,14 +555,19 @@ nonisolated struct RepositoryForgeCloneDestination: Hashable, Sendable {
         let directory = creatingDestination ? url : url.resolvingSymlinksInPath()
         let parent = directory.deletingLastPathComponent()
         let parentIdentity = try Self.directoryIdentity(at: parent, missing: .destinationParentRequired, other: .destinationParentRequired)
-        let parentCaseSensitive = caseSensitiveNames(parent) == true
-        let repositoryCaseSensitive = creatingDestination ? parentCaseSensitive : caseSensitiveNames(directory) == true
-        let destinationName = Self.reservationName(directory.lastPathComponent, caseSensitive: parentCaseSensitive)
-        let repositoryName = Self.reservationName(repositoryName, caseSensitive: repositoryCaseSensitive)
-        var keys: Set<RepositoryForgeCloneWriteKey> = [.location(parentIdentity, destinationName, repositoryName)]
+        let parentCaseSensitive = caseSensitiveNames(parent)
+        let repositoryCaseSensitive = creatingDestination ? parentCaseSensitive : caseSensitiveNames(directory)
+        if parentCaseSensitive == nil || repositoryCaseSensitive == nil {
+            Self.logger.notice("Clone volume case behavior is unknown; reserving both spellings")
+        }
+        let destinationNames = Self.reservationNames(directory.lastPathComponent, caseSensitive: parentCaseSensitive)
+        let repositoryNames = Self.reservationNames(repositoryName, caseSensitive: repositoryCaseSensitive)
+        var keys = Set(destinationNames.flatMap { destinationName in
+            repositoryNames.map { RepositoryForgeCloneWriteKey.location(parentIdentity, destinationName, $0) }
+        })
         guard !creatingDestination else { return (keys, parentIdentity) }
         let existing = try requireExistingDirectory()
-        keys.insert(.directory(existing, repositoryName))
+        keys.formUnion(repositoryNames.map { .directory(existing, $0) })
         return (keys, existing)
     }
 
@@ -571,9 +576,17 @@ nonisolated struct RepositoryForgeCloneDestination: Hashable, Sendable {
         return try? directory.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames
     }
 
-    private static func reservationName(_ name: String, caseSensitive: Bool) -> String {
-        let spelling = caseSensitive ? name : name.folding(options: .caseInsensitive, locale: nil)
-        return spelling.precomposedStringWithCanonicalMapping
+    /// An unknown case behavior reserves both spellings, so it overlaps either answer for the same
+    /// folder. Full case folding can merge names a case-insensitive volume keeps apart, such as ß and
+    /// SS; that only delays a second clone, while folding too little could let two share one folder.
+    private static func reservationNames(_ name: String, caseSensitive: Bool?) -> Set<String> {
+        let exact = name.precomposedStringWithCanonicalMapping
+        let folded = name.folding(options: .caseInsensitive, locale: nil).precomposedStringWithCanonicalMapping
+        return switch caseSensitive {
+        case true?: [exact]
+        case false?: [folded]
+        case nil: [exact, folded]
+        }
     }
 
     private static func directoryIdentity(

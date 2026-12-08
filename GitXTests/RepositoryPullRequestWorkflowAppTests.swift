@@ -4717,6 +4717,12 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
             let lowerPlan = try lower.executionPlan(after: .missingFinalFolder, caseSensitiveNames: { _ in caseSensitive })
             XCTAssertEqual(upperPlan.writeKeys.isDisjoint(with: lowerPlan.writeKeys), separate)
         }
+        // A failed lookup for one clone must still collide with a successful lookup for the same folder.
+        for known in [true, false] {
+            let unknownPlan = try upper.executionPlan(after: .missingFinalFolder, caseSensitiveNames: { _ in nil })
+            let knownPlan = try upper.executionPlan(after: .missingFinalFolder, caseSensitiveNames: { _ in known })
+            XCTAssertFalse(unknownPlan.writeKeys.isDisjoint(with: knownPlan.writeKeys), "unknown and case-sensitive=\(known)")
+        }
     }
 
     func testCloneWriteReservationSurvivesApprovedFolderCreation() async throws {
