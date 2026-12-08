@@ -769,6 +769,27 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
         }
     }
 
+    func testCloneDestinationsCompareByTheirResolvedFolder() throws {
+        let fixture = try PullRequestAppFixture()
+        let request = try ForgeCloneRequest(accountID: fixture.accountID, repository: fixture.repository, relationship: .owned, transport: .https)
+        let spellings = try [
+            "~/Projects", NSHomeDirectory() + "/./Projects/", NSHomeDirectory() + "/Linked/../Projects",
+        ].map { try GitX.RepositoryForgeCloneDestination(path: $0) }
+        for destination in spellings.dropFirst() {
+            XCTAssertEqual(destination, spellings[0], destination.url.path)
+            XCTAssertEqual(destination.hashValue, spellings[0].hashValue)
+            XCTAssertEqual(
+                GitX.RepositoryForgeCloneChoice(request: request, destination: destination),
+                GitX.RepositoryForgeCloneChoice(request: request, destination: spellings[0])
+            )
+        }
+        XCTAssertEqual(Set(spellings).count, 1)
+        let other = try GitX.RepositoryForgeCloneDestination(path: NSHomeDirectory() + "/Other Projects")
+        XCTAssertNotEqual(other, spellings[0])
+        let choice = GitX.RepositoryForgeCloneChoice(request: request, destination: spellings[0])
+        XCTAssertNotEqual(choice, choice.approvingDestinationCreation(), "Creation approval still distinguishes choices")
+    }
+
     func testCloneDestinationDistinguishesDirectoryLinksFromFilesystemFailures() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("GitX Clone Filesystem \(UUID())", isDirectory: true)

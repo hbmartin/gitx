@@ -496,6 +496,16 @@ nonisolated struct RepositoryForgeCloneDestination: Hashable, Sendable {
         try self.init(resolving: RepositoryForgeClonePath(directoryURL: directoryURL))
     }
 
+    /// Spellings of one resolved folder, such as `~/x` and its absolute path, are the same destination.
+    /// Only probe admission uses the typed spelling.
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.url == rhs.url
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(url)
+    }
+
     func availability() throws(RepositoryForgeCloneError) -> Availability {
         switch try Self.directoryStatus(at: url) {
         case .directory:
