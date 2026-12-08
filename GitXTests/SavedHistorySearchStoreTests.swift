@@ -164,7 +164,7 @@ final class SavedHistorySearchStoreTests: XCTestCase, @unchecked Sendable {
     func testCorruptLibraryIsOnlyResetAfterBackingUpTheOriginalBytes() throws {
         let corrupt = Data([0xFF, 0x7B, 0x00])
         defaults.set(corrupt, forKey: "PBSavedHistorySearches")
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let backup = directory.appendingPathComponent("Saved Searches Backup.json")
         defer { try? FileManager.default.removeItem(at: directory) }
 

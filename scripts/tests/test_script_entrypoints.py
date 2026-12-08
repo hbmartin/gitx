@@ -218,7 +218,7 @@ fi
     def test_native_sandbox_path_overrides_are_rejected_before_owned_output(self):
         script = self.install_script('xcodebuild.sh')
         self.install_mock_xcodebuild(self.root / 'Products')
-        for setting in ('GITX_TEST_NATIVE_STORAGE_ROOT', 'GITX_TEST_NATIVE_FALLBACK_ROOT'):
+        for setting in ('GITX_TEST_NATIVE_STORAGE_ROOT', 'GITX_TEST_NATIVE_FALLBACK_ROOT', 'GITX_TEST_FIXTURE_STORAGE_ROOT'):
             with self.subTest(setting=setting):
                 run_id = 'invalid-native-' + setting.lower()
                 result = subprocess.run([script, '--run-id', run_id, 'test', 'correctness', setting + '=/'],
@@ -230,13 +230,14 @@ fi
     def test_ui_runner_native_write_exceptions_are_scoped_to_test_settings(self):
         key = 'com.apple.security.temporary-exception.files.absolute-path.read-write'
         entitlements = plistlib.loads((ROOT / 'GitXUITests/GitXUITests.entitlements').read_bytes())
-        self.assertEqual(entitlements[key], ['/private/tmp/gitx-ui-fixtures/',
+        self.assertEqual(entitlements[key], ['$(GITX_TEST_FIXTURE_STORAGE_ROOT)/',
                          '$(GITX_TEST_NATIVE_STORAGE_ROOT)/', '$(GITX_TEST_NATIVE_FALLBACK_ROOT)/'])
         production = plistlib.loads((ROOT / 'GitX.entitlements').read_bytes())
         self.assertNotIn(key, production)
         project = (ROOT / 'GitX.xcodeproj/project.pbxproj').read_text()
         for identifier in ('CC00000AA00000A', 'CC00000BA00000B'):
             block = project.split(identifier + ' /*', 1)[1].split('name = ', 1)[0]
+            self.assertIn('GITX_TEST_FIXTURE_STORAGE_ROOT = "/private/tmp/gitx-ui-fixtures";', block)
             for setting in ('GITX_TEST_NATIVE_STORAGE_ROOT', 'GITX_TEST_NATIVE_FALLBACK_ROOT'):
                 self.assertIn(setting + ' = "$(PROJECT_TEMP_DIR)/NativeDiagnostics-Unmanaged";', block)
 

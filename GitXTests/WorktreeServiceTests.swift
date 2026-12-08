@@ -353,7 +353,7 @@ private final class WorktreeMutationFixture {
     private var services: [Service] = []
 
     init() throws {
-        root = FileManager.default.temporaryDirectory.appendingPathComponent("gitx-worktree-fifo-\(UUID().uuidString)")
+        root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("gitx-worktree-fifo-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root.appendingPathComponent(".git"), withIntermediateDirectories: true)
     }
 
@@ -390,7 +390,7 @@ private final class WorktreeFacadeFixture {
     private var services: [WorktreeMutationFixture.Service] = []
 
     init() throws {
-        root = FileManager.default.temporaryDirectory.appendingPathComponent("gitx-worktree-facade-\(UUID().uuidString)")
+        root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("gitx-worktree-facade-\(UUID().uuidString)")
         main = root.appendingPathComponent("main")
         linked = root.appendingPathComponent("linked")
         try FileManager.default.createDirectory(at: main, withIntermediateDirectories: true)
@@ -863,7 +863,7 @@ final class WorktreeServiceTests: XCTestCase {
     func testExecutableReplacementDuringRemovalPreflightRejectsWithoutWriting() async throws {
         let defaults = UserDefaults.standard
         let previous = defaults.object(forKey: "gitExecutable")
-        let proxy = FileManager.default.temporaryDirectory.appendingPathComponent("gitx-removal-probe-" + UUID().uuidString)
+        let proxy = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("gitx-removal-probe-" + UUID().uuidString)
         defer {
             defaults.set(previous, forKey: "gitExecutable")
             NotificationCenter.default.post(name: UserDefaults.didChangeNotification, object: defaults)
@@ -1269,7 +1269,7 @@ final class WorktreeServiceTests: XCTestCase {
     func testQueuedExecutableReplacementReprobesOnceWithoutReplayingRejectedWrites() async throws {
         let defaults = UserDefaults.standard
         let previous = defaults.object(forKey: "gitExecutable")
-        let proxy = FileManager.default.temporaryDirectory.appendingPathComponent("gitx-queued-probe-" + UUID().uuidString)
+        let proxy = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("gitx-queued-probe-" + UUID().uuidString)
         defer {
             defaults.set(previous, forKey: "gitExecutable")
             NotificationCenter.default.post(name: UserDefaults.didChangeNotification, object: defaults)
@@ -6270,7 +6270,7 @@ final class WorktreeRepairSafetyTests: XCTestCase {
         let main: URL
         let linked: URL
         init(label: String) throws {
-            root = FileManager.default.temporaryDirectory.appendingPathComponent("gitx-repair-safety-\(UUID().uuidString)")
+            root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("gitx-repair-safety-\(UUID().uuidString)")
             main = root.appendingPathComponent("main"); linked = root.appendingPathComponent("linked")
             do {
                 try FileManager.default.createDirectory(at: main, withIntermediateDirectories: true)

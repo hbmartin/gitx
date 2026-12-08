@@ -1,3 +1,4 @@
+#import "GitXTestTemporaryDirectory.h"
 #import <XCTest/XCTest.h>
 #import <ObjectiveGit/GTRepository.h>
 #import <CoreServices/CoreServices.h>
@@ -112,7 +113,7 @@ extern void PBGitRepositoryWatcherCallback(ConstFSEventStreamRef _Nullable strea
 	[defaults setBool:YES forKey:@"PBUseRepositoryWatcher"];
 	[defaults setBool:NO forKey:@"PBRefreshOnApplicationFocus"];
 
-	self.repositoryURL = [NSURL fileURLWithPath:[NSTemporaryDirectory()
+	self.repositoryURL = [NSURL fileURLWithPath:[GitXTestTemporaryDirectory()
 													stringByAppendingPathComponent:[NSString stringWithFormat:@"GitXWatcherTests-%@", NSUUID.UUID.UUIDString]]
 									isDirectory:YES];
 	NSError *error = nil;
@@ -255,7 +256,7 @@ extern void PBGitRepositoryWatcherCallback(ConstFSEventStreamRef _Nullable strea
 	eventPath.path = changedPath;
 	eventPath.flag = kFSEventStreamEventFlagNone;
 	PBGitRepositoryWatcherEventPath *outsideEventPath = [PBGitRepositoryWatcherEventPath new];
-	outsideEventPath.path = NSTemporaryDirectory();
+	outsideEventPath.path = GitXTestTemporaryDirectory();
 	outsideEventPath.flag = kFSEventStreamEventFlagNone;
 	XCTestExpectation *notification =
 		[self expectationForNotification:PBGitRepositoryEventNotification
@@ -433,7 +434,7 @@ extern void PBGitRepositoryWatcherCallback(ConstFSEventStreamRef _Nullable strea
 
 - (void)testLinkedWorktreeWatcherOpensStatusRepositoryFromWorktree
 {
-	NSURL *worktreeURL = [NSURL fileURLWithPath:[NSTemporaryDirectory()
+	NSURL *worktreeURL = [NSURL fileURLWithPath:[GitXTestTemporaryDirectory()
 													stringByAppendingPathComponent:[NSString stringWithFormat:@"GitXWatcherWorktree-%@", NSUUID.UUID.UUIDString]]
 									isDirectory:YES];
 	NSError *error = nil;

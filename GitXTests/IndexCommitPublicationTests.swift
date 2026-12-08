@@ -19,7 +19,7 @@ final class IndexCommitPublicationTests: XCTestCase, @unchecked Sendable {
     }
 
     private func prepareFixture() throws {
-        directory = FileManager.default.temporaryDirectory.appendingPathComponent("GitXCommitPublication-\(UUID().uuidString)")
+        directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXCommitPublication-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try git(["init", "-q", "--initial-branch=main"])
         try FileManager.default.createDirectory(at: directory.appendingPathComponent(".git/hooks"), withIntermediateDirectories: true)

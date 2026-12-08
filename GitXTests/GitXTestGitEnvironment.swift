@@ -4,6 +4,18 @@
 
     /// Shared by diagnostic harnesses and XCTest fixtures, never by ordinary repository operations.
     nonisolated enum GitXTestGitEnvironment {
+        private static var scratchRoot: String? {
+            ProcessInfo.processInfo.environment["GITX_TEST_SCRATCH_ROOT"].flatMap { $0.isEmpty ? nil : $0 }
+        }
+
+        static var temporaryDirectory: URL {
+            scratchRoot.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? FileManager.default.temporaryDirectory
+        }
+
+        static var temporaryDirectoryPath: String {
+            scratchRoot ?? NSTemporaryDirectory()
+        }
+
         static func isolated(
             _ inherited: [String: String] = ProcessInfo.processInfo.environment,
             verificationSession: String? = ProcessInfo.processInfo.environment["GITX_VERIFICATION_SESSION"],
@@ -21,6 +33,9 @@
                 "GCM_INTERACTIVE": "never", "GIT_ASKPASS": "/usr/bin/false", "GIT_TERMINAL_PROMPT": "0",
                 "LC_ALL": "C",
             ]) { _, value in value }
+            if let scratch = scratchRoot {
+                environment["TMPDIR"] = scratch
+            }
             for (key, selected) in [
                 ("GITX_VERIFICATION_SESSION", verificationSession),
                 ("GITX_TEST_STDERR_DIRECTORY", nativeDiagnosticDirectory),

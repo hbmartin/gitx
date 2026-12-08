@@ -306,7 +306,7 @@ final class ForgeScriptingTests: XCTestCase {
     }
 
     private func openRepositoryDocument(remoteURLs: [String]) throws -> NSDocument {
-        let repositoryURL = FileManager.default.temporaryDirectory
+        let repositoryURL = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("GitX-ForgeScripting-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: repositoryURL, withIntermediateDirectories: true)
         temporaryDirectories.append(repositoryURL)

@@ -202,7 +202,7 @@ if (( profile_rules )) && [[ "$command" != "analyze" ]]; then
 fi
 for argument in ${command_arguments[@]+"${command_arguments[@]}"}; do
 	case "$argument" in
-		GITX_TEST_NATIVE_STORAGE_ROOT=*|GITX_TEST_NATIVE_FALLBACK_ROOT=*)
+		GITX_TEST_NATIVE_STORAGE_ROOT=*|GITX_TEST_NATIVE_FALLBACK_ROOT=*|GITX_TEST_FIXTURE_STORAGE_ROOT=*)
 			echo "Native diagnostic sandbox paths are managed by scripts/xcodebuild.sh." >&2
 			exit 2
 			;;
@@ -611,6 +611,9 @@ configure_native_test_storage() {
 	local native_fallback
 	native_fallback=$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import workflow_session as session; print(session.native_fallback_root())' "$root/scripts") || return $?
 	native_storage_arguments=("GITX_TEST_NATIVE_STORAGE_ROOT=$native_test_root" "GITX_TEST_NATIVE_FALLBACK_ROOT=$native_fallback")
+	if [[ -n "${GITX_TEST_FIXTURE_STORAGE_ROOT:-}" ]]; then
+		native_storage_arguments+=("GITX_TEST_FIXTURE_STORAGE_ROOT=$GITX_TEST_FIXTURE_STORAGE_ROOT")
+	fi
 	native_capture_arguments=()
 	[[ "$configuration" != Debug ]] || native_capture_arguments+=(--capture-native-stderr)
 }

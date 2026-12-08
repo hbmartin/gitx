@@ -500,7 +500,7 @@
             )
             let cloneChoice = try RepositoryForgeCloneChoice(
                 request: request,
-                destinationDirectory: URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+                destinationDirectory: URL(fileURLWithPath: GitXTestGitEnvironment.temporaryDirectoryPath, isDirectory: true)
             )
             let cloneRunner = HarnessGitRunner(head: fixture.headCommit.value)
             let clonePlan = try cloneChoice.executionPlan(after: cloneChoice.destination.availability())
@@ -667,7 +667,7 @@
             }
             accountPopup.selectItem(at: 1)
             accountPopup.sendAction(accountPopup.action, to: accountPopup.target)
-            destinationField.stringValue = NSTemporaryDirectory()
+            destinationField.stringValue = GitXTestGitEnvironment.temporaryDirectoryPath
             let otherChoice = try clone.selectedSubmission()
             let selectedOtherAccount = otherChoice.request.accountID == otherCatalog.accountID
                 && otherChoice.request.repository == otherRepository
@@ -684,7 +684,7 @@
             if let action = cloneButton.action {
                 NSApp.sendAction(action, to: cloneButton.target, from: cloneButton)
             }
-            destinationField.stringValue = NSTemporaryDirectory()
+            destinationField.stringValue = GitXTestGitEnvironment.temporaryDirectoryPath
             clone.tableViewSelectionDidChange(Notification(name: NSTableView.selectionDidChangeNotification))
             let choice = try clone.selectedSubmission()
             let selectedOriginalAccount = choice.request.accountID == catalog.accountID
@@ -1132,7 +1132,7 @@
                 _ = harness
                 window.close()
 
-                let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
                 defer { try? FileManager.default.removeItem(at: directory) }
                 let output = Pipe()
@@ -2156,7 +2156,7 @@
         // MARK: Quit and unknown-outcome persistence
 
         private static func mutationQuitProof(_ fixture: HarnessPullRequestFixture) async throws -> Bool {
-            let directory = FileManager.default.temporaryDirectory
+            let directory = GitXTestGitEnvironment.temporaryDirectory
                 .appendingPathComponent("GitX-M2-Unknown-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let database = try ForgeSQLiteStore(configuration: ForgeSQLiteConfiguration(
@@ -3030,7 +3030,7 @@
         let head: String
 
         init(remoteURL: String) throws {
-            directory = FileManager.default.temporaryDirectory
+            directory = GitXTestGitEnvironment.temporaryDirectory
                 .appendingPathComponent("GitX-M2-Product-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             _ = try Self.git(["init", "--quiet", "--initial-branch=main"], in: directory)

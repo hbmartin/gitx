@@ -879,6 +879,9 @@ def parser():
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
+        if args.group == "verify":
+            with session.local_verification_storage(session.ROOT, scratch=not args.dry_run):
+                return args.handler(args)
         return args.handler(args)
     except session.ResourceBusy as error:
         print(error, file=sys.stderr)

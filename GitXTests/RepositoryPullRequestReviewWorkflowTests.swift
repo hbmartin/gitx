@@ -1479,7 +1479,7 @@ final class RepositoryPullRequestReviewWorkflowTests: XCTestCase {
 
     func testProductionSuggestedChangeServiceRevalidatesAndWritesInsideOneSerializedOperation() async throws {
         let fixture = try ReviewAppFixture()
-        let temporaryDirectory = FileManager.default.temporaryDirectory
+        let temporaryDirectory = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         let fileURL = temporaryDirectory.appendingPathComponent(fixture.path.value)
         try FileManager.default.createDirectory(
@@ -1521,7 +1521,7 @@ final class RepositoryPullRequestReviewWorkflowTests: XCTestCase {
 
     func testProductionSuggestedChangeServiceDoesNotOverwriteExternalEditBeforeReplacement() async throws {
         let fixture = try ReviewAppFixture()
-        let temporaryDirectory = FileManager.default.temporaryDirectory
+        let temporaryDirectory = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         let fileURL = temporaryDirectory.appendingPathComponent(fixture.path.value)
         try FileManager.default.createDirectory(
@@ -1557,7 +1557,7 @@ final class RepositoryPullRequestReviewWorkflowTests: XCTestCase {
 
     func testProductionSuggestedChangeServiceRejectsPathThatBecomesDirtyAtReplacementHook() async throws {
         let fixture = try ReviewAppFixture()
-        let temporaryDirectory = FileManager.default.temporaryDirectory
+        let temporaryDirectory = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         let fileURL = temporaryDirectory.appendingPathComponent(fixture.path.value)
         try FileManager.default.createDirectory(
@@ -1595,9 +1595,9 @@ final class RepositoryPullRequestReviewWorkflowTests: XCTestCase {
 
     func testProductionSuggestedChangeServiceRejectsTargetAndAncestorSymlinksBeforeReadOrWrite() async throws {
         let fixture = try ReviewAppFixture()
-        let temporaryDirectory = FileManager.default.temporaryDirectory
+        let temporaryDirectory = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
-        let outsideDirectory = FileManager.default.temporaryDirectory
+        let outsideDirectory = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         let sourcesDirectory = temporaryDirectory.appendingPathComponent("Sources", isDirectory: true)
         let fileURL = temporaryDirectory.appendingPathComponent(fixture.path.value)
@@ -1650,7 +1650,7 @@ final class RepositoryPullRequestReviewWorkflowTests: XCTestCase {
 
     func testProductionSuggestedChangeServiceRejectsNonRegularTargetBeforeReadOrWrite() async throws {
         let fixture = try ReviewAppFixture()
-        let temporaryDirectory = FileManager.default.temporaryDirectory
+        let temporaryDirectory = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         let fileURL = temporaryDirectory.appendingPathComponent(fixture.path.value, isDirectory: true)
         try FileManager.default.createDirectory(at: fileURL, withIntermediateDirectories: true)

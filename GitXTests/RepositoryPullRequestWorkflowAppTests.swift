@@ -28,7 +28,7 @@ import XCTest
 final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
     @MainActor
     func testLocalPullRequestFixtureIgnoresInheritedGitDirectoryAndIndex() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("GitX-Hostile-Location-\(UUID().uuidString)", isDirectory: true)
+        let root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitX-Hostile-Location-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let foreignGitDirectory = root.appendingPathComponent("foreign.git")
@@ -46,7 +46,7 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
 
     @MainActor
     func testLocalPullRequestFixtureIgnoresInheritedHooksSigningTemplatesAndInjectedConfiguration() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("GitX-Hostile-Config-\(UUID().uuidString)", isDirectory: true)
+        let root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitX-Hostile-Config-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let hooks = root.appendingPathComponent("hooks", isDirectory: true)
@@ -567,7 +567,7 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
     }
 
     func testCloneProcessRunnerReportsExitStatusWithoutExposingGitDiagnostics() throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("GitXMissingCloneSource-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -593,7 +593,7 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
 
     func testCloneExecutorCreatesOnlyAnApprovedFinalFolder() async throws {
         let fixture = try PullRequestAppFixture()
-        let root = FileManager.default.temporaryDirectory
+        let root = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("GitX Clone Policy \(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -652,7 +652,7 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
 
     func testCloneExecutorRefusesADestinationRemovedAfterTheRecheck() async throws {
         let fixture = try PullRequestAppFixture()
-        let root = FileManager.default.temporaryDirectory
+        let root = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("GitX Clone Removed \(UUID())", isDirectory: true)
         let folder = root.appendingPathComponent("Projects", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -715,7 +715,7 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
     }
 
     func testCloneDestinationChecksCharactersIntroducedByPathResolution() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("GitX Resolved Path \(UUID())", isDirectory: true)
+        let root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitX Resolved Path \(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: root) }
         let target = root.appendingPathComponent("Target\u{200E}", isDirectory: true)
@@ -732,7 +732,7 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
     }
 
     func testCloneDestinationDistinguishesDirectoryLinksFromFilesystemFailures() throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("GitX Clone Filesystem \(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         defer {
@@ -784,7 +784,7 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
 
     func testCloneDestinationPresenterOrdersFeedbackAndGatesSubmission() {
         typealias Presenter = GitX.RepositoryForgeCloneDestinationPresenter
-        let valid = NSTemporaryDirectory()
+        let valid = GitXTestGitEnvironment.temporaryDirectoryPath
         XCTAssertEqual(
             Presenter.presentation(path: valid, refusal: nil, phase: .editing, hasSelectedRepository: true),
             Presenter.Presentation(message: "", isCloneEnabled: true)
@@ -859,7 +859,7 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
         DispatchQueue.global().async { deadlines.expireAll() }
         await first.value
         XCTAssertEqual(gate.queuedCount, 0, "A refused repeat does not wait")
-        let healthy = try GitX.RepositoryForgeClonePath(NSTemporaryDirectory())
+        let healthy = try GitX.RepositoryForgeClonePath(GitXTestGitEnvironment.temporaryDirectoryPath)
         let available = try await probe.inspect(healthy)
         XCTAssertEqual(available.availability, .existingDirectory)
         let second = Task { try await probe.inspect(otherStalled) }
@@ -1014,7 +1014,7 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
 
         let fixture = try PullRequestAppFixture()
         let request = try ForgeCloneRequest(accountID: fixture.accountID, repository: fixture.repository, relationship: .owned, transport: .https)
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let folder = root.appendingPathComponent("Café", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1055,7 +1055,7 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
 
     func testCloneRetryUsesTheInspectionKeyWhileAStandardizedRecheckRuns() async throws {
         let fixture = try PullRequestAppFixture()
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let child = root.appendingPathComponent("child", isDirectory: true)
         try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1791,7 +1791,7 @@ final class RepositoryMutationCompletionTests: XCTestCase {
 
     func testConditionalDraftDeletionPreservesNewerEditsAndSupportsLegacyPayloadEncoding() async throws {
         let fixture = try PullRequestAppFixture()
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("Conditional-draft-\(UUID())", isDirectory: true)
+        let root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("Conditional-draft-\(UUID())", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let database = try ForgeSQLiteStore(configuration: ForgeSQLiteConfiguration(databaseURL: root.appendingPathComponent("Forge.sqlite3"), recoveryDirectoryURL: root.appendingPathComponent("Recovery")))
@@ -1836,7 +1836,7 @@ final class RepositoryMutationCompletionTests: XCTestCase {
 
     func testConditionalDraftDeletionProtectsMalformedMismatchedAndUnavailableStorage() async throws {
         let fixture = try PullRequestAppFixture()
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("Protected-draft-\(UUID())", isDirectory: true)
+        let root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("Protected-draft-\(UUID())", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let database = try ForgeSQLiteStore(configuration: ForgeSQLiteConfiguration(databaseURL: root.appendingPathComponent("Forge.sqlite3"), recoveryDirectoryURL: root.appendingPathComponent("Recovery")))
@@ -2021,7 +2021,7 @@ final class RepositoryMutationCompletionTests: XCTestCase {
 
     func testConditionalEditSnapshotProtectsOtherConnectionsAndKeepsTimestampPolicy() async throws {
         let fixture = try PullRequestAppFixture()
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("conditional-edit-\(UUID())")
+        let root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("conditional-edit-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let config = ForgeSQLiteConfiguration(databaseURL: root.appendingPathComponent("drafts.sqlite"), recoveryDirectoryURL: root.appendingPathComponent("Recovery"))
@@ -2051,7 +2051,7 @@ final class RepositoryMutationCompletionTests: XCTestCase {
 
     func testStoredDraftSnapshotsPreserveFullPrecisionDatesForConditionalOperations() async throws {
         let fixture = try PullRequestAppFixture()
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("precise-draft-\(UUID())")
+        let root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("precise-draft-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let database = try ForgeSQLiteStore(configuration: ForgeSQLiteConfiguration(databaseURL: root.appendingPathComponent("drafts.sqlite"), recoveryDirectoryURL: root.appendingPathComponent("Recovery")))
@@ -3934,7 +3934,7 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
             named: "Milestone 2 GitHub clone sheet"
         )
 
-        let destination = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        let destination = URL(fileURLWithPath: GitXTestGitEnvironment.temporaryDirectoryPath, isDirectory: true)
         let sshChoice = try controller.selectedSubmission(destinationDirectory: destination)
         XCTAssertEqual(sshChoice.request.transport, .ssh)
         XCTAssertEqual(sshChoice.request.relationship, .owned)
@@ -3984,7 +3984,7 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         let rows = try XCTUnwrap(descendant("GitX.Clone.Repositories", in: view) as? NSTableView)
         let destination = try XCTUnwrap(descendant("GitX.Clone.Destination", in: view) as? NSTextField)
         let clone = try XCTUnwrap(descendant("GitX.Clone.Submit", in: view) as? NSButton)
-        destination.stringValue = NSTemporaryDirectory()
+        destination.stringValue = GitXTestGitEnvironment.temporaryDirectoryPath
         XCTAssertEqual(accounts.itemTitles, ["Complete", "Paused (Incomplete)", "Partial (Incomplete)"])
         XCTAssertEqual(accounts.indexOfSelectedItem, 0)
         XCTAssertTrue(status.isHidden)
@@ -4035,7 +4035,7 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         let window = try XCTUnwrap(controller.window)
         let view = try XCTUnwrap(window.contentView)
         let popup = try XCTUnwrap(descendant("GitX.Clone.Account", in: view) as? NSPopUpButton)
-        let destination = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        let destination = URL(fileURLWithPath: GitXTestGitEnvironment.temporaryDirectoryPath, isDirectory: true)
         XCTAssertEqual(popup.numberOfItems, catalogs.count)
         XCTAssertEqual(popup.itemTitles, [
             "Personal — GitHub App (account first)", "Work", "Personal — GitHub App (account second)", "Personal — GitHub CLI",
@@ -4101,7 +4101,7 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         window.makeKeyAndOrderFront(nil)
         XCTAssertTrue(window.makeFirstResponder(destination))
         let editor = try XCTUnwrap(destination.currentEditor() as? NSTextView)
-        let path = NSTemporaryDirectory()
+        let path = GitXTestGitEnvironment.temporaryDirectoryPath
         editor.insertText(path, replacementRange: NSRange(location: 0, length: 0))
         XCTAssertTrue(clone.isEnabled)
         XCTAssertEqual(try controller.selectedSubmission().path.value, path)
@@ -4140,7 +4140,7 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         let destination = try XCTUnwrap(descendant("GitX.Clone.Destination", in: view) as? NSTextField)
         let destinationStatus = try XCTUnwrap(descendant("GitX.Clone.DestinationStatus", in: view) as? NSTextField)
         let clone = try XCTUnwrap(descendant("GitX.Clone.Submit", in: view) as? NSButton)
-        let directory = FileManager.default.temporaryDirectory
+        let directory = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("GitX Clone \(UUID())", isDirectory: true)
         let parent = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 700, height: 500),
@@ -4289,7 +4289,7 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         var submitted: [GitX.RepositoryForgeCloneExecutionPlan] = []
         controller.onClone = { submitted.append($0) }
         window.makeKeyAndOrderFront(nil)
-        destination.stringValue = NSTemporaryDirectory()
+        destination.stringValue = GitXTestGitEnvironment.temporaryDirectoryPath
         controller.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: destination))
         XCTAssertTrue(clone.isEnabled)
 
@@ -4356,7 +4356,7 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         var submitted: [GitX.RepositoryForgeCloneExecutionPlan] = []
         controller.onClone = { submitted.append($0) }
         window.makeKeyAndOrderFront(nil)
-        destination.stringValue = NSTemporaryDirectory()
+        destination.stringValue = GitXTestGitEnvironment.temporaryDirectoryPath
         controller.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: destination))
 
         clone.performClick(nil)
@@ -4399,7 +4399,7 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         let destination = try XCTUnwrap(descendant("GitX.Clone.Destination", in: view) as? NSTextField)
         let status = try XCTUnwrap(descendant("GitX.Clone.DestinationStatus", in: view) as? NSTextField)
         let clone = try XCTUnwrap(descendant("GitX.Clone.Submit", in: view) as? NSButton)
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("GitX Recheck \(UUID())", isDirectory: true)
+        let folder = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitX Recheck \(UUID())", isDirectory: true)
         let gate = GitX.RepositoryForgeCloneProbeGate(capacity: 2)
         let deadlines = CloneProbeDeadlines()
         let checks = Mutex(0)
@@ -4455,7 +4455,7 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
         try attachScreenshot(of: window, named: "GitHub Clone - Approved Destination Recheck Timed Out")
 
-        let healthy = FileManager.default.temporaryDirectory
+        let healthy = GitXTestGitEnvironment.temporaryDirectory
         destination.stringValue = healthy.path
         controller.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: destination))
         clone.performClick(nil)
@@ -4471,7 +4471,7 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
     func testStartedCloneRetainsItsResultWhileAnotherTargetCompletes() async throws {
         let fixture = try PullRequestAppFixture()
         let request = try ForgeCloneRequest(accountID: fixture.accountID, repository: fixture.repository, relationship: .owned, transport: .https)
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let firstFolder = root.appendingPathComponent("one", isDirectory: true)
         let secondFolder = root.appendingPathComponent("two", isDirectory: true)
         try FileManager.default.createDirectory(at: firstFolder, withIntermediateDirectories: true)
@@ -4521,7 +4521,7 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
     func testCloneWriteGuardTreatsCaseAndNormalizationVariantsAsOneFolder() async throws {
         let fixture = try PullRequestAppFixture()
         let request = try ForgeCloneRequest(accountID: fixture.accountID, repository: fixture.repository, relationship: .owned, transport: .https)
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let folder = root.appendingPathComponent("Café Projects", isDirectory: true)
         let alias = root.appendingPathComponent("Linked Projects", isDirectory: true)
         let otherFolder = root.appendingPathComponent("Other Projects", isDirectory: true)
@@ -4572,7 +4572,7 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
     func testCloneWriteReservationUsesTheVolumeCasePolicy() throws {
         let fixture = try PullRequestAppFixture()
         let request = try ForgeCloneRequest(accountID: fixture.accountID, repository: fixture.repository, relationship: .owned, transport: .https)
-        let root = FileManager.default.temporaryDirectory
+        let root = GitXTestGitEnvironment.temporaryDirectory
         let upper = try GitX.RepositoryForgeCloneChoice(
             request: request, destinationDirectory: root.appendingPathComponent("Work-\(UUID())", isDirectory: true)
         ).approvingDestinationCreation()
@@ -4591,7 +4591,7 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
     func testCloneWriteReservationSurvivesApprovedFolderCreation() async throws {
         let fixture = try PullRequestAppFixture()
         let request = try ForgeCloneRequest(accountID: fixture.accountID, repository: fixture.repository, relationship: .owned, transport: .https)
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let folder = root.appendingPathComponent("Projects", isDirectory: true)
         let alias = root.appendingPathComponent("Alias", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
@@ -4683,7 +4683,7 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         let destination = try XCTUnwrap(descendant("GitX.Clone.Destination", in: view) as? NSTextField)
         let clone = try XCTUnwrap(descendant("GitX.Clone.Submit", in: view) as? NSButton)
         XCTAssertEqual(accounts.indexOfSelectedItem, 1)
-        destination.stringValue = NSTemporaryDirectory()
+        destination.stringValue = GitXTestGitEnvironment.temporaryDirectoryPath
         let destinationURL = URL(fileURLWithPath: destination.stringValue, isDirectory: true)
         accounts.selectItem(at: 0)
         try NSApp.sendAction(XCTUnwrap(accounts.action), to: accounts.target, from: accounts)
@@ -5286,7 +5286,7 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
 
     func testSQLitePullRequestDraftStorePersistsAndDeletesExactIdentity() async throws {
         let fixture = try PullRequestAppFixture()
-        let root = FileManager.default.temporaryDirectory
+        let root = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -5995,7 +5995,7 @@ final class LocalPullRequestRepositoryFixture {
     let repository: PBGitRepository
 
     init(remoteURL: String, inheritedEnvironment: [String: String] = ProcessInfo.processInfo.environment) throws {
-        directory = FileManager.default.temporaryDirectory
+        directory = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("GitX-PullRequest-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         do {

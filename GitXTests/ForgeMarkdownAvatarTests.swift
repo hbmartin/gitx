@@ -508,7 +508,7 @@ final class ForgeMarkdownAvatarTests: XCTestCase {
     }
 
     func testSQLiteAvatarBackingStoreUsesSharedDisposableAvatarPartition() async throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("GitXAvatarBacking-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -594,7 +594,7 @@ final class ForgeMarkdownAvatarTests: XCTestCase {
     }
 
     func testSQLiteAvatarBackingStoreDeletesMalformedPayloadAndSurvivesPersistenceFailure() async throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("GitXAvatarCorruption-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -644,7 +644,7 @@ final class ForgeMarkdownAvatarTests: XCTestCase {
     }
 
     func testPersistedDisabledInstallPurgesSQLiteBeforeGrantingNoNetworkAuthority() async throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("GitXAvatarDisabledPersistence-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }

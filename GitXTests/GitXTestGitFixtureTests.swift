@@ -13,7 +13,7 @@ final class GitXTestGitFixtureTests: XCTestCase {
     }
 
     func testInvocationLeaseProtectsTheRootUntilItsOwnerIsReleased() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let progress = root.appendingPathComponent("Progress")
         try FileManager.default.createDirectory(at: progress, withIntermediateDirectories: true)
         directories.append(root)
@@ -42,7 +42,7 @@ final class GitXTestGitFixtureTests: XCTestCase {
             ("validate-lease", "ownership", nil), ("lock-lease", "system", EWOULDBLOCK),
         ]
         for failure in failures {
-            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             let progress = root.appendingPathComponent("Progress")
             try FileManager.default.createDirectory(at: progress, withIntermediateDirectories: true)
             directories.append(root)
@@ -97,7 +97,7 @@ final class GitXTestGitFixtureTests: XCTestCase {
     }
 
     func testInvocationLeaseMissingRootPreservesTheOpenFailure() {
-        let missing = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("Progress")
+        let missing = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("Progress")
         XCTAssertThrowsError(try GitXTestInvocationLease(progressDirectory: missing.path)) { error in
             let failure = error as? GitXTestProgressRecords.PublicationError
             XCTAssertEqual(failure?.operation, "open-lease-directory")
@@ -152,7 +152,7 @@ final class GitXTestGitFixtureTests: XCTestCase {
     }
 
     func testFailureAttachmentsKeepOnlyRegularNativeFilesAndPreserveOriginalBytes() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         directories.append(directory)
         let native = directory.appendingPathComponent("GitX-42-fixture.stderr.log")
@@ -171,7 +171,7 @@ final class GitXTestGitFixtureTests: XCTestCase {
     }
 
     func testNativeFailureAttachmentsRetainNewTailBytesOnceWithinCaseBudget() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         directories.append(directory)
         let source = directory.appendingPathComponent("GitX-42-a.stderr.log")
@@ -204,7 +204,7 @@ final class GitXTestGitFixtureTests: XCTestCase {
     }
 
     func testFailureAttachmentsExcludePreCaseLogsAndPrioritizeNewLaunches() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         directories.append(directory)
         for pid in 10 ... 15 {
@@ -229,7 +229,7 @@ final class GitXTestGitFixtureTests: XCTestCase {
     }
 
     func testRecoveredLogInspectionExcludesUnvalidatedPreCaseBytes() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         directories.append(directory)
         let file = directory.appendingPathComponent("GitX-42-a.stderr.log")
@@ -254,7 +254,7 @@ final class GitXTestGitFixtureTests: XCTestCase {
     }
 
     func testLogIndexRetriesUnreadableEntriesWithoutDirectoryChanges() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         directories.append(directory)
         var files: [URL] = []
@@ -279,7 +279,7 @@ final class GitXTestGitFixtureTests: XCTestCase {
     }
 
     func testLogIndexRetriesCaptureRecordsWithoutDirectoryChanges() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         directories.append(directory)
         let file = directory.appendingPathComponent("GitX-\(getpid())-retry.stderr.log")
@@ -301,7 +301,7 @@ final class GitXTestGitFixtureTests: XCTestCase {
     }
 
     func testIncompleteBaselineRecoveryKeepsEveryUnreadablePreCaseName() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         directories.append(directory)
         let readable = directory.appendingPathComponent("GitX-41-a.stderr.log")
@@ -331,7 +331,7 @@ final class GitXTestGitFixtureTests: XCTestCase {
     }
 
     func testRecoveryPreservesProvenOffsetsAcrossIncompleteIssues() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         directories.append(directory)
         let file = directory.appendingPathComponent("GitX-41-proven.stderr.log")
@@ -367,7 +367,7 @@ final class GitXTestGitFixtureTests: XCTestCase {
     }
 
     func testUnknownDiscoveryCannotEndBaselineRecovery() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         directories.append(directory)
         let file = directory.appendingPathComponent("GitX-42-old.stderr.log")
@@ -379,7 +379,7 @@ final class GitXTestGitFixtureTests: XCTestCase {
     }
 
     func testDirectoryChurnKeepsEveryHealthyLogAvailable() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         directories.append(directory)
         for pid in 1 ... 33 {
@@ -395,7 +395,7 @@ final class GitXTestGitFixtureTests: XCTestCase {
     }
 
     func testLogIndexRetryRotationSurvivesEventsDuringEveryScan() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         directories.append(directory)
         var files: [URL] = []
@@ -422,7 +422,7 @@ final class GitXTestGitFixtureTests: XCTestCase {
     }
 
     func testCaptureRetriesDiscardAbsentRecordsAndReconsiderChangedInvalidRecords() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         directories.append(directory)
         let file = directory.appendingPathComponent("GitX-\(getpid())-record.stderr.log")
@@ -450,7 +450,7 @@ final class GitXTestGitFixtureTests: XCTestCase {
     }
 
     func testAttachmentClosureDoesNotWaitForAdmittedDelivery() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         directories.append(directory)
         let file = directory.appendingPathComponent("GitX-42-a.stderr.log")
@@ -485,7 +485,7 @@ final class GitXTestGitFixtureTests: XCTestCase {
     }
 
     func testLogIndexCachesQuiescentFilesAndTracksInheritedWriterLeases() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         directories.append(directory)
         for pid in 1 ... 20 {
@@ -534,7 +534,7 @@ final class GitXTestGitFixtureTests: XCTestCase {
     }
 
     func testLogIndexRejectsReplacementFilesAndDirectoryRedirection() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         directories.append(directory)
         let file = directory.appendingPathComponent("GitX-42-a.stderr.log")
@@ -559,7 +559,7 @@ final class GitXTestGitFixtureTests: XCTestCase {
     }
 
     func testProgressPublicationLeavesOnlyCompleteDistinctRecordsAndPreservesEvidence() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         directories.append(directory)
         let sentinel = directory.appendingPathComponent("startup-existing.json")
@@ -578,7 +578,7 @@ final class GitXTestGitFixtureTests: XCTestCase {
     }
 
     func testProgressSerializationFailureLeavesNoPartialEvidence() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         directories.append(directory)
         XCTAssertThrowsError(try GitXTestProgressRecords.write(
@@ -588,7 +588,7 @@ final class GitXTestGitFixtureTests: XCTestCase {
     }
 
     func testProgressPublicationPreservesSystemOperationAndErrno() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         directories.append(directory)
         for operation in ["write-record", "publish-record"] {
@@ -616,7 +616,7 @@ final class GitXTestGitFixtureTests: XCTestCase {
     }
 
     func testProgressExclusiveRenamePreservesCollisionAndRetriesInterruptedPartialWrites() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         directories.append(directory)
         let identity = UUID().uuidString
@@ -755,7 +755,7 @@ final class GitXTestGitFixtureTests: XCTestCase {
     }
 
     private func makeRepository() throws -> URL {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("GitX-Fixture-Runner-\(UUID().uuidString)", isDirectory: true)
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitX-Fixture-Runner-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         directories.append(directory)
         try GitXTestGitFixture.run(["init", "--quiet", "--initial-branch=main"], in: directory)
