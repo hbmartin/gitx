@@ -624,7 +624,15 @@ def verification_cache_root(root=ROOT):
 
 
 def native_fallback_root(root=ROOT):
-    return pathlib.Path.home() / 'Library/Caches/GitX/Verification' / digest(str(pathlib.Path(root).resolve()).encode())[:16] / 'NativeFallback'
+    root = pathlib.Path(root).resolve()
+    storage = read_local_verification_storage(root)
+    if storage is not None:
+        return storage.native_fallback
+    return native_fallback_in(pathlib.Path.home() / "Library/Caches/GitX/Verification", root)
+
+
+def native_fallback_in(cache_root, checkout):
+    return cache_root / digest(str(checkout).encode())[:16] / "NativeFallback"
 
 
 def verification_artifact_root(root=ROOT):
@@ -633,13 +641,78 @@ def verification_artifact_root(root=ROOT):
     return root / config["artifactRoot"]
 
 
-@contextlib.contextmanager
-def local_verification_storage(root=ROOT, *, scratch=True):
+@dataclasses.dataclass(frozen=True)
+class LocalVerificationStorage:
+    root: pathlib.Path
+    volume: pathlib.Path
+    device: int
+
+    def path(self, value):
+        path = (self.root / pathlib.Path(value).expanduser()).resolve()
+        existing = next(candidate for candidate in (path, *path.parents) if candidate.exists())
+        if not self.volume.is_mount() or not path.is_relative_to(self.volume) or existing.stat().st_dev != self.device:
+            raise ValueError(f"GitX verification path {path} must be on {self.volume}.")
+        return path
+
+    @property
+    def cache_root(self):
+        return self.path(os.environ.get("GITX_VERIFICATION_CACHE_ROOT") or self.volume / "Caches/GitX/Verification")
+
+    @property
+    def fixture_root(self):
+        return self.path(self.volume / "Caches/GitX/TestScratch")
+
+    @property
+    def native_fallback(self):
+        return self.path(native_fallback_in(self.cache_root, self.root))
+
+    def xcode_arguments(self, arguments):
+        command = xcode_command_index(arguments)
+        if arguments[command:command + 1] == ["raw"]:
+            return [*arguments[:command + 1], *self.raw_storage_arguments(arguments[command + 1:])]
+        if arguments[command:command + 2] in (["test", "core"], ["test", "forgekit"]):
+            if any(argument.partition("=")[0] == "--scratch-path" for argument in arguments[command + 2:]):
+                raise ValueError("Use GITX_SWIFTPM_BUILD_ROOT to select profiled SwiftPM scratch storage.")
+        return arguments
+
+    def raw_storage_arguments(self, arguments):
+        storage_options = {"-derivedDataPath", "-clonedSourcePackagesDirPath", "-resultBundlePath", "-archivePath"}
+        normalized = []
+        remaining = iter(arguments)
+        seen = set()
+        for argument in remaining:
+            option, separator, value = argument.partition("=")
+            if option not in storage_options:
+                normalized.append(argument)
+                continue
+            if option in seen:
+                raise ValueError(f"Specify {option} only once.")
+            seen.add(option)
+            normalized.extend(self.raw_storage_argument(option, separator, value, remaining))
+        return normalized
+
+    def raw_storage_argument(self, option, separator, value, remaining):
+        value = value if separator else next(remaining, "")
+        if not value or (not separator and value.startswith("-")):
+            raise ValueError(f"{option} requires a path.")
+        path = str(self.path(value))
+        return [f"{option}={path}"] if separator else [option, path]
+
+
+def xcode_command_index(arguments):
+    options_with_values = {"--configuration", "-configuration", "--destination", "-destination",
+                           "--developer-dir", "--run-id", "--compilation-cache", "--resume-analysis"}
+    index = 0
+    while index < len(arguments) and arguments[index].startswith("-"):
+        index += 2 if arguments[index] in options_with_values else 1
+    return index
+
+
+def read_local_verification_storage(root=ROOT):
     root = pathlib.Path(root).resolve()
     profile = root / "artifacts/verification.local.json"
     if not profile.is_file():
-        yield
-        return
+        return None
 
     settings = json.loads(profile.read_text())
     configured = settings.get("volume") if isinstance(settings, dict) else None
@@ -648,45 +721,53 @@ def local_verification_storage(root=ROOT, *, scratch=True):
     volume = pathlib.Path(configured).resolve()
     if not volume.is_mount():
         raise ValueError(f"Mount {configured} before running GitX verification.")
-    device = volume.stat().st_dev
+    return LocalVerificationStorage(root, volume, volume.stat().st_dev)
 
-    def verify_path(path):
-        path = (root / pathlib.Path(path).expanduser()).resolve()
-        existing = next(candidate for candidate in (path, *path.parents) if candidate.exists())
-        if not path.is_relative_to(volume) or existing.stat().st_dev != device:
-            raise ValueError(f"GitX verification path {path} must be on {volume}.")
-        return path
 
-    cache = volume / "Caches/GitX"
-    cache_root = verify_path(os.environ.get("GITX_VERIFICATION_CACHE_ROOT") or cache / "Verification")
-    environment = {"GITX_VERIFICATION_CACHE_ROOT": str(cache_root)}
-    for path in (root, verification_artifact_root(root), root / "build", LOCK_ROOT, native_fallback_root(root)):
-        verify_path(path)
+def profiled_environment(storage):
+    environment = {"GITX_VERIFICATION_CACHE_ROOT": str(storage.cache_root)}
+    for path in (storage.root, verification_artifact_root(storage.root), storage.root / "build",
+                 storage.native_fallback, storage.fixture_root, storage.volume / "Caches/GitX/tmp"):
+        storage.path(path)
     for variable in ("GITX_DERIVED_DATA", "GITX_SWIFTPM_BUILD_ROOT", "GITX_SOURCE_PACKAGE_CACHE",
                      "GITX_UITEST_FORGE_STORAGE_ROOT", "TEST_RUNNER_GITX_UITEST_FORGE_STORAGE_ROOT"):
         if os.environ.get(variable):
-            verify_path(os.environ[variable])
+            environment[variable] = str(storage.path(os.environ[variable]))
+    return environment
 
+
+def verification_scratch_environment(storage):
+    tools_root = storage.path(storage.volume / "Caches/GitX/tmp")
+    fixtures_root = storage.fixture_root
+    tools_root.mkdir(parents=True, exist_ok=True)
+    fixtures_root.mkdir(parents=True, exist_ok=True)
+    tools_directory = tempfile.mkdtemp(prefix="v.", dir=tools_root) + "/"
+    fixture_directory = tempfile.mkdtemp(prefix="v.", dir=fixtures_root) + "/"
+    print(f"GitX verification scratch is on {storage.volume}. XCTest fixtures are in "
+          f"{fixture_directory}", file=sys.stderr, flush=True)
+    return {"TMPDIR": tools_directory, "GITX_TEST_SCRATCH_ROOT": fixture_directory,
+            "TEST_RUNNER_GITX_TEST_SCRATCH_ROOT": fixture_directory}
+
+
+@contextlib.contextmanager
+def local_verification_storage(root=ROOT, *, scratch=True):
+    if "GITX_TEST_FIXTURE_STORAGE_ROOT" in os.environ:
+        raise ValueError("Native diagnostic sandbox paths are managed by scripts/xcodebuild.sh.")
+    storage = read_local_verification_storage(root)
+    if storage is None:
+        yield None
+        return
+
+    environment = profiled_environment(storage)
     if scratch:
-        tools_root = verify_path(cache / "tmp")
-        fixtures_root = verify_path(cache / "TestScratch")
-        tools_root.mkdir(parents=True, exist_ok=True)
-        fixtures_root.mkdir(parents=True, exist_ok=True)
-        environment["TMPDIR"] = tempfile.mkdtemp(prefix="v.", dir=tools_root) + "/"
-        environment["GITX_TEST_FIXTURE_STORAGE_ROOT"] = str(fixtures_root)
-        fixture_directory = tempfile.mkdtemp(prefix="v.", dir=fixtures_root) + "/"
-        environment["GITX_TEST_SCRATCH_ROOT"] = fixture_directory
-        environment["TEST_RUNNER_GITX_TEST_SCRATCH_ROOT"] = fixture_directory
-        print(f"GitX verification scratch is on {volume}. XCTest fixtures are in "
-              f"{fixture_directory}", file=sys.stderr, flush=True)
-
+        environment.update(verification_scratch_environment(storage))
     previous = {key: os.environ.get(key) for key in environment}
     previous_tempdir = tempfile.tempdir
     os.environ.update(environment)
     if scratch:
         tempfile.tempdir = environment["TMPDIR"]
     try:
-        yield
+        yield storage
     finally:
         tempfile.tempdir = previous_tempdir
         for key, value in previous.items():
@@ -716,6 +797,7 @@ def toolchain_identity(developer=None):
 
 def cache_paths(root=ROOT, configuration="Debug", instrumentation="plain", developer=None, toolchain=None):
     root = pathlib.Path(root).resolve()
+    storage = read_local_verification_storage(root)
     developer = developer or os.environ.get("GITX_DEVELOPER_DIR") or os.environ.get("DEVELOPER_DIR")
     developer = developer or "/Applications/Xcode.app/Contents/Developer"
     if toolchain is None:
@@ -723,18 +805,23 @@ def cache_paths(root=ROOT, configuration="Debug", instrumentation="plain", devel
             toolchain = toolchain_identity(developer)
         except ResourceDefinitionError:
             toolchain = str(developer)
-    base = verification_cache_root(root)
+    base = storage.cache_root if storage else verification_cache_root(root)
     base = base / digest(str(root).encode())[:16] / digest(toolchain.encode())[:16]
     # Counter updates are part of instrumentation identity. Never reuse the
     # products previously compiled with racing, non-atomic coverage counters.
     partition = base / configuration / ("correctness-atomic" if instrumentation == "correctness" else instrumentation)
-    derived = pathlib.Path(os.environ.get("GITX_DERIVED_DATA", partition / "DerivedData")).expanduser().resolve()
+    resolve = storage.path if storage else lambda path: pathlib.Path(path).expanduser().resolve()
+    derived = resolve(os.environ.get("GITX_DERIVED_DATA", partition / "DerivedData"))
     if instrumentation == "version-contract" and "GITX_DERIVED_DATA" in os.environ:
         # Never rebuild an explicitly supplied correctness product directory.
-        derived = derived.with_name(derived.name + "-version-contract")
+        derived = resolve(derived.with_name(derived.name + "-version-contract"))
+    swift_pm = resolve(os.environ.get("GITX_SWIFTPM_BUILD_ROOT", partition / "SwiftPM"))
+    if storage:
+        for package in ("GitXCore", "ForgeKit"):
+            storage.path(swift_pm / package)
     return {"derivedData": str(derived),
-            "swiftPM": str(pathlib.Path(os.environ.get("GITX_SWIFTPM_BUILD_ROOT", partition / "SwiftPM")).expanduser().resolve()),
-            "sourcePackages": str(pathlib.Path(os.environ.get("GITX_SOURCE_PACKAGE_CACHE", base / "SourcePackages")).expanduser().resolve()),
+            "swiftPM": str(swift_pm),
+            "sourcePackages": str(resolve(os.environ.get("GITX_SOURCE_PACKAGE_CACHE", base / "SourcePackages"))),
             "toolchain": toolchain}
 
 
@@ -804,6 +891,11 @@ class Leases:
             return
         self.broker_directory = tempfile.TemporaryDirectory(prefix="gitx-lease-")
         path = str(pathlib.Path(self.broker_directory.name) / "s")
+        if len(os.fsencode(path)) >= 104:
+            # Darwin limits Unix socket addresses to 104 bytes, including NUL.
+            self.broker_directory.cleanup()
+            self.broker_directory = tempfile.TemporaryDirectory(prefix="gitx-lease-", dir="/tmp")
+            path = str(pathlib.Path(self.broker_directory.name) / "s")
         self.broker = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.broker.bind(path)
         self.broker.listen(16)
@@ -2864,7 +2956,7 @@ class NativeTestDiagnostics:
                       'invocationID': self.invocation, 'verificationSession': session, 'status': 'running',
                       'producer': producer_identity(), 'startedAt': dt.datetime.now(dt.timezone.utc).isoformat(),
                       'artifactDirectory': str(self.archive), 'collectionComplete': False, 'retirementState': 'pending'}
-        fallback = native_fallback_root()
+        fallback = native_fallback_root(ROOT)
         operation = 'create-directory'
         for index, selected in enumerate((pathlib.Path(root), fallback)):
             try:
@@ -3527,11 +3619,15 @@ def entry_resources(entry, arguments, root=ROOT, toolchain=None):
                 paths["derivedData"] = str(pathlib.Path(arguments[index + 1]).expanduser().resolve())
             elif arg == "-clonedSourcePackagesDirPath":
                 paths["sourcePackages"] = str(pathlib.Path(arguments[index + 1]).expanduser().resolve())
+        if "raw" in arguments and arg in {"-resultBundlePath", "-archivePath"}:
+            resources.append(str(pathlib.Path(root) / arguments[index + 1]))
     for arg in arguments:
         for flag, key in (("-derivedDataPath=", "derivedData"), ("-clonedSourcePackagesDirPath=", "sourcePackages")):
             if arg.startswith(flag):
                 paths[key] = str(pathlib.Path(arg[len(flag):]).expanduser().resolve())
                 resources.append(paths[key])
+        if "raw" in arguments and arg.startswith(("-resultBundlePath=", "-archivePath=")):
+            resources.append(str(pathlib.Path(root) / arg.partition("=")[2]))
     if entry == "run_app.sh" or "--stage-app" in arguments:
         resources.append(str(pathlib.Path(root) / "build/GitX.app"))
     if entry == "xcodebuild.sh" and "--profile-rules" in arguments:
@@ -3541,8 +3637,9 @@ def entry_resources(entry, arguments, root=ROOT, toolchain=None):
     return resources, paths
 
 
-def guard(entry, arguments):
-    root = pathlib.Path(entry).resolve().parent.parent
+def guard(entry, arguments, storage=None):
+    entry_path = pathlib.Path(entry).resolve()
+    root = entry_path.parent.parent
     run_id = os.environ.get("GITX_SESSION_ID") or "session-" + uuid.uuid4().hex[:12]
     for index, arg in enumerate(arguments[:-1]):
         if arg == "--run-id":
@@ -3561,13 +3658,9 @@ def guard(entry, arguments):
             raise ValueError("Resource wait must be finite and nonnegative")
         deadline = time.monotonic() + wait
         while True:
-            resources, paths = entry_resources(pathlib.Path(entry).name, arguments, root)
-            if pathlib.Path(entry).name in {"xcodebuild.sh", "check_fixture_stability.py"}:
-                resources.append(str(verification_artifact_root(root) / run_id))
+            resources, paths = guarded_resources(entry_path.name, arguments, root, run_id, storage)
             with Leases(resources, owner, wait_seconds=max(0, deadline - time.monotonic())) as leases:
-                refreshed_resources, refreshed_paths = entry_resources(pathlib.Path(entry).name, arguments, root)
-                if pathlib.Path(entry).name in {"xcodebuild.sh", "check_fixture_stability.py"}:
-                    refreshed_resources.append(str(verification_artifact_root(root) / run_id))
+                refreshed_resources, refreshed_paths = guarded_resources(entry_path.name, arguments, root, run_id, storage)
                 changed = ({canonical_resource(value) for value in refreshed_resources} != set(leases.held) or
                            paths.get("toolchain") != refreshed_paths.get("toolchain"))
                 if changed:
@@ -3582,6 +3675,20 @@ def guard(entry, arguments):
         atomic_json(receipt, owner | failure)
         print(error, file=sys.stderr)
         return failure["exitCode"]
+
+
+def guarded_resources(entry, arguments, root, run_id, storage):
+    if storage and entry == "xcodebuild.sh" and storage.xcode_arguments(arguments) != arguments:
+        raise ResourceDefinitionError("Xcode storage paths changed before execution; retry with stable inputs",
+                                      "resource-definition-changed")
+    resources, paths = entry_resources(entry, arguments, root)
+    if entry in {"xcodebuild.sh", "check_fixture_stability.py"}:
+        resources.append(str(verification_artifact_root(root) / run_id))
+    if storage and "derivedData" in paths:
+        build_partition = storage.path(paths["derivedData"]).parent
+        storage.path(build_partition / "NativeDiagnostics")
+        storage.path(build_partition / "Fixtures" / run_id / "Forge")
+    return resources, paths
 
 
 def execute_guarded(entry, arguments, root, receipt, owner, resources, paths, leases):
@@ -3634,6 +3741,8 @@ def main():
     paths = sub.add_parser("paths")
     paths.add_argument("--configuration", default="Debug")
     paths.add_argument("--instrumentation", default="plain")
+    native_storage = sub.add_parser("native-storage")
+    native_storage.add_argument("directory", choices=("fallback", "fixtures"))
     counters = sub.add_parser("coverage-mode")
     counters.add_argument("arguments", nargs=argparse.REMAINDER)
     signature = sub.add_parser("signatures")
@@ -3649,11 +3758,23 @@ def main():
         if args.command == "guard":
             if args.arguments in (["--help"], ["-h"], ["--version"]):
                 return guard(args.entry, args.arguments)
-            with local_verification_storage(pathlib.Path(args.entry).resolve().parent.parent):
-                return guard(args.entry, args.arguments)
+            entry = pathlib.Path(args.entry).resolve()
+            root = entry.parent.parent
+            arguments = args.arguments
+            if entry.name == "xcodebuild.sh":
+                storage = read_local_verification_storage(root)
+                if storage:
+                    arguments = storage.xcode_arguments(arguments)
+            with local_verification_storage(root) as storage:
+                return guard(args.entry, arguments, storage)
         if args.command == "paths":
             with local_verification_storage(scratch=False):
                 print(json.dumps(cache_paths(configuration=args.configuration, instrumentation=args.instrumentation)))
+        if args.command == "native-storage":
+            if args.directory == "fallback":
+                print(native_fallback_root())
+            elif storage := read_local_verification_storage():
+                print(storage.fixture_root)
         if args.command == "coverage-mode":
             print("atomic" if uses_atomic_coverage(args.arguments) else "unchanged")
         if args.command == "run":

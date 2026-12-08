@@ -29,6 +29,7 @@
 #import "PBUncommittedChanges.h"
 #import "PBWorkingTree.h"
 #import "PBTask.h"
+#import "PBTerminalUtil.h"
 #import "PBWebHistoryControllerCompatibility.h"
 #import <objc/runtime.h>
 
@@ -37,6 +38,10 @@ __attribute__((objc_runtime_name("_TtC4GitX28IndexRepositoryCommandRunner")))
 @interface IndexRepositoryCommandRunner : NSObject
 @property (nonatomic, readonly) BOOL isWriterBusy;
 - (instancetype)initWithRepository:(PBGitRepository *)repository;
+@end
+
+@interface PBTerminalUtil (GitXHookTests)
++ (NSString *_Nonnull)shellQuote:(NSString *_Nonnull)string;
 @end
 
 @interface PBNativeContentView (GitXCoreTests)
@@ -3229,8 +3234,8 @@ static NSUInteger PBBinaryVersionProbeCount;
 - (void)testPrepareCommitMessageForAmendPassesCommitAndHeadSHA
 {
 	NSError *error = nil;
-	NSString *argumentsPath = [self.fixture.path stringByAppendingPathComponent:@"prepare-arguments.txt"];
-	NSString *hook = [NSString stringWithFormat:@"#!/bin/sh\nprintf '%%s|%%s' \"$2\" \"$3\" > '%@'\nprintf 'amended message\\n' > \"$1\"\n", argumentsPath];
+	NSString *argumentsPath = [self.fixture.path stringByAppendingPathComponent:@"prepare hook's arguments.txt"];
+	NSString *hook = [NSString stringWithFormat:@"#!/bin/sh\nprintf '%%s|%%s' \"$2\" \"$3\" > %@\nprintf 'amended message\\n' > \"$1\"\n", [PBTerminalUtil shellQuote:argumentsPath]];
 	[self installHookNamed:@"prepare-commit-msg" contents:hook error:&error];
 	NSString *headSHA = [[self.fixture git:@[ @"rev-parse", @"HEAD" ] error:&error]
 		stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
@@ -3248,15 +3253,15 @@ static NSUInteger PBBinaryVersionProbeCount;
 {
 	NSError *error = nil;
 	[self stageTrackedText:@"verified contents\n" error:&error];
-	NSString *markerPath = [self.fixture.path stringByAppendingPathComponent:@"hook-order.txt"];
+	NSString *markerPath = [self.fixture.path stringByAppendingPathComponent:@"commit hook's order.txt"];
 	[self installHookNamed:@"pre-commit"
-				  contents:[NSString stringWithFormat:@"#!/bin/sh\nprintf 'pre output\\n'\nprintf 'pre\\n' >> '%@'\n", markerPath]
+				  contents:[NSString stringWithFormat:@"#!/bin/sh\nprintf 'pre output\\n'\nprintf 'pre\\n' >> %@\n", [PBTerminalUtil shellQuote:markerPath]]
 					 error:&error];
 	[self installHookNamed:@"commit-msg"
-				  contents:[NSString stringWithFormat:@"#!/bin/sh\nprintf 'message output\\n'\nprintf 'message:%%s\\n' \"$(head -n 1 \"$1\")\" >> '%@'\n", markerPath]
+				  contents:[NSString stringWithFormat:@"#!/bin/sh\nprintf 'message output\\n'\nprintf 'message:%%s\\n' \"$(head -n 1 \"$1\")\" >> %@\n", [PBTerminalUtil shellQuote:markerPath]]
 					 error:&error];
 	[self installHookNamed:@"post-commit"
-				  contents:[NSString stringWithFormat:@"#!/bin/sh\nprintf 'post output\\n'\nprintf 'post\\n' >> '%@'\n", markerPath]
+				  contents:[NSString stringWithFormat:@"#!/bin/sh\nprintf 'post output\\n'\nprintf 'post\\n' >> %@\n", [PBTerminalUtil shellQuote:markerPath]]
 					 error:&error];
 	__block NSNotification *finished = nil;
 	__block NSMutableString *streamedOutput = [NSMutableString string];

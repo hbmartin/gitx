@@ -1017,10 +1017,10 @@ final class GitBinaryReliabilityTests: XCTestCase {
         let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let pidFile = directory.appendingPathComponent("pid")
+        let pidFile = directory.appendingPathComponent("probe process's pid")
         let completed = expectation(description: "The actual PBTask probe times out")
         let runner = GitDiscoveryProbeRunner()
-        runner.run(path: "/bin/sh", arguments: ["-c", "echo $$ > '\(pidFile.path)'; exec /bin/sleep 30"], timeout: 1) { result in
+        runner.run(path: "/bin/sh", arguments: ["-c", "echo $$ > \"$1\"; exec /bin/sleep 30", "sh", pidFile.path], timeout: 1) { result in
             guard case .timedOut = result else { XCTFail("Stalled probe must time out"); completed.fulfill(); return }
             completed.fulfill()
         }
@@ -1368,12 +1368,11 @@ final class AutoFetchGitSelectionTests: XCTestCase {
         let repository = directory.appendingPathComponent("repository")
         try FileManager.default.createDirectory(at: repository, withIntermediateDirectories: true)
         _ = try GTRepository.initializeEmpty(atFileURL: repository, options: nil)
-        let log = directory.appendingPathComponent("commands")
+        let log = directory.appendingPathComponent("fetch wrapper's commands")
         let old = directory.appendingPathComponent("old-git")
         let new = directory.appendingPathComponent("new-git")
         for (path, label) in [(old, "old"), (new, "new")] {
-            // UUID fixture paths contain no shell metacharacters.
-            try "#!/bin/sh\nprintf '\(label)\\n' >> '\(log.path)'\nexec /usr/bin/git \"$@\"\n".write(to: path, atomically: true, encoding: .utf8)
+            try "#!/bin/sh\nprintf '\(label)\\n' >> \(PBTerminalUtil.shellQuote(log.path))\nexec /usr/bin/git \"$@\"\n".write(to: path, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path.path)
         }
         let discovery = GitBinaryDiscovery(preference: { nil }, environment: [:], output: { _, _ in "git version 2.50.1" })

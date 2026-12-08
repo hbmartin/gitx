@@ -17,7 +17,7 @@
 // The app needs fixtures outside the runner's container, which macOS protects as another app's data.
 static NSString *GitXUIFixtureRoot(void)
 {
-	return NSProcessInfo.processInfo.environment[@"GITX_TEST_SCRATCH_ROOT"] ?: @"/private/tmp/gitx-ui-fixtures";
+	return [GitXUITestFixtureStorage rootForConfiguredScratch:NSProcessInfo.processInfo.environment[@"GITX_TEST_SCRATCH_ROOT"]];
 }
 
 static NSDictionary<NSString *, NSString *> *GitXIsolatedScreenshotGitEnvironment(NSDictionary<NSString *, NSString *> *inherited)

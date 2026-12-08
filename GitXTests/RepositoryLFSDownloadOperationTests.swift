@@ -80,23 +80,23 @@ final class RepositoryLFSDownloadOperationTests: XCTestCase, @unchecked Sendable
     private func fakeGit(fetch: String = "exit 0", checkout: String = "exit 0") throws -> FakeGit {
         let executable = directory.appendingPathComponent("git")
         let log = directory.appendingPathComponent("invocations")
-        let environmentLog = directory.appendingPathComponent("environment")
+        let environmentLog = directory.appendingPathComponent("Git stub's environment")
         let script = """
         #!/bin/sh
         case "$1" in
-          --git-dir=*) printf 'gitDirectory=%s\\nworkingDirectory=%s\\nconfigGlobal=%s\\n' "${1#--git-dir=}" "$PWD" "$GIT_CONFIG_GLOBAL" >> '\(environmentLog.path)'; shift ;;
+          --git-dir=*) printf 'gitDirectory=%s\\nworkingDirectory=%s\\nconfigGlobal=%s\\n' "${1#--git-dir=}" "$PWD" "$GIT_CONFIG_GLOBAL" >> \(PBTerminalUtil.shellQuote(environmentLog.path)); shift ;;
         esac
-        for argument in "$@"; do printf '%s\\037' "$argument"; done >> '\(log.path)'
-        printf '\\n' >> '\(log.path)'
+        for argument in "$@"; do printf '%s\\037' "$argument"; done >> \(PBTerminalUtil.shellQuote(log.path))
+        printf '\\n' >> \(PBTerminalUtil.shellQuote(log.path))
         if [ "$2" = fetch ]; then
-          printf 'GIT_TERMINAL_PROMPT=%s\\n' "$GIT_TERMINAL_PROMPT" >> '\(environmentLog.path)'
-          printf 'GIT_LFS_PROGRESS=%s\\n' "$GIT_LFS_PROGRESS" >> '\(environmentLog.path)'
-          printf 'progressMode=%s\\n' "$(stat -f %Lp "$GIT_LFS_PROGRESS")" >> '\(environmentLog.path)'
-          printf 'directoryMode=%s\\n' "$(stat -f %Lp "$(dirname "$GIT_LFS_PROGRESS")")" >> '\(environmentLog.path)'
+          printf 'GIT_TERMINAL_PROMPT=%s\\n' "$GIT_TERMINAL_PROMPT" >> \(PBTerminalUtil.shellQuote(environmentLog.path))
+          printf 'GIT_LFS_PROGRESS=%s\\n' "$GIT_LFS_PROGRESS" >> \(PBTerminalUtil.shellQuote(environmentLog.path))
+          printf 'progressMode=%s\\n' "$(stat -f %Lp "$GIT_LFS_PROGRESS")" >> \(PBTerminalUtil.shellQuote(environmentLog.path))
+          printf 'directoryMode=%s\\n' "$(stat -f %Lp "$(dirname "$GIT_LFS_PROGRESS")")" >> \(PBTerminalUtil.shellQuote(environmentLog.path))
           \(fetch)
         fi
         if [ "$2" = checkout ]; then
-          printf 'checkoutPrompt=%s\\n' "$GIT_TERMINAL_PROMPT" >> '\(environmentLog.path)'
+          printf 'checkoutPrompt=%s\\n' "$GIT_TERMINAL_PROMPT" >> \(PBTerminalUtil.shellQuote(environmentLog.path))
           \(checkout)
         fi
         exit 0

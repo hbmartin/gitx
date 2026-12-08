@@ -3947,9 +3947,9 @@ final class RepositoryDocumentScriptingCharacterizationTests: XCTestCase {
         let controls = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: controls, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: controls) }
-        let commands = controls.appendingPathComponent("commands")
+        let commands = controls.appendingPathComponent("Git wrapper's commands")
         let executable = controls.appendingPathComponent("git")
-        try "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '\(commands.path)'\nexec /usr/bin/git \"$@\"\n".write(to: executable, atomically: true, encoding: .utf8)
+        try "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \(PBTerminalUtil.shellQuote(commands.path))\nexec /usr/bin/git \"$@\"\n".write(to: executable, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
         let discovery = GitBinaryDiscovery(preference: { nil }, environment: [:], output: { _, _ in "git version 2.50.1" }, notify: { _, _ in })
         XCTAssertTrue(discovery.accept(executable.path))
@@ -4309,8 +4309,8 @@ final class RepositoryDocumentScriptingCharacterizationTests: XCTestCase {
         try FileManager.default.createDirectory(at: controls, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: controls) }
         let executable = controls.appendingPathComponent("git")
-        let commands = controls.appendingPathComponent("commands")
-        try "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '\(commands.path)'\nexec /usr/bin/git \"$@\"\n".write(to: executable, atomically: true, encoding: .utf8)
+        let commands = controls.appendingPathComponent("Git wrapper's commands")
+        try "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \(PBTerminalUtil.shellQuote(commands.path))\nexec /usr/bin/git \"$@\"\n".write(to: executable, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
         let release = DispatchSemaphore(value: 0)
         defer { release.signal() }
@@ -4384,11 +4384,11 @@ final class RepositoryDocumentScriptingCharacterizationTests: XCTestCase {
         let controls = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: controls, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: controls) }
-        let commands = controls.appendingPathComponent("commands")
+        let commands = controls.appendingPathComponent("Git wrapper's commands")
         let first = controls.appendingPathComponent("first-git")
         let second = controls.appendingPathComponent("second-git")
         for (executable, label) in [(first, "first"), (second, "second")] {
-            try "#!/bin/sh\nprintf '\(label) %s\\n' \"$*\" >> '\(commands.path)'\nexec /usr/bin/git \"$@\"\n".write(to: executable, atomically: true, encoding: .utf8)
+            try "#!/bin/sh\nprintf '\(label) %s\\n' \"$*\" >> \(PBTerminalUtil.shellQuote(commands.path))\nexec /usr/bin/git \"$@\"\n".write(to: executable, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
         }
         let discovery = GitBinaryDiscovery(preference: { nil }, environment: [:], output: { _, _ in "git version 2.50.1" },
@@ -4577,7 +4577,7 @@ final class RepositoryDocumentScriptingCharacterizationTests: XCTestCase {
         let controls = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: controls, withIntermediateDirectories: true)
         let gate = controls.appendingPathComponent("gate")
-        let marker = controls.appendingPathComponent("pid")
+        let marker = controls.appendingPathComponent("status process's marker")
         let executable = controls.appendingPathComponent("git")
         XCTAssertEqual(mkfifo(gate.path, 0o600), 0)
         let descriptor = open(gate.path, O_RDWR | O_NONBLOCK | O_CLOEXEC)
@@ -4593,7 +4593,7 @@ final class RepositoryDocumentScriptingCharacterizationTests: XCTestCase {
                 XCTFail("Retained owned process controls at \(controls.path) because exit was not proven")
             }
         }
-        try "#!/bin/sh\nif [ \"$1\" = status ]; then\n  printf '%s\\n' \"$$\" > '\(marker.path).pending'\n  /bin/mv '\(marker.path).pending' '\(marker.path)'\n  exec /bin/cat '\(gate.path)'\nfi\nexec /usr/bin/git \"$@\"\n".write(to: executable, atomically: true, encoding: .utf8)
+        try "#!/bin/sh\nif [ \"$1\" = status ]; then\n  printf '%s\\n' \"$$\" > \(PBTerminalUtil.shellQuote(marker.path + ".pending"))\n  /bin/mv \(PBTerminalUtil.shellQuote(marker.path + ".pending")) \(PBTerminalUtil.shellQuote(marker.path))\n  exec /bin/cat \(PBTerminalUtil.shellQuote(gate.path))\nfi\nexec /usr/bin/git \"$@\"\n".write(to: executable, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
         let discovery = GitBinaryDiscovery(preference: { nil }, environment: [:], output: { _, _ in "git version 2.50.1" })
         XCTAssertTrue(discovery.accept(executable.path))
@@ -4636,7 +4636,7 @@ final class RepositoryDocumentScriptingCharacterizationTests: XCTestCase {
         let executable = controls.appendingPathComponent("delayed-git")
         let started = controls.appendingPathComponent("started")
         let finished = controls.appendingPathComponent("finished")
-        let captured = controls.appendingPathComponent("captured")
+        let captured = controls.appendingPathComponent("status process's output")
         let gate = controls.appendingPathComponent("gate")
         let captureLease = controls.appendingPathComponent("capture-lease")
         XCTAssertEqual(mkfifo(gate.path, 0o600), 0)
@@ -4649,14 +4649,14 @@ final class RepositoryDocumentScriptingCharacterizationTests: XCTestCase {
         // This owned process ignores SIGTERM so cancellation cannot hide the late-result case.
         try """
         #!/bin/sh
-        if [ "$1" = status ] && mkdir '\(captureLease.path)' 2>/dev/null; then
+        if [ "$1" = status ] && mkdir \(PBTerminalUtil.shellQuote(captureLease.path)) 2>/dev/null; then
             trap '' TERM
-            /usr/bin/git "$@" > '\(captured.path)'
-            printf '%s' $$ > '\(started.path).tmp'
-            mv '\(started.path).tmp' '\(started.path)'
-            IFS= read -r ready < '\(gate.path)'
-            cat '\(captured.path)'
-            printf done > '\(finished.path)'
+            /usr/bin/git "$@" > \(PBTerminalUtil.shellQuote(captured.path))
+            printf '%s' $$ > \(PBTerminalUtil.shellQuote(started.path + ".tmp"))
+            mv \(PBTerminalUtil.shellQuote(started.path + ".tmp")) \(PBTerminalUtil.shellQuote(started.path))
+            IFS= read -r ready < \(PBTerminalUtil.shellQuote(gate.path))
+            cat \(PBTerminalUtil.shellQuote(captured.path))
+            printf done > \(PBTerminalUtil.shellQuote(finished.path))
         else
             exec /usr/bin/git "$@"
         fi

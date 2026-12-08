@@ -4,6 +4,18 @@
 set -uo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
+if [[ -n "${GITX_TEST_FIXTURE_STORAGE_ROOT+x}" ]]; then
+	echo "Native diagnostic sandbox paths are managed by scripts/xcodebuild.sh." >&2
+	exit 2
+fi
+for argument in "$@"; do
+	case "$argument" in
+		GITX_TEST_NATIVE_STORAGE_ROOT=*|GITX_TEST_NATIVE_FALLBACK_ROOT=*|GITX_TEST_FIXTURE_STORAGE_ROOT=*)
+			echo "Native diagnostic sandbox paths are managed by scripts/xcodebuild.sh." >&2
+			exit 2
+			;;
+	esac
+done
 if [[ "${GITX_GUARDED_ENTRY:-}" != "$root/scripts/xcodebuild.sh" ]]; then
 	exec python3 "$root/scripts/workflow_session.py" guard "$root/scripts/xcodebuild.sh" "$@"
 fi
@@ -37,6 +49,10 @@ Every invocation emits a receipt under artifacts/verification/<run-id> while
 reusing caches under ~/Library/Caches/GitX/Verification. GITX_DERIVED_DATA,
 GITX_SWIFTPM_BUILD_ROOT and GITX_SOURCE_PACKAGE_CACHE override resolved paths.
 GITX_VERIFICATION_CACHE_ROOT relocates the partitioned cache hierarchy.
+For a mounted local volume, set "volume" to its absolute path in
+artifacts/verification.local.json. The profile resolves relative storage
+overrides against the checkout. Shared verification locks keep their usual
+location so all invocations coordinate.
 USAGE
 }
 
@@ -202,10 +218,6 @@ if (( profile_rules )) && [[ "$command" != "analyze" ]]; then
 fi
 for argument in ${command_arguments[@]+"${command_arguments[@]}"}; do
 	case "$argument" in
-		GITX_TEST_NATIVE_STORAGE_ROOT=*|GITX_TEST_NATIVE_FALLBACK_ROOT=*|GITX_TEST_FIXTURE_STORAGE_ROOT=*)
-			echo "Native diagnostic sandbox paths are managed by scripts/xcodebuild.sh." >&2
-			exit 2
-			;;
 		COMPILATION_CACHE_ENABLE_CACHING=*|COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=*)
 			echo "Use --compilation-cache to select and record managed compilation cache settings." >&2
 			exit 2
@@ -608,11 +620,12 @@ configure_test_forge_storage() {
 configure_native_test_storage() {
 	# Apps write to the configured cache; the supervisor archives files into Logs.
 	native_test_root="${derived_data%/*}/NativeDiagnostics"
-	local native_fallback
-	native_fallback=$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import workflow_session as session; print(session.native_fallback_root())' "$root/scripts") || return $?
+	local native_fallback fixture_root
+	native_fallback=$(python3 "$root/scripts/workflow_session.py" native-storage fallback) || return $?
+	fixture_root=$(python3 "$root/scripts/workflow_session.py" native-storage fixtures) || return $?
 	native_storage_arguments=("GITX_TEST_NATIVE_STORAGE_ROOT=$native_test_root" "GITX_TEST_NATIVE_FALLBACK_ROOT=$native_fallback")
-	if [[ -n "${GITX_TEST_FIXTURE_STORAGE_ROOT:-}" ]]; then
-		native_storage_arguments+=("GITX_TEST_FIXTURE_STORAGE_ROOT=$GITX_TEST_FIXTURE_STORAGE_ROOT")
+	if [[ -n "$fixture_root" ]]; then
+		native_storage_arguments+=("GITX_TEST_FIXTURE_STORAGE_ROOT=$fixture_root")
 	fi
 	native_capture_arguments=()
 	[[ "$configuration" != Debug ]] || native_capture_arguments+=(--capture-native-stderr)

@@ -527,9 +527,9 @@ final class PBQLOutlineViewTests: XCTestCase {
         let fixture = try GitFixture()
         try fixture.write(Data("second file\n".utf8), to: "Documentation/Second.txt")
         let revision = try fixture.commit("Add a second file")
-        let log = fixture.directory.appendingPathComponent("git-calls.txt")
+        let log = fixture.directory.appendingPathComponent("Git wrapper's calls.txt")
         let script = fixture.directory.appendingPathComponent("recording-git.sh")
-        try "#!/bin/sh\nprintf '%s\\n' \"$*\" >>'\(log.path)'\nexec /usr/bin/git \"$@\"\n"
+        try "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \(PBTerminalUtil.shellQuote(log.path))\nexec /usr/bin/git \"$@\"\n"
             .write(to: script, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
         let repository = QuickLookGitRepositoryDescriptor(

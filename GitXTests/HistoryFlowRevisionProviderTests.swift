@@ -478,14 +478,15 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         let fixture = try RepositoryFixture()
         defer { fixture.remove() }
         let started = fixture.url.appendingPathComponent("started")
-        let terminated = fixture.url.appendingPathComponent("terminated")
+        let terminated = fixture.url.appendingPathComponent("helper's termination")
+        let markTermination = "printf terminated > \(PBTerminalUtil.shellQuote(terminated.path)); exit 143"
         let record = fixture.url.appendingPathComponent("cancellation-pid")
         let executable = try makeExecutableScript(
             in: fixture,
             body: """
-            trap 'printf terminated > '\"'\"'\(terminated.path)'\"'\"'; exit 143' TERM
-            printf '%s\\n' "$$" > '\(record.path)'
-            : > '\(started.path)'
+            trap \(PBTerminalUtil.shellQuote(markTermination)) TERM
+            printf '%s\\n' "$$" > \(PBTerminalUtil.shellQuote(record.path))
+            : > \(PBTerminalUtil.shellQuote(started.path))
             while :; do :; done
             """
         )
@@ -572,7 +573,7 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         let fixture = try RepositoryFixture()
         defer { fixture.remove() }
         let started = fixture.url.appendingPathComponent("unexpected-launch")
-        let executable = try makeExecutableScript(in: fixture, body: "touch '\(started.path)'")
+        let executable = try makeExecutableScript(in: fixture, body: "touch \(PBTerminalUtil.shellQuote(started.path))")
         let result = ResultBox()
         #if DEBUG
             let operation = PBHistoryFlowRevisionProviderTestHarness.cancelledBeforeLaunch(
@@ -599,7 +600,7 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         defer { fixture.remove() }
         for iteration in 0 ..< 3 {
             let record = fixture.url.appendingPathComponent("producer-pids-\(iteration)")
-            let release = fixture.url.appendingPathComponent("producer-release-\(iteration)")
+            let release = fixture.url.appendingPathComponent("producer's release-\(iteration)")
             let executable = try makeGitShim(
                 in: fixture,
                 name: "overflow-git-\(iteration)",
@@ -607,12 +608,12 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
                 trap '' TERM
                 (
                     trap '' TERM
-                    while [ ! -f '\(release.path)' ]; do /bin/sleep 0.01; done
+                    while [ ! -f \(PBTerminalUtil.shellQuote(release.path)) ]; do /bin/sleep 0.01; done
                     exec /usr/bin/yes
                 ) &
                 producer=$!
-                printf '%s\\n%s\\n' "$$" "$producer" > '\(record.path)'
-                touch '\(release.path)'
+                printf '%s\\n%s\\n' "$$" "$producer" > \(PBTerminalUtil.shellQuote(record.path))
+                touch \(PBTerminalUtil.shellQuote(release.path))
                 wait "$producer"
                 """
             )
@@ -633,7 +634,7 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
     private func assertCancellationCleansUpProcessGroup(leaderExitsFirst: Bool) async throws {
         let fixture = try RepositoryFixture()
         defer { fixture.remove() }
-        let record = fixture.url.appendingPathComponent("cancellation-pids")
+        let record = fixture.url.appendingPathComponent("child group's pids")
         let descendantReady = fixture.url.appendingPathComponent("descendant-ready")
         let ready = fixture.url.appendingPathComponent("cancellation-ready")
         let executable = try makeExecutableScript(
@@ -642,13 +643,13 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
             trap '' TERM
             (
                 trap '' TERM
-                touch '\(descendantReady.path)'
+                touch \(PBTerminalUtil.shellQuote(descendantReady.path))
                 exec /bin/sleep 60
             ) &
             child=$!
-            printf '%s\\n%s\\n' "$$" "$child" > '\(record.path)'
-            while [ ! -f '\(descendantReady.path)' ]; do /bin/sleep 0.01; done
-            touch '\(ready.path)'
+            printf '%s\\n%s\\n' "$$" "$child" > \(PBTerminalUtil.shellQuote(record.path))
+            while [ ! -f \(PBTerminalUtil.shellQuote(descendantReady.path)) ]; do /bin/sleep 0.01; done
+            touch \(PBTerminalUtil.shellQuote(ready.path))
             \(leaderExitsFirst ? "exit 0" : "wait \"$child\"")
             """
         )
