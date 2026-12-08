@@ -10,7 +10,7 @@ final class ForgeRepositoryCloneApplicationController {
 
     private var catalogTask: Task<Void, Never>?
     private var sheetController: ForgeRepositoryCloneSheetController?
-    private var activeClones: Set<RepositoryForgeCloneDestinationKey> = []
+    private var activeCloneKeys: Set<RepositoryForgeCloneWriteKey> = []
     private let performClone: @Sendable (RepositoryForgeCloneExecutionPlan) throws -> RepositoryForgeCloneReceipt
     private let completeClone: @MainActor (Result<RepositoryForgeCloneReceipt, any Error>) -> Void
     private let logger = Logger(subsystem: "com.gitx.gitx", category: "ForgeClone")
@@ -79,18 +79,16 @@ final class ForgeRepositoryCloneApplicationController {
     }
 
     func clone(_ plan: RepositoryForgeCloneExecutionPlan) throws(RepositoryForgeCloneError) {
-        // Case and normalization variants name one folder on a case-insensitive volume.
-        // Symbolic-link aliases are left to Git, which refuses to clone into a non-empty folder.
-        let target = RepositoryForgeCloneDestinationKey(path: plan.repositoryDirectory.path)
-        guard activeClones.insert(target).inserted else {
+        guard activeCloneKeys.isDisjoint(with: plan.writeKeys) else {
             logger.notice("Refused a clone write into a folder another clone is using")
             throw .destinationCloneInProgress
         }
+        activeCloneKeys.formUnion(plan.writeKeys)
         logger.notice("Admitted clone write")
         DispatchQueue.global(qos: .userInitiated).async { [self, performClone] in
             let result = Result { try performClone(plan) }
             Task { @MainActor in
-                activeClones.remove(target)
+                activeCloneKeys.subtract(plan.writeKeys)
                 logger.notice("Finished clone write")
                 completeClone(result)
             }

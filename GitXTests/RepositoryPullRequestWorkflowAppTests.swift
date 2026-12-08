@@ -674,6 +674,21 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
         XCTAssertThrowsError(try executor.clone(plan)) {
             XCTAssertEqual($0 as? GitX.RepositoryForgeCloneError, .destinationIsNotDirectory)
         }
+        let linkedFolder = root.appendingPathComponent("Linked Projects", isDirectory: true)
+        let linkTarget = root.appendingPathComponent("Mounted Projects", isDirectory: true)
+        try FileManager.default.createDirectory(at: linkTarget, withIntermediateDirectories: false)
+        try FileManager.default.createSymbolicLink(at: linkedFolder, withDestinationURL: linkTarget)
+        let linkedChoice = try GitX.RepositoryForgeCloneChoice(request: request, destinationDirectory: linkedFolder)
+        let linkedPlan = try await GitX.RepositoryForgeCloneDestinationProbe.live.recheck(linkedChoice)
+        try FileManager.default.removeItem(at: linkTarget)
+        XCTAssertThrowsError(try executor.clone(linkedPlan)) {
+            XCTAssertEqual($0 as? GitX.RepositoryForgeCloneError, .destinationNoLongerAvailable)
+        }
+        try Data().write(to: linkTarget)
+        XCTAssertThrowsError(try executor.clone(linkedPlan)) {
+            XCTAssertEqual($0 as? GitX.RepositoryForgeCloneError, .destinationIsNotDirectory)
+        }
+
         XCTAssertTrue(runner.commands.isEmpty, "Git never runs against a missing destination")
         XCTAssertTrue(GitX.RepositoryForgeCloneError.destinationNoLongerAvailable.concernsDestination)
     }
@@ -810,13 +825,13 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
             release.signal()
             release.signal()
         }
-        let checking = expectation(description: "The blocking worker began")
-        checking.expectedFulfillmentCount = 2
+        let firstChecking = expectation(description: "The first blocking worker entered the check")
+        let secondChecking = expectation(description: "The second blocking worker entered the check")
         let probe = GitX.RepositoryForgeCloneDestinationProbe(
             timeout: 15, gate: gate, scheduleDeadline: { _, action in deadlines.schedule(action) }
         ) { destination in
             if destination.url.lastPathComponent.hasSuffix("stalled") {
-                checking.fulfill()
+                (destination.url.lastPathComponent == "stalled" ? firstChecking : secondChecking).fulfill()
                 release.wait()
             }
             return .existingDirectory
@@ -825,29 +840,30 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
             XCTFail("A busy request must not start another filesystem call")
             return .existingDirectory
         }
-        let first = Task { try await probe.inspect(stalled) }
-        let began = expectation(for: NSPredicate { _, _ in gate.outstandingCount == 1 }, evaluatedWith: nil)
-        await fulfillment(of: [began], timeout: 10)
-        deadlines.expireAll()
-        do {
-            _ = try await first.value
-            XCTFail("Expected a timeout from the admitted worker")
-        } catch {
-            XCTAssertEqual(error as? GitX.RepositoryForgeCloneError, .destinationCheckTimedOut)
+        let first = Task {
+            do {
+                _ = try await probe.inspect(stalled)
+                XCTFail("Expected a timeout from the admitted worker")
+            } catch {
+                XCTAssertEqual(error as? GitX.RepositoryForgeCloneError, .destinationCheckTimedOut)
+            }
+            // Retry from the timeout consumer while the original worker remains blocked.
+            do {
+                _ = try await refusedProbe.inspect(stalled)
+                XCTFail("A repeat must use no additional worker")
+            } catch {
+                XCTAssertEqual(error as? GitX.RepositoryForgeCloneError, .destinationCheckBusy)
+            }
         }
-        // A check past its deadline marks the volume unresponsive, so a repeat fails at once.
-        do {
-            _ = try await refusedProbe.inspect(stalled)
-            XCTFail("A repeat must use no additional worker")
-        } catch {
-            XCTAssertEqual(error as? GitX.RepositoryForgeCloneError, .destinationCheckBusy)
-        }
+        await fulfillment(of: [firstChecking], timeout: 10)
+        DispatchQueue.global().async { deadlines.expireAll() }
+        await first.value
         XCTAssertEqual(gate.queuedCount, 0, "A refused repeat does not wait")
         let healthy = try GitX.RepositoryForgeClonePath(NSTemporaryDirectory())
         let available = try await probe.inspect(healthy)
         XCTAssertEqual(available.availability, .existingDirectory)
         let second = Task { try await probe.inspect(otherStalled) }
-        await fulfillment(of: [checking], timeout: 10)
+        await fulfillment(of: [secondChecking], timeout: 10)
         do {
             _ = try await refusedProbe.inspect(healthy)
             XCTFail("A third path cannot start a worker at capacity")
@@ -873,7 +889,7 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
     }
 
     func testCloneDestinationDeadlineCanExpireBeforeTheWorkerStarts() async throws {
-        let input = try GitX.RepositoryForgeClonePath(NSTemporaryDirectory())
+        let input = try GitX.RepositoryForgeClonePath("~root/Projects")
         let gate = GitX.RepositoryForgeCloneProbeGate(capacity: 1)
         let probe = GitX.RepositoryForgeCloneDestinationProbe(
             timeout: 15, gate: gate,
@@ -945,6 +961,17 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
         let waiting = Task { try await probe.inspect(path) }
         let waitingQueued = expectation(for: NSPredicate { _, _ in gate.queuedCount == 1 }, evaluatedWith: nil)
         await fulfillment(of: [waitingQueued], timeout: 10)
+        let cancelledRetry = Task { try await probe.inspect(path) }
+        let bothQueued = expectation(for: NSPredicate { _, _ in gate.queuedCount == 2 }, evaluatedWith: nil)
+        await fulfillment(of: [bothQueued], timeout: 10)
+        cancelledRetry.cancel()
+        do {
+            _ = try await cancelledRetry.value
+            XCTFail("Expected cancellation to end the queued retry")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+        }
+        XCTAssertEqual(gate.queuedCount, 1, "A cancelled retry drops its registration while the worker is blocked")
         deadlines.expireAll()
         do {
             _ = try await waiting.value
@@ -952,6 +979,8 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
         } catch {
             XCTAssertEqual(error as? GitX.RepositoryForgeCloneError, .destinationCheckTimedOut)
         }
+        XCTAssertEqual(gate.queuedCount, 0, "An expired retry drops its registration while the worker is blocked")
+        XCTAssertEqual(gate.outstandingCount, 1, "The running call still owns its slot")
         calls.releaseBlockedCall()
         let drainedAgain = expectation(for: NSPredicate { _, _ in gate.outstandingCount == 0 && gate.queuedCount == 0 }, evaluatedWith: nil)
         await fulfillment(of: [drainedAgain], timeout: 10)
@@ -968,11 +997,16 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
             XCTAssertEqual(Key(path: spelling), canonical, spelling)
         }
         XCTAssertEqual(Key(path: "~/Projects"), Key(path: NSHomeDirectory() + "/Projects/"))
+        XCTAssertTrue(Key(path: "~root/Projects").value.hasPrefix("~root/"), "Admission leaves named homes unresolved")
         XCTAssertNotEqual(Key(path: "/Volumes/NAS/link/../Café"), canonical, "Resolving .. requires the filesystem")
         XCTAssertNotEqual(Key(path: "/Volumes/NAS/Cafe"), canonical)
 
         let fixture = try PullRequestAppFixture()
         let request = try ForgeCloneRequest(accountID: fixture.accountID, repository: fixture.repository, relationship: .owned, transport: .https)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let folder = root.appendingPathComponent("Café", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
         let gate = GitX.RepositoryForgeCloneProbeGate(capacity: 4)
         let calls = CloneProbeCalls()
         calls.blockNextCall()
@@ -981,12 +1015,12 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
             calls.enter()
             return .existingDirectory
         }
-        let first = Task { try await probe.inspect(GitX.RepositoryForgeClonePath("/Volumes/NAS/Café")) }
+        let first = Task { try await probe.inspect(GitX.RepositoryForgeClonePath(folder.path)) }
         let entered = expectation(for: NSPredicate { _, _ in calls.started == 1 }, evaluatedWith: nil)
         await fulfillment(of: [entered], timeout: 10)
-        let respelled = Task { try await probe.inspect(GitX.RepositoryForgeClonePath("/volumes/nas/Cafe\u{0301}/")) }
+        let respelled = Task { try await probe.inspect(GitX.RepositoryForgeClonePath(root.path + "/Cafe\u{0301}/")) }
         let choice = try GitX.RepositoryForgeCloneChoice(
-            request: request, destinationDirectory: URL(fileURLWithPath: "/Volumes/NAS/Café", isDirectory: true)
+            request: request, destinationDirectory: folder
         )
         let recheck = Task { try await probe.recheck(choice) }
         let queued = expectation(for: NSPredicate { _, _ in gate.queuedCount == 2 }, evaluatedWith: nil)
@@ -996,6 +1030,46 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
         _ = try await first.value
         _ = try await respelled.value
         _ = try await recheck.value
+        XCTAssertEqual(calls.started, 3)
+        XCTAssertEqual(calls.maximumConcurrent, 1)
+    }
+
+    func testCloneRetryUsesTheInspectionKeyWhileAStandardizedRecheckRuns() async throws {
+        let fixture = try PullRequestAppFixture()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let child = root.appendingPathComponent("child", isDirectory: true)
+        try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let input = try GitX.RepositoryForgeClonePath(child.path + "/..")
+        let request = try ForgeCloneRequest(accountID: fixture.accountID, repository: fixture.repository, relationship: .owned, transport: .https)
+        let gate = GitX.RepositoryForgeCloneProbeGate(capacity: 1)
+        let deadlines = CloneProbeDeadlines()
+        let calls = CloneProbeCalls()
+        defer { calls.releaseBlockedCall() }
+        let probe = GitX.RepositoryForgeCloneDestinationProbe(
+            timeout: 15, gate: gate, scheduleDeadline: { _, action in deadlines.schedule(action) }
+        ) { _ in
+            calls.enter()
+            return .existingDirectory
+        }
+        let inspected = try await probe.inspect(input)
+        XCTAssertNotEqual(inspected.destination.url.path, input.value)
+        let choice = GitX.RepositoryForgeCloneChoice(request: request, destination: inspected.destination)
+        calls.blockNextCall()
+        let recheck = Task { try await probe.recheck(choice) }
+        let entered = expectation(for: NSPredicate { _, _ in calls.started == 2 }, evaluatedWith: nil)
+        await fulfillment(of: [entered], timeout: 10)
+        recheck.cancel()
+        _ = try? await recheck.value
+        // The inspection's old deadline cannot mark the later worker busy.
+        deadlines.expireNext()
+
+        let retry = Task { try await probe.inspect(input) }
+        let queued = expectation(for: NSPredicate { _, _ in gate.queuedCount == 1 }, evaluatedWith: nil)
+        await fulfillment(of: [queued], timeout: 3)
+        calls.releaseBlockedCall()
+        let result = try await retry.value
+        XCTAssertEqual(result.availability, .existingDirectory)
         XCTAssertEqual(calls.started, 3)
         XCTAssertEqual(calls.maximumConcurrent, 1)
     }
@@ -3589,6 +3663,11 @@ private final nonisolated class CloneProbeDeadlines: Sendable {
         actions.withLock { $0.append(action) }
     }
 
+    func expireNext() {
+        let action = actions.withLock { $0.removeFirst() }
+        action()
+    }
+
     func expireAll() {
         let pending = actions.withLock { actions in
             defer { actions.removeAll() }
@@ -4343,9 +4422,15 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
     func testStartedCloneRetainsItsResultWhileAnotherTargetCompletes() async throws {
         let fixture = try PullRequestAppFixture()
         let request = try ForgeCloneRequest(accountID: fixture.accountID, repository: fixture.repository, relationship: .owned, transport: .https)
-        let first = try GitX.RepositoryForgeCloneChoice(request: request, destinationDirectory: URL(fileURLWithPath: "/one", isDirectory: true))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let firstFolder = root.appendingPathComponent("one", isDirectory: true)
+        let secondFolder = root.appendingPathComponent("two", isDirectory: true)
+        try FileManager.default.createDirectory(at: firstFolder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: secondFolder, withIntermediateDirectories: false)
+        let first = try GitX.RepositoryForgeCloneChoice(request: request, destinationDirectory: firstFolder)
             .executionPlan(after: .existingDirectory)
-        let second = try GitX.RepositoryForgeCloneChoice(request: request, destinationDirectory: URL(fileURLWithPath: "/two", isDirectory: true))
+        let second = try GitX.RepositoryForgeCloneChoice(request: request, destinationDirectory: secondFolder)
             .executionPlan(after: .existingDirectory)
         let started = expectation(description: "The first write is already running")
         let secondResult = expectation(description: "The other destination can finish")
@@ -4387,11 +4472,19 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
     func testCloneWriteGuardTreatsCaseAndNormalizationVariantsAsOneFolder() async throws {
         let fixture = try PullRequestAppFixture()
         let request = try ForgeCloneRequest(accountID: fixture.accountID, repository: fixture.repository, relationship: .owned, transport: .https)
-        func plan(_ path: String) throws -> GitX.RepositoryForgeCloneExecutionPlan {
-            try GitX.RepositoryForgeCloneChoice(request: request, destinationDirectory: URL(fileURLWithPath: path, isDirectory: true))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let folder = root.appendingPathComponent("Café Projects", isDirectory: true)
+        let alias = root.appendingPathComponent("Linked Projects", isDirectory: true)
+        let otherFolder = root.appendingPathComponent("Other Projects", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: otherFolder, withIntermediateDirectories: false)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: folder)
+        func plan(_ directory: URL) throws -> GitX.RepositoryForgeCloneExecutionPlan {
+            try GitX.RepositoryForgeCloneChoice(request: request, destinationDirectory: directory)
                 .executionPlan(after: .existingDirectory)
         }
-        let running = try plan("/Users/me/Café Projects")
+        let running = try plan(folder)
         let started = expectation(description: "The first write is running")
         var deliveries = 0
         let release = DispatchSemaphore(value: 0)
@@ -4409,20 +4502,61 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         }
         try controller.clone(running)
         await fulfillment(of: [started], timeout: 10)
-        // A case-insensitive volume stores each of these spellings in the running clone's folder.
-        for variant in ["/users/me/café projects", "/Users/me/CAFÉ PROJECTS/", "/Users/me/Cafe\u{0301} Projects"] {
-            XCTAssertThrowsError(try controller.clone(plan(variant)), variant) {
+        let alternateNames = ["CAFÉ PROJECTS", "Cafe\u{0301} Projects"]
+        let aliases = [alias] + alternateNames.map { root.appendingPathComponent($0, isDirectory: true) }
+            .filter { FileManager.default.fileExists(atPath: $0.path) }
+        for variant in aliases {
+            XCTAssertThrowsError(try controller.clone(plan(variant)), variant.lastPathComponent) {
                 XCTAssertEqual($0 as? GitX.RepositoryForgeCloneError, .destinationCloneInProgress)
             }
         }
-        try controller.clone(plan("/Users/me/Other Projects"))
+        try controller.clone(plan(otherFolder))
         release.signal()
         let delivered = expectation(for: NSPredicate { _, _ in deliveries == 2 }, evaluatedWith: nil)
         await fulfillment(of: [delivered], timeout: 10)
         // The finished write frees its folder under every spelling.
-        try controller.clone(plan("/users/me/café projects"))
+        try controller.clone(plan(alias))
         let reused = expectation(for: NSPredicate { _, _ in deliveries == 3 }, evaluatedWith: nil)
         await fulfillment(of: [reused], timeout: 10)
+    }
+
+    func testCloneWriteReservationUsesTheVolumeCasePolicy() throws {
+        let fixture = try PullRequestAppFixture()
+        let request = try ForgeCloneRequest(accountID: fixture.accountID, repository: fixture.repository, relationship: .owned, transport: .https)
+        let root = FileManager.default.temporaryDirectory
+        let upper = try GitX.RepositoryForgeCloneChoice(
+            request: request, destinationDirectory: root.appendingPathComponent("Work-\(UUID())", isDirectory: true)
+        ).approvingDestinationCreation()
+        let lower = try GitX.RepositoryForgeCloneChoice(
+            request: request,
+            destinationDirectory: root.appendingPathComponent(upper.destinationDirectory.lastPathComponent.lowercased(), isDirectory: true)
+        ).approvingDestinationCreation()
+
+        for (caseSensitive, separate) in [(true as Bool?, true), (false, false), (nil, false)] {
+            let upperPlan = try upper.executionPlan(after: .missingFinalFolder, caseSensitiveNames: { _ in caseSensitive })
+            let lowerPlan = try lower.executionPlan(after: .missingFinalFolder, caseSensitiveNames: { _ in caseSensitive })
+            XCTAssertEqual(upperPlan.writeKeys.isDisjoint(with: lowerPlan.writeKeys), separate)
+        }
+    }
+
+    func testCloneWriteReservationSurvivesApprovedFolderCreation() async throws {
+        let fixture = try PullRequestAppFixture()
+        let request = try ForgeCloneRequest(accountID: fixture.accountID, repository: fixture.repository, relationship: .owned, transport: .https)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let folder = root.appendingPathComponent("Projects", isDirectory: true)
+        let alias = root.appendingPathComponent("Alias", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let choice = try GitX.RepositoryForgeCloneChoice(request: request, destinationDirectory: folder).approvingDestinationCreation()
+        let approved = try await GitX.RepositoryForgeCloneDestinationProbe.live.recheck(choice)
+
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: folder)
+        for directory in [folder, alias] {
+            let existing = try GitX.RepositoryForgeCloneChoice(request: request, destinationDirectory: directory)
+            let checked = try await GitX.RepositoryForgeCloneDestinationProbe.live.recheck(existing)
+            XCTAssertFalse(approved.writeKeys.isDisjoint(with: checked.writeKeys), directory.lastPathComponent)
+        }
     }
 
     func testClonePickerDistinguishesUnavailableCredentialsFromPausedLoading() throws {
@@ -4540,10 +4674,11 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         let accessAdvice = "Check its Credential and repository access in Settings"
         let notice = try XCTUnwrap(GitX.RepositoryForgeCloneCatalogPresenter.notice(for: rejected, at: Date()))
         XCTAssertTrue(notice.contains("could not read the Credential"), notice)
-        XCTAssertTrue(notice.contains("refused access to this account’s repositories"), notice)
+        XCTAssertTrue(notice.contains("GitX couldn’t access repositories for this account"), notice)
         XCTAssertTrue(notice.contains(accessAdvice), notice)
         let unavailable = GitX.RepositoryForgeCloneCatalogUnavailable(catalogs: [rejected], evaluatedAt: Date())
         XCTAssertTrue(unavailable.recoverySuggestion?.contains("Restricted — ") == true)
+        XCTAssertTrue(unavailable.recoverySuggestion?.contains("GitX couldn’t access repositories for this account") == true)
         XCTAssertTrue(unavailable.recoverySuggestion?.contains(accessAdvice) == true)
 
         let personal = try GitX.RepositoryForgeCloneCatalog(
@@ -4654,6 +4789,16 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         )
         let service = CountingCloneCatalogService(catalogs: [catalog])
         let controller = GitX.ForgeRepositoryCloneApplicationController()
+        let parent = NSWindow(
+            contentRect: NSRect(x: 80, y: 80, width: 680, height: 550),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        let other = NSWindow(
+            contentRect: NSRect(x: 140, y: 140, width: 700, height: 570),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        parent.isReleasedWhenClosed = false
+        other.isReleasedWhenClosed = false
         func pickers() -> [NSWindow] {
             NSApp.windows.filter { $0.title == "Clone GitHub Repository" && $0.isVisible }
         }
@@ -4662,13 +4807,25 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
                 window.sheetParent?.endSheet(window)
                 window.orderOut(nil)
             }
+            other.close()
+            parent.close()
         }
+        parent.makeKeyAndOrderFront(nil)
+        let parentKey = expectation(for: NSPredicate { _, _ in parent.isKeyWindow }, evaluatedWith: nil)
+        await fulfillment(of: [parentKey], timeout: 5)
         controller.present(using: service) { XCTFail("Unexpected clone catalog error: \($0)") }
         let presented = expectation(for: NSPredicate { _, _ in pickers().count == 1 }, evaluatedWith: nil)
         await fulfillment(of: [presented], timeout: 10)
         let picker = try XCTUnwrap(pickers().first)
+        XCTAssertTrue(picker.sheetParent === parent)
 
+        other.makeKeyAndOrderFront(nil)
+        let otherKey = expectation(for: NSPredicate { _, _ in other.isKeyWindow }, evaluatedWith: nil)
+        await fulfillment(of: [otherKey], timeout: 5)
         controller.present(using: service) { XCTFail("Unexpected clone catalog error: \($0)") }
+        let focused = expectation(for: NSPredicate { _, _ in picker.isKeyWindow }, evaluatedWith: nil)
+        await fulfillment(of: [focused], timeout: 5)
+        try attachScreenshot(of: picker, named: "GitHub Clone - Picker Focus Restored")
         XCTAssertEqual(pickers().map(ObjectIdentifier.init), [ObjectIdentifier(picker)])
         // The open picker stays owned, so its buttons still work.
         let cancel = try XCTUnwrap(descendant("GitX.Clone.Cancel", in: XCTUnwrap(picker.contentView)) as? NSButton)
