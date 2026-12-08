@@ -608,20 +608,28 @@ nonisolated struct RepositoryForgeCloneDestination: Hashable, Sendable {
 
 /// A lexical admission key. Only the bounded worker resolves named homes, parent references, and symlinks.
 nonisolated struct RepositoryForgeCloneDestinationKey: Hashable, Sendable {
-    private static let home = ProcessInfo.processInfo.environment["HOME"].flatMap { $0.hasPrefix("/") ? $0 : nil }
+    private static let slash = UInt8(ascii: "/")
+    private static let tilde = UInt8(ascii: "~")
+    /// The resolver's own expansion of the current home, so `~/x` and its absolute spelling share a key.
+    private static let home: String? = {
+        let home = ("~" as NSString).expandingTildeInPath
+        return home.utf8.first == slash ? home : nil
+    }()
 
     let value: String
 
     init(path: String) {
-        let expanded: String
-        if path == "~" || path.hasPrefix("~/"), let home = Self.home {
-            expanded = home + path.dropFirst()
+        // Compare bytes: a combining mark after "~" or "/" would join it into one Character.
+        let bytes = path.utf8
+        let namesCurrentHome = bytes.first == Self.tilde && (bytes.dropFirst().first.map { $0 == Self.slash } ?? true)
+        let expanded = if namesCurrentHome, let home = Self.home {
+            home + String(decoding: bytes.dropFirst(), as: UTF8.self)
         } else {
-            expanded = path
+            path
         }
-        let components = expanded.utf8.split(separator: 0x2F).map { String(decoding: $0, as: UTF8.self) }
+        let components = expanded.utf8.split(separator: Self.slash).map { String(decoding: $0, as: UTF8.self) }
         let pathComponents = components.filter { $0 != "." }
-        if expanded.hasPrefix("~"), let homeComponent = pathComponents.first {
+        if expanded.utf8.first == Self.tilde, let homeComponent = pathComponents.first {
             let suffix = pathComponents.dropFirst().joined(separator: "/")
             value = suffix.isEmpty ? homeComponent : homeComponent + "/" + Self.fold(suffix)
         } else {

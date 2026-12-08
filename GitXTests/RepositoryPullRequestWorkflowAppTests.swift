@@ -1061,6 +1061,15 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
         XCTAssertNotEqual(Key(path: "/Volumes/NAS/link/../Café"), canonical, "Resolving .. requires the filesystem")
         XCTAssertNotEqual(Key(path: "/Volumes/NAS/Cafe"), canonical)
         XCTAssertEqual(Key(path: "/Volumes/NAS/\u{0301}Projects"), Key(path: "/Volumes/NAS/./\u{0301}Projects"))
+        XCTAssertEqual(
+            Key(path: "~/\u{0301}Projects"), Key(path: NSHomeDirectory() + "/\u{0301}Projects"),
+            "A combining mark after ~/ still names a folder in the current home"
+        )
+        XCTAssertEqual(
+            Key(path: "~/Projects"), Key(path: ("~/Projects" as NSString).expandingTildeInPath),
+            "Admission expands the current home exactly as the resolver does"
+        )
+        XCTAssertEqual(Key(path: "~"), Key(path: NSHomeDirectory()))
 
         let fixture = try PullRequestAppFixture()
         let request = try ForgeCloneRequest(accountID: fixture.accountID, repository: fixture.repository, relationship: .owned, transport: .https)
