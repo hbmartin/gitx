@@ -841,9 +841,11 @@ nonisolated struct RepositoryForgeCloneDestinationProbe: Sendable {
     ) async throws -> Value {
         try Task.checkCancellation()
         let (results, producer) = AsyncStream<Result<Value, any Error>>.makeStream(bufferingPolicy: .bufferingOldest(1))
-        let attempt = Attempt(key: key, gate: gate, producer: producer, operation: operation)
+        let attempt = Attempt(
+            key: key, gate: gate, timeout: timeout, scheduleDeadline: scheduleDeadline, producer: producer, operation: operation
+        )
         return try await withTaskCancellationHandler {
-            // The deadline covers queue time as well as the filesystem call.
+            // The caller's deadline covers queue time as well as the filesystem call.
             scheduleDeadline(timeout) { [weak attempt] in attempt?.expire() }
             attempt.start()
             var iterator = results.makeAsyncIterator()
@@ -862,6 +864,8 @@ nonisolated struct RepositoryForgeCloneDestinationProbe: Sendable {
         private struct State {
             var producer: Producer?
             var ticket: RepositoryForgeCloneProbeGate.Ticket?
+            /// Set once this request waited for an earlier check of the same destination.
+            var waitedInQueue = false
 
             mutating func takeProducer() -> Producer? {
                 defer { producer = nil }
@@ -871,6 +875,8 @@ nonisolated struct RepositoryForgeCloneDestinationProbe: Sendable {
 
         private let key: RepositoryForgeCloneDestinationKey
         private let gate: RepositoryForgeCloneProbeGate
+        private let timeout: TimeInterval
+        private let scheduleDeadline: ScheduleDeadline
         private let operation: @Sendable () throws -> Value
         private let waiterID = UUID()
         private let state: Mutex<State>
@@ -878,28 +884,46 @@ nonisolated struct RepositoryForgeCloneDestinationProbe: Sendable {
         init(
             key: RepositoryForgeCloneDestinationKey,
             gate: RepositoryForgeCloneProbeGate,
+            timeout: TimeInterval,
+            scheduleDeadline: @escaping ScheduleDeadline,
             producer: Producer,
             operation: @escaping @Sendable () throws -> Value
         ) {
             self.key = key
             self.gate = gate
+            self.timeout = timeout
+            self.scheduleDeadline = scheduleDeadline
             self.operation = operation
             state = Mutex(State(producer: producer))
         }
 
         func start() {
-            let admission = state.withLock { state -> RepositoryForgeCloneProbeGate.Admission? in
+            let started = state.withLock { state -> (admission: RepositoryForgeCloneProbeGate.Admission, waitedInQueue: Bool)? in
                 guard state.producer != nil else { return nil }
                 let admission = gate.admit(key, waiterID: waiterID) { [weak self] in self?.start() }
-                if case let .admitted(ticket) = admission {
+                switch admission {
+                case let .admitted(ticket):
                     state.ticket = ticket
+                case .queued:
+                    state.waitedInQueue = true
+                case .busy:
+                    break
                 }
-                return admission
+                return (admission, state.waitedInQueue)
             }
-            switch admission {
+            switch started?.admission {
             case let .admitted(ticket):
                 let outstanding = gate.outstandingCount
                 RepositoryForgeCloneDestinationProbe.logger.info("Started clone destination check outstanding=\(outstanding, privacy: .public)")
+                if started?.waitedInQueue == true {
+                    // Queue time counts against the caller's wait, not this call. The call gets a full
+                    // deadline of its own before it can mark the destination unresponsive.
+                    scheduleDeadline(timeout) { [gate] in
+                        if gate.markPastDeadline(ticket) {
+                            RepositoryForgeCloneDestinationProbe.logger.notice("Queued clone destination check is still blocked past its own deadline")
+                        }
+                    }
+                }
                 DispatchQueue.global(qos: .userInitiated).async { [self] in perform(ticket) }
             case .queued:
                 RepositoryForgeCloneDestinationProbe.logger.info("Waiting for an earlier check of the same clone destination")
@@ -926,6 +950,8 @@ nonisolated struct RepositoryForgeCloneDestinationProbe: Sendable {
         func expire() {
             let (producer, pastDeadline) = state.withLock { state -> (Producer?, Bool) in
                 if let ticket = state.ticket {
+                    // A call admitted from the queue keeps its own deadline instead.
+                    guard !state.waitedInQueue else { return (state.takeProducer(), false) }
                     // Publish the gate state before the caller can observe the timeout and retry.
                     return (state.takeProducer(), gate.markPastDeadline(ticket))
                 }

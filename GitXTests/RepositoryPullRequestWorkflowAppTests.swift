@@ -1123,6 +1123,79 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
         XCTAssertEqual(calls.maximumConcurrent, 1)
     }
 
+    func testCloneDestinationQueuedRetryGetsAFullDeadlineForItsOwnCheck() async throws {
+        let path = try GitX.RepositoryForgeClonePath("/slow-volume/Queued")
+        let gate = GitX.RepositoryForgeCloneProbeGate(capacity: 2)
+        let deadlines = CloneProbeDeadlines()
+        let calls = CloneProbeCalls()
+        defer {
+            calls.releaseBlockedCall()
+            calls.releaseBlockedCall()
+        }
+        let probe = GitX.RepositoryForgeCloneDestinationProbe(
+            timeout: 15, gate: gate, scheduleDeadline: { _, action in deadlines.schedule(action) }
+        ) { _ in
+            calls.enter()
+            return .existingDirectory
+        }
+        let refusedProbe = GitX.RepositoryForgeCloneDestinationProbe(timeout: 15, gate: gate, scheduleDeadline: { _, _ in }) { _ in
+            XCTFail("A busy request must not start another filesystem call")
+            return .existingDirectory
+        }
+
+        calls.blockNextCall()
+        let first = startCloneProbe("The first inspection finishes after its worker returns") { try await probe.inspect(path) }
+        defer { first.task.cancel() }
+        let firstEntered = expectation(for: NSPredicate { _, _ in calls.started == 1 }, evaluatedWith: nil)
+        try await waitForBoundedExpectations([firstEntered])
+        let retry = startCloneProbe("The queued retry times out") { try await probe.inspect(path) }
+        defer { retry.task.cancel() }
+        let queued = expectation(for: NSPredicate { _, _ in gate.queuedCount == 1 }, evaluatedWith: nil)
+        try await waitForBoundedExpectations([queued])
+
+        // The first call returns late, and the retry's own call starts and blocks.
+        calls.blockNextCall()
+        calls.releaseBlockedCall()
+        let retryEntered = expectation(for: NSPredicate { _, _ in calls.started == 2 }, evaluatedWith: nil)
+        try await waitForBoundedExpectations([first.finished, retryEntered])
+        _ = try await first.task.value
+        deadlines.expireNext() // The first request's deadline, after it finished.
+        deadlines.expireNext() // The retry's deadline, which also covered its time in the queue.
+        try await waitForBoundedExpectations([retry.finished])
+        do {
+            _ = try await retry.task.value
+            XCTFail("Expected the retry to stop waiting at its deadline")
+        } catch {
+            XCTAssertEqual(error as? GitX.RepositoryForgeCloneError, .destinationCheckTimedOut)
+        }
+
+        // The retry's call has not used a full deadline yet, so the destination is not unresponsive.
+        let follower = startCloneProbe("The cancelled follower finishes") { try await probe.inspect(path) }
+        defer { follower.task.cancel() }
+        let followerQueued = expectation(for: NSPredicate { _, _ in gate.queuedCount == 1 }, evaluatedWith: nil)
+        try await waitForBoundedExpectations([followerQueued])
+        follower.task.cancel()
+        try await waitForBoundedExpectations([follower.finished])
+        XCTAssertEqual(gate.queuedCount, 0)
+
+        // Once the call outlives a deadline of its own, a repeat is refused without waiting.
+        deadlines.expireNext()
+        let refused = startCloneProbe("The busy repeat finishes") { try await refusedProbe.inspect(path) }
+        defer { refused.task.cancel() }
+        try await waitForBoundedExpectations([refused.finished])
+        do {
+            _ = try await refused.task.value
+            XCTFail("Expected a busy refusal after the queued call passed its own deadline")
+        } catch {
+            XCTAssertEqual(error as? GitX.RepositoryForgeCloneError, .destinationCheckBusy)
+        }
+        calls.releaseBlockedCall()
+        let drained = expectation(for: NSPredicate { _, _ in gate.outstandingCount == 0 && gate.queuedCount == 0 }, evaluatedWith: nil)
+        try await waitForBoundedExpectations([drained])
+        XCTAssertEqual(calls.started, 2)
+        XCTAssertEqual(calls.maximumConcurrent, 1)
+    }
+
     func testCloneDestinationKeyIgnoresSpellingButNotParentReferences() async throws {
         typealias Key = GitX.RepositoryForgeCloneDestinationKey
         let canonical = Key(path: "/Volumes/NAS/Café")
