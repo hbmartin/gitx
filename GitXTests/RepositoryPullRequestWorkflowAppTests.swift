@@ -4860,6 +4860,7 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
             parent.close()
         }
         parent.makeKeyAndOrderFront(nil)
+        await activateWorktreeTestApplication()
         let parentKey = expectation(for: NSPredicate { _, _ in parent.isKeyWindow }, evaluatedWith: nil)
         await fulfillment(of: [parentKey], timeout: 5)
         controller.present(using: service) { XCTFail("Unexpected clone catalog error: \($0)") }
