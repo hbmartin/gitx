@@ -41,10 +41,17 @@ final class ForgeRepositoryCloneApplicationController {
         reportError: @escaping @MainActor (Error) -> Void = { NSApp.presentError($0) }
     ) {
         if let sheetController {
-            // Replacing an open picker would leave its sheet attached with released targets.
-            logger.notice("Focused the open clone picker instead of presenting another")
-            sheetController.bringToFront()
-            return
+            switch sheetController.reuse {
+            case .focus:
+                // Replacing an open picker would leave its sheet attached with released targets.
+                logger.notice("Focused the open clone picker instead of presenting another")
+                sheetController.bringToFront()
+                return
+            case .replace:
+                logger.notice("Replaced a clone picker whose window is no longer open")
+                self.sheetController = nil
+                sheetController.discard()
+            }
         }
         catalogTask?.cancel()
         catalogTask = Task { [weak self] in
@@ -125,6 +132,7 @@ final class ForgeRepositoryCloneSheetController: NSWindowController, NSWindowDel
     private var destinationCheck: Task<Void, Never>?
     private var folderConfirmation: NSAlert?
     private var destinationError: RepositoryForgeCloneError?
+    private var parentCloseObserver: (any NSObjectProtocol)?
     private var finished = false
 
     init(catalogs: [RepositoryForgeCloneCatalog]) {
@@ -147,17 +155,51 @@ final class ForgeRepositoryCloneSheetController: NSWindowController, NSWindowDel
         fatalError("ForgeRepositoryCloneSheetController is built in code")
     }
 
+    /// Whether reopening the picker can focus this one.
+    var reuse: RepositoryForgeClonePickerReuse {
+        func isOnScreen(_ window: NSWindow) -> Bool {
+            window.isVisible || window.isMiniaturized
+        }
+        return RepositoryForgeClonePickerReuse.decision(
+            isFinished: finished || window == nil,
+            isOnScreen: window.map(isOnScreen) ?? false,
+            sheetParentIsOnScreen: window?.sheetParent.map(isOnScreen)
+        )
+    }
+
     /// Brings the open picker, or the window it is attached to, to the front.
     func bringToFront() {
         guard !finished, let window else { return }
-        (window.sheetParent ?? window).makeKeyAndOrderFront(nil)
+        let target = window.sheetParent ?? window
+        if target.isMiniaturized {
+            target.deminiaturize(nil)
+        }
+        target.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    /// Closes a picker that can no longer be focused.
+    func discard() {
+        logger.notice("Discarded a clone picker that is no longer on screen")
+        closeSheet()
     }
 
     func beginSheet(for parent: NSWindow) {
         guard let window else { return }
+        // Closing the parent in code does not end its sheet, so the picker would stay open off screen.
+        parentCloseObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification, object: parent, queue: nil
+        ) { [weak self] _ in
+            // swift6-safety-justification: AppKit closes windows and posts willClose only on the main thread, and a nil queue runs this block synchronously there.
+            MainActor.assumeIsolated { self?.parentWillClose() }
+        }
         parent.beginSheet(window) { [weak self] _ in self?.finishPresentation() }
         logger.notice("Presented owned/organization GitHub clone browser")
+    }
+
+    private func parentWillClose() {
+        logger.notice("Closed the clone picker because its window closed")
+        closeSheet()
     }
 
     func selectedSubmission(destinationDirectory: URL? = nil) throws -> (request: ForgeCloneRequest, path: RepositoryForgeClonePath) {
@@ -503,6 +545,10 @@ final class ForgeRepositoryCloneSheetController: NSWindowController, NSWindowDel
     private func finishPresentation() {
         guard !finished else { return }
         finished = true
+        if let parentCloseObserver {
+            NotificationCenter.default.removeObserver(parentCloseObserver)
+            self.parentCloseObserver = nil
+        }
         invalidateSubmission()
         onFinish?()
     }

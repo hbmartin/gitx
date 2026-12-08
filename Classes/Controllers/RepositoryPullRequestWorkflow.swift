@@ -997,6 +997,21 @@ nonisolated enum RepositoryForgeCloneDestinationPresenter {
     }
 }
 
+/// Whether choosing Clone GitHub Repository again can focus the open picker. A picker
+/// whose window, or the window it is attached to, left the screen without finishing is
+/// stale, because focusing it would show a closed window again.
+nonisolated enum RepositoryForgeClonePickerReuse: Equatable, Sendable {
+    case focus
+    case replace
+
+    /// "On screen" includes minimized windows. `sheetParentIsOnScreen` is nil for a
+    /// standalone picker.
+    static func decision(isFinished: Bool, isOnScreen: Bool, sheetParentIsOnScreen: Bool?) -> Self {
+        guard !isFinished else { return .replace }
+        return sheetParentIsOnScreen ?? isOnScreen ? .focus : .replace
+    }
+}
+
 nonisolated enum RepositoryForgeCloneCatalogPresenter {
     static func initialCatalogIndex(in catalogs: [RepositoryForgeCloneCatalog]) -> Int? {
         catalogs.firstIndex(where: { !$0.requiresCredentialVerification && !$0.repositories.isEmpty })

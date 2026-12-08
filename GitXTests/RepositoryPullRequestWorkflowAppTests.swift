@@ -17,6 +17,7 @@ import GitHubForgeAdapter
 @testable import struct GitX.RepositoryForgeCloneExecutionPlan
 @testable import struct GitX.RepositoryForgeCloneExecutor
 @testable import struct GitX.RepositoryForgeClonePath
+@testable import enum GitX.RepositoryForgeClonePickerReuse
 @testable import class GitX.RepositoryForgeCloneProbeGate
 @testable import struct GitX.RepositoryForgeCloneReceipt
 @testable import enum GitX.RepositoryForgeCloneURLPolicy
@@ -5095,6 +5096,99 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         let reopened = expectation(for: NSPredicate { _, _ in pickers().count == 1 && pickers().first !== picker }, evaluatedWith: nil)
         try await waitForBoundedExpectations([reopened])
         XCTAssertEqual(service.calls, 2, "A closed picker no longer blocks a new one")
+    }
+
+    func testClonePickerReuseFocusesOnlyAPickerStillOnScreen() {
+        typealias Reuse = GitX.RepositoryForgeClonePickerReuse
+        XCTAssertEqual(Reuse.decision(isFinished: false, isOnScreen: true, sheetParentIsOnScreen: nil), .focus)
+        XCTAssertEqual(Reuse.decision(isFinished: false, isOnScreen: false, sheetParentIsOnScreen: nil), .replace)
+        XCTAssertEqual(
+            Reuse.decision(isFinished: false, isOnScreen: false, sheetParentIsOnScreen: true), .focus,
+            "An attached picker follows its window, which may be minimized"
+        )
+        XCTAssertEqual(
+            Reuse.decision(isFinished: false, isOnScreen: true, sheetParentIsOnScreen: false), .replace,
+            "An attached picker whose window closed is stale"
+        )
+        XCTAssertEqual(Reuse.decision(isFinished: true, isOnScreen: true, sheetParentIsOnScreen: true), .replace)
+        XCTAssertEqual(Reuse.decision(isFinished: true, isOnScreen: true, sheetParentIsOnScreen: nil), .replace)
+    }
+
+    func testClosingThePickersWindowLetsTheMenuOpenANewPicker() async throws {
+        let fixture = try PullRequestAppFixture()
+        let entry = try GitX.RepositoryForgeCloneCatalog.Entry(repository: fixture.repository, relationship: .owned)
+        let catalog = try GitX.RepositoryForgeCloneCatalog(
+            accountID: fixture.accountID, accountDisplayName: "Personal", credentialSource: .fineGrainedPersonalAccessToken, repositories: [entry]
+        )
+        let service = CountingCloneCatalogService(catalogs: [catalog])
+        let controller = GitX.ForgeRepositoryCloneApplicationController()
+        let parent = NSWindow(
+            contentRect: NSRect(x: 80, y: 80, width: 680, height: 550),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        let replacementParent = NSWindow(
+            contentRect: NSRect(x: 140, y: 140, width: 700, height: 570),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        let laterParent = NSWindow(
+            contentRect: NSRect(x: 200, y: 200, width: 720, height: 590),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        parent.isReleasedWhenClosed = false
+        replacementParent.isReleasedWhenClosed = false
+        laterParent.isReleasedWhenClosed = false
+        func pickers() -> [NSWindow] {
+            NSApp.windows.filter { $0.title == "Clone GitHub Repository" && $0.isVisible }
+        }
+        defer {
+            for window in pickers() {
+                window.sheetParent?.endSheet(window)
+                window.orderOut(nil)
+            }
+            laterParent.close()
+            replacementParent.close()
+            parent.close()
+        }
+        try await activateTestHost(focusing: parent)
+        controller.present(using: service) { XCTFail("Unexpected clone catalog error: \($0)") }
+        let presented = expectation(for: NSPredicate { _, _ in pickers().count == 1 }, evaluatedWith: nil)
+        try await waitForBoundedExpectations([presented])
+        let picker = try XCTUnwrap(pickers().first)
+        XCTAssertTrue(picker.sheetParent === parent)
+
+        // The repository window closes in code, as when its folder is moved or deleted.
+        parent.close()
+        let appKitState = "picker visible=\(picker.isVisible), picker attached=\(picker.sheetParent != nil), "
+            + "parent attached sheet=\(parent.attachedSheet != nil), parent visible=\(parent.isVisible)"
+        print("CLONE_PICKER_PARENT_CLOSED \(appKitState)")
+        let state = XCTAttachment(string: appKitState)
+        state.name = "AppKit sheet state after its parent closed"
+        state.lifetime = .keepAlways
+        add(state)
+
+        try await activateTestHost(focusing: replacementParent)
+        controller.present(using: service) { XCTFail("Unexpected clone catalog error: \($0)") }
+        let reopened = expectation(for: NSPredicate { _, _ in pickers().count == 1 && pickers().first !== picker }, evaluatedWith: nil)
+        try await waitForBoundedExpectations([reopened])
+        let replacement = try XCTUnwrap(pickers().first)
+        XCTAssertTrue(replacement.sheetParent === replacementParent)
+        XCTAssertFalse(parent.isVisible, "The closed window stays closed")
+        XCTAssertFalse(picker.isVisible)
+        XCTAssertEqual(service.calls, 2, "A picker whose window closed no longer blocks a new one")
+        try attachScreenshot(of: replacement, named: "GitHub Clone - New Picker After Its Window Closed")
+
+        // A window hidden without closing leaves its picker unfinished; reopening replaces it
+        // instead of showing the hidden window again.
+        replacementParent.orderOut(nil)
+        try await activateTestHost(focusing: laterParent)
+        controller.present(using: service) { XCTFail("Unexpected clone catalog error: \($0)") }
+        let replacedAgain = expectation(for: NSPredicate { _, _ in
+            pickers().count == 1 && pickers().first !== replacement && pickers().first?.sheetParent === laterParent
+        }, evaluatedWith: nil)
+        try await waitForBoundedExpectations([replacedAgain])
+        XCTAssertFalse(replacementParent.isVisible, "The hidden window stays hidden")
+        XCTAssertNil(replacementParent.attachedSheet, "The stale picker is detached from its hidden window")
+        XCTAssertEqual(service.calls, 3)
     }
 
     @MainActor
