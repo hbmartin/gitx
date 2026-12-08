@@ -476,6 +476,7 @@ nonisolated struct RepositoryForgeCloneDestination: Hashable, Sendable {
     private static let logger = Logger(subsystem: "com.gitx.gitx", category: "ForgeClone")
 
     let url: URL
+    fileprivate let probeKey: RepositoryForgeCloneDestinationKey
 
     init(path: String) throws(RepositoryForgeCloneError) {
         try self.init(resolving: RepositoryForgeClonePath(path))
@@ -487,6 +488,7 @@ nonisolated struct RepositoryForgeCloneDestination: Hashable, Sendable {
         let resolvedURL = URL(fileURLWithPath: expandedPath, isDirectory: true).standardizedFileURL
         try RepositoryForgeClonePath.validateCharacters(in: resolvedURL.path)
         url = resolvedURL
+        probeKey = RepositoryForgeCloneDestinationKey(path: path.value)
     }
 
     init(directoryURL: URL) throws(RepositoryForgeCloneError) {
@@ -562,22 +564,31 @@ nonisolated struct RepositoryForgeCloneDestination: Hashable, Sendable {
     }
 }
 
-/// Identifies a clone destination for the probe gate and the write guard without
-/// touching the filesystem. It ignores a leading tilde, repeated, trailing, and `.`
-/// separators, Unicode normalization, and letter case. `..` components and symbolic
-/// links stay as written because resolving them requires the filesystem, so those
-/// spellings of one folder remain distinct. Folding case treats two folders on a
-/// case-sensitive volume as one, which only serializes checks or refuses a write.
+/// A lexical admission key. Only the bounded worker resolves named homes, parent references, and symlinks.
 nonisolated struct RepositoryForgeCloneDestinationKey: Hashable, Sendable {
+    private static let home = ProcessInfo.processInfo.environment["HOME"].flatMap { $0.hasPrefix("/") ? $0 : nil }
+
     let value: String
 
     init(path: String) {
-        let components = (path as NSString).expandingTildeInPath
-            .split(separator: "/", omittingEmptySubsequences: true)
-            .filter { $0 != "." }
-        value = ("/" + components.joined(separator: "/"))
-            .folding(options: .caseInsensitive, locale: nil)
-            .precomposedStringWithCanonicalMapping
+        let expanded: String
+        if path == "~" || path.hasPrefix("~/"), let home = Self.home {
+            expanded = home + path.dropFirst()
+        } else {
+            expanded = path
+        }
+        let components = expanded.utf8.split(separator: 0x2F).map { String(decoding: $0, as: UTF8.self) }
+        let pathComponents = components.filter { $0 != "." }
+        if expanded.hasPrefix("~"), let homeComponent = pathComponents.first {
+            let suffix = pathComponents.dropFirst().joined(separator: "/")
+            value = suffix.isEmpty ? homeComponent : homeComponent + "/" + Self.fold(suffix)
+        } else {
+            value = "/" + Self.fold(pathComponents.joined(separator: "/"))
+        }
+    }
+
+    private static func fold(_ path: String) -> String {
+        path.folding(options: .caseInsensitive, locale: nil).precomposedStringWithCanonicalMapping
     }
 }
 
@@ -601,10 +612,15 @@ final nonisolated class RepositoryForgeCloneProbeGate: Sendable {
         fileprivate let id: UInt64
     }
 
+    private struct Waiter {
+        let id: UUID
+        let resume: @Sendable () -> Void
+    }
+
     private struct Slot {
         let id: UInt64
         var pastDeadline = false
-        var waiters: [@Sendable () -> Void] = []
+        var waiters: [Waiter] = []
     }
 
     private struct State {
@@ -623,17 +639,20 @@ final nonisolated class RepositoryForgeCloneProbeGate: Sendable {
         state.withLock { $0.slots.count }
     }
 
-    /// Requests waiting for an earlier check of the same destination. A request
-    /// that stopped waiting stays counted until that check returns.
+    /// Requests still waiting for an earlier check of the same destination.
     var queuedCount: Int {
         state.withLock { $0.slots.values.reduce(0) { $0 + $1.waiters.count } }
     }
 
-    func admit(_ key: RepositoryForgeCloneDestinationKey, whenReleased: @escaping @Sendable () -> Void) -> Admission {
+    func admit(
+        _ key: RepositoryForgeCloneDestinationKey,
+        waiterID: UUID,
+        whenReleased: @escaping @Sendable () -> Void
+    ) -> Admission {
         state.withLock { state in
             if let slot = state.slots[key] {
                 guard !slot.pastDeadline else { return .busy }
-                state.slots[key]?.waiters.append(whenReleased)
+                state.slots[key]?.waiters.append(Waiter(id: waiterID, resume: whenReleased))
                 return .queued
             }
             guard state.slots.count < capacity else { return .busy }
@@ -641,6 +660,10 @@ final nonisolated class RepositoryForgeCloneProbeGate: Sendable {
             state.slots[key] = Slot(id: state.nextID)
             return .admitted(Ticket(key: key, id: state.nextID))
         }
+    }
+
+    func removeWaiter(_ waiterID: UUID, for key: RepositoryForgeCloneDestinationKey) {
+        state.withLock { $0.slots[key]?.waiters.removeAll { $0.id == waiterID } }
     }
 
     /// Marks a check whose filesystem call outlived its deadline. Returns false once
@@ -655,13 +678,13 @@ final nonisolated class RepositoryForgeCloneProbeGate: Sendable {
 
     /// Frees the destination's slot, then lets each waiting request try again.
     func release(_ ticket: Ticket) {
-        let waiters = state.withLock { state -> [@Sendable () -> Void] in
+        let waiters = state.withLock { state -> [Waiter] in
             guard let slot = state.slots[ticket.key], slot.id == ticket.id else { return [] }
             state.slots[ticket.key] = nil
             return slot.waiters
         }
-        for resume in waiters {
-            resume()
+        for waiter in waiters {
+            waiter.resume()
         }
     }
 }
@@ -712,7 +735,7 @@ nonisolated struct RepositoryForgeCloneDestinationProbe: Sendable {
     }
 
     func recheck(_ choice: RepositoryForgeCloneChoice) async throws -> RepositoryForgeCloneExecutionPlan {
-        try await run(key: RepositoryForgeCloneDestinationKey(path: choice.destinationDirectory.path)) {
+        try await run(key: choice.destination.probeKey) {
             try choice.executionPlan(after: check(choice.destination))
         }
     }
@@ -723,109 +746,121 @@ nonisolated struct RepositoryForgeCloneDestinationProbe: Sendable {
     ) async throws -> Value {
         try Task.checkCancellation()
         let (results, producer) = AsyncStream<Result<Value, any Error>>.makeStream(bufferingPolicy: .bufferingOldest(1))
-        let delivery = Delivery<Value>(producer)
-        producer.onTermination = { [weak delivery] _ in delivery?.stopWaiting() }
-        let attempt = Attempt(key: key, gate: gate, delivery: delivery, operation: operation)
-        // The deadline covers time spent waiting for an earlier check of the same destination.
-        scheduleDeadline(timeout) { attempt.expire() }
-        attempt.start()
-        var iterator = results.makeAsyncIterator()
-        guard let result = await iterator.next() else { throw CancellationError() }
-        try Task.checkCancellation()
-        return try result.get()
+        let attempt = Attempt(key: key, gate: gate, producer: producer, operation: operation)
+        return try await withTaskCancellationHandler {
+            // The deadline covers queue time as well as the filesystem call.
+            scheduleDeadline(timeout) { [weak attempt] in attempt?.expire() }
+            attempt.start()
+            var iterator = results.makeAsyncIterator()
+            guard let result = await iterator.next() else { throw CancellationError() }
+            try Task.checkCancellation()
+            return try result.get()
+        } onCancel: {
+            attempt.cancel()
+        }
     }
 
-    /// One request's admission. A request for a destination that is still being
-    /// checked starts again when that check returns.
+    /// One request. Lock order is attempt then gate. Gate callbacks run after the gate unlocks.
     private final class Attempt<Value: Sendable>: Sendable {
+        typealias Producer = AsyncStream<Result<Value, any Error>>.Continuation
+
+        private struct State {
+            var producer: Producer?
+            var ticket: RepositoryForgeCloneProbeGate.Ticket?
+
+            mutating func takeProducer() -> Producer? {
+                defer { producer = nil }
+                return producer
+            }
+        }
+
         private let key: RepositoryForgeCloneDestinationKey
         private let gate: RepositoryForgeCloneProbeGate
-        private let delivery: Delivery<Value>
         private let operation: @Sendable () throws -> Value
-        private let ticket = Mutex<RepositoryForgeCloneProbeGate.Ticket?>(nil)
+        private let waiterID = UUID()
+        private let state: Mutex<State>
 
         init(
             key: RepositoryForgeCloneDestinationKey,
             gate: RepositoryForgeCloneProbeGate,
-            delivery: Delivery<Value>,
+            producer: Producer,
             operation: @escaping @Sendable () throws -> Value
         ) {
             self.key = key
             self.gate = gate
-            self.delivery = delivery
             self.operation = operation
+            state = Mutex(State(producer: producer))
         }
 
         func start() {
-            guard delivery.isWaiting else { return }
-            switch gate.admit(key, whenReleased: { [self] in start() }) {
-            case let .admitted(admitted):
-                ticket.withLock { $0 = admitted }
+            let admission = state.withLock { state -> RepositoryForgeCloneProbeGate.Admission? in
+                guard state.producer != nil else { return nil }
+                let admission = gate.admit(key, waiterID: waiterID) { [weak self] in self?.start() }
+                if case let .admitted(ticket) = admission {
+                    state.ticket = ticket
+                }
+                return admission
+            }
+            switch admission {
+            case let .admitted(ticket):
                 let outstanding = gate.outstandingCount
                 RepositoryForgeCloneDestinationProbe.logger.info("Started clone destination check outstanding=\(outstanding, privacy: .public)")
-                DispatchQueue.global(qos: .userInitiated).async { [self] in
-                    perform(admitted)
-                }
+                DispatchQueue.global(qos: .userInitiated).async { [self] in perform(ticket) }
             case .queued:
                 RepositoryForgeCloneDestinationProbe.logger.info("Waiting for an earlier check of the same clone destination")
             case .busy:
-                if delivery.deliver(.failure(RepositoryForgeCloneError.destinationCheckBusy)) {
-                    RepositoryForgeCloneDestinationProbe.logger.notice(
-                        "Refused a clone destination check while earlier checks are still blocked"
-                    )
+                let producer = state.withLock { $0.takeProducer() }
+                if let producer {
+                    RepositoryForgeCloneDestinationProbe.logger.notice("Refused a clone destination check while earlier checks are still blocked")
+                    producer.yield(.failure(RepositoryForgeCloneError.destinationCheckBusy))
+                    producer.finish()
                 }
+            case nil:
+                break
             }
+        }
+
+        func cancel() {
+            let producer = state.withLock { state in
+                gate.removeWaiter(waiterID, for: key)
+                return state.takeProducer()
+            }
+            producer?.finish()
         }
 
         func expire() {
-            if delivery.deliver(.failure(RepositoryForgeCloneError.destinationCheckTimedOut)) {
-                RepositoryForgeCloneDestinationProbe.logger.notice("Clone destination check timed out")
+            let (producer, pastDeadline) = state.withLock { state -> (Producer?, Bool) in
+                if let ticket = state.ticket {
+                    // Publish the gate state before the caller can observe the timeout and retry.
+                    return (state.takeProducer(), gate.markPastDeadline(ticket))
+                }
+                gate.removeWaiter(waiterID, for: key)
+                return (state.takeProducer(), false)
             }
-            // The call still running past its deadline marks the volume unresponsive,
-            // even after its waiter stopped waiting.
-            if let admitted = ticket.withLock({ $0 }), gate.markPastDeadline(admitted) {
+            if pastDeadline {
                 RepositoryForgeCloneDestinationProbe.logger.notice("Clone destination check is still blocked past its deadline")
             }
+            if let producer {
+                RepositoryForgeCloneDestinationProbe.logger.notice("Clone destination check timed out")
+                producer.yield(.failure(RepositoryForgeCloneError.destinationCheckTimedOut))
+                producer.finish()
+            }
         }
 
-        private func perform(_ admitted: RepositoryForgeCloneProbeGate.Ticket) {
-            guard delivery.isWaiting else {
-                gate.release(admitted)
-                return
+        private func perform(_ ticket: RepositoryForgeCloneProbeGate.Ticket) {
+            let isWaiting = state.withLock { $0.producer != nil }
+            let result = isWaiting ? Result(catching: operation) : nil
+            let producer = state.withLock { state in
+                state.ticket = nil
+                return state.takeProducer()
             }
-            let result = Result(catching: operation)
-            if !delivery.deliver(result, beforeResuming: { gate.release(admitted) }) {
+            gate.release(ticket)
+            if let producer, let result {
+                producer.yield(result)
+                producer.finish()
+            } else if result != nil {
                 RepositoryForgeCloneDestinationProbe.logger.notice("Discarded a clone destination result after its waiter left")
             }
-        }
-    }
-
-    /// The deadline and the filesystem worker compete to publish one result.
-    private final class Delivery<Value: Sendable>: Sendable {
-        private let pending: Mutex<AsyncStream<Result<Value, any Error>>.Continuation?>
-
-        init(_ producer: AsyncStream<Result<Value, any Error>>.Continuation) {
-            pending = Mutex(producer)
-        }
-
-        var isWaiting: Bool {
-            pending.withLock { $0 != nil }
-        }
-
-        func stopWaiting() {
-            pending.withLock { $0 = nil }
-        }
-
-        func deliver(_ result: Result<Value, any Error>, beforeResuming: () -> Void = {}) -> Bool {
-            let producer = pending.withLock { pending in
-                defer { pending = nil }
-                return pending
-            }
-            beforeResuming()
-            guard let producer else { return false }
-            producer.yield(result)
-            producer.finish()
-            return true
         }
     }
 }
