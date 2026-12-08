@@ -674,6 +674,21 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
         XCTAssertThrowsError(try executor.clone(plan)) {
             XCTAssertEqual($0 as? GitX.RepositoryForgeCloneError, .destinationIsNotDirectory)
         }
+        let linkedFolder = root.appendingPathComponent("Linked Projects", isDirectory: true)
+        let linkTarget = root.appendingPathComponent("Mounted Projects", isDirectory: true)
+        try FileManager.default.createDirectory(at: linkTarget, withIntermediateDirectories: false)
+        try FileManager.default.createSymbolicLink(at: linkedFolder, withDestinationURL: linkTarget)
+        let linkedChoice = try GitX.RepositoryForgeCloneChoice(request: request, destinationDirectory: linkedFolder)
+        let linkedPlan = try await GitX.RepositoryForgeCloneDestinationProbe.live.recheck(linkedChoice)
+        try FileManager.default.removeItem(at: linkTarget)
+        XCTAssertThrowsError(try executor.clone(linkedPlan)) {
+            XCTAssertEqual($0 as? GitX.RepositoryForgeCloneError, .destinationNoLongerAvailable)
+        }
+        try Data().write(to: linkTarget)
+        XCTAssertThrowsError(try executor.clone(linkedPlan)) {
+            XCTAssertEqual($0 as? GitX.RepositoryForgeCloneError, .destinationIsNotDirectory)
+        }
+
         XCTAssertTrue(runner.commands.isEmpty, "Git never runs against a missing destination")
         XCTAssertTrue(GitX.RepositoryForgeCloneError.destinationNoLongerAvailable.concernsDestination)
     }
@@ -988,6 +1003,10 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
 
         let fixture = try PullRequestAppFixture()
         let request = try ForgeCloneRequest(accountID: fixture.accountID, repository: fixture.repository, relationship: .owned, transport: .https)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let folder = root.appendingPathComponent("Café", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
         let gate = GitX.RepositoryForgeCloneProbeGate(capacity: 4)
         let calls = CloneProbeCalls()
         calls.blockNextCall()
@@ -996,12 +1015,12 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
             calls.enter()
             return .existingDirectory
         }
-        let first = Task { try await probe.inspect(GitX.RepositoryForgeClonePath("/Volumes/NAS/Café")) }
+        let first = Task { try await probe.inspect(GitX.RepositoryForgeClonePath(folder.path)) }
         let entered = expectation(for: NSPredicate { _, _ in calls.started == 1 }, evaluatedWith: nil)
         await fulfillment(of: [entered], timeout: 10)
-        let respelled = Task { try await probe.inspect(GitX.RepositoryForgeClonePath("/volumes/nas/Cafe\u{0301}/")) }
+        let respelled = Task { try await probe.inspect(GitX.RepositoryForgeClonePath(root.path + "/Cafe\u{0301}/")) }
         let choice = try GitX.RepositoryForgeCloneChoice(
-            request: request, destinationDirectory: URL(fileURLWithPath: "/Volumes/NAS/Café", isDirectory: true)
+            request: request, destinationDirectory: folder
         )
         let recheck = Task { try await probe.recheck(choice) }
         let queued = expectation(for: NSPredicate { _, _ in gate.queuedCount == 2 }, evaluatedWith: nil)
@@ -4393,9 +4412,15 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
     func testStartedCloneRetainsItsResultWhileAnotherTargetCompletes() async throws {
         let fixture = try PullRequestAppFixture()
         let request = try ForgeCloneRequest(accountID: fixture.accountID, repository: fixture.repository, relationship: .owned, transport: .https)
-        let first = try GitX.RepositoryForgeCloneChoice(request: request, destinationDirectory: URL(fileURLWithPath: "/one", isDirectory: true))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let firstFolder = root.appendingPathComponent("one", isDirectory: true)
+        let secondFolder = root.appendingPathComponent("two", isDirectory: true)
+        try FileManager.default.createDirectory(at: firstFolder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: secondFolder, withIntermediateDirectories: false)
+        let first = try GitX.RepositoryForgeCloneChoice(request: request, destinationDirectory: firstFolder)
             .executionPlan(after: .existingDirectory)
-        let second = try GitX.RepositoryForgeCloneChoice(request: request, destinationDirectory: URL(fileURLWithPath: "/two", isDirectory: true))
+        let second = try GitX.RepositoryForgeCloneChoice(request: request, destinationDirectory: secondFolder)
             .executionPlan(after: .existingDirectory)
         let started = expectation(description: "The first write is already running")
         let secondResult = expectation(description: "The other destination can finish")
@@ -4437,11 +4462,19 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
     func testCloneWriteGuardTreatsCaseAndNormalizationVariantsAsOneFolder() async throws {
         let fixture = try PullRequestAppFixture()
         let request = try ForgeCloneRequest(accountID: fixture.accountID, repository: fixture.repository, relationship: .owned, transport: .https)
-        func plan(_ path: String) throws -> GitX.RepositoryForgeCloneExecutionPlan {
-            try GitX.RepositoryForgeCloneChoice(request: request, destinationDirectory: URL(fileURLWithPath: path, isDirectory: true))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let folder = root.appendingPathComponent("Café Projects", isDirectory: true)
+        let alias = root.appendingPathComponent("Linked Projects", isDirectory: true)
+        let otherFolder = root.appendingPathComponent("Other Projects", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: otherFolder, withIntermediateDirectories: false)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: folder)
+        func plan(_ directory: URL) throws -> GitX.RepositoryForgeCloneExecutionPlan {
+            try GitX.RepositoryForgeCloneChoice(request: request, destinationDirectory: directory)
                 .executionPlan(after: .existingDirectory)
         }
-        let running = try plan("/Users/me/Café Projects")
+        let running = try plan(folder)
         let started = expectation(description: "The first write is running")
         var deliveries = 0
         let release = DispatchSemaphore(value: 0)
@@ -4459,20 +4492,61 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         }
         try controller.clone(running)
         await fulfillment(of: [started], timeout: 10)
-        // A case-insensitive volume stores each of these spellings in the running clone's folder.
-        for variant in ["/users/me/café projects", "/Users/me/CAFÉ PROJECTS/", "/Users/me/Cafe\u{0301} Projects"] {
-            XCTAssertThrowsError(try controller.clone(plan(variant)), variant) {
+        let alternateNames = ["CAFÉ PROJECTS", "Cafe\u{0301} Projects"]
+        let aliases = [alias] + alternateNames.map { root.appendingPathComponent($0, isDirectory: true) }
+            .filter { FileManager.default.fileExists(atPath: $0.path) }
+        for variant in aliases {
+            XCTAssertThrowsError(try controller.clone(plan(variant)), variant.lastPathComponent) {
                 XCTAssertEqual($0 as? GitX.RepositoryForgeCloneError, .destinationCloneInProgress)
             }
         }
-        try controller.clone(plan("/Users/me/Other Projects"))
+        try controller.clone(plan(otherFolder))
         release.signal()
         let delivered = expectation(for: NSPredicate { _, _ in deliveries == 2 }, evaluatedWith: nil)
         await fulfillment(of: [delivered], timeout: 10)
         // The finished write frees its folder under every spelling.
-        try controller.clone(plan("/users/me/café projects"))
+        try controller.clone(plan(alias))
         let reused = expectation(for: NSPredicate { _, _ in deliveries == 3 }, evaluatedWith: nil)
         await fulfillment(of: [reused], timeout: 10)
+    }
+
+    func testCloneWriteReservationUsesTheVolumeCasePolicy() throws {
+        let fixture = try PullRequestAppFixture()
+        let request = try ForgeCloneRequest(accountID: fixture.accountID, repository: fixture.repository, relationship: .owned, transport: .https)
+        let root = FileManager.default.temporaryDirectory
+        let upper = try GitX.RepositoryForgeCloneChoice(
+            request: request, destinationDirectory: root.appendingPathComponent("Work-\(UUID())", isDirectory: true)
+        ).approvingDestinationCreation()
+        let lower = try GitX.RepositoryForgeCloneChoice(
+            request: request,
+            destinationDirectory: root.appendingPathComponent(upper.destinationDirectory.lastPathComponent.lowercased(), isDirectory: true)
+        ).approvingDestinationCreation()
+
+        for (caseSensitive, separate) in [(true as Bool?, true), (false, false), (nil, false)] {
+            let upperPlan = try upper.executionPlan(after: .missingFinalFolder, caseSensitiveNames: { _ in caseSensitive })
+            let lowerPlan = try lower.executionPlan(after: .missingFinalFolder, caseSensitiveNames: { _ in caseSensitive })
+            XCTAssertEqual(upperPlan.writeKeys.isDisjoint(with: lowerPlan.writeKeys), separate)
+        }
+    }
+
+    func testCloneWriteReservationSurvivesApprovedFolderCreation() async throws {
+        let fixture = try PullRequestAppFixture()
+        let request = try ForgeCloneRequest(accountID: fixture.accountID, repository: fixture.repository, relationship: .owned, transport: .https)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let folder = root.appendingPathComponent("Projects", isDirectory: true)
+        let alias = root.appendingPathComponent("Alias", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let choice = try GitX.RepositoryForgeCloneChoice(request: request, destinationDirectory: folder).approvingDestinationCreation()
+        let approved = try await GitX.RepositoryForgeCloneDestinationProbe.live.recheck(choice)
+
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: folder)
+        for directory in [folder, alias] {
+            let existing = try GitX.RepositoryForgeCloneChoice(request: request, destinationDirectory: directory)
+            let checked = try await GitX.RepositoryForgeCloneDestinationProbe.live.recheck(existing)
+            XCTAssertFalse(approved.writeKeys.isDisjoint(with: checked.writeKeys), directory.lastPathComponent)
+        }
     }
 
     func testClonePickerDistinguishesUnavailableCredentialsFromPausedLoading() throws {

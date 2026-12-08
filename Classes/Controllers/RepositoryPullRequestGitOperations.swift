@@ -1,3 +1,4 @@
+import Darwin
 import ForgeKit
 import Foundation
 import OSLog // swiftlint:disable:this unused_import
@@ -509,17 +510,58 @@ nonisolated struct RepositoryForgeCloneDestination: Hashable, Sendable {
         }
     }
 
-    /// Confirms that the checked folder still exists when the write begins. Its volume
-    /// can be ejected, or the folder deleted, after the recheck.
-    fileprivate func requireExistingDirectory() throws(RepositoryForgeCloneError) {
-        switch try Self.directoryStatus(at: url) {
-        case .directory:
-            return
-        case .missing:
-            throw .destinationNoLongerAvailable
-        case .other:
-            throw .destinationIsNotDirectory
+    /// Follows a directory link and keeps the reason if its target disappeared before the write.
+    fileprivate func requireExistingDirectory() throws(RepositoryForgeCloneError) -> RepositoryForgeCloneWriteKey.Directory {
+        try Self.directoryIdentity(at: url, missing: .destinationNoLongerAvailable, other: .destinationIsNotDirectory)
+    }
+
+    fileprivate func writeKeys(
+        for repositoryName: String,
+        creatingDestination: Bool,
+        caseSensitiveNames: (URL) -> Bool?
+    ) throws(RepositoryForgeCloneError) -> Set<RepositoryForgeCloneWriteKey> {
+        let directory = creatingDestination ? url : url.resolvingSymlinksInPath()
+        let parent = directory.deletingLastPathComponent()
+        let parentIdentity = try Self.directoryIdentity(at: parent, missing: .destinationParentRequired, other: .destinationParentRequired)
+        let parentCaseSensitive = caseSensitiveNames(parent) == true
+        let repositoryCaseSensitive = creatingDestination ? parentCaseSensitive : caseSensitiveNames(directory) == true
+        let destinationName = Self.reservationName(directory.lastPathComponent, caseSensitive: parentCaseSensitive)
+        let repositoryName = Self.reservationName(repositoryName, caseSensitive: repositoryCaseSensitive)
+        var keys: Set<RepositoryForgeCloneWriteKey> = [.location(parentIdentity, destinationName, repositoryName)]
+        if !creatingDestination {
+            try keys.insert(.directory(requireExistingDirectory(), repositoryName))
         }
+        return keys
+    }
+
+    fileprivate static func caseSensitiveNames(at url: URL) -> Bool? {
+        let directory = url.resolvingSymlinksInPath()
+        return try? directory.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames
+    }
+
+    private static func reservationName(_ name: String, caseSensitive: Bool) -> String {
+        let spelling = caseSensitive ? name : name.folding(options: .caseInsensitive, locale: nil)
+        return spelling.precomposedStringWithCanonicalMapping
+    }
+
+    private static func directoryIdentity(
+        at url: URL,
+        missing: RepositoryForgeCloneError,
+        other: RepositoryForgeCloneError
+    ) throws(RepositoryForgeCloneError) -> RepositoryForgeCloneWriteKey.Directory {
+        var metadata = stat()
+        guard stat(url.path, &metadata) == 0 else {
+            let code = errno
+            switch code {
+            case ENOENT: throw missing
+            case ENOTDIR: throw other
+            default:
+                logger.notice("Clone directory identity lookup failed errno=\(code, privacy: .public)")
+                throw .destinationUnavailable
+            }
+        }
+        guard metadata.st_mode & S_IFMT == S_IFDIR else { throw other }
+        return .init(device: metadata.st_dev, inode: metadata.st_ino)
     }
 
     fileprivate func createFinalFolder() throws(RepositoryForgeCloneError) {
@@ -865,6 +907,17 @@ nonisolated struct RepositoryForgeCloneDestinationProbe: Sendable {
     }
 }
 
+/// A location stays reserved when an approved folder is created. Directory identity also covers aliases.
+nonisolated enum RepositoryForgeCloneWriteKey: Hashable, Sendable {
+    struct Directory: Hashable, Sendable {
+        let device: dev_t
+        let inode: ino_t
+    }
+
+    case location(Directory, String, String)
+    case directory(Directory, String)
+}
+
 nonisolated struct RepositoryForgeCloneChoice: Hashable, Sendable {
     let request: ForgeCloneRequest
     let destination: RepositoryForgeCloneDestination
@@ -888,10 +941,16 @@ nonisolated struct RepositoryForgeCloneChoice: Hashable, Sendable {
         Self(request: request, destination: destination, allowDestinationCreation: true)
     }
 
-    func executionPlan(after availability: RepositoryForgeCloneDestination.Availability) throws(RepositoryForgeCloneError) -> RepositoryForgeCloneExecutionPlan {
+    func executionPlan(
+        after availability: RepositoryForgeCloneDestination.Availability,
+        caseSensitiveNames: (URL) -> Bool? = RepositoryForgeCloneDestination.caseSensitiveNames
+    ) throws(RepositoryForgeCloneError) -> RepositoryForgeCloneExecutionPlan {
         let needsCreation = availability == .missingFinalFolder
         guard !needsCreation || allowDestinationCreation else { throw .destinationNeedsApproval }
-        return RepositoryForgeCloneExecutionPlan(request: request, destination: destination, createsFinalFolder: needsCreation)
+        let writeKeys = try destination.writeKeys(for: request.repository.name, creatingDestination: needsCreation, caseSensitiveNames: caseSensitiveNames)
+        return RepositoryForgeCloneExecutionPlan(
+            request: request, destination: destination, createsFinalFolder: needsCreation, writeKeys: writeKeys
+        )
     }
 }
 
@@ -900,6 +959,7 @@ nonisolated struct RepositoryForgeCloneExecutionPlan: Sendable {
     let request: ForgeCloneRequest
     fileprivate let destination: RepositoryForgeCloneDestination
     fileprivate let createsFinalFolder: Bool
+    let writeKeys: Set<RepositoryForgeCloneWriteKey>
 
     var destinationDirectory: URL {
         destination.url
@@ -953,7 +1013,7 @@ nonisolated struct RepositoryForgeCloneExecutor: Sendable {
             if plan.createsFinalFolder {
                 try plan.destination.createFinalFolder()
             } else {
-                try plan.destination.requireExistingDirectory()
+                _ = try plan.destination.requireExistingDirectory()
             }
         } catch {
             Self.logger.notice("Refused clone write before running Git reason=\(error.rawValue, privacy: .public)")
