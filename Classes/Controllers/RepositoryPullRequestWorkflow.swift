@@ -1018,17 +1018,19 @@ nonisolated enum RepositoryForgeCloneCatalogPresenter {
             ?? catalogs.firstIndex(where: { !$0.repositories.isEmpty })
     }
 
+    /// A failure that discards the rows names the account; Read Only describes rows that remain.
     static func accountTitle(for catalog: RepositoryForgeCloneCatalog) -> String {
-        if catalog.requiresCredentialVerification {
-            return "\(catalog.accountDisplayName) (Read Only)"
-        }
-        return switch catalog.completeness {
-        case .complete: catalog.accountDisplayName
-        case .accessRejected: "\(catalog.accountDisplayName) (Access Denied)"
-        case .credentialChanged: "\(catalog.accountDisplayName) (Credential Changed)"
-        case .credentialRemoved: "\(catalog.accountDisplayName) (Credential Removed)"
-        case .invalidStoredCredential: "\(catalog.accountDisplayName) (Invalid Credential)"
-        case .rateLimited, .offline, .connectionLost, .loadFailed: "\(catalog.accountDisplayName) (Incomplete)"
+        let name = catalog.accountDisplayName
+        switch catalog.completeness {
+        case .accessRejected: return "\(name) (Access Denied)"
+        case .credentialChanged: return "\(name) (Credential Changed)"
+        case .credentialRemoved: return "\(name) (Credential Removed)"
+        case .invalidStoredCredential: return "\(name) (Invalid Credential)"
+        case .complete, .rateLimited, .offline, .connectionLost, .loadFailed:
+            if catalog.requiresCredentialVerification {
+                return "\(name) (Read Only)"
+            }
+            return catalog.completeness == .complete ? name : "\(name) (Incomplete)"
         }
     }
 

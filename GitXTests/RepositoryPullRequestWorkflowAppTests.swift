@@ -4950,7 +4950,7 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         let accounts = try XCTUnwrap(descendant("GitX.Clone.Account", in: view) as? NSPopUpButton)
         let status = try XCTUnwrap(descendant("GitX.Clone.CatalogStatus", in: view) as? NSTextField)
         let clone = try XCTUnwrap(descendant("GitX.Clone.Submit", in: view) as? NSButton)
-        XCTAssertEqual(accounts.itemTitles, ["Personal", "Restricted (Read Only)"])
+        XCTAssertEqual(accounts.itemTitles, ["Personal", "Restricted (Access Denied)"], "Rejection discarded the rows, so none are read-only")
         accounts.selectItem(at: 1)
         try NSApp.sendAction(XCTUnwrap(accounts.action), to: accounts.target, from: accounts)
         XCTAssertTrue(status.stringValue.contains("Keychain"))
@@ -4958,7 +4958,7 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         XCTAssertFalse(clone.isEnabled)
         view.layoutSubtreeIfNeeded()
         XCTAssertGreaterThanOrEqual(status.frame.height, status.fittingSize.height)
-        try attachScreenshot(of: window, named: "GitHub Clone - Read Only Access Rejection")
+        try attachScreenshot(of: window, named: "GitHub Clone - Access Denied With Keychain Failure")
     }
 
     func testEmptyCloneCatalogExplainsEachAccountsNextStep() async throws {
