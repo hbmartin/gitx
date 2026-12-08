@@ -525,11 +525,33 @@ nonisolated struct RepositoryForgeCloneDestination: Hashable, Sendable {
         try Self.directoryIdentity(at: url, missing: .destinationNoLongerAvailable, other: .destinationIsNotDirectory)
     }
 
-    fileprivate func writeKeys(
+    /// Refuses the write unless the folder the plan reserved, or the parent of the folder it
+    /// creates, is still the one Git would write into. A repointed link resolves elsewhere.
+    fileprivate func requireReservedDirectory(
+        _ reserved: RepositoryForgeCloneWriteKey.Directory,
+        creatingDestination: Bool
+    ) throws(RepositoryForgeCloneError) {
+        let current: RepositoryForgeCloneWriteKey.Directory
+        if creatingDestination {
+            current = try Self.directoryIdentity(
+                at: url.deletingLastPathComponent(), missing: .destinationNoLongerAvailable, other: .destinationNoLongerAvailable
+            )
+        } else {
+            current = try requireExistingDirectory()
+        }
+        guard current == reserved else {
+            Self.logger.notice("Refused clone write because the destination now resolves to another folder")
+            throw .destinationNoLongerAvailable
+        }
+    }
+
+    /// Returns the write keys and the directory identity Git will write into: the destination,
+    /// or its parent when the plan creates the destination.
+    fileprivate func writeReservation(
         for repositoryName: String,
         creatingDestination: Bool,
         caseSensitiveNames: (URL) -> Bool?
-    ) throws(RepositoryForgeCloneError) -> Set<RepositoryForgeCloneWriteKey> {
+    ) throws(RepositoryForgeCloneError) -> (keys: Set<RepositoryForgeCloneWriteKey>, directory: RepositoryForgeCloneWriteKey.Directory) {
         let directory = creatingDestination ? url : url.resolvingSymlinksInPath()
         let parent = directory.deletingLastPathComponent()
         let parentIdentity = try Self.directoryIdentity(at: parent, missing: .destinationParentRequired, other: .destinationParentRequired)
@@ -538,10 +560,10 @@ nonisolated struct RepositoryForgeCloneDestination: Hashable, Sendable {
         let destinationName = Self.reservationName(directory.lastPathComponent, caseSensitive: parentCaseSensitive)
         let repositoryName = Self.reservationName(repositoryName, caseSensitive: repositoryCaseSensitive)
         var keys: Set<RepositoryForgeCloneWriteKey> = [.location(parentIdentity, destinationName, repositoryName)]
-        if !creatingDestination {
-            try keys.insert(.directory(requireExistingDirectory(), repositoryName))
-        }
-        return keys
+        guard !creatingDestination else { return (keys, parentIdentity) }
+        let existing = try requireExistingDirectory()
+        keys.insert(.directory(existing, repositoryName))
+        return (keys, existing)
     }
 
     fileprivate static func caseSensitiveNames(at url: URL) -> Bool? {
@@ -563,8 +585,8 @@ nonisolated struct RepositoryForgeCloneDestination: Hashable, Sendable {
         guard stat(url.path, &metadata) == 0 else {
             let code = errno
             switch code {
-            case ENOENT: throw missing
-            case ENOTDIR: throw other
+            // A component that vanished, became a file, or now loops means the checked folder is gone.
+            case ENOENT, ENOTDIR, ELOOP: throw missing
             default:
                 logger.notice("Clone directory identity lookup failed errno=\(code, privacy: .public)")
                 throw .destinationUnavailable
@@ -965,9 +987,15 @@ nonisolated struct RepositoryForgeCloneChoice: Hashable, Sendable {
     ) throws(RepositoryForgeCloneError) -> RepositoryForgeCloneExecutionPlan {
         let needsCreation = availability == .missingFinalFolder
         guard !needsCreation || allowDestinationCreation else { throw .destinationNeedsApproval }
-        let writeKeys = try destination.writeKeys(for: request.repository.name, creatingDestination: needsCreation, caseSensitiveNames: caseSensitiveNames)
+        let reservation = try destination.writeReservation(
+            for: request.repository.name, creatingDestination: needsCreation, caseSensitiveNames: caseSensitiveNames
+        )
         return RepositoryForgeCloneExecutionPlan(
-            request: request, destination: destination, createsFinalFolder: needsCreation, writeKeys: writeKeys
+            request: request,
+            destination: destination,
+            createsFinalFolder: needsCreation,
+            writeKeys: reservation.keys,
+            reservedDirectory: reservation.directory
         )
     }
 }
@@ -978,6 +1006,8 @@ nonisolated struct RepositoryForgeCloneExecutionPlan: Sendable {
     fileprivate let destination: RepositoryForgeCloneDestination
     fileprivate let createsFinalFolder: Bool
     let writeKeys: Set<RepositoryForgeCloneWriteKey>
+    /// The folder Git writes into, or the parent of the folder the plan creates.
+    fileprivate let reservedDirectory: RepositoryForgeCloneWriteKey.Directory
 
     var destinationDirectory: URL {
         destination.url
@@ -1028,10 +1058,9 @@ nonisolated struct RepositoryForgeCloneExecutor: Sendable {
     func clone(_ plan: RepositoryForgeCloneExecutionPlan) throws -> RepositoryForgeCloneReceipt {
         let remoteURL = try RepositoryForgeCloneURLPolicy.url(for: plan.request)
         do throws(RepositoryForgeCloneError) {
+            try plan.destination.requireReservedDirectory(plan.reservedDirectory, creatingDestination: plan.createsFinalFolder)
             if plan.createsFinalFolder {
                 try plan.destination.createFinalFolder()
-            } else {
-                _ = try plan.destination.requireExistingDirectory()
             }
         } catch {
             Self.logger.notice("Refused clone write before running Git reason=\(error.rawValue, privacy: .public)")

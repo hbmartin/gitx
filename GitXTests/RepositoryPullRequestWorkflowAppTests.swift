@@ -726,9 +726,63 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
         XCTAssertThrowsError(try executor.clone(linkedPlan)) {
             XCTAssertEqual($0 as? GitX.RepositoryForgeCloneError, .destinationIsNotDirectory)
         }
+        // The link now loops back to itself, so the checked folder can no longer be reached.
+        try FileManager.default.removeItem(at: linkTarget)
+        try FileManager.default.createSymbolicLink(at: linkTarget, withDestinationURL: linkedFolder)
+        XCTAssertThrowsError(try executor.clone(linkedPlan)) {
+            XCTAssertEqual($0 as? GitX.RepositoryForgeCloneError, .destinationNoLongerAvailable)
+        }
+        // A parent replaced by a file removes the folder; it did not become a file itself.
+        let parent = root.appendingPathComponent("Parent", isDirectory: true)
+        let nestedFolder = parent.appendingPathComponent("Projects", isDirectory: true)
+        try FileManager.default.createDirectory(at: nestedFolder, withIntermediateDirectories: true)
+        let nestedPlan = try await GitX.RepositoryForgeCloneDestinationProbe.live.recheck(
+            GitX.RepositoryForgeCloneChoice(request: request, destinationDirectory: nestedFolder)
+        )
+        try FileManager.default.removeItem(at: parent)
+        try Data().write(to: parent)
+        XCTAssertThrowsError(try executor.clone(nestedPlan)) {
+            XCTAssertEqual($0 as? GitX.RepositoryForgeCloneError, .destinationNoLongerAvailable)
+        }
 
         XCTAssertTrue(runner.commands.isEmpty, "Git never runs against a missing destination")
         XCTAssertTrue(GitX.RepositoryForgeCloneError.destinationNoLongerAvailable.concernsDestination)
+    }
+
+    func testCloneExecutorRefusesADestinationRepointedAfterTheRecheck() async throws {
+        let fixture = try PullRequestAppFixture()
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GitX Clone Repointed \(UUID())", isDirectory: true)
+        let checked = root.appendingPathComponent("Checked", isDirectory: true)
+        let replacement = root.appendingPathComponent("Replacement", isDirectory: true)
+        let link = root.appendingPathComponent("Projects", isDirectory: true)
+        try FileManager.default.createDirectory(at: checked, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: replacement, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: checked)
+        let request = try ForgeCloneRequest(accountID: fixture.accountID, repository: fixture.repository, relationship: .owned, transport: .https)
+        let existingPlan = try await GitX.RepositoryForgeCloneDestinationProbe.live.recheck(
+            GitX.RepositoryForgeCloneChoice(request: request, destinationDirectory: link)
+        )
+        let creatingPlan = try await GitX.RepositoryForgeCloneDestinationProbe.live.recheck(
+            GitX.RepositoryForgeCloneChoice(request: request, destinationDirectory: link.appendingPathComponent("New", isDirectory: true))
+                .approvingDestinationCreation()
+        )
+
+        // Another process repoints the link between the recheck and the write.
+        try FileManager.default.removeItem(at: link)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: replacement)
+        let runner = RecordingPullRequestGitRunner(head: fixture.headCommit.value)
+        let executor = GitX.RepositoryForgeCloneExecutor(runner: runner)
+        for plan in [existingPlan, creatingPlan] {
+            XCTAssertThrowsError(try executor.clone(plan), plan.destinationDirectory.path) {
+                XCTAssertEqual($0 as? GitX.RepositoryForgeCloneError, .destinationNoLongerAvailable)
+            }
+        }
+        XCTAssertTrue(runner.commands.isEmpty, "Git never writes into a folder the plan did not reserve")
+        for folder in [checked, replacement] {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("New").path))
+        }
     }
 
     func testCloneDestinationAllowsLiteralSpacesAndUnicodeFormatCharacters() throws {
@@ -3850,6 +3904,14 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         let displayDeadline = deadline.formatted(date: .abbreviated, time: .shortened)
         XCTAssertEqual(alert.messageText, "GitHub mutations are paused for this Credential until \(displayDeadline).")
         try attachScreenshot(of: alert.window, named: "GitHub Mutation - Local Cooldown Deadline")
+    }
+
+    func testCloneDestinationNoLongerAvailableAlertNamesTheNextStep() throws {
+        let alert = NSAlert(error: GitX.RepositoryForgeCloneError.destinationNoLongerAvailable)
+        alert.layout()
+        XCTAssertTrue(alert.messageText.contains("no longer available"), alert.messageText)
+        XCTAssertTrue(alert.messageText.contains("Reconnect its volume or choose another folder"), alert.messageText)
+        try attachScreenshot(of: alert.window, named: "GitHub Clone - Destination No Longer Available")
     }
 
     func testCreateSheetHasStableAccessibilityAndDraftDefaultsOffAfterRestore() throws {
