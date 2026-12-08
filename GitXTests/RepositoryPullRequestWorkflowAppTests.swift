@@ -1043,9 +1043,12 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
         let input = try GitX.RepositoryForgeClonePath(child.path + "/..")
         let request = try ForgeCloneRequest(accountID: fixture.accountID, repository: fixture.repository, relationship: .owned, transport: .https)
         let gate = GitX.RepositoryForgeCloneProbeGate(capacity: 1)
+        let deadlines = CloneProbeDeadlines()
         let calls = CloneProbeCalls()
         defer { calls.releaseBlockedCall() }
-        let probe = GitX.RepositoryForgeCloneDestinationProbe(timeout: 15, gate: gate, scheduleDeadline: { _, _ in }) { _ in
+        let probe = GitX.RepositoryForgeCloneDestinationProbe(
+            timeout: 15, gate: gate, scheduleDeadline: { _, action in deadlines.schedule(action) }
+        ) { _ in
             calls.enter()
             return .existingDirectory
         }
@@ -1058,6 +1061,8 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
         await fulfillment(of: [entered], timeout: 10)
         recheck.cancel()
         _ = try? await recheck.value
+        // The inspection's old deadline cannot mark the later worker busy.
+        deadlines.expireNext()
 
         let retry = Task { try await probe.inspect(input) }
         let queued = expectation(for: NSPredicate { _, _ in gate.queuedCount == 1 }, evaluatedWith: nil)
@@ -3658,6 +3663,11 @@ private final nonisolated class CloneProbeDeadlines: Sendable {
         actions.withLock { $0.append(action) }
     }
 
+    func expireNext() {
+        let action = actions.withLock { $0.removeFirst() }
+        action()
+    }
+
     func expireAll() {
         let pending = actions.withLock { actions in
             defer { actions.removeAll() }
@@ -4664,10 +4674,11 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         let accessAdvice = "Check its Credential and repository access in Settings"
         let notice = try XCTUnwrap(GitX.RepositoryForgeCloneCatalogPresenter.notice(for: rejected, at: Date()))
         XCTAssertTrue(notice.contains("could not read the Credential"), notice)
-        XCTAssertTrue(notice.contains("refused access to this account’s repositories"), notice)
+        XCTAssertTrue(notice.contains("GitX couldn’t access repositories for this account"), notice)
         XCTAssertTrue(notice.contains(accessAdvice), notice)
         let unavailable = GitX.RepositoryForgeCloneCatalogUnavailable(catalogs: [rejected], evaluatedAt: Date())
         XCTAssertTrue(unavailable.recoverySuggestion?.contains("Restricted — ") == true)
+        XCTAssertTrue(unavailable.recoverySuggestion?.contains("GitX couldn’t access repositories for this account") == true)
         XCTAssertTrue(unavailable.recoverySuggestion?.contains(accessAdvice) == true)
 
         let personal = try GitX.RepositoryForgeCloneCatalog(
@@ -4778,6 +4789,16 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         )
         let service = CountingCloneCatalogService(catalogs: [catalog])
         let controller = GitX.ForgeRepositoryCloneApplicationController()
+        let parent = NSWindow(
+            contentRect: NSRect(x: 80, y: 80, width: 680, height: 550),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        let other = NSWindow(
+            contentRect: NSRect(x: 140, y: 140, width: 700, height: 570),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        parent.isReleasedWhenClosed = false
+        other.isReleasedWhenClosed = false
         func pickers() -> [NSWindow] {
             NSApp.windows.filter { $0.title == "Clone GitHub Repository" && $0.isVisible }
         }
@@ -4786,13 +4807,25 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
                 window.sheetParent?.endSheet(window)
                 window.orderOut(nil)
             }
+            other.close()
+            parent.close()
         }
+        parent.makeKeyAndOrderFront(nil)
+        let parentKey = expectation(for: NSPredicate { _, _ in parent.isKeyWindow }, evaluatedWith: nil)
+        await fulfillment(of: [parentKey], timeout: 5)
         controller.present(using: service) { XCTFail("Unexpected clone catalog error: \($0)") }
         let presented = expectation(for: NSPredicate { _, _ in pickers().count == 1 }, evaluatedWith: nil)
         await fulfillment(of: [presented], timeout: 10)
         let picker = try XCTUnwrap(pickers().first)
+        XCTAssertTrue(picker.sheetParent === parent)
 
+        other.makeKeyAndOrderFront(nil)
+        let otherKey = expectation(for: NSPredicate { _, _ in other.isKeyWindow }, evaluatedWith: nil)
+        await fulfillment(of: [otherKey], timeout: 5)
         controller.present(using: service) { XCTFail("Unexpected clone catalog error: \($0)") }
+        let focused = expectation(for: NSPredicate { _, _ in picker.isKeyWindow }, evaluatedWith: nil)
+        await fulfillment(of: [focused], timeout: 5)
+        try attachScreenshot(of: picker, named: "GitHub Clone - Picker Focus Restored")
         XCTAssertEqual(pickers().map(ObjectIdentifier.init), [ObjectIdentifier(picker)])
         // The open picker stays owned, so its buttons still work.
         let cancel = try XCTUnwrap(descendant("GitX.Clone.Cancel", in: XCTUnwrap(picker.contentView)) as? NSButton)

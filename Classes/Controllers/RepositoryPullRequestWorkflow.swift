@@ -1049,6 +1049,9 @@ nonisolated enum RepositoryForgeCloneCatalogPresenter {
         "\(title) (account \(catalog.accountID.value))"
     }
 
+    private static let accessRejectionExplanation =
+        "GitX couldn’t access repositories for this account. Check its Credential and repository access in Settings"
+
     static func notice(for catalog: RepositoryForgeCloneCatalog, at date: Date) -> String? {
         if let failure = catalog.credentialReadFailure {
             let deadline: Date? = if case let .rateLimited(until) = catalog.completeness {
@@ -1087,7 +1090,7 @@ nonisolated enum RepositoryForgeCloneCatalogPresenter {
         case .loadFailed:
             return "GitX couldn’t load the full repository list. \(reopenInstruction(until: retryNotBefore, at: date)) to try again."
         case .accessRejected:
-            return "GitX couldn’t access repositories for this account. Check its Credential and repository access in Settings, then reopen the clone picker."
+            return "\(accessRejectionExplanation), then reopen the clone picker."
         case .credentialChanged:
             return "This account’s Credential changed while the repository list was loading. Reopen the clone picker for the current list."
         case .credentialRemoved:
@@ -1121,7 +1124,7 @@ nonisolated enum RepositoryForgeCloneCatalogPresenter {
         case .loadFailed:
             "GitX couldn’t load the full repository list."
         case .accessRejected:
-            "GitHub also refused access to this account’s repositories. Check its Credential and repository access in Settings."
+            "\(accessRejectionExplanation)."
         case .complete, .credentialChanged, .credentialRemoved, .invalidStoredCredential:
             nil
         }

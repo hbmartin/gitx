@@ -4349,7 +4349,7 @@
     {
       "id": "FORGE-001",
       "family": "Credential cooldown, Checks and clone catalogs",
-      "invariant": "A Checks throttle preserves classification and registers only a future deadline for the same credential. An exhausted quota honors the applicable reset. With quota remaining, explicit Retry-After takes precedence, including zero for immediate manual retry. A GraphQL RATE_LIMITED response without Retry-After or secondary evidence honors a usable quota reset. Other confirmed throttles without a deadline use a fallback anchored to receipt. Elapsed deadlines never rearm. Rate limits and supersession from capability discovery stop the inspection. Shared status owns the live deadline. Partial steps survive a later page failure and explain when manual retry is possible. Authentication failures retain their classification and successful REST pages remain usable when they exhaust quota. Ordinary responses with a future exhausted-quota reset preserve their original result and pause subsequent requests. The overlay, Checks, and mutation rate-limit feedback use the exact Credential\u2019s longest active deadline even while offline. Mutation alerts show the deadline in local time. Cancellation preserves received quota evidence and permits a validated page to settle only its admitted cooldown generation. Cancelled loads cannot publish rows. Clone catalogs preserve completed rows, the original load failure, and the applicable retry deadline after temporary failures or offline admission. A Keychain read failure makes rows read-only until the picker is reopened. Its notice keeps an access rejection's explanation. An invalid stored Credential, confirmed removal, replacement, or access rejection discards those rows. The picker distinguishes access rejection and invalid, removed, or replaced Credentials from incomplete loads. Catalog selection uses the exact Forge Account ID even when visible names collide. Clone destinations resolve to absolute paths with literal folder-name spaces preserved and control and text-direction characters rejected. A path through a file reports an unusable parent. A missing destination requires affirmative consent to create only the final folder under an existing parent; Return approves and Esc cancels. Destination refusals are announced to VoiceOver. Destination normalization and both read-only checks run off the main actor. Both checks have a deadline. Spellings of one destination that differ only by a leading tilde, redundant separators, Unicode normalization, or letter case share one worker slot. A retry waits for that slot under its own deadline, while a retry after the running check passed its deadline, or any check at gate saturation, reports busy. A destination that disappears after the recheck is refused before Git runs. A write is refused while another clone uses the same repository folder under any case or normalization variant. Cancellation or late results cannot submit an outdated destination. Writes start only after a successful fresh check, and an admitted write delivers its result. Reject unsafe characters in both the input and resolved path. Verify failed empty catalogs before naming their Credential source, and include complete empty catalogs in account label disambiguation. Reopening the clone picker while one is open focuses that picker instead of replacing it.",
+      "invariant": "A Checks throttle preserves classification and registers only a future deadline for the same credential. An exhausted quota honors the applicable reset. With quota remaining, explicit Retry-After takes precedence, including zero for immediate manual retry. A GraphQL RATE_LIMITED response without Retry-After or secondary evidence honors a usable quota reset. Other confirmed throttles without a deadline use a fallback anchored to receipt. Elapsed deadlines never rearm. Rate limits and supersession from capability discovery stop the inspection. Shared status owns the live deadline. Partial steps survive a later page failure and explain when manual retry is possible. Authentication failures retain their classification and successful REST pages remain usable when they exhaust quota. Ordinary responses with a future exhausted-quota reset preserve their original result and pause subsequent requests. The overlay, Checks, and mutation rate-limit feedback use the exact Credential\u2019s longest active deadline even while offline. Mutation alerts show the deadline in local time. Cancellation preserves received quota evidence and permits a validated page to settle only its admitted cooldown generation. Cancelled loads cannot publish rows. Clone catalogs preserve completed rows, the original load failure, and the applicable retry deadline after temporary failures or offline admission. A Keychain read failure makes rows read-only until the picker is reopened. Its notice keeps the repository access failure and Settings guidance for both local and remote rejection. An invalid stored Credential, confirmed removal, replacement, or access rejection discards those rows. The picker distinguishes access rejection and invalid, removed, or replaced Credentials from incomplete loads. Catalog selection uses the exact Forge Account ID even when visible names collide. Clone destinations resolve to absolute paths with literal folder-name spaces preserved and control and text-direction characters rejected. A path through a file reports an unusable parent. A missing destination requires affirmative consent to create only the final folder under an existing parent; Return approves and Esc cancels. Destination refusals are announced to VoiceOver. Admission uses one lexical key throughout inspection and recheck. Named-home and filesystem resolution and both read-only checks run in bounded workers. Current-home, redundant separator, Unicode normalization, and letter case variants share a probe slot. A same-key retry may wait under its own deadline even at capacity. A request needing a new slot reports busy at capacity, and a retry reports busy as soon as the running check's timeout is delivered. Cancelled or expired retries remove their queued registrations, and outstanding filesystem calls keep their slots until they return. A destination that disappears after recheck, including a link whose target disappears, is refused before Git runs. Write reservations use directory identity and the volume's case behavior, including across aliases and creation of the approved destination folder. Cancellation or late results cannot submit an outdated destination. Writes start only after a successful fresh check, and an admitted write delivers its result. Reject unsafe characters in both the input and resolved path. Verify failed empty catalogs before naming their Credential source, and include complete empty catalogs in account label disambiguation. Reopening the clone picker while one is open focuses that picker instead of replacing it.",
       "rootCause": "A primary reset header can outlast a brief secondary throttle, but ignoring it for an ambiguous GraphQL throttle can cause repeated failed requests. A zero Retry-After can be misclassified as a permission failure. Capability fallback can consume control-flow errors, and independent reads can extend a cooldown after a step error is rendered.",
       "sourcePaths": [
         "Classes/Controllers/ForgeCredentialStore.swift",
@@ -4622,19 +4622,19 @@
           "source": "GitXTests/RepositoryPullRequestWorkflowAppTests.swift",
           "identifier": "GitXTests/RepositoryPullRequestWorkflowAppTests/testCloneDestinationRetryAfterCancellationWaitsForTheRunningCheck",
           "role": "failure",
-          "oracle": "Cancel a check while its worker is blocked and retry the same path. The retry waits without a slot or busy refusal, runs its own check after the first returns, and never overlaps it. A waiting retry times out on its own deadline and never starts a check."
+          "oracle": "Cancel a check while its worker is blocked and retry the same path. The retry waits without a slot or busy refusal, runs its own check after the first returns, and never overlaps it. A cancelled or expired retry removes its registration before the blocked worker returns and never starts a check."
         },
         {
           "source": "GitXTests/RepositoryPullRequestWorkflowAppTests.swift",
           "identifier": "GitXTests/RepositoryPullRequestWorkflowAppTests/testCloneDestinationKeyIgnoresSpellingButNotParentReferences",
           "role": "boundary",
-          "oracle": "Trailing, repeated, and dot separators, a home-relative path, NFD and NFC, and letter case map to one key, while a parent reference or another name does not. Other spellings and the recheck of a blocked folder wait for its single worker."
+          "oracle": "Trailing, repeated, and dot separators, a current-home-relative path, NFD and NFC, and letter case map to one key. A named home or parent reference stays lexical. Other spellings and the recheck of a blocked folder wait for its single worker."
         },
         {
           "source": "GitXTests/RepositoryPullRequestWorkflowAppTests.swift",
           "identifier": "GitXTests/RepositoryPullRequestWorkflowAppTests/testCloneExecutorRefusesADestinationRemovedAfterTheRecheck",
           "role": "failure",
-          "oracle": "Remove a rechecked folder before the write and require a destination-specific refusal without creating it. Replace it with a file and require the not-a-folder refusal. Git never runs."
+          "oracle": "Remove a rechecked folder before the write and require a destination-specific refusal without creating it. Replace it with a file and require the not-a-folder refusal. Repeat through a symlink. Git never runs."
         },
         {
           "source": "GitXTests/RepositoryPullRequestWorkflowAppTests.swift",
@@ -4646,19 +4646,37 @@
           "source": "GitXTests/RepositoryPullRequestWorkflowAppTests.swift",
           "identifier": "GitXTests/RepositoryPullRequestSheetAppTests/testCloneWriteGuardTreatsCaseAndNormalizationVariantsAsOneFolder",
           "role": "boundary",
-          "oracle": "While a write runs, refuse case, trailing-separator, and NFD spellings of its folder. Another folder proceeds, and the folder is free under any spelling once the write delivers."
+          "oracle": "While a write runs, refuse aliases for the same physical folder including a symlink, case and Unicode variants supported by the fixture volume. Another folder proceeds, and the first folder is free once the write delivers."
         },
         {
           "source": "GitXTests/RepositoryPullRequestWorkflowAppTests.swift",
           "identifier": "GitXTests/RepositoryPullRequestSheetAppTests/testKeychainReadFailureKeepsAnAccessRejectionExplanation",
           "role": "failure",
-          "oracle": "A rejected account with no rows and a Keychain read failure explains both in its picker notice and in the unavailable alert, keeps the read-only title, and disables Clone."
+          "oracle": "A rejected account with no rows and a Keychain read failure explains both failures in its picker notice and unavailable alert without assigning the failure to GitHub, keeps the read-only title, and disables Clone."
+        },
+        {
+          "source": "GitXTests/RepositoryPullRequestWorkflowAppTests.swift",
+          "identifier": "GitXTests/RepositoryPullRequestWorkflowAppTests/testCloneRetryUsesTheInspectionKeyWhileAStandardizedRecheckRuns",
+          "role": "failure",
+          "oracle": "Block the standardized recheck, cancel it, and retry the unchanged path containing a parent reference. Require a queued retry, then one filesystem worker at a time."
+        },
+        {
+          "source": "GitXTests/RepositoryPullRequestWorkflowAppTests.swift",
+          "identifier": "GitXTests/RepositoryPullRequestSheetAppTests/testCloneWriteReservationUsesTheVolumeCasePolicy",
+          "role": "boundary",
+          "oracle": "Use the same repository and two missing destination names differing by case. Require disjoint reservations for a case-sensitive volume and overlapping reservations for case-insensitive and unknown volumes."
+        },
+        {
+          "source": "GitXTests/RepositoryPullRequestWorkflowAppTests.swift",
+          "identifier": "GitXTests/RepositoryPullRequestSheetAppTests/testCloneWriteReservationSurvivesApprovedFolderCreation",
+          "role": "boundary",
+          "oracle": "Build the approved plan while its folder is missing. Create the folder, recheck it, and require the plans to reserve the same location even though the later plan also has a directory identity."
         },
         {
           "source": "GitXTests/RepositoryPullRequestWorkflowAppTests.swift",
           "identifier": "GitXTests/RepositoryPullRequestSheetAppTests/testReopeningTheClonePickerFocusesTheOpenPicker",
           "role": "failure",
-          "oracle": "Present the picker twice. The second request loads no catalog and keeps the single open picker, whose Cancel still works. After it closes, a new picker loads."
+          "oracle": "Present the picker twice. Give another window keyboard focus, then present again. The original picker becomes key, its Cancel still works, and no catalog loads. After it closes, a new picker loads."
         }
       ]
     },
