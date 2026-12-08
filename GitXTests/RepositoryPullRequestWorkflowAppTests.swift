@@ -925,56 +925,66 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
         }
 
         calls.blockNextCall()
-        let cancelled = Task { try await probe.inspect(path) }
+        let cancelled = startCloneProbe("The cancelled inspection finishes") { try await probe.inspect(path) }
+        defer { cancelled.task.cancel() }
         let entered = expectation(for: NSPredicate { _, _ in calls.started == 1 }, evaluatedWith: nil)
-        await fulfillment(of: [entered], timeout: 10)
-        cancelled.cancel()
+        try await waitForCloneProbeExpectations([entered])
+        cancelled.task.cancel()
+        try await waitForCloneProbeExpectations([cancelled.finished])
         do {
-            _ = try await cancelled.value
+            _ = try await cancelled.task.value
             XCTFail("Cancellation must end the wait before the worker returns")
         } catch {
             XCTAssertTrue(error is CancellationError)
         }
 
         // The slow call has not reached its deadline, so a retry waits for it instead of reporting busy.
-        let retry = Task { try await probe.inspect(path) }
+        let retry = startCloneProbe("The retry after cancellation finishes after worker release") { try await probe.inspect(path) }
+        defer { retry.task.cancel() }
         let queued = expectation(for: NSPredicate { _, _ in gate.queuedCount == 1 }, evaluatedWith: nil)
-        await fulfillment(of: [queued], timeout: 10)
+        try await waitForCloneProbeExpectations([queued])
         XCTAssertEqual(gate.outstandingCount, 1, "A waiting retry holds no worker")
         XCTAssertEqual(calls.started, 1)
         calls.releaseBlockedCall()
-        let retried = try await retry.value
+        try await waitForCloneProbeExpectations([retry.finished])
+        let retried = try await retry.task.value
         XCTAssertEqual(retried.availability, .existingDirectory)
         XCTAssertEqual(calls.started, 2, "The retry runs its own check after the earlier one returns")
         XCTAssertEqual(calls.maximumConcurrent, 1)
         XCTAssertEqual(gate.queuedCount, 0)
         let drained = expectation(for: NSPredicate { _, _ in gate.outstandingCount == 0 }, evaluatedWith: nil)
-        await fulfillment(of: [drained], timeout: 10)
+        try await waitForCloneProbeExpectations([drained])
 
         // A waiting retry still has its own deadline and reports a timeout, not busy.
         calls.blockNextCall()
-        let blocked = Task { try await probe.inspect(path) }
+        let blocked = startCloneProbe("The second cancelled inspection finishes") { try await probe.inspect(path) }
+        defer { blocked.task.cancel() }
         let blockedEntered = expectation(for: NSPredicate { _, _ in calls.started == 3 }, evaluatedWith: nil)
-        await fulfillment(of: [blockedEntered], timeout: 10)
-        blocked.cancel()
-        _ = try? await blocked.value
-        let waiting = Task { try await probe.inspect(path) }
+        try await waitForCloneProbeExpectations([blockedEntered])
+        blocked.task.cancel()
+        try await waitForCloneProbeExpectations([blocked.finished])
+        _ = try? await blocked.task.value
+        let waiting = startCloneProbe("The expired queued retry finishes") { try await probe.inspect(path) }
+        defer { waiting.task.cancel() }
         let waitingQueued = expectation(for: NSPredicate { _, _ in gate.queuedCount == 1 }, evaluatedWith: nil)
-        await fulfillment(of: [waitingQueued], timeout: 10)
-        let cancelledRetry = Task { try await probe.inspect(path) }
+        try await waitForCloneProbeExpectations([waitingQueued])
+        let cancelledRetry = startCloneProbe("The cancelled queued retry finishes") { try await probe.inspect(path) }
+        defer { cancelledRetry.task.cancel() }
         let bothQueued = expectation(for: NSPredicate { _, _ in gate.queuedCount == 2 }, evaluatedWith: nil)
-        await fulfillment(of: [bothQueued], timeout: 10)
-        cancelledRetry.cancel()
+        try await waitForCloneProbeExpectations([bothQueued])
+        cancelledRetry.task.cancel()
+        try await waitForCloneProbeExpectations([cancelledRetry.finished])
         do {
-            _ = try await cancelledRetry.value
+            _ = try await cancelledRetry.task.value
             XCTFail("Expected cancellation to end the queued retry")
         } catch {
             XCTAssertTrue(error is CancellationError)
         }
         XCTAssertEqual(gate.queuedCount, 1, "A cancelled retry drops its registration while the worker is blocked")
         deadlines.expireAll()
+        try await waitForCloneProbeExpectations([waiting.finished])
         do {
-            _ = try await waiting.value
+            _ = try await waiting.task.value
             XCTFail("Expected the waiting retry to time out")
         } catch {
             XCTAssertEqual(error as? GitX.RepositoryForgeCloneError, .destinationCheckTimedOut)
@@ -983,7 +993,7 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
         XCTAssertEqual(gate.outstandingCount, 1, "The running call still owns its slot")
         calls.releaseBlockedCall()
         let drainedAgain = expectation(for: NSPredicate { _, _ in gate.outstandingCount == 0 && gate.queuedCount == 0 }, evaluatedWith: nil)
-        await fulfillment(of: [drainedAgain], timeout: 10)
+        try await waitForCloneProbeExpectations([drainedAgain])
         XCTAssertEqual(calls.started, 3, "A retry that stopped waiting never starts a check")
         XCTAssertEqual(calls.maximumConcurrent, 1)
     }
@@ -1000,6 +1010,7 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
         XCTAssertTrue(Key(path: "~root/Projects").value.hasPrefix("~root/"), "Admission leaves named homes unresolved")
         XCTAssertNotEqual(Key(path: "/Volumes/NAS/link/../Café"), canonical, "Resolving .. requires the filesystem")
         XCTAssertNotEqual(Key(path: "/Volumes/NAS/Cafe"), canonical)
+        XCTAssertEqual(Key(path: "/Volumes/NAS/\u{0301}Projects"), Key(path: "/Volumes/NAS/./\u{0301}Projects"))
 
         let fixture = try PullRequestAppFixture()
         let request = try ForgeCloneRequest(accountID: fixture.accountID, repository: fixture.repository, relationship: .owned, transport: .https)
@@ -1015,21 +1026,29 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
             calls.enter()
             return .existingDirectory
         }
-        let first = Task { try await probe.inspect(GitX.RepositoryForgeClonePath(folder.path)) }
+        let first = startCloneProbe("The original inspection finishes after worker release") {
+            try await probe.inspect(GitX.RepositoryForgeClonePath(folder.path))
+        }
+        defer { first.task.cancel() }
         let entered = expectation(for: NSPredicate { _, _ in calls.started == 1 }, evaluatedWith: nil)
-        await fulfillment(of: [entered], timeout: 10)
-        let respelled = Task { try await probe.inspect(GitX.RepositoryForgeClonePath(root.path + "/Cafe\u{0301}/")) }
+        try await waitForCloneProbeExpectations([entered])
+        let respelled = startCloneProbe("The equivalent-path inspection finishes after worker release") {
+            try await probe.inspect(GitX.RepositoryForgeClonePath(root.path + "/Cafe\u{0301}/"))
+        }
+        defer { respelled.task.cancel() }
         let choice = try GitX.RepositoryForgeCloneChoice(
             request: request, destinationDirectory: folder
         )
-        let recheck = Task { try await probe.recheck(choice) }
+        let recheck = startCloneProbe("The equivalent-path recheck finishes after worker release") { try await probe.recheck(choice) }
+        defer { recheck.task.cancel() }
         let queued = expectation(for: NSPredicate { _, _ in gate.queuedCount == 2 }, evaluatedWith: nil)
-        await fulfillment(of: [queued], timeout: 10)
+        try await waitForCloneProbeExpectations([queued])
         XCTAssertEqual(gate.outstandingCount, 1, "Other spellings of one folder wait for its worker")
         calls.releaseBlockedCall()
-        _ = try await first.value
-        _ = try await respelled.value
-        _ = try await recheck.value
+        try await waitForCloneProbeExpectations([first.finished, respelled.finished, recheck.finished])
+        _ = try await first.task.value
+        _ = try await respelled.task.value
+        _ = try await recheck.task.value
         XCTAssertEqual(calls.started, 3)
         XCTAssertEqual(calls.maximumConcurrent, 1)
     }
@@ -1052,26 +1071,56 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
             calls.enter()
             return .existingDirectory
         }
-        let inspected = try await probe.inspect(input)
+        let inspection = startCloneProbe("The inspection before the standardized recheck finishes") { try await probe.inspect(input) }
+        defer { inspection.task.cancel() }
+        try await waitForCloneProbeExpectations([inspection.finished])
+        let inspected = try await inspection.task.value
         XCTAssertNotEqual(inspected.destination.url.path, input.value)
         let choice = GitX.RepositoryForgeCloneChoice(request: request, destination: inspected.destination)
         calls.blockNextCall()
-        let recheck = Task { try await probe.recheck(choice) }
+        let recheck = startCloneProbe("The cancelled standardized recheck finishes") { try await probe.recheck(choice) }
+        defer { recheck.task.cancel() }
         let entered = expectation(for: NSPredicate { _, _ in calls.started == 2 }, evaluatedWith: nil)
-        await fulfillment(of: [entered], timeout: 10)
-        recheck.cancel()
-        _ = try? await recheck.value
+        try await waitForCloneProbeExpectations([entered])
+        recheck.task.cancel()
+        try await waitForCloneProbeExpectations([recheck.finished])
+        _ = try? await recheck.task.value
         // The inspection's old deadline cannot mark the later worker busy.
         deadlines.expireNext()
 
-        let retry = Task { try await probe.inspect(input) }
+        let retry = startCloneProbe("The retry after standardized recheck finishes after worker release") { try await probe.inspect(input) }
+        defer { retry.task.cancel() }
         let queued = expectation(for: NSPredicate { _, _ in gate.queuedCount == 1 }, evaluatedWith: nil)
-        await fulfillment(of: [queued], timeout: 3)
+        try await waitForCloneProbeExpectations([queued], timeout: 3)
         calls.releaseBlockedCall()
-        let result = try await retry.value
+        try await waitForCloneProbeExpectations([retry.finished])
+        let result = try await retry.task.value
         XCTAssertEqual(result.availability, .existingDirectory)
         XCTAssertEqual(calls.started, 3)
         XCTAssertEqual(calls.maximumConcurrent, 1)
+    }
+
+    private func startCloneProbe<Value: Sendable>(
+        _ description: String,
+        operation: @escaping @Sendable () async throws -> Value
+    ) -> (task: Task<Value, Error>, finished: XCTestExpectation) {
+        let finished = XCTestExpectation(description: description)
+        let task = Task {
+            defer { finished.fulfill() }
+            return try await operation()
+        }
+        return (task, finished)
+    }
+
+    private func waitForCloneProbeExpectations(
+        _ expectations: [XCTestExpectation],
+        timeout: TimeInterval = 10,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws {
+        let result = await XCTWaiter.fulfillment(of: expectations, timeout: timeout)
+        let descriptions = expectations.map(\.expectationDescription).joined(separator: ", ")
+        _ = try XCTUnwrap(result == .completed ? true : nil, "Waiting for \(descriptions) ended with \(result)", file: file, line: line)
     }
 
     func testCloneCatalogExcludesStarredAndURLChoiceIsExact() throws {
