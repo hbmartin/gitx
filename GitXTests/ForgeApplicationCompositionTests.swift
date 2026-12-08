@@ -4,7 +4,7 @@ import XCTest
 
 final class ForgeApplicationCompositionTests: XCTestCase {
     func testLazyDraftCleanupPreservesNewerEditsBeforeDeletingTheExactSnapshot() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("LazyDraftCompletion-\(UUID().uuidString)", isDirectory: true)
+        let root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("LazyDraftCompletion-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let defaults = try makeDefaults()
         let cleaner = ForgeRepositoryBindingAccountCleaner(userDefaults: defaults)
@@ -45,7 +45,7 @@ final class ForgeApplicationCompositionTests: XCTestCase {
     }
 
     func testOverlayLoaderPreparesCredentialFreeGitHubBindingWithPublicAccessAndSharedBudget() async throws {
-        let root = FileManager.default.temporaryDirectory
+        let root = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("ForgePublicOverlayComposition-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let defaults = try makeDefaults()
@@ -114,7 +114,7 @@ final class ForgeApplicationCompositionTests: XCTestCase {
     }
 
     func testDefaultRefreshCoordinatorDiscoversAuthenticatedBoundRepository() async throws {
-        let root = FileManager.default.temporaryDirectory
+        let root = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("ForgeBoundRefreshComposition-\(UUID().uuidString)", isDirectory: true)
         addTeardownBlock {
             try? FileManager.default.removeItem(at: root)
@@ -177,7 +177,7 @@ final class ForgeApplicationCompositionTests: XCTestCase {
     }
 
     func testForgeServicesAreLazyCoalescedAndEntirelyOffMainThread() async throws {
-        let root = FileManager.default.temporaryDirectory
+        let root = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("ForgeApplicationCompositionTests-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let defaults = try makeDefaults()
@@ -215,7 +215,7 @@ final class ForgeApplicationCompositionTests: XCTestCase {
     }
 
     func testDefaultFactoryHonorsApplicationSupportAndExplicitTestStorage() async throws {
-        let applicationSupport = FileManager.default.temporaryDirectory
+        let applicationSupport = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("ForgeApplicationDefaultFactoryTests-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: applicationSupport) }
         let defaults = try makeDefaults()
@@ -326,7 +326,7 @@ final class ForgeApplicationCompositionTests: XCTestCase {
     }
 
     func testDefaultLoaderEvaluatesLatestAvatarPreferenceWhenServicesStart() async throws {
-        let applicationSupport = FileManager.default.temporaryDirectory
+        let applicationSupport = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("ForgeApplicationPreferenceTiming-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: applicationSupport) }
         let defaults = try makeDefaults()
@@ -362,7 +362,7 @@ final class ForgeApplicationCompositionTests: XCTestCase {
     }
 
     func testFailedLazyInitializationCanRetryWithoutPublishingPartialServices() async throws {
-        let root = FileManager.default.temporaryDirectory
+        let root = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("ForgeApplicationCompositionRetryTests-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let defaults = try makeDefaults()
@@ -446,7 +446,7 @@ final class ForgeApplicationCompositionTests: XCTestCase {
         }
 
         func testExplicitCompositionStartupSucceedsWithIsolatedStorageAndRemainsAvailable() async throws {
-            let root = FileManager.default.temporaryDirectory
+            let root = GitXTestGitEnvironment.temporaryDirectory
                 .appendingPathComponent("ForgeExplicitCompositionStartup-\(UUID().uuidString)", isDirectory: true)
             let key = "GITX_UITEST_FORGE_STORAGE_ROOT"
             let originalStorage = getenv(key).map { String(cString: $0) }
@@ -487,7 +487,7 @@ final class ForgeApplicationCompositionTests: XCTestCase {
     #endif
 
     func testFactoryComposesCacheDurableAndRecoveryCopyRetentionAtDeterministicClock() async throws {
-        let root = FileManager.default.temporaryDirectory
+        let root = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("ForgeApplicationRetentionTests-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let configuration = ForgeSQLiteConfiguration(
@@ -567,7 +567,7 @@ final class ForgeApplicationCompositionTests: XCTestCase {
     }
 
     func testRecoverySalvagesOnlyDurableRecordsAndKeepsDiagnosticCopy() async throws {
-        let root = FileManager.default.temporaryDirectory
+        let root = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("ForgeApplicationDurableSalvageTests-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let sourceConfiguration = ForgeSQLiteConfiguration(
@@ -634,7 +634,7 @@ final class ForgeApplicationCompositionTests: XCTestCase {
     }
 
     func testResetPreservesAccountsAndBindingsWhileClearingDatabaseAndTrustedOrigins() async throws {
-        let root = FileManager.default.temporaryDirectory
+        let root = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("ForgeApplicationResetTests-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let defaults = try makeDefaults()
@@ -717,7 +717,7 @@ final class ForgeApplicationCompositionTests: XCTestCase {
     }
 
     func testNotNowIsSessionLocalAndRecoveryPresentationPinsEveryAction() async throws {
-        let root = FileManager.default.temporaryDirectory
+        let root = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("ForgeApplicationNotNowTests-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -787,7 +787,7 @@ final class ForgeApplicationCompositionTests: XCTestCase {
     }
 
     func testConcurrentResetsSerializeAndNeverRepublishAClosedDatabase() async throws {
-        let root = FileManager.default.temporaryDirectory
+        let root = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("ForgeApplicationSerializedResetTests-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let defaults = try makeDefaults()
@@ -843,7 +843,7 @@ final class ForgeApplicationCompositionTests: XCTestCase {
     }
 
     func testLazyMaintenanceExpiresRecordsDuringLongRunningSession() async throws {
-        let root = FileManager.default.temporaryDirectory
+        let root = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("ForgeApplicationLazyMaintenanceTests-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let defaults = try makeDefaults()
@@ -898,7 +898,7 @@ final class ForgeApplicationCompositionTests: XCTestCase {
     }
 
     func testSQLiteRecoveryKeepsAccountsKeychainAndRemovalAvailableWithoutCLIFallback() async throws {
-        let root = FileManager.default.temporaryDirectory
+        let root = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("ForgeApplicationRecoveryCompositionTests-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -965,7 +965,7 @@ final class ForgeApplicationCompositionTests: XCTestCase {
     }
 
     func testDeferredAccountCleanupReplaysIntoRecoveredDatabaseBeforePublishingServices() async throws {
-        let root = FileManager.default.temporaryDirectory
+        let root = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("ForgeApplicationCleanupReplayTests-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let defaults = try makeDefaults()
@@ -1083,7 +1083,7 @@ final class ForgeApplicationCompositionTests: XCTestCase {
     }
 
     func testDeferredCleanupCoalescesRecoveryCopiesSortsAccountsAndRejectsUnknownVersions() async throws {
-        let root = FileManager.default.temporaryDirectory
+        let root = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("ForgeDeferredCleanupEdgeTests-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let forge = try ForgeIdentity(kind: .github, origin: ForgeOrigin(host: "github.com"))
@@ -1151,7 +1151,7 @@ final class ForgeApplicationCompositionTests: XCTestCase {
     }
 
     func testFactoryInstallsSQLiteAvatarPersistenceAndRemovalDeletesExclusiveOwnerData() async throws {
-        let root = FileManager.default.temporaryDirectory
+        let root = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("ForgeApplicationAvatarComposition-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let defaults = try makeDefaults()
@@ -1228,7 +1228,7 @@ final class ForgeApplicationCompositionTests: XCTestCase {
     }
 
     func testRecoveryLoaderReportsUnavailableOperationsWithoutCoordinatorAndUsesDefaultPolicies() async throws {
-        let root = FileManager.default.temporaryDirectory
+        let root = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("ForgeRecoveryUnavailableTests-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let defaults = try makeDefaults()
@@ -1309,7 +1309,7 @@ final class ForgeApplicationCompositionTests: XCTestCase {
     }
 
     func testFactoryAutomaticallySalvagesDurableRecordsFromANewerConsistentSchema() async throws {
-        let root = FileManager.default.temporaryDirectory
+        let root = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("ForgeAutomaticRecoveryTests-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let databaseURL = root.appendingPathComponent("Forge.sqlite3")
@@ -1375,7 +1375,7 @@ final class ForgeApplicationCompositionTests: XCTestCase {
     }
 
     func testRetryFailureDisablesForgeAndPeriodicRecoveryMaintenanceHandlesUnavailableStorage() async throws {
-        let root = FileManager.default.temporaryDirectory
+        let root = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("ForgeRetryFailureTests-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -1437,9 +1437,9 @@ final class ForgeApplicationCompositionTests: XCTestCase {
     }
 
     func testSuccessfulRetrySerializesServiceAccessAndReloadsRecoveredDurableState() async throws {
-        let root = FileManager.default.temporaryDirectory
+        let root = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("ForgeSuccessfulRetryTests-\(UUID().uuidString)", isDirectory: true)
-        let sourceRoot = FileManager.default.temporaryDirectory
+        let sourceRoot = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("ForgeSuccessfulRetrySource-\(UUID().uuidString)", isDirectory: true)
         defer {
             try? FileManager.default.removeItem(at: root)
@@ -1510,9 +1510,9 @@ final class ForgeApplicationCompositionTests: XCTestCase {
     }
 
     func testRecoveryCoordinatorClosesReplacementOnMaintenanceFailure() async throws {
-        let root = FileManager.default.temporaryDirectory
+        let root = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("ForgeRecoveryCleanupTests-\(UUID().uuidString)", isDirectory: true)
-        let sourceRoot = FileManager.default.temporaryDirectory
+        let sourceRoot = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("ForgeRecoveryCleanupSource-\(UUID().uuidString)", isDirectory: true)
         defer {
             try? FileManager.default.removeItem(at: root)
@@ -1547,7 +1547,7 @@ final class ForgeApplicationCompositionTests: XCTestCase {
     }
 
     func testResetFailureRetainsRecoveryStateAndDisablesTheSession() async throws {
-        let root = FileManager.default.temporaryDirectory
+        let root = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("ForgeResetFailureTests-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let defaults = try makeDefaults()
@@ -1600,7 +1600,7 @@ final class ForgeApplicationCompositionTests: XCTestCase {
     }
 
     func testServiceAndOverlayLoadsRejectAConcurrentSessionDisableAfterFactoryCompletion() async throws {
-        let root = FileManager.default.temporaryDirectory
+        let root = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("ForgeSessionDisableRaceTests-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let services = try await ForgeApplicationServiceFactory.make(

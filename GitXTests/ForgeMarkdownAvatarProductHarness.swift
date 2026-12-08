@@ -368,7 +368,7 @@
             guard let defaults = UserDefaults(suiteName: defaultsName) else {
                 return collaborationLifecycleFailure("create isolated user defaults")
             }
-            let root = FileManager.default.temporaryDirectory
+            let root = GitXTestGitEnvironment.temporaryDirectory
                 .appendingPathComponent("GitXCollaborationLifecycleHarness-\(UUID().uuidString)", isDirectory: true)
             let repositoryURL = root.appendingPathComponent("repository", isDirectory: true)
             defaults.removePersistentDomain(forName: defaultsName)
@@ -583,7 +583,7 @@
             let originalComposition = ApplicationComposition.shared
             let defaultsName = "GitXApplicationStartupFailureHarness-\(UUID().uuidString)"
             guard let defaults = UserDefaults(suiteName: defaultsName) else { return 0 }
-            let repositoryURL = FileManager.default.temporaryDirectory
+            let repositoryURL = GitXTestGitEnvironment.temporaryDirectory
                 .appendingPathComponent("GitXApplicationStartupFailureHarness-\(UUID().uuidString)", isDirectory: true)
             defaults.removePersistentDomain(forName: defaultsName)
             defer {
@@ -664,7 +664,7 @@
             let defaultsName = "GitXWindowRecoveryHarness-\(UUID().uuidString)"
             guard let defaults = UserDefaults(suiteName: defaultsName) else { return 0 }
             defaults.removePersistentDomain(forName: defaultsName)
-            let root = FileManager.default.temporaryDirectory
+            let root = GitXTestGitEnvironment.temporaryDirectory
                 .appendingPathComponent("GitXWindowRecoveryHarness-\(UUID().uuidString)", isDirectory: true)
             let forgeRoot = root.appendingPathComponent("Forge", isDirectory: true)
             let repositoryURL = root.appendingPathComponent("Repository", isDirectory: true)
@@ -862,7 +862,7 @@
             let originalPollingPreset = ApplicationSettings.attentionPollingPreset
             let originalAlertCategoryRawValues = ApplicationSettings.attentionAlertCategoryRawValues
             let originalAttentionViewStateData = ApplicationSettings.attentionViewStateData
-            let root = FileManager.default.temporaryDirectory
+            let root = GitXTestGitEnvironment.temporaryDirectory
                 .appendingPathComponent("GitXSidebarAttentionHarness-\(UUID().uuidString)", isDirectory: true)
             let repositoryURL = root.appendingPathComponent("repository", isDirectory: true)
             let defaultsName = "GitXSidebarAttentionHarness-\(UUID().uuidString)"
@@ -1278,7 +1278,7 @@
         }
 
         private static func sqliteBackingProof(avatarURL: ForgeAvatarURL) async -> Bool {
-            let directory = FileManager.default.temporaryDirectory
+            let directory = GitXTestGitEnvironment.temporaryDirectory
                 .appendingPathComponent("GitXAvatarHarness-\(UUID().uuidString)", isDirectory: true)
             do {
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -1574,7 +1574,7 @@
             repositoryIdentity: ForgeRepositoryIdentity,
             repositoryObject: PBGitRepository
         ) async throws -> Bool {
-            let root = FileManager.default.temporaryDirectory
+            let root = GitXTestGitEnvironment.temporaryDirectory
                 .appendingPathComponent("GitXAttentionEnrollmentFailure-\(UUID().uuidString)", isDirectory: true)
             let defaultsName = "GitXAttentionEnrollmentFailure-\(UUID().uuidString)"
             guard let defaults = UserDefaults(suiteName: defaultsName) else { return false }

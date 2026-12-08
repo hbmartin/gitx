@@ -569,7 +569,7 @@ import XCTest
         }
 
         init() throws {
-            directory = FileManager.default.temporaryDirectory
+            directory = GitXTestGitEnvironment.temporaryDirectory
                 .appendingPathComponent("GitX-M3-Diagnostic-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             _ = try Self.runGit(["init", "--quiet", "--initial-branch=main"], in: directory)

@@ -5,7 +5,7 @@ import XCTest
 @MainActor
 final class HistoryFileIdentityTests: XCTestCase {
     private func fixture(_ body: (URL) throws -> Void) throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("GitXHistoryIdentity-\(UUID().uuidString)")
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXHistoryIdentity-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         try GitXTestGitFixture.run(["init", "-q", "-b", "main"], in: directory)

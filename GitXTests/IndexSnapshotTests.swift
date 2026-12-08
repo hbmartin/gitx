@@ -78,7 +78,7 @@ final class IndexSnapshotTests: XCTestCase {
     }
 
     func testWorkingTreeOmitsRawUnsupportedPathsAndPreservesSideBadgesAndBinaryContents() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("GitXWorkingTreeBoundaries-\(UUID().uuidString)")
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXWorkingTreeBoundaries-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         var listing = Data([0x66, 0xFF, 0])
@@ -110,7 +110,7 @@ final class IndexSnapshotTests: XCTestCase {
     @MainActor
     func testWorkingTreeScanFailurePublishesNoInventedLeaves() {
         let repository = WorkingTreeRepository(listing: Data("ignored.txt\0".utf8),
-                                               directory: FileManager.default.temporaryDirectory, failsScan: true)
+                                               directory: GitXTestGitEnvironment.temporaryDirectory, failsScan: true)
         let tree = PBWorkingTree.root(for: repository)
 
         XCTAssertFalse(tree.leaf)
@@ -147,7 +147,7 @@ final class IndexSnapshotTests: XCTestCase {
         PBApplicationSettings.changedFilesOnly = true
         defer { PBApplicationSettings.changedFilesOnly = previous }
         for records in ["?? same.txt\0D  same.txt\0", "D  same.txt\0?? same.txt\0"] {
-            let repository = WorkingTreeRepository(listing: Data("same.txt\0".utf8), directory: FileManager.default.temporaryDirectory, statusData: Data(records.utf8))
+            let repository = WorkingTreeRepository(listing: Data("same.txt\0".utf8), directory: GitXTestGitEnvironment.temporaryDirectory, statusData: Data(records.utf8))
             let presentation = PBHistoryTreePresentation(repository: repository)
             let root = presentation.tree(for: PBUncommittedChanges(repository: repository))
             XCTAssertEqual(root.children.count, 1)

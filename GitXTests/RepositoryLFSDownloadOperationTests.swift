@@ -23,7 +23,7 @@ final class RepositoryLFSDownloadOperationTests: XCTestCase, @unchecked Sendable
     }
 
     private func prepareFixture() throws {
-        directory = FileManager.default.temporaryDirectory.appendingPathComponent("GitXLFSDownload-\(UUID().uuidString)")
+        directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXLFSDownload-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     }
 

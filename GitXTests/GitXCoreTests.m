@@ -1,3 +1,4 @@
+#import "GitXTestTemporaryDirectory.h"
 #import <XCTest/XCTest.h>
 #import <ObjectiveGit/GTCommit.h>
 #import <ObjectiveGit/GTEnumerator.h>
@@ -519,7 +520,7 @@ static NSUInteger PBBinaryVersionProbeCount;
 	self = [super init];
 	if (!self) return nil;
 
-	_path = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"GitXTests-%@", NSUUID.UUID.UUIDString]];
+	_path = [GitXTestTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"GitXTests-%@", NSUUID.UUID.UUIDString]];
 	if (![[NSFileManager defaultManager] createDirectoryAtPath:_path withIntermediateDirectories:YES attributes:nil error:error])
 		return nil;
 
@@ -726,7 +727,7 @@ static NSUInteger PBBinaryVersionProbeCount;
 - (void)testGitBinaryRejectsOldMalformedAndFailingExecutablesWithoutReplacingAcceptedPath
 {
 	NSString *originalPath = PBGitBinary.path;
-	NSURL *directory = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString]];
+	NSURL *directory = [NSURL fileURLWithPath:[GitXTestTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString]];
 	XCTAssertTrue([NSFileManager.defaultManager createDirectoryAtURL:directory withIntermediateDirectories:YES attributes:nil error:NULL]);
 	@try {
 		for (NSString *output in @[ @"git version 1.5.9", @"not a git version", @"git version 1.6.0", @"git version 2.50.1" ]) {
@@ -752,7 +753,7 @@ static NSUInteger PBBinaryVersionProbeCount;
 - (void)testGitBinaryDiscoveryPreservesLegitimateSpacesInExecutablePaths
 {
 	NSString *originalPath = PBGitBinary.path;
-	NSURL *directory = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString]];
+	NSURL *directory = [NSURL fileURLWithPath:[GitXTestTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString]];
 	XCTAssertTrue([NSFileManager.defaultManager createDirectoryAtURL:directory withIntermediateDirectories:YES attributes:nil error:NULL]);
 	@try {
 		for (NSString *name in @[ @"git ", @" git", @"git with spaces " ]) {
@@ -3041,7 +3042,7 @@ static NSUInteger PBBinaryVersionProbeCount;
 - (void)testRepositoryInitializationAndRemoteFailureErrors
 {
 	NSError *error = nil;
-	NSString *notARepository = [NSTemporaryDirectory() stringByAppendingPathComponent:
+	NSString *notARepository = [GitXTestTemporaryDirectory() stringByAppendingPathComponent:
 														   [NSString stringWithFormat:@"GitXNotARepository-%@", NSUUID.UUID.UUIDString]];
 	XCTAssertTrue([[NSFileManager defaultManager] createDirectoryAtPath:notARepository
 											withIntermediateDirectories:YES
@@ -3975,7 +3976,7 @@ static NSUInteger PBBinaryVersionProbeCount;
 	XCTAssertTrue([tree hasBinaryHeader:binaryHeader]);
 	XCTAssertTrue([tree hasBinaryAttributes]);
 
-	NSString *cachePath = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"GitXTreeCache-%@", NSUUID.UUID.UUIDString]];
+	NSString *cachePath = [GitXTestTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"GitXTreeCache-%@", NSUUID.UUID.UUIDString]];
 	unsigned char latin1Byte = 0xE9;
 	XCTAssertTrue([[NSData dataWithBytes:&latin1Byte length:1] writeToFile:cachePath atomically:YES]);
 	NSDate *modificationDate = [[NSFileManager defaultManager] attributesOfItemAtPath:cachePath error:nil][NSFileModificationDate];

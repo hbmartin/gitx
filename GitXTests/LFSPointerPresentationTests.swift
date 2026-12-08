@@ -33,7 +33,7 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
     }
 
     private func prepareFixture() throws {
-        directory = FileManager.default.temporaryDirectory.appendingPathComponent("GitXLFSPointer-\(UUID().uuidString)")
+        directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXLFSPointer-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try git(["init", "-q", "-b", "main"])
         try ".gitattributes".write(to: directory, contents: "*.bin filter=lfs diff=lfs merge=lfs -text\n*.png filter=lfs diff=lfs merge=lfs -text\n")
@@ -397,7 +397,7 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
 
     func testQuickLookExportOfAWorkingFileWritesItsStoredObjectAndRefusesOneNotDownloaded() throws {
         let (descriptor, _) = try exporter()
-        let parent = FileManager.default.temporaryDirectory.appendingPathComponent("GitXLFSExport-\(UUID().uuidString)")
+        let parent = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXLFSExport-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: parent) }
         func working(_ path: String) -> QuickLookExportDescriptor {
@@ -424,7 +424,7 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
 
     func testQuickLookExportRefusesContentThatIsNotDownloaded() throws {
         let (descriptor, revision) = try exporter()
-        let parent = FileManager.default.temporaryDirectory.appendingPathComponent("GitXLFSExport-\(UUID().uuidString)")
+        let parent = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXLFSExport-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: parent) }
 
@@ -453,7 +453,7 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
 
     func testQuickLookExportWritesStoredObjectsAndUntrackedPointerText() throws {
         let (descriptor, revision) = try exporter()
-        let parent = FileManager.default.temporaryDirectory.appendingPathComponent("GitXLFSExport-\(UUID().uuidString)")
+        let parent = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXLFSExport-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: parent) }
 

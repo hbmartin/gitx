@@ -369,7 +369,7 @@ final class GitXSwiftFeatureTests: XCTestCase {
             imp_removeBlock(replacementFactory)
         }
 
-        PBTerminalUtil.runCommand("", inDirectory: FileManager.default.temporaryDirectory)
+        PBTerminalUtil.runCommand("", inDirectory: GitXTestGitEnvironment.temporaryDirectory)
 
         XCTAssertEqual(lookedUp, ["com.googlecode.iterm2", "com.apple.Terminal"])
     }
@@ -799,7 +799,7 @@ final class GitXSwiftFeatureTests: XCTestCase {
     }
 
     private func withTemporaryDirectory(_ body: (URL) throws -> Void) throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("gitx-tests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -1719,7 +1719,7 @@ final class GitXSwiftFeatureTests: XCTestCase {
         PBApplicationSettings.terminalInitialCommand = "git status"
         PBApplicationSettings.customTerminalExecutable = "/usr/bin/true"
         PBApplicationSettings.customTerminalArguments = "--cwd '{directory}' --command \"{command}\""
-        let directory = FileManager.default.temporaryDirectory
+        let directory = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("GitX terminal repository \(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -1763,7 +1763,7 @@ final class GitXSwiftFeatureTests: XCTestCase {
     func testRaycastManagedScriptsInstallUpdateAndRemove() throws {
         let restoreDirectory = preservePersistentDefault(forKey: "PBRaycastScriptsDirectory")
         defer { restoreDirectory() }
-        let directory = FileManager.default.temporaryDirectory
+        let directory = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("GitXRaycast-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         PBApplicationSettings.raycastScriptsDirectory = directory.path
@@ -1974,7 +1974,7 @@ final class GitXSwiftFeatureTests: XCTestCase {
     func testRaycastManagedScriptRemovalAcceptsLineEndingOnlyChanges() throws {
         let restoreDirectory = preservePersistentDefault(forKey: "PBRaycastScriptsDirectory")
         defer { restoreDirectory() }
-        let directory = FileManager.default.temporaryDirectory
+        let directory = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("GitXRaycast-LineEndings-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         PBApplicationSettings.raycastScriptsDirectory = directory.path

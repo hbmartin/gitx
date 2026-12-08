@@ -415,7 +415,7 @@ final class SavedHistorySearchSheetTests: XCTestCase, @unchecked Sendable {
         _ = try store.save(name: "Ada", query: raw).get()
         _ = try store.save(name: "Needles", query: pickaxe).get()
         let original = Data([0xFF, 0x00, 0x7B])
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         var destination: ((URL?) -> Void)?
@@ -488,7 +488,7 @@ final class SavedHistorySearchSheetTests: XCTestCase, @unchecked Sendable {
         let save = try XCTUnwrap(button("GitX.SavedSearches.Save", in: other.attachedSheet?.contentView))
         XCTAssertFalse(save.isEnabled)
         XCTAssertFalse(manage.messageField.isHidden)
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let url = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }
 
         let recoveringStore = GitX.SavedHistorySearchStore(

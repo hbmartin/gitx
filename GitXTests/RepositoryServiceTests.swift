@@ -1048,7 +1048,7 @@ final class RepositoryForgeCoordinatorTests: XCTestCase {
             automaticallyStartsForgeServices: false
         ))
 
-        repositoryURL = FileManager.default.temporaryDirectory
+        repositoryURL = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("GitXRepositoryForge-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: repositoryURL, withIntermediateDirectories: true)
         try runGit(["init", "--quiet", "--initial-branch=main"])
@@ -1847,7 +1847,7 @@ final class RepositoryForgeCoordinatorTests: XCTestCase {
 
     func testLinkedWorktreeConfigurationRevisionIncludesRelativeCommonDirectory() throws {
         try addRemote("origin", url: "https://github.com/acme/widgets.git")
-        let linkedURL = FileManager.default.temporaryDirectory
+        let linkedURL = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("GitXRepositoryForgeLinked-\(UUID().uuidString)", isDirectory: true)
         try runGit(["worktree", "add", "--quiet", "-b", "linked", linkedURL.path])
         defer {
@@ -2083,7 +2083,7 @@ final class RepositoryIgnoreCharacterizationTests: XCTestCase, @unchecked Sendab
         try super.setUpWithError()
         // swift6-safety-justification: App-hosted XCTest invokes setup on the main thread, where this repository fixture is confined.
         try MainActor.assumeIsolated {
-            repositoryURL = FileManager.default.temporaryDirectory
+            repositoryURL = GitXTestGitEnvironment.temporaryDirectory
                 .appendingPathComponent("GitXRepositoryIgnore-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: repositoryURL, withIntermediateDirectories: true)
             try runGit(["init", "--quiet", "--initial-branch=main"])

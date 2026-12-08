@@ -633,6 +633,69 @@ def verification_artifact_root(root=ROOT):
     return root / config["artifactRoot"]
 
 
+@contextlib.contextmanager
+def local_verification_storage(root=ROOT, *, scratch=True):
+    root = pathlib.Path(root).resolve()
+    profile = root / "artifacts/verification.local.json"
+    if not profile.is_file():
+        yield
+        return
+
+    settings = json.loads(profile.read_text())
+    configured = settings.get("volume") if isinstance(settings, dict) else None
+    if not isinstance(configured, str) or not pathlib.Path(configured).is_absolute():
+        raise ValueError(f"Set an absolute volume path in {profile}.")
+    volume = pathlib.Path(configured).resolve()
+    if not volume.is_mount():
+        raise ValueError(f"Mount {configured} before running GitX verification.")
+    device = volume.stat().st_dev
+
+    def verify_path(path):
+        path = (root / pathlib.Path(path).expanduser()).resolve()
+        existing = next(candidate for candidate in (path, *path.parents) if candidate.exists())
+        if not path.is_relative_to(volume) or existing.stat().st_dev != device:
+            raise ValueError(f"GitX verification path {path} must be on {volume}.")
+        return path
+
+    cache = volume / "Caches/GitX"
+    cache_root = verify_path(os.environ.get("GITX_VERIFICATION_CACHE_ROOT") or cache / "Verification")
+    environment = {"GITX_VERIFICATION_CACHE_ROOT": str(cache_root)}
+    for path in (root, verification_artifact_root(root), root / "build", LOCK_ROOT, native_fallback_root(root)):
+        verify_path(path)
+    for variable in ("GITX_DERIVED_DATA", "GITX_SWIFTPM_BUILD_ROOT", "GITX_SOURCE_PACKAGE_CACHE",
+                     "GITX_UITEST_FORGE_STORAGE_ROOT", "TEST_RUNNER_GITX_UITEST_FORGE_STORAGE_ROOT"):
+        if os.environ.get(variable):
+            verify_path(os.environ[variable])
+
+    if scratch:
+        tools_root = verify_path(cache / "tmp")
+        fixtures_root = verify_path(cache / "TestScratch")
+        tools_root.mkdir(parents=True, exist_ok=True)
+        fixtures_root.mkdir(parents=True, exist_ok=True)
+        environment["TMPDIR"] = tempfile.mkdtemp(prefix="v.", dir=tools_root) + "/"
+        environment["GITX_TEST_FIXTURE_STORAGE_ROOT"] = str(fixtures_root)
+        fixture_directory = tempfile.mkdtemp(prefix="v.", dir=fixtures_root) + "/"
+        environment["GITX_TEST_SCRATCH_ROOT"] = fixture_directory
+        environment["TEST_RUNNER_GITX_TEST_SCRATCH_ROOT"] = fixture_directory
+        print(f"GitX verification scratch is on {volume}. XCTest fixtures are in "
+              f"{fixture_directory}", file=sys.stderr, flush=True)
+
+    previous = {key: os.environ.get(key) for key in environment}
+    previous_tempdir = tempfile.tempdir
+    os.environ.update(environment)
+    if scratch:
+        tempfile.tempdir = environment["TMPDIR"]
+    try:
+        yield
+    finally:
+        tempfile.tempdir = previous_tempdir
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
 class ResourceDefinitionError(ValueError):
     def __init__(self, message, category="resource-definition-unavailable"):
         self.category = category
@@ -3584,9 +3647,13 @@ def main():
     args = parser.parse_args()
     try:
         if args.command == "guard":
-            return guard(args.entry, args.arguments)
+            if args.arguments in (["--help"], ["-h"], ["--version"]):
+                return guard(args.entry, args.arguments)
+            with local_verification_storage(pathlib.Path(args.entry).resolve().parent.parent):
+                return guard(args.entry, args.arguments)
         if args.command == "paths":
-            print(json.dumps(cache_paths(configuration=args.configuration, instrumentation=args.instrumentation)))
+            with local_verification_storage(scratch=False):
+                print(json.dumps(cache_paths(configuration=args.configuration, instrumentation=args.instrumentation)))
         if args.command == "coverage-mode":
             print("atomic" if uses_atomic_coverage(args.arguments) else "unchanged")
         if args.command == "run":

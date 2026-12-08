@@ -227,7 +227,7 @@ final class StagingDiffPaneControllerTests: XCTestCase, @unchecked Sendable {
         }
 
         func testImageReaderPreservesRegularSymlinksAndTracksChangedContent() throws {
-            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: root) }
             let file = root.appendingPathComponent("target")
@@ -248,7 +248,7 @@ final class StagingDiffPaneControllerTests: XCTestCase, @unchecked Sendable {
         }
 
         func testImageReaderResolvesRelativeSymlinkComponentsAndCapturesTheirIdentity() throws {
-            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             let directory = root.appendingPathComponent("nested")
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: root) }
@@ -266,7 +266,7 @@ final class StagingDiffPaneControllerTests: XCTestCase, @unchecked Sendable {
         }
 
         func testImageReaderRejectsAncestorReplacementEvenWhenTheFileRemainsIdentical() throws {
-            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             let directory = root.appendingPathComponent("images")
             let renamed = root.appendingPathComponent("moved-images")
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -286,7 +286,7 @@ final class StagingDiffPaneControllerTests: XCTestCase, @unchecked Sendable {
         }
 
         func testImageReaderMaintainsContentIdentityUnderCachePressure() throws {
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: directory) }
             let first = directory.appendingPathComponent("first.png")
@@ -304,7 +304,7 @@ final class StagingDiffPaneControllerTests: XCTestCase, @unchecked Sendable {
         }
 
         func testImageDefaultBudgetAcceptsSlowReadsAndStillHasAFiniteLimit() throws {
-            let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let file = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             try Data("image".utf8).write(to: file)
             defer { try? FileManager.default.removeItem(at: file) }
             XCTAssertEqual(try PBStagingImageReaderTestHarness.readDefault(url: file, elapsedDuringRead: 3), Data("image".utf8))
@@ -312,7 +312,7 @@ final class StagingDiffPaneControllerTests: XCTestCase, @unchecked Sendable {
         }
 
         func testImageReaderRefusesDevicesFIFOsLimitsCancellationAndReplacement() throws {
-            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: root) }
             let file = root.appendingPathComponent("image.png")
@@ -349,7 +349,7 @@ final class StagingDiffPaneControllerTests: XCTestCase, @unchecked Sendable {
 
     #if DEBUG
         private func snapshotFixture(_ body: (URL, LifetimeRepository, PBChangedFile) async throws -> Void) async throws {
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             fixtureDirectories.append(directory)
             try Data("contents\n".utf8).write(to: directory.appendingPathComponent("selected.txt"))
@@ -468,7 +468,7 @@ final class StagingDiffPaneControllerTests: XCTestCase, @unchecked Sendable {
         }
 
         func testBoundedDrainRetainsFixtureUntilQueuesFinish() async throws {
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             fixtureDirectories.append(directory)
             let entered = expectation(description: "diff producer blocked")
@@ -789,7 +789,7 @@ final class StagingDiffPaneControllerTests: XCTestCase, @unchecked Sendable {
         }
 
         func testDiscardCaptureBoundsSelectedPathBatchesAndPreservesRawFallback() async throws {
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: directory) }
             let repository = LifetimeRepository(directory: directory, onDeinit: {})
@@ -844,7 +844,7 @@ final class StagingDiffPaneControllerTests: XCTestCase, @unchecked Sendable {
         }
 
         func testDiscardRevalidationUsesInjectedByteRunnerAndBatchesStatusFor300Files() async throws {
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: directory) }
             let paths = (0 ..< 300).map { "selected-\($0).txt" }
@@ -981,7 +981,7 @@ final class StagingDiffPaneControllerTests: XCTestCase, @unchecked Sendable {
     }
 
     func testUnsupportedUntrackedObjectShowsAReadOnlyFailureWithoutReadingIt() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         fixtureDirectories.append(directory)
         let path = "untracked-pipe.txt"

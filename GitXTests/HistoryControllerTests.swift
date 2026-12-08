@@ -1193,7 +1193,7 @@ final class HistoryControllerTests: XCTestCase, @unchecked Sendable {
         }
 
         init() throws {
-            let root = FileManager.default.temporaryDirectory
+            let root = GitXTestGitEnvironment.temporaryDirectory
                 .appendingPathComponent("GitXHistoryController-\(UUID().uuidString)")
             path = root.path
             remotePath = root.appendingPathExtension("remote.git").path
@@ -1307,7 +1307,7 @@ final class HistoryControllerTests: XCTestCase, @unchecked Sendable {
             // intentionally absent value.
             previousDetailIndex = UserDefaults.standard.object(forKey: Self.detailIndexKey)
             didCapturePreviousDetailIndex = true
-            testArtifactDirectory = FileManager.default.temporaryDirectory
+            testArtifactDirectory = GitXTestGitEnvironment.temporaryDirectory
                 .appendingPathComponent("GitXHistoryControllerArtifacts-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: testArtifactDirectory, withIntermediateDirectories: true)
             for window in NSApp.windows where window.windowController is PBGitWindowController {
@@ -5234,7 +5234,7 @@ final class HistoryControllerTests: XCTestCase, @unchecked Sendable {
         dragPasteboard.declareTypes([filenamesType], owner: nil)
         let workingDirectory = repository.workingDirectory() ?? fixture.path
         let similarlyPrefixedDirectory = workingDirectory + "-backup"
-        let externalPath = FileManager.default.temporaryDirectory
+        let externalPath = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("external.txt")
             .path
         dragPasteboard.setPropertyList(
@@ -5806,7 +5806,7 @@ final class HistoryControllerTests: XCTestCase, @unchecked Sendable {
         let ordinary = try XCTUnwrap(commits.first { $0.parents.count == 1 })
         let merge = try XCTUnwrap(commits.first { $0.sha == mergeSHA })
         XCTAssertEqual(merge.parents.count, 2)
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("GitXPatchRoundTrip-\(UUID().uuidString)")
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXPatchRoundTrip-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         for (offset, commit) in [root, ordinary, merge].enumerated() {

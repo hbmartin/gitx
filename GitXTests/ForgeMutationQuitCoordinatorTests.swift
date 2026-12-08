@@ -389,7 +389,7 @@ final class ForgeMutationQuitCoordinatorTests: XCTestCase, @unchecked Sendable {
 
     func testSQLiteRecordsCanBeQueriedAndConsumedByExactApplicableRefresh() async throws {
         let fixture = try Fixture()
-        let directory = FileManager.default.temporaryDirectory
+        let directory = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("ForgeMutationQuitCoordinatorTests-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let database = try ForgeSQLiteStore(configuration: ForgeSQLiteConfiguration(
@@ -431,7 +431,7 @@ final class ForgeMutationQuitCoordinatorTests: XCTestCase, @unchecked Sendable {
 
     func testPullRequestRefreshConsumesOnlyItsExactScopedOutcome() async throws {
         let fixture = try Fixture()
-        let directory = FileManager.default.temporaryDirectory
+        let directory = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("ForgeMutationPullRequestScopeTests-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let database = try ForgeSQLiteStore(configuration: ForgeSQLiteConfiguration(
@@ -541,7 +541,7 @@ final class ForgeMutationQuitCoordinatorTests: XCTestCase, @unchecked Sendable {
 
     func testSQLiteRecordPreservesExactIdentityForFractionalTimestamp() async throws {
         let fixture = try Fixture()
-        let directory = FileManager.default.temporaryDirectory
+        let directory = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("ForgeMutationQuitLiveDateTests-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let database = try ForgeSQLiteStore(configuration: ForgeSQLiteConfiguration(
@@ -572,7 +572,7 @@ final class ForgeMutationQuitCoordinatorTests: XCTestCase, @unchecked Sendable {
 
     func testSQLiteQueryFailsClosedForInconsistentPersistedIdentity() async throws {
         let fixture = try Fixture()
-        let directory = FileManager.default.temporaryDirectory
+        let directory = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("ForgeMutationQuitCorruptionTests-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let database = try ForgeSQLiteStore(configuration: ForgeSQLiteConfiguration(

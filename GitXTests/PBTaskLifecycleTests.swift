@@ -138,7 +138,7 @@ final class PBTaskLifecycleTests: XCTestCase {
     }
 
     private func temporaryFileURL(named name: String) -> URL {
-        FileManager.default.temporaryDirectory
+        GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("gitx-pbtask-\(UUID().uuidString)-\(name)")
     }
 
@@ -883,7 +883,7 @@ final class PBTaskLifecycleTests: XCTestCase {
     }
 
     func testLaunchUsesRequestedWorkingDirectory() throws {
-        let directoryURL = FileManager.default.temporaryDirectory
+        let directoryURL = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("gitx-pbtask-directory-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directoryURL) }

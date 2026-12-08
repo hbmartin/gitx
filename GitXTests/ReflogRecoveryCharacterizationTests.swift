@@ -144,7 +144,7 @@ final class ReflogGitFixture {
     let url: URL
 
     init() throws {
-        url = FileManager.default.temporaryDirectory.appendingPathComponent("GitXReflog-\(UUID().uuidString)")
+        url = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXReflog-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         try git(["init", "--quiet", "--initial-branch=main"])
         try git(["config", "user.name", "Reflog Tests"])
