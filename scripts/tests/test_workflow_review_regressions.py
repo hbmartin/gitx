@@ -205,6 +205,28 @@ class WorkflowAttemptRegressionTests(unittest.TestCase):
         self.assertEqual(result["problem"], "Output must be on the volume")
         self.assertEqual(result["steps"][0]["category"], "resource-definition-unavailable")
 
+    def test_invalid_evidence_is_never_published_as_passed_while_other_checks_run(self):
+        path = self.root / "artifacts/verification/fixture/workflow.json"
+        path.parent.mkdir(parents=True)
+        payload = {"executedChecks": [], "steps": [], "status": "running"}
+        command = [str(self.root / "scripts/xcodebuild.sh"), "test", "correctness"]
+        status, step = workflow.record_check(self.root, path, payload, "correctness", command, self.current,
+                                             "fixture", None, "missing-child", workflow.time.monotonic(), 0)
+        self.assertEqual(status, 76)
+        self.assertEqual(step["evidenceStatus"], "invalid")
+        self.assertEqual(json.loads(path.read_text())["status"], "failed")
+
+        child = "blocked-child"
+        coordination = self.root / "artifacts/verification/Coordination" / (child + ".json")
+        failure = session.resource_failure_fields(session.StorageConfigurationError("Output must be on the volume"))
+        session.atomic_json(coordination, failure | {"runId": child})
+        payload = {"executedChecks": [], "steps": [], "status": "running"}
+        path.unlink()
+        status, step = workflow.record_check(self.root, path, payload, "correctness", ["fixture-test"], self.current,
+                                             "fixture", None, child, workflow.time.monotonic(), failure["exitCode"])
+        self.assertEqual(step["status"], "blocked")
+        self.assertEqual(json.loads(path.read_text())["status"], "blocked")
+
     def test_every_pre_admission_blocker_uses_unique_coordination_receipts(self):
         directory = (self.root / 'artifacts/verification/fixture').resolve()
         coordination = directory.parent / 'Coordination'

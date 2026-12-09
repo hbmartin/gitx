@@ -4,6 +4,7 @@ import json
 import contextlib
 import errno
 import fcntl
+import io
 import os
 import pathlib
 import select
@@ -2236,7 +2237,9 @@ os.read(int(sys.argv[1]), 1)
             release = session.cache_paths(pathlib.Path(directory) / "first", "Release", "plain")
             self.assertEqual(len({p["derivedData"] for p in (first, other, sanitized, release)}), 4)
             with mock.patch.dict(os.environ, {"GITX_DERIVED_DATA": directory}):
-                self.assertEqual(session.cache_paths()["derivedData"], str(pathlib.Path(directory).resolve()))
+                # An explicit unprofiled root keeps this independent of the developer's checkout profile.
+                self.assertEqual(session.cache_paths(pathlib.Path(directory) / "first")["derivedData"],
+                                 str(pathlib.Path(directory).resolve()))
 
     def test_raw_test_execution_owns_desktop_but_compilation_does_not(self):
         with mock.patch.object(session.subprocess, "check_output", return_value=b"Xcode 26.6\nBuild version Test"):
@@ -2375,6 +2378,76 @@ os.read(int(sys.argv[1]), 1)
                             storage.xcode_arguments(["raw", "--", "build"])
             self.assertEqual(os.environ["GITX_DERIVED_DATA"], "custom/DD")
 
+    def test_storage_checks_strip_conditions_and_cover_every_output_flag(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {}, clear=True):
+            volume = pathlib.Path(directory).resolve()
+            root = volume / "gitx"
+            session.atomic_json(root / "artifacts/verification.local.json", {"volume": str(volume)})
+            with mock.patch.object(pathlib.Path, "is_mount", return_value=True):
+                storage = session.read_local_verification_storage(root)
+                for command in (["raw", "--", "build", "SYMROOT[sdk=macosx*]=/tmp/out"],
+                                ["build", "OBJROOT[arch=arm64][sdk=macosx*]=/tmp/out"]):
+                    with self.subTest(command=command), self.assertRaisesRegex(
+                            session.StorageConfigurationError, "redirect profiled Xcode output"):
+                        storage.xcode_arguments(command)
+                for owner in (storage, None):
+                    with self.subTest(profiled=owner is not None), self.assertRaisesRegex(
+                            session.StorageConfigurationError, "managed by scripts/xcodebuild.sh"):
+                        session.xcode_storage_arguments(
+                            ["raw", "--", "test", "GITX_TEST_FIXTURE_STORAGE_ROOT[arch=arm64]=/tmp/x"], root, owner)
+                for flag in ("-packageCachePath", "-test-enumeration-output-path"):
+                    with self.subTest(flag=flag):
+                        self.assertEqual(storage.xcode_arguments(["raw", "--", "test", flag, "custom/Out"]),
+                                         ["raw", "--", "test", flag, str(root / "custom/Out")])
+                        self.assertEqual(session.xcode_storage_arguments(["raw", "--", f"{flag}=custom/Out"], root),
+                                         ["raw", "--", f"{flag}={root / 'custom/Out'}"])
+                        with self.assertRaisesRegex(session.StorageConfigurationError, "must be on"):
+                            storage.xcode_arguments(["raw", "--", "test", flag, "/tmp/out"])
+                        with self.assertRaisesRegex(session.StorageConfigurationError, "managed by the wrapper"):
+                            storage.xcode_arguments(["test", "correctness", flag, "custom/Out"])
+                for arguments in (["-test-enumeration-output-path", "-"], ["-test-enumeration-output-path=-"]):
+                    with self.subTest(arguments=arguments):
+                        command = ["raw", "--", "test", "-enumerate-tests", *arguments]
+                        self.assertEqual(storage.xcode_arguments(command), command)
+                        self.assertEqual(session.xcode_storage_arguments(command, root), command)
+                for preset in ("core", "forgekit"):
+                    for flag in ("--xunit-output", "--attachments-path", "--experimental-codesize-profile-output-dir",
+                                 "--event-stream-output-path"):
+                        for command in (["test", preset, flag, "/tmp/out"], ["test", preset, f"{flag}=/tmp/out"]):
+                            with self.subTest(command=command), self.assertRaisesRegex(
+                                    session.StorageConfigurationError, "profiled volume"):
+                                storage.xcode_arguments(command)
+
+    def test_profiled_scratch_is_removed_when_its_context_ends(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {}, clear=True):
+            volume = pathlib.Path(directory).resolve()
+            root = volume / "gitx"
+            session.atomic_json(root / "artifacts/verification.local.json", {"volume": str(volume)})
+            with mock.patch.object(pathlib.Path, "is_mount", return_value=True), \
+                    mock.patch.object(session, "verification_artifact_root", return_value=root / "artifacts/verification"):
+                with session.local_verification_storage(root):
+                    tools = pathlib.Path(os.environ["TMPDIR"])
+                    fixtures = pathlib.Path(os.environ["GITX_TEST_SCRATCH_ROOT"])
+                    (tools / "nested").mkdir()
+                    (fixtures / "fixture.txt").write_text("fixture")
+                self.assertFalse(tools.exists())
+                self.assertFalse(fixtures.exists())
+                self.assertTrue(tools.parent.is_dir())
+                self.assertTrue(fixtures.parent.is_dir())
+                outside = volume / "outside"
+                outside.mkdir()
+                (outside / "keep").write_text("keep")
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    with session.verification_scratch(session.read_local_verification_storage(root)) as environment:
+                        linked = pathlib.Path(environment["TMPDIR"])
+                        linked.rmdir()
+                        linked.symlink_to(outside, target_is_directory=True)
+                self.assertEqual((outside / "keep").read_text(), "keep")
+                self.assertTrue(linked.is_symlink())
+                self.assertIn("Left GitX verification scratch", stderr.getvalue())
+                self.assertFalse(pathlib.Path(environment["GITX_TEST_SCRATCH_ROOT"]).exists())
+
     def test_profiled_and_unprofiled_runs_contend_for_the_same_lock(self):
         with tempfile.TemporaryDirectory() as directory:
             parent = pathlib.Path(directory).resolve()
@@ -2408,6 +2481,8 @@ os.read(int(sys.argv[1]), 1)
                     receipt = json.loads((root / "artifacts/verification/Coordination/profiled.json").read_text())
                     self.assertEqual(receipt["owner"]["runId"], "unprofiled")
                     self.assertEqual(receipt["resource"], str(root / "build/GitX.app"))
+                    for scratch in ("Caches/GitX/tmp", "Caches/GitX/TestScratch"):
+                        self.assertEqual(list((volume / scratch).glob("v.*")), [], scratch)
                 finally:
                     release.touch()
                     stdout, stderr = owner.communicate(timeout=10)
@@ -3355,6 +3430,45 @@ native.close()
                 finally:
                     native.close()
                 fallback.assert_not_called()
+
+    def test_unprofiled_native_fallback_follows_a_linked_cache_folder(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {}, clear=True):
+            parent = pathlib.Path(directory).resolve()
+            home, external, root = parent / "home", parent / "external/Caches/GitX", parent / "gitx"
+            (home / "Library/Caches").mkdir(parents=True)
+            external.mkdir(parents=True)
+            root.mkdir()
+            (home / "Library/Caches/GitX").symlink_to(external, target_is_directory=True)
+            _, output, _ = self.capture_fixture(root)
+            blocked = root / "not-a-directory"
+            blocked.write_text("keep")
+            with mock.patch.object(session, "ROOT", root), mock.patch.object(pathlib.Path, "home", return_value=home):
+                fallback = session.native_fallback_root(root)
+                self.assertEqual(fallback, session.native_fallback_in(external / "Verification", root))
+                native = session.NativeTestDiagnostics(blocked, output.parent / "Native", "session-1", ["bundle"], True,
+                                                       str(fallback))
+                try:
+                    self.assertEqual(native.root.parent, fallback)
+                finally:
+                    native.close()
+                shutil.rmtree(fallback)
+                fallback.symlink_to(parent, target_is_directory=True)
+                with self.assertRaisesRegex(session.StorageConfigurationError, "symbolic link"):
+                    session.native_fallback_root(root)
+            self.assertEqual(blocked.read_text(), "keep")
+
+    def test_unwritable_blocker_receipt_is_reported(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {}, clear=True):
+            root = pathlib.Path(directory).resolve()
+            self.capture_fixture(root)
+            entry = root / "scripts/observe_app.sh"
+            entry.write_text("exit 0\n")
+            stderr = io.StringIO()
+            with mock.patch.object(session, "run_guarded", side_effect=session.ResourceBusy("resource", {"runId": "owner"})), \
+                    mock.patch.object(session, "atomic_json", side_effect=OSError("read-only volume")), \
+                    contextlib.redirect_stderr(stderr):
+                self.assertEqual(session.guard(str(entry), ["--run-id", "blocked"]), 75)
+            self.assertIn("Blocker receipt not written: read-only volume", stderr.getvalue())
 
     def test_partial_native_collection_warns_without_failing_the_command(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -127,6 +127,17 @@ class VerificationSchedulingTests(unittest.TestCase):
                     self.assertFalse(workflow.permitted_check("analyze", set(), {"analyze", "correctness"}))
                     self.assertTrue(workflow.permitted_check("analyze", set(), {"analyze"}))
 
+    def test_empty_cache_overrides_keep_partitioned_offscreen_builds(self):
+        overrides = ("GITX_DERIVED_DATA", "GITX_SWIFTPM_BUILD_ROOT", "GITX_SOURCE_PACKAGE_CACHE")
+        empty = {key: value for key, value in workflow.os.environ.items() if key not in overrides} | dict.fromkeys(overrides, "")
+        with mock.patch.dict(workflow.os.environ, empty, clear=True), \
+                mock.patch.object(workflow.session, "cache_paths", return_value={
+                    "derivedData": "/cache/DerivedData", "swiftPM": "/cache/SwiftPM",
+                    "sourcePackages": "/cache/SourcePackages"}):
+            self.assertTrue(workflow.permitted_check("analyze", set(), {"analyze", "correctness"}))
+            environment = workflow.offscreen_environment(pathlib.Path("/checkout"), "core", "toolchain")
+        self.assertEqual(environment["GITX_SOURCE_PACKAGE_CACHE"], "/cache/SourcePackages-packages")
+
     def test_debug_staging_requires_matching_child_provenance(self):
         receipt = pathlib.Path("artifacts/verification/child/receipt.json")
         digest = {"sha256": "debug"}
