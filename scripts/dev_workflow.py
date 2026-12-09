@@ -313,6 +313,11 @@ def record_check(root, path, payload, name, command, current, toolchain, reason,
             coordination_receipt = json.loads(coordination.read_text())
             step["resourceWaitSeconds"] = coordination_receipt.get("resourceWaitSeconds", 0)
             step["startedAt"] = coordination_receipt.get("startedAt")
+            if (coordination_receipt.get("runId") == child_id and coordination_receipt.get("status") == "blocked" and
+                    coordination_receipt.get("exitCode") == status and
+                    coordination_receipt.get("category") in session.BLOCKED_RECEIPT_CATEGORIES.get(status, ())):
+                step.update(status="blocked", category=coordination_receipt["category"],
+                            problem=coordination_receipt.get("problem"))
         except (OSError, ValueError, AttributeError):
             pass
     if child_path.is_file():
@@ -352,7 +357,7 @@ def record_check(root, path, payload, name, command, current, toolchain, reason,
     if status:
         payload.setdefault("firstFailureAt", step["finishedAt"])
     if not payload.get("firstFailureAt") or payload["firstFailureAt"] == step["finishedAt"]:
-        payload["status"] = status_for_exit(status) if status else "running"
+        payload["status"] = step["status"] if status else "running"
     payload.update(inputsAfter=after, updatedAt=records.now())
     session.atomic_json(path, payload)
     return status, step
@@ -558,9 +563,13 @@ def status_for_exit(status):
 def finish_stopped(path, payload, status, step, attempt_started):
     if status == 76 and step and step.get("evidenceStatus") == "invalid":
         return finish_invalid(path, payload, step.get("evidenceProblems", ["Check evidence is invalid"]), attempt_started)
-    if status == 75:
+    outcome = status_for_exit(status)
+    if step and step.get("status") == "blocked":
+        outcome = "blocked"
+        payload.update(category=step["category"], problem=step.get("problem"))
+    elif status == 75:
         payload["category"] = "resource-busy"
-    payload.update(status=status_for_exit(status), finishedAt=records.now(), deliveryEligible=False,
+    payload.update(status=outcome, finishedAt=records.now(), deliveryEligible=False,
                    exitCode=status, attemptDurationSeconds=round(time.monotonic() - attempt_started, 3))
     session.atomic_json(path, payload)
     if step:
@@ -577,7 +586,8 @@ def verify(args):
     if origin:
         selection["reuseEvidence"] = origin
     if getattr(args, "dry_run", False):
-        print(json.dumps(selection, indent=2, sort_keys=True))
+        with session.local_verification_storage(root, scratch=False):
+            print(json.dumps(selection, indent=2, sort_keys=True))
         return 0
     attempt_started = time.monotonic()
     started_at = records.now()
@@ -602,7 +612,8 @@ def verify(args):
     previous_caches = None
     owned_directory = False
     try:
-        with selected_leases(args, root, directory, owner) as (leases, commands, selection), \
+        with session.local_verification_storage(root), \
+                selected_leases(args, root, directory, owner) as (leases, commands, selection), \
                 admitted_failure_receipt(path, lambda: payload, owner["producer"], attempt_started):
             owned_directory = True
             if args.resume:
@@ -749,8 +760,9 @@ def verify(args):
                 "selectedChecks": selection["selectedChecks"], "resources": [],
                 "startedAt": started_at,
                 "attemptDurationSeconds": round(time.monotonic() - attempt_started, 3)}
-            session.atomic_json(blocker, blocked)
-            print(f"{error}\nBlocker receipt: {blocker}", file=sys.stderr)
+            print(error, file=sys.stderr)
+            if session.write_blocker_receipt(root, blocker, blocked):
+                print(f"Blocker receipt: {blocker}", file=sys.stderr)
             return status
         # The inner context already published while the directory was leased.
         return status
@@ -879,9 +891,6 @@ def parser():
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
-        if args.group == "verify":
-            with session.local_verification_storage(session.ROOT, scratch=not args.dry_run):
-                return args.handler(args)
         return args.handler(args)
     except session.ResourceBusy as error:
         print(error, file=sys.stderr)

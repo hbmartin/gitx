@@ -188,6 +188,23 @@ class WorkflowAttemptRegressionTests(unittest.TestCase):
         self.assertFalse(value["deliveryEligible"])
         execute.assert_not_called()
 
+    def test_child_storage_blocker_survives_workflow_reporting(self):
+        args = workflow.parser().parse_args(["verify", "--run-id", "fixture", "--check", "correctness"])
+
+        def blocked_check(_command, *, env, **_kwargs):
+            child_id = env["GITX_SESSION_ID"]
+            coordination = self.root / "artifacts/verification/Coordination" / (child_id + ".json")
+            failure = session.resource_failure_fields(session.StorageConfigurationError("Output must be on the volume"))
+            session.atomic_json(coordination, failure | {"runId": child_id})
+            return failure["exitCode"]
+
+        with mock.patch.object(session, "supervise", side_effect=blocked_check):
+            self.assertEqual(workflow.verify(args), 2)
+        result = json.loads((self.root / "artifacts/verification/fixture/workflow.json").read_text())
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["problem"], "Output must be on the volume")
+        self.assertEqual(result["steps"][0]["category"], "resource-definition-unavailable")
+
     def test_every_pre_admission_blocker_uses_unique_coordination_receipts(self):
         directory = (self.root / 'artifacts/verification/fixture').resolve()
         coordination = directory.parent / 'Coordination'

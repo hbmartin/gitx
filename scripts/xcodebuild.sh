@@ -4,6 +4,10 @@
 set -uo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
+if [[ "${GITX_GUARDED_ENTRY:-}" != "$root/scripts/xcodebuild.sh" ]]; then
+	exec python3 "$root/scripts/workflow_session.py" guard "$root/scripts/xcodebuild.sh" "$@"
+fi
+unset GITX_GUARDED_ENTRY
 if [[ -n "${GITX_TEST_FIXTURE_STORAGE_ROOT+x}" ]]; then
 	echo "Native diagnostic sandbox paths are managed by scripts/xcodebuild.sh." >&2
 	exit 2
@@ -16,10 +20,6 @@ for argument in "$@"; do
 			;;
 	esac
 done
-if [[ "${GITX_GUARDED_ENTRY:-}" != "$root/scripts/xcodebuild.sh" ]]; then
-	exec python3 "$root/scripts/workflow_session.py" guard "$root/scripts/xcodebuild.sh" "$@"
-fi
-unset GITX_GUARDED_ENTRY
 support="$root/scripts/verification_support.py"
 cd "$root" || exit 2
 
@@ -46,13 +46,19 @@ Global options:
   --fresh-on-stale-analysis (with --resume-analysis, compile fresh if recovery is rejected)
 
 Every invocation emits a receipt under artifacts/verification/<run-id> while
-reusing caches under ~/Library/Caches/GitX/Verification. GITX_DERIVED_DATA,
+reusing caches under ~/Library/Caches/GitX/Verification by default. GITX_DERIVED_DATA,
 GITX_SWIFTPM_BUILD_ROOT and GITX_SOURCE_PACKAGE_CACHE override resolved paths.
 GITX_VERIFICATION_CACHE_ROOT relocates the partitioned cache hierarchy.
 For a mounted local volume, set "volume" to its absolute path in
 artifacts/verification.local.json. The profile resolves relative storage
-overrides against the checkout. Shared verification locks keep their usual
-location so all invocations coordinate.
+overrides against the checkout and keeps build output on that volume. Relative raw
+Xcode output paths also resolve against the checkout on unprofiled runs.
+Use explicit raw output options with the profile. Xcode output build settings
+and custom xcconfig files are unavailable in profiled runs.
+Shared verification locks coordinate profiled and unprofiled runs.
+The UI test sandbox gets its fixture grant from the profile and uses
+/private/tmp/gitx-ui-fixtures by default. TEST_RUNNER_GITX_TEST_SCRATCH_ROOT
+selects a fixture location within existing sandbox grants.
 USAGE
 }
 
@@ -514,6 +520,7 @@ run_supervised_step() {
 # Native steps have one supervisor and one canonical console capture.
 run_native_step() {
 	local native_supervisor_arguments=(--timeout "$1" --desktop --native-test-root "$native_test_root"
+		--native-test-fallback "$native_test_fallback"
 		--native-artifact-directory "$logs/Native" --native-test-bundle "$3"
 		--diagnostics "$run_dir/Diagnostics/$4" ${native_capture_arguments[@]+"${native_capture_arguments[@]}"})
 	[[ -z "$2" ]] || native_supervisor_arguments+=(--startup-timeout "$2")
@@ -620,15 +627,26 @@ configure_test_forge_storage() {
 configure_native_test_storage() {
 	# Apps write to the configured cache; the supervisor archives files into Logs.
 	native_test_root="${derived_data%/*}/NativeDiagnostics"
-	local native_fallback fixture_root
-	native_fallback=$(python3 "$root/scripts/workflow_session.py" native-storage fallback) || return $?
+	local fixture_root
+	if ! native_test_fallback=$(python3 "$root/scripts/workflow_session.py" native-storage fallback); then
+		echo "Native diagnostic fallback is unavailable. Using $native_test_root." >&2
+		native_test_fallback=
+	fi
 	fixture_root=$(python3 "$root/scripts/workflow_session.py" native-storage fixtures) || return $?
-	native_storage_arguments=("GITX_TEST_NATIVE_STORAGE_ROOT=$native_test_root" "GITX_TEST_NATIVE_FALLBACK_ROOT=$native_fallback")
+	native_storage_arguments=("GITX_TEST_NATIVE_STORAGE_ROOT=$native_test_root"
+		"GITX_TEST_NATIVE_FALLBACK_ROOT=${native_test_fallback:-$native_test_root}")
 	if [[ -n "$fixture_root" ]]; then
 		native_storage_arguments+=("GITX_TEST_FIXTURE_STORAGE_ROOT=$fixture_root")
 	fi
 	native_capture_arguments=()
 	[[ "$configuration" != Debug ]] || native_capture_arguments+=(--capture-native-stderr)
+}
+
+configure_package_test() {
+	package_arguments=(--only-use-versions-from-resolved-file --package-path "$1" --scratch-path "$2")
+	if [[ -n "${GITX_MANAGED_SWIFTPM_CACHE:-}" ]]; then
+		package_arguments+=(--cache-path "$GITX_MANAGED_SWIFTPM_CACHE")
+	fi
 }
 
 xcode_test() {
@@ -872,8 +890,9 @@ case "$command" in
 			core)
 				package=$(config packages.core)
 				scratch="$swiftpm_build_root/GitXCore"
-				run_step test:core "$logs/core.log" "" "$xcrun" swift test --only-use-versions-from-resolved-file --package-path "$package" --scratch-path "$scratch" --enable-code-coverage ${extra[@]+"${extra[@]}"} || exit $?
-				codecov=$("$xcrun" swift test --only-use-versions-from-resolved-file --package-path "$package" --scratch-path "$scratch" --show-codecov-path) || exit $?
+				configure_package_test "$package" "$scratch"
+				run_step test:core "$logs/core.log" "" "$xcrun" swift test "${package_arguments[@]}" --enable-code-coverage ${extra[@]+"${extra[@]}"} || exit $?
+				codecov=$("$xcrun" swift test "${package_arguments[@]}" --show-codecov-path) || exit $?
 				coverage_report="$results/GitXCoreCoverage.json"
 				cp -- "$codecov" "$coverage_report" || exit $?
 				run_step coverage:core "$logs/core-coverage.log" "$coverage_report" python3 scripts/check_core_coverage.py "$coverage_report" || exit $?
@@ -882,7 +901,8 @@ case "$command" in
 				package=$(config packages.forgekit)
 				scratch="$swiftpm_build_root/ForgeKit"
 				combined="$results/ForgeKitCombinedCoverage.json"
-				run_step test:forgekit "$logs/forgekit.log" "" "$xcrun" swift test --only-use-versions-from-resolved-file --package-path "$package" --scratch-path "$scratch" --build-system swiftbuild --enable-code-coverage ${extra[@]+"${extra[@]}"} || exit $?
+				configure_package_test "$package" "$scratch"
+				run_step test:forgekit "$logs/forgekit.log" "" "$xcrun" swift test "${package_arguments[@]}" --build-system swiftbuild --enable-code-coverage ${extra[@]+"${extra[@]}"} || exit $?
 				run_step coverage:forgekit "$logs/forgekit-coverage.log" "$combined" python3 scripts/check_forgekit_coverage.py --swiftpm-scratch-path "$scratch" --combined-output "$combined" || exit $?
 				;;
 			*)
@@ -931,7 +951,11 @@ case "$command" in
 		# Release Swift packages also need testable interfaces for app-hosted
 		# XCTest imports; ordinary release builds retain their normal settings.
 		if (( is_test_build )); then
-			configure_native_test_storage || exit $?
+			if (( is_test_action )); then
+				configure_test_forge_storage || exit $?
+			else
+				configure_native_test_storage || exit $?
+			fi
 			raw_common+=( ENABLE_TESTABILITY=YES "${native_storage_arguments[@]}" )
 		fi
 		# Local ad hoc test hosts cannot use Release library validation with
@@ -953,7 +977,6 @@ case "$command" in
 		if (( is_test_action )); then
 			# Raw test actions use the same desktop/provenance protections while
 			# retaining explicit project, scheme, paths, signing and test options.
-			configure_test_forge_storage || exit $?
 			suite_arguments=() compile_arguments=() probe_arguments=()
 			raw_arguments=("${raw_common[@]}" "MACOSX_DEPLOYMENT_TARGET=$deployment_target" "${extra[@]}")
 			raw_plan=GitX
@@ -967,6 +990,18 @@ case "$command" in
 						index=$((index + 1)); continue ;;
 					-resultBundlePath=*)
 						result_path=${argument#*=}; suite_arguments+=("$argument"); continue ;;
+					-resultStreamPath)
+						suite_arguments+=("$argument" "${raw_arguments[$((index + 1))]}")
+						index=$((index + 1)); continue ;;
+					-resultStreamPath=*)
+						suite_arguments+=("$argument"); continue ;;
+					-testProductsPath)
+						test_products=${raw_arguments[$((index + 1))]}
+						suite_arguments+=("$argument" "$test_products")
+						compile_arguments+=("$argument" "$test_products")
+						index=$((index + 1)); continue ;;
+					-testProductsPath=*)
+						suite_arguments+=("$argument"); compile_arguments+=("$argument"); continue ;;
 				esac
 				suite_arguments+=("$argument")
 				compile_arguments+=("$argument")

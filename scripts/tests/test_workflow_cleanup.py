@@ -2262,6 +2262,32 @@ else:
         self.assertNotIn(str(other), self.candidate_paths(report))
         self.assertNotIn(str(foreign), self.candidate_paths(report))
 
+    def test_standalone_cleanup_finds_profile_caches_and_accepts_legacy_journals(self):
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(pathlib.Path, "home", return_value=self.base / "internal"), \
+                mock.patch.object(pathlib.Path, "is_mount", return_value=True):
+            relative = pathlib.Path(session.digest(str(self.root).encode())[:16]) / ("b" * 16) / "Debug/plain/DerivedData"
+            legacy = session.default_verification_cache_root() / relative
+            legacy.mkdir(parents=True)
+            pending = cleanup.queue_commit(self.root)
+            receipt = self.valid_receipt()
+            directory = cleanup.state_directory(self.root)
+            _, legacy_journal = cleanup.prepare_journal(legacy, cleanup.fingerprint(legacy), self.root, receipt,
+                                                        pending, cleanup.protection_token(self.root))
+            self.write(self.root / "artifacts/verification.local.json", {"volume": str(self.base)})
+            obsolete = self.base / "Caches/GitX/Verification" / relative
+            obsolete.mkdir(parents=True)
+            self.stamp(obsolete, 10)
+            self.assertIn(str(obsolete), self.candidate_paths(cleanup.preview(self.root, now=self.now)))
+            self.assertEqual(cleanup.journal_paths(legacy_journal, directory)[0], legacy)
+            _, profiled_journal = cleanup.prepare_journal(obsolete, cleanup.fingerprint(obsolete), self.root,
+                                                           receipt, pending, cleanup.protection_token(self.root))
+            self.assertEqual(cleanup.journal_paths(profiled_journal, directory)[0], obsolete)
+            (self.root / "artifacts/verification.local.json").unlink()
+            with self.assertRaisesRegex(ValueError, "outside managed output"):
+                cleanup.journal_paths(profiled_journal, directory)
+            self.assertTrue(obsolete.is_dir())
+
     def test_legacy_metadata_link_is_unknown(self):
         cache = self.root / 'build/legacy'
         cache.mkdir(parents=True)
