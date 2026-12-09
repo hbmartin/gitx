@@ -822,6 +822,89 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
         }
     }
 
+    func testCloneExecutorRefusesASymbolicLinkThatAppearsAtTheApprovedFolder() async throws {
+        let fixture = try PullRequestAppFixture()
+        let request = try ForgeCloneRequest(accountID: fixture.accountID, repository: fixture.repository, relationship: .owned, transport: .https)
+        let files = FileManager.default
+        let root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitX Clone Approved Link \(UUID())", isDirectory: true)
+        let target = root.appendingPathComponent("Other Projects", isDirectory: true)
+        let approvedFolder = root.appendingPathComponent("Approved", isDirectory: true)
+        try files.createDirectory(at: target, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: root) }
+        let choice = try GitX.RepositoryForgeCloneChoice(request: request, destinationDirectory: approvedFolder)
+        let plan = try await GitX.RepositoryForgeCloneDestinationProbe.live.recheck(choice.approvingDestinationCreation())
+        try files.createSymbolicLink(at: approvedFolder, withDestinationURL: target)
+
+        let runner = RecordingPullRequestGitRunner(head: fixture.headCommit.value)
+        let executor = GitX.RepositoryForgeCloneExecutor(runner: runner)
+        XCTAssertThrowsError(try executor.clone(plan)) {
+            XCTAssertEqual($0 as? GitX.RepositoryForgeCloneError, .destinationNoLongerAvailable)
+        }
+        try files.removeItem(at: approvedFolder)
+        try Data().write(to: approvedFolder)
+        XCTAssertThrowsError(try executor.clone(plan)) {
+            XCTAssertEqual($0 as? GitX.RepositoryForgeCloneError, .destinationCreationFailed)
+        }
+        XCTAssertTrue(runner.commands.isEmpty)
+        XCTAssertTrue(try files.contentsOfDirectory(atPath: target.path).isEmpty)
+    }
+
+    func testCloneExecutorRefusesRepositoryFolderSymlinksBeforeAndAfterTheRecheck() async throws {
+        let fixture = try PullRequestAppFixture()
+        let request = try ForgeCloneRequest(accountID: fixture.accountID, repository: fixture.repository, relationship: .owned, transport: .https)
+        let files = FileManager.default
+        let root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitX Clone Repository Link \(UUID())", isDirectory: true)
+        let folder = root.appendingPathComponent("Projects", isDirectory: true)
+        let target = root.appendingPathComponent("Outside", isDirectory: true)
+        let repository = folder.appendingPathComponent(request.repository.name, isDirectory: true)
+        try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: root) }
+        try files.createDirectory(at: target, withIntermediateDirectories: false)
+        let missing = root.appendingPathComponent("Missing", isDirectory: true)
+        let choice = try GitX.RepositoryForgeCloneChoice(request: request, destinationDirectory: folder)
+        let probe = GitX.RepositoryForgeCloneDestinationProbe.live
+        let runner = RecordingPullRequestGitRunner(head: fixture.headCommit.value)
+        let executor = GitX.RepositoryForgeCloneExecutor(runner: runner)
+
+        let beforeLinkAppears = try await probe.recheck(choice)
+        for destination in [target, missing, repository] {
+            try files.createSymbolicLink(at: repository, withDestinationURL: destination)
+            let withLinkPresent = try await probe.recheck(choice)
+            for plan in [beforeLinkAppears, withLinkPresent] {
+                XCTAssertThrowsError(try executor.clone(plan), "Reject a repository symlink to \(destination.lastPathComponent)") {
+                    XCTAssertEqual($0.localizedDescription, "The repository folder is a symbolic link. Choose a different destination folder.")
+                }
+            }
+            XCTAssertEqual(try files.destinationOfSymbolicLink(atPath: repository.path), destination.path)
+            try files.removeItem(at: repository)
+        }
+        XCTAssertTrue(runner.commands.isEmpty)
+        XCTAssertTrue(try files.contentsOfDirectory(atPath: target.path).isEmpty)
+        XCTAssertFalse(files.fileExists(atPath: missing.path))
+    }
+
+    func testCloneExecutorRefusesARepositoryEntryItCanNoLongerInspect() async throws {
+        let fixture = try PullRequestAppFixture()
+        let request = try ForgeCloneRequest(accountID: fixture.accountID, repository: fixture.repository, relationship: .owned, transport: .https)
+        let files = FileManager.default
+        let folder = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitX Clone Unsearchable \(UUID())", isDirectory: true)
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer {
+            try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+            try? files.removeItem(at: folder)
+        }
+        let choice = try GitX.RepositoryForgeCloneChoice(request: request, destinationDirectory: folder)
+        let plan = try await GitX.RepositoryForgeCloneDestinationProbe.live.recheck(choice)
+        try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: folder.path)
+
+        let runner = RecordingPullRequestGitRunner(head: fixture.headCommit.value)
+        let executor = GitX.RepositoryForgeCloneExecutor(runner: runner)
+        XCTAssertThrowsError(try executor.clone(plan)) {
+            XCTAssertEqual($0 as? GitX.RepositoryForgeCloneError, .destinationUnavailable)
+        }
+        XCTAssertTrue(runner.commands.isEmpty)
+    }
+
     func testCloneDestinationAllowsLiteralSpacesAndUnicodeFormatCharacters() throws {
         let path = "/tmp/ Projects 👩‍💻 "
         let destination = try GitX.RepositoryForgeCloneDestination(path: path)
@@ -4042,6 +4125,13 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         XCTAssertTrue(alert.messageText.contains("no longer available"), alert.messageText)
         XCTAssertTrue(alert.messageText.contains("Reconnect its volume or choose another folder"), alert.messageText)
         try attachScreenshot(of: alert.window, named: "GitHub Clone - Destination No Longer Available")
+    }
+
+    func testCloneRepositoryFolderSymlinkAlertNamesTheNextStep() throws {
+        let alert = NSAlert(error: GitX.RepositoryForgeCloneError.destinationRepositoryFolderIsSymbolicLink)
+        alert.layout()
+        XCTAssertEqual(alert.messageText, "The repository folder is a symbolic link. Choose a different destination folder.")
+        try attachScreenshot(of: alert.window, named: "GitHub Clone - Repository Folder Is a Symbolic Link")
     }
 
     func testCreateSheetHasStableAccessibilityAndDraftDefaultsOffAfterRestore() throws {
