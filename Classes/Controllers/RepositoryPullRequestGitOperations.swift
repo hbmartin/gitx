@@ -406,7 +406,9 @@ nonisolated enum RepositoryForgeCloneError: String, LocalizedError {
     case destinationCheckBusy
     case destinationCloneInProgress
     case destinationNoLongerAvailable
+    case destinationFolderIsSymbolicLink
     case destinationRepositoryFolderIsSymbolicLink
+    case destinationRepositoryFolderIsNotDirectory
 
     var errorDescription: String? {
         switch self {
@@ -425,7 +427,11 @@ nonisolated enum RepositoryForgeCloneError: String, LocalizedError {
         case .destinationCheckBusy: "Earlier destination checks are still running. Reconnect any unavailable volumes or try again later."
         case .destinationCloneInProgress: "A clone is already using this destination. Wait for it to finish or choose another folder."
         case .destinationNoLongerAvailable: "The destination folder is no longer available. Reconnect its volume or choose another folder, then clone again."
+        case .destinationFolderIsSymbolicLink:
+            "The destination folder became a symbolic link. Choose a different destination folder, then clone again."
         case .destinationRepositoryFolderIsSymbolicLink: "The repository folder is a symbolic link. Choose a different destination folder."
+        case .destinationRepositoryFolderIsNotDirectory:
+            "The destination folder already has a file with the repository’s name. Choose a different destination folder."
         }
     }
 
@@ -611,36 +617,91 @@ nonisolated struct RepositoryForgeCloneDestination: Hashable, Sendable {
         return .init(device: metadata.st_dev, inode: metadata.st_ino)
     }
 
-    fileprivate func createFinalFolder() throws(RepositoryForgeCloneError) {
+    /// A folder the executor created for an approved plan. A later refusal removes only this folder.
+    fileprivate struct CreatedFolder {
+        let url: URL
+        let identity: RepositoryForgeCloneWriteKey.Directory
+
+        /// Removes the folder while it is still the empty directory GitX created. rmdir never
+        /// removes contents, and an entry that replaced the folder stays where it is.
+        func removeIfUnchanged() {
+            guard RepositoryForgeCloneDestination.leafDirectoryIdentity(at: url) == identity else {
+                RepositoryForgeCloneDestination.logger.notice("Left the clone destination entry because the folder GitX created was replaced or removed")
+                return
+            }
+            guard rmdir(url.path) == 0 else {
+                let code = errno
+                RepositoryForgeCloneDestination.logger.notice(
+                    "Left the clone destination folder GitX created errno=\(code, privacy: .public)"
+                )
+                return
+            }
+            RepositoryForgeCloneDestination.logger.notice("Removed the clone destination folder GitX created before refusing the write")
+        }
+    }
+
+    /// Creates only the approved final folder. Returns nil when another process created the entry first.
+    fileprivate func createFinalFolder() throws(RepositoryForgeCloneError) -> CreatedFolder? {
         do {
             try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
         } catch let error as CocoaError where error.code == .fileWriteFileExists {
             Self.logger.info("Checking a clone destination entry that appeared after the recheck")
+            return nil
         } catch {
             throw .destinationCreationFailed
         }
+        // An entry that changes before its identity is read is never removed; the checks that follow refuse it.
+        let created = Self.leafDirectoryIdentity(at: url).map { CreatedFolder(url: url, identity: $0) }
+        Self.logger.info("Created the approved clone destination folder identityRecorded=\(created != nil, privacy: .public)")
+        return created
+    }
 
-        // Creation approval covers this directory entry. A new link may point outside the reservation.
+    /// The identity of the entry itself, or nil when it is missing, a link, or not a directory.
+    private static func leafDirectoryIdentity(at url: URL) -> RepositoryForgeCloneWriteKey.Directory? {
+        var metadata = stat()
+        guard lstat(url.path, &metadata) == 0, metadata.st_mode & S_IFMT == S_IFDIR else { return nil }
+        return .init(device: metadata.st_dev, inode: metadata.st_ino)
+    }
+
+    /// Creation approval covers this directory entry. A new link may point outside the reservation.
+    fileprivate func requireCreatedFinalFolder() throws(RepositoryForgeCloneError) {
         switch try Self.writeLeafStatus(at: url) {
-        case .directory: return
-        case .symbolicLink, .missing: throw .destinationNoLongerAvailable
-        case .other: throw .destinationCreationFailed
+        case .directory:
+            return
+        case .symbolicLink:
+            Self.logger.notice("Refused clone write because the approved destination folder is now a symbolic link")
+            throw .destinationFolderIsSymbolicLink
+        case .missing:
+            Self.logger.notice("Refused clone write because the approved destination folder disappeared")
+            throw .destinationNoLongerAvailable
+        case .other:
+            Self.logger.notice("Refused clone write because the approved destination folder is not a directory")
+            throw .destinationCreationFailed
         }
     }
 
-    fileprivate static func rejectRepositoryFolderSymlink(at url: URL) throws(RepositoryForgeCloneError) {
-        guard try writeLeafStatus(at: url) != .symbolicLink else {
+    /// The repository-name entry may be absent or a directory; Git itself refuses a non-empty one.
+    /// This path-based check is best-effort: it can't stop a process that replaces the entry while Git starts.
+    fileprivate static func requireUsableRepositoryEntry(at url: URL) throws(RepositoryForgeCloneError) {
+        switch try writeLeafStatus(at: url) {
+        case .missing, .directory:
+            return
+        case .symbolicLink:
+            logger.notice("Refused clone write because the repository folder is a symbolic link")
             throw .destinationRepositoryFolderIsSymbolicLink
+        case .other:
+            logger.notice("Refused clone write because the repository folder is not a directory")
+            throw .destinationRepositoryFolderIsNotDirectory
         }
     }
 
-    private enum WriteLeafStatus {
+    enum WriteLeafStatus: Equatable {
         case missing, directory, symbolicLink, other
     }
 
     /// Checks the final component itself, including dangling links. The selected destination's
     /// checked aliases remain valid as intermediate components of the repository path.
-    private static func writeLeafStatus(at url: URL) throws(RepositoryForgeCloneError) -> WriteLeafStatus {
+    static func writeLeafStatus(at url: URL) throws(RepositoryForgeCloneError) -> WriteLeafStatus {
         var metadata = stat()
         guard lstat(url.path, &metadata) == 0 else {
             let code = errno
@@ -1068,6 +1129,12 @@ nonisolated struct RepositoryForgeCloneChoice: Hashable, Sendable {
         let reservation = try destination.writeReservation(
             for: request.repository.name, creatingDestination: needsCreation, caseSensitiveNames: caseSensitiveNames
         )
+        if !needsCreation {
+            // Report a link or file at the repository name while the picker is still open.
+            try RepositoryForgeCloneDestination.requireUsableRepositoryEntry(
+                at: destination.url.appendingPathComponent(request.repository.name, isDirectory: true)
+            )
+        }
         return RepositoryForgeCloneExecutionPlan(
             request: request,
             destination: destination,
@@ -1126,11 +1193,19 @@ nonisolated struct RepositoryForgeCloneReceipt: Equatable, Sendable {
 }
 
 nonisolated struct RepositoryForgeCloneExecutor: Sendable {
+    /// Points between the write checks where tests change the filesystem.
+    enum Checkpoint: Sendable {
+        case beforeCreatingDestination
+        case afterCreatingDestination
+    }
+
     private static let logger = Logger(subsystem: "com.gitx.gitx", category: "ForgeClone")
     private let runner: any RepositoryPullRequestGitCommandRunning
+    private let checkpoint: @Sendable (Checkpoint) -> Void
 
-    init(runner: any RepositoryPullRequestGitCommandRunning) {
+    init(runner: any RepositoryPullRequestGitCommandRunning, checkpoint: @escaping @Sendable (Checkpoint) -> Void = { _ in }) {
         self.runner = runner
+        self.checkpoint = checkpoint
     }
 
     func clone(_ plan: RepositoryForgeCloneExecutionPlan) throws -> RepositoryForgeCloneReceipt {
@@ -1138,10 +1213,10 @@ nonisolated struct RepositoryForgeCloneExecutor: Sendable {
         do throws(RepositoryForgeCloneError) {
             try plan.destination.requireReservedDirectory(plan.reservedDirectory, creatingDestination: plan.createsFinalFolder)
             if plan.createsFinalFolder {
-                try plan.destination.createFinalFolder()
-                try plan.destination.requireReservedDirectory(plan.reservedDirectory, creatingDestination: true)
+                try createApprovedFolder(for: plan)
+            } else {
+                try RepositoryForgeCloneDestination.requireUsableRepositoryEntry(at: plan.repositoryDirectory)
             }
-            try RepositoryForgeCloneDestination.rejectRepositoryFolderSymlink(at: plan.repositoryDirectory)
         } catch {
             Self.logger.notice("Refused clone write before running Git reason=\(error.rawValue, privacy: .public)")
             throw error
@@ -1155,6 +1230,22 @@ nonisolated struct RepositoryForgeCloneExecutor: Sendable {
             destinationURL: plan.repositoryDirectory,
             transport: plan.request.transport
         )
+    }
+
+    /// Creates the approved folder and checks it again. A refusal removes the folder GitX
+    /// created, possibly under a parent the user never chose, while it is still unchanged.
+    private func createApprovedFolder(for plan: RepositoryForgeCloneExecutionPlan) throws(RepositoryForgeCloneError) {
+        checkpoint(.beforeCreatingDestination)
+        let created = try plan.destination.createFinalFolder()
+        do throws(RepositoryForgeCloneError) {
+            checkpoint(.afterCreatingDestination)
+            try plan.destination.requireCreatedFinalFolder()
+            try plan.destination.requireReservedDirectory(plan.reservedDirectory, creatingDestination: true)
+            try RepositoryForgeCloneDestination.requireUsableRepositoryEntry(at: plan.repositoryDirectory)
+        } catch {
+            created?.removeIfUnchanged()
+            throw error
+        }
     }
 }
 
