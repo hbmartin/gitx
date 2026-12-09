@@ -496,6 +496,16 @@ nonisolated struct RepositoryForgeCloneDestination: Hashable, Sendable {
         try self.init(resolving: RepositoryForgeClonePath(directoryURL: directoryURL))
     }
 
+    /// Spellings of one resolved folder, such as `~/x` and its absolute path, are the same destination.
+    /// Only probe admission uses the typed spelling.
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.url == rhs.url
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(url)
+    }
+
     func availability() throws(RepositoryForgeCloneError) -> Availability {
         switch try Self.directoryStatus(at: url) {
         case .directory:
@@ -515,23 +525,50 @@ nonisolated struct RepositoryForgeCloneDestination: Hashable, Sendable {
         try Self.directoryIdentity(at: url, missing: .destinationNoLongerAvailable, other: .destinationIsNotDirectory)
     }
 
-    fileprivate func writeKeys(
+    /// Refuses the write unless the folder the plan reserved, or the parent of the folder it
+    /// creates, is still the one Git would write into. A repointed link resolves elsewhere.
+    fileprivate func requireReservedDirectory(
+        _ reserved: RepositoryForgeCloneWriteKey.Directory,
+        creatingDestination: Bool
+    ) throws(RepositoryForgeCloneError) {
+        let current: RepositoryForgeCloneWriteKey.Directory
+        if creatingDestination {
+            current = try Self.directoryIdentity(
+                at: url.deletingLastPathComponent(), missing: .destinationNoLongerAvailable, other: .destinationNoLongerAvailable
+            )
+        } else {
+            current = try requireExistingDirectory()
+        }
+        guard current == reserved else {
+            Self.logger.notice("Refused clone write because the destination now resolves to another folder")
+            throw .destinationNoLongerAvailable
+        }
+    }
+
+    /// Returns the write keys and the directory identity Git will write into: the destination,
+    /// or its parent when the plan creates the destination.
+    fileprivate func writeReservation(
         for repositoryName: String,
         creatingDestination: Bool,
         caseSensitiveNames: (URL) -> Bool?
-    ) throws(RepositoryForgeCloneError) -> Set<RepositoryForgeCloneWriteKey> {
+    ) throws(RepositoryForgeCloneError) -> (keys: Set<RepositoryForgeCloneWriteKey>, directory: RepositoryForgeCloneWriteKey.Directory) {
         let directory = creatingDestination ? url : url.resolvingSymlinksInPath()
         let parent = directory.deletingLastPathComponent()
         let parentIdentity = try Self.directoryIdentity(at: parent, missing: .destinationParentRequired, other: .destinationParentRequired)
-        let parentCaseSensitive = caseSensitiveNames(parent) == true
-        let repositoryCaseSensitive = creatingDestination ? parentCaseSensitive : caseSensitiveNames(directory) == true
-        let destinationName = Self.reservationName(directory.lastPathComponent, caseSensitive: parentCaseSensitive)
-        let repositoryName = Self.reservationName(repositoryName, caseSensitive: repositoryCaseSensitive)
-        var keys: Set<RepositoryForgeCloneWriteKey> = [.location(parentIdentity, destinationName, repositoryName)]
-        if !creatingDestination {
-            try keys.insert(.directory(requireExistingDirectory(), repositoryName))
+        let parentCaseSensitive = caseSensitiveNames(parent)
+        let repositoryCaseSensitive = creatingDestination ? parentCaseSensitive : caseSensitiveNames(directory)
+        if parentCaseSensitive == nil || repositoryCaseSensitive == nil {
+            Self.logger.notice("Clone volume case behavior is unknown; reserving both spellings")
         }
-        return keys
+        let destinationNames = Self.reservationNames(directory.lastPathComponent, caseSensitive: parentCaseSensitive)
+        let repositoryNames = Self.reservationNames(repositoryName, caseSensitive: repositoryCaseSensitive)
+        var keys = Set(destinationNames.flatMap { destinationName in
+            repositoryNames.map { RepositoryForgeCloneWriteKey.location(parentIdentity, destinationName, $0) }
+        })
+        guard !creatingDestination else { return (keys, parentIdentity) }
+        let existing = try requireExistingDirectory()
+        keys.formUnion(repositoryNames.map { .directory(existing, $0) })
+        return (keys, existing)
     }
 
     fileprivate static func caseSensitiveNames(at url: URL) -> Bool? {
@@ -539,9 +576,17 @@ nonisolated struct RepositoryForgeCloneDestination: Hashable, Sendable {
         return try? directory.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames
     }
 
-    private static func reservationName(_ name: String, caseSensitive: Bool) -> String {
-        let spelling = caseSensitive ? name : name.folding(options: .caseInsensitive, locale: nil)
-        return spelling.precomposedStringWithCanonicalMapping
+    /// An unknown case behavior reserves both spellings, so it overlaps either answer for the same
+    /// folder. Full case folding can merge names a case-insensitive volume keeps apart, such as ß and
+    /// SS; that only delays a second clone, while folding too little could let two share one folder.
+    private static func reservationNames(_ name: String, caseSensitive: Bool?) -> Set<String> {
+        let exact = name.precomposedStringWithCanonicalMapping
+        let folded = name.folding(options: .caseInsensitive, locale: nil).precomposedStringWithCanonicalMapping
+        return switch caseSensitive {
+        case true?: [exact]
+        case false?: [folded]
+        case nil: [exact, folded]
+        }
     }
 
     private static func directoryIdentity(
@@ -553,8 +598,8 @@ nonisolated struct RepositoryForgeCloneDestination: Hashable, Sendable {
         guard stat(url.path, &metadata) == 0 else {
             let code = errno
             switch code {
-            case ENOENT: throw missing
-            case ENOTDIR: throw other
+            // A component that vanished, became a file, or now loops means the checked folder is gone.
+            case ENOENT, ENOTDIR, ELOOP: throw missing
             default:
                 logger.notice("Clone directory identity lookup failed errno=\(code, privacy: .public)")
                 throw .destinationUnavailable
@@ -608,20 +653,28 @@ nonisolated struct RepositoryForgeCloneDestination: Hashable, Sendable {
 
 /// A lexical admission key. Only the bounded worker resolves named homes, parent references, and symlinks.
 nonisolated struct RepositoryForgeCloneDestinationKey: Hashable, Sendable {
-    private static let home = ProcessInfo.processInfo.environment["HOME"].flatMap { $0.hasPrefix("/") ? $0 : nil }
+    private static let slash = UInt8(ascii: "/")
+    private static let tilde = UInt8(ascii: "~")
+    /// The resolver's own expansion of the current home, so `~/x` and its absolute spelling share a key.
+    private static let home: String? = {
+        let home = ("~" as NSString).expandingTildeInPath
+        return home.utf8.first == slash ? home : nil
+    }()
 
     let value: String
 
     init(path: String) {
-        let expanded: String
-        if path == "~" || path.hasPrefix("~/"), let home = Self.home {
-            expanded = home + path.dropFirst()
+        // Compare bytes: a combining mark after "~" or "/" would join it into one Character.
+        let bytes = path.utf8
+        let namesCurrentHome = bytes.first == Self.tilde && (bytes.dropFirst().first.map { $0 == Self.slash } ?? true)
+        let expanded = if namesCurrentHome, let home = Self.home {
+            home + String(decoding: bytes.dropFirst(), as: UTF8.self)
         } else {
-            expanded = path
+            path
         }
-        let components = expanded.utf8.split(separator: 0x2F).map { String(decoding: $0, as: UTF8.self) }
+        let components = expanded.utf8.split(separator: Self.slash).map { String(decoding: $0, as: UTF8.self) }
         let pathComponents = components.filter { $0 != "." }
-        if expanded.hasPrefix("~"), let homeComponent = pathComponents.first {
+        if expanded.utf8.first == Self.tilde, let homeComponent = pathComponents.first {
             let suffix = pathComponents.dropFirst().joined(separator: "/")
             value = suffix.isEmpty ? homeComponent : homeComponent + "/" + Self.fold(suffix)
         } else {
@@ -788,9 +841,11 @@ nonisolated struct RepositoryForgeCloneDestinationProbe: Sendable {
     ) async throws -> Value {
         try Task.checkCancellation()
         let (results, producer) = AsyncStream<Result<Value, any Error>>.makeStream(bufferingPolicy: .bufferingOldest(1))
-        let attempt = Attempt(key: key, gate: gate, producer: producer, operation: operation)
+        let attempt = Attempt(
+            key: key, gate: gate, timeout: timeout, scheduleDeadline: scheduleDeadline, producer: producer, operation: operation
+        )
         return try await withTaskCancellationHandler {
-            // The deadline covers queue time as well as the filesystem call.
+            // The caller's deadline covers queue time as well as the filesystem call.
             scheduleDeadline(timeout) { [weak attempt] in attempt?.expire() }
             attempt.start()
             var iterator = results.makeAsyncIterator()
@@ -809,6 +864,8 @@ nonisolated struct RepositoryForgeCloneDestinationProbe: Sendable {
         private struct State {
             var producer: Producer?
             var ticket: RepositoryForgeCloneProbeGate.Ticket?
+            /// Set once this request waited for an earlier check of the same destination.
+            var waitedInQueue = false
 
             mutating func takeProducer() -> Producer? {
                 defer { producer = nil }
@@ -818,6 +875,8 @@ nonisolated struct RepositoryForgeCloneDestinationProbe: Sendable {
 
         private let key: RepositoryForgeCloneDestinationKey
         private let gate: RepositoryForgeCloneProbeGate
+        private let timeout: TimeInterval
+        private let scheduleDeadline: ScheduleDeadline
         private let operation: @Sendable () throws -> Value
         private let waiterID = UUID()
         private let state: Mutex<State>
@@ -825,28 +884,46 @@ nonisolated struct RepositoryForgeCloneDestinationProbe: Sendable {
         init(
             key: RepositoryForgeCloneDestinationKey,
             gate: RepositoryForgeCloneProbeGate,
+            timeout: TimeInterval,
+            scheduleDeadline: @escaping ScheduleDeadline,
             producer: Producer,
             operation: @escaping @Sendable () throws -> Value
         ) {
             self.key = key
             self.gate = gate
+            self.timeout = timeout
+            self.scheduleDeadline = scheduleDeadline
             self.operation = operation
             state = Mutex(State(producer: producer))
         }
 
         func start() {
-            let admission = state.withLock { state -> RepositoryForgeCloneProbeGate.Admission? in
+            let started = state.withLock { state -> (admission: RepositoryForgeCloneProbeGate.Admission, waitedInQueue: Bool)? in
                 guard state.producer != nil else { return nil }
                 let admission = gate.admit(key, waiterID: waiterID) { [weak self] in self?.start() }
-                if case let .admitted(ticket) = admission {
+                switch admission {
+                case let .admitted(ticket):
                     state.ticket = ticket
+                case .queued:
+                    state.waitedInQueue = true
+                case .busy:
+                    break
                 }
-                return admission
+                return (admission, state.waitedInQueue)
             }
-            switch admission {
+            switch started?.admission {
             case let .admitted(ticket):
                 let outstanding = gate.outstandingCount
                 RepositoryForgeCloneDestinationProbe.logger.info("Started clone destination check outstanding=\(outstanding, privacy: .public)")
+                if started?.waitedInQueue == true {
+                    // Queue time counts against the caller's wait, not this call. The call gets a full
+                    // deadline of its own before it can mark the destination unresponsive.
+                    scheduleDeadline(timeout) { [gate] in
+                        if gate.markPastDeadline(ticket) {
+                            RepositoryForgeCloneDestinationProbe.logger.notice("Queued clone destination check is still blocked past its own deadline")
+                        }
+                    }
+                }
                 DispatchQueue.global(qos: .userInitiated).async { [self] in perform(ticket) }
             case .queued:
                 RepositoryForgeCloneDestinationProbe.logger.info("Waiting for an earlier check of the same clone destination")
@@ -873,6 +950,8 @@ nonisolated struct RepositoryForgeCloneDestinationProbe: Sendable {
         func expire() {
             let (producer, pastDeadline) = state.withLock { state -> (Producer?, Bool) in
                 if let ticket = state.ticket {
+                    // A call admitted from the queue keeps its own deadline instead.
+                    guard !state.waitedInQueue else { return (state.takeProducer(), false) }
                     // Publish the gate state before the caller can observe the timeout and retry.
                     return (state.takeProducer(), gate.markPastDeadline(ticket))
                 }
@@ -947,9 +1026,15 @@ nonisolated struct RepositoryForgeCloneChoice: Hashable, Sendable {
     ) throws(RepositoryForgeCloneError) -> RepositoryForgeCloneExecutionPlan {
         let needsCreation = availability == .missingFinalFolder
         guard !needsCreation || allowDestinationCreation else { throw .destinationNeedsApproval }
-        let writeKeys = try destination.writeKeys(for: request.repository.name, creatingDestination: needsCreation, caseSensitiveNames: caseSensitiveNames)
+        let reservation = try destination.writeReservation(
+            for: request.repository.name, creatingDestination: needsCreation, caseSensitiveNames: caseSensitiveNames
+        )
         return RepositoryForgeCloneExecutionPlan(
-            request: request, destination: destination, createsFinalFolder: needsCreation, writeKeys: writeKeys
+            request: request,
+            destination: destination,
+            createsFinalFolder: needsCreation,
+            writeKeys: reservation.keys,
+            reservedDirectory: reservation.directory
         )
     }
 }
@@ -960,6 +1045,8 @@ nonisolated struct RepositoryForgeCloneExecutionPlan: Sendable {
     fileprivate let destination: RepositoryForgeCloneDestination
     fileprivate let createsFinalFolder: Bool
     let writeKeys: Set<RepositoryForgeCloneWriteKey>
+    /// The folder Git writes into, or the parent of the folder the plan creates.
+    fileprivate let reservedDirectory: RepositoryForgeCloneWriteKey.Directory
 
     var destinationDirectory: URL {
         destination.url
@@ -1010,10 +1097,9 @@ nonisolated struct RepositoryForgeCloneExecutor: Sendable {
     func clone(_ plan: RepositoryForgeCloneExecutionPlan) throws -> RepositoryForgeCloneReceipt {
         let remoteURL = try RepositoryForgeCloneURLPolicy.url(for: plan.request)
         do throws(RepositoryForgeCloneError) {
+            try plan.destination.requireReservedDirectory(plan.reservedDirectory, creatingDestination: plan.createsFinalFolder)
             if plan.createsFinalFolder {
                 try plan.destination.createFinalFolder()
-            } else {
-                _ = try plan.destination.requireExistingDirectory()
             }
         } catch {
             Self.logger.notice("Refused clone write before running Git reason=\(error.rawValue, privacy: .public)")

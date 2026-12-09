@@ -997,23 +997,40 @@ nonisolated enum RepositoryForgeCloneDestinationPresenter {
     }
 }
 
+/// Whether choosing Clone GitHub Repository again can focus the open picker. A picker
+/// whose window, or the window it is attached to, left the screen without finishing is
+/// stale, because focusing it would show a closed window again.
+nonisolated enum RepositoryForgeClonePickerReuse: Equatable, Sendable {
+    case focus
+    case replace
+
+    /// "On screen" includes minimized windows. `sheetParentIsOnScreen` is nil for a
+    /// standalone picker.
+    static func decision(isFinished: Bool, isOnScreen: Bool, sheetParentIsOnScreen: Bool?) -> Self {
+        guard !isFinished else { return .replace }
+        return sheetParentIsOnScreen ?? isOnScreen ? .focus : .replace
+    }
+}
+
 nonisolated enum RepositoryForgeCloneCatalogPresenter {
     static func initialCatalogIndex(in catalogs: [RepositoryForgeCloneCatalog]) -> Int? {
         catalogs.firstIndex(where: { !$0.requiresCredentialVerification && !$0.repositories.isEmpty })
             ?? catalogs.firstIndex(where: { !$0.repositories.isEmpty })
     }
 
+    /// A failure that discards the rows names the account; Read Only describes rows that remain.
     static func accountTitle(for catalog: RepositoryForgeCloneCatalog) -> String {
-        if catalog.requiresCredentialVerification {
-            return "\(catalog.accountDisplayName) (Read Only)"
-        }
-        return switch catalog.completeness {
-        case .complete: catalog.accountDisplayName
-        case .accessRejected: "\(catalog.accountDisplayName) (Access Denied)"
-        case .credentialChanged: "\(catalog.accountDisplayName) (Credential Changed)"
-        case .credentialRemoved: "\(catalog.accountDisplayName) (Credential Removed)"
-        case .invalidStoredCredential: "\(catalog.accountDisplayName) (Invalid Credential)"
-        case .rateLimited, .offline, .connectionLost, .loadFailed: "\(catalog.accountDisplayName) (Incomplete)"
+        let name = catalog.accountDisplayName
+        switch catalog.completeness {
+        case .accessRejected: return "\(name) (Access Denied)"
+        case .credentialChanged: return "\(name) (Credential Changed)"
+        case .credentialRemoved: return "\(name) (Credential Removed)"
+        case .invalidStoredCredential: return "\(name) (Invalid Credential)"
+        case .complete, .rateLimited, .offline, .connectionLost, .loadFailed:
+            if catalog.requiresCredentialVerification {
+                return "\(name) (Read Only)"
+            }
+            return catalog.completeness == .complete ? name : "\(name) (Incomplete)"
         }
     }
 
