@@ -734,7 +734,7 @@ final class RepositoryStatusBarTests: XCTestCase {
     }
 
     func testLocalStatusLoaderReadsRealRepositoryAndFailsClosedWithoutLeakingOutput() throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("gitx-status-loader-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try runGit(["init", "-q", "-b", "main"], in: directory)
@@ -772,7 +772,7 @@ final class RepositoryStatusBarTests: XCTestCase {
     }
 
     func testLocalStatusQueryDoesNotRefreshIndexBytes() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("GitXReadOnlyStatus-\(UUID().uuidString)")
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXReadOnlyStatus-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         try runGit(["init", "-q", "-b", "main"], in: directory)

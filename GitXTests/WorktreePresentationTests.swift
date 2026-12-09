@@ -2883,7 +2883,7 @@ func establishHandledWorktreeRepairOffer(_ owner: NSWindowController) -> Bool {
             var retainedAfterDrainFailure = false
 
             init(nested: Bool = false) throws {
-                root = FileManager.default.temporaryDirectory.appendingPathComponent("gitx-worktree-presentation-\(UUID().uuidString)")
+                root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("gitx-worktree-presentation-\(UUID().uuidString)")
                 main = root.appendingPathComponent("main")
                 linked = nested ? main.appendingPathComponent("nested") : root.appendingPathComponent("linked")
                 try FileManager.default.createDirectory(at: main, withIntermediateDirectories: true)

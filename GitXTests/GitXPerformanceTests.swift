@@ -91,7 +91,7 @@ final class GitXPerformanceTests: XCTestCase {
 
     /// Synthetic arranged models, fixed viewport and applied overlays; drawing is excluded.
     func testHistoryForgeResetAndRebindScaling() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("forge-rebinding-perf-\(UUID())")
+        let root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("forge-rebinding-perf-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         _ = try gitOutput(["init", "--quiet", "--initial-branch=main"], in: root)
@@ -162,7 +162,7 @@ final class GitXPerformanceTests: XCTestCase {
         for count in [1, 33, 128] {
             for finalized in [false, true] {
                 for churn in [false, true] {
-                    let root = FileManager.default.temporaryDirectory.appendingPathComponent("native-scaling-\(UUID())")
+                    let root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("native-scaling-\(UUID())")
                     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
                     defer { try? FileManager.default.removeItem(at: root) }
                     var files: [URL] = []
@@ -209,7 +209,7 @@ final class GitXPerformanceTests: XCTestCase {
     }
 
     func testWorktreeEligibilityCanonicalResolutionCost() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("eligibility-\(UUID())")
+        let root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("eligibility-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let records = (0 ..< 64).map { GitWorktree(path: root.appendingPathComponent("checkout-\($0)").path) }
@@ -239,7 +239,7 @@ final class GitXPerformanceTests: XCTestCase {
     }
 
     func testFullWorktreeOwnershipScanCost() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ownership-\(UUID())")
+        let root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("ownership-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         _ = try gitOutput(["init", "--quiet", "--initial-branch=main"], in: root)
@@ -379,7 +379,7 @@ final class GitXPerformanceTests: XCTestCase {
 
     func testPushCaptureSealingAndDeferredReportCost() throws {
         let payload = Data(String(repeating: "remote: diagnostic output https://example.invalid/repo\n", count: 40000).utf8)
-        let destination = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let destination = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: destination) }
         var sealing: [TimeInterval] = []
         var exporting: [TimeInterval] = []
@@ -629,7 +629,7 @@ final class GitXPerformanceTests: XCTestCase {
     }
 
     func testLargeCommitSelectionValidationPerformance() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("gitx-selection-performance-\(UUID())")
+        let root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("gitx-selection-performance-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         _ = try gitOutput(["init", "--quiet", "--initial-branch=main"], in: root)
@@ -649,7 +649,7 @@ final class GitXPerformanceTests: XCTestCase {
 
     #if DEBUG || GITX_PERFORMANCE_TEST_SUPPORT
         func testDiscardAuthorizationLatencyWithMultipleLiteralPathGroups() async throws {
-            let root = FileManager.default.temporaryDirectory.appendingPathComponent("gitx-discard-groups-\(UUID())")
+            let root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("gitx-discard-groups-\(UUID())")
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: root) }
             _ = try gitOutput(["init", "--quiet", "--initial-branch=main"], in: root)
@@ -679,7 +679,7 @@ final class GitXPerformanceTests: XCTestCase {
         }
 
         func testDiscardAuthorizationLatencyWithManyUnrelatedTrackedPaths() async throws {
-            let root = FileManager.default.temporaryDirectory.appendingPathComponent("gitx-discard-performance-\(UUID())")
+            let root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("gitx-discard-performance-\(UUID())")
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: root) }
             _ = try gitOutput(["init", "--quiet", "--initial-branch=main"], in: root)
@@ -732,7 +732,7 @@ final class GitXPerformanceTests: XCTestCase {
     }
 
     func testLocalPushPreparationPerformance() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("gitx-push-performance-\(UUID())")
+        let root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("gitx-push-performance-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let bare = root.appendingPathComponent("remote.git")
@@ -789,7 +789,7 @@ final class GitXPerformanceTests: XCTestCase {
     }
 
     func testCommittedDirectoryExportPerformance() throws {
-        let root = FileManager.default.temporaryDirectory
+        let root = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("gitx-quick-look-performance-\(UUID().uuidString)", isDirectory: true)
         let repository = root.appendingPathComponent("repository", isDirectory: true)
         let outputs = root.appendingPathComponent("outputs", isDirectory: true)
@@ -837,7 +837,7 @@ final class GitXPerformanceTests: XCTestCase {
     }
 
     func testLargeWorkingDirectoryDragPreparationPerformance() throws {
-        let rootURL = FileManager.default.temporaryDirectory
+        let rootURL = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("gitx-drag-performance-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: rootURL) }
@@ -975,7 +975,7 @@ final class GitXPerformanceTests: XCTestCase {
     }
 
     private func makeRepresentativeRepository() throws -> URL {
-        let repositoryURL = FileManager.default.temporaryDirectory
+        let repositoryURL = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("gitx-working-state-performance-\(UUID().uuidString)")
         try FileManager.default.createDirectory(
             at: repositoryURL,
@@ -1708,7 +1708,7 @@ extension GitXPerformanceTests {
     }
 
     private func worktreeCaptureInventory(count: Int) throws -> WorktreeCaptureInventory {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("gitx-worktree-capture-performance-\(UUID().uuidString)")
+        let root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("gitx-worktree-capture-performance-\(UUID().uuidString)")
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         let common = root.appendingPathComponent("main/.git")
         var records: [GitWorktree] = []

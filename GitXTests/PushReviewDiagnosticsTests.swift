@@ -116,7 +116,7 @@ final class PushReviewDiagnosticsTests: XCTestCase {
             let displayed = PBErrorMessagePresentation.infoText(for: error)
             XCTAssertTrue(displayed.contains("permission denied"))
             XCTAssertFalse(displayed.contains("FAKE-SECRET"))
-            let destination = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let destination = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             defer { try? FileManager.default.removeItem(at: destination) }
             try artifact.writeRedactedReport(to: destination)
             XCTAssertFalse(try String(contentsOf: destination, encoding: .utf8).contains("FAKE-SECRET"))
@@ -187,7 +187,7 @@ final class PushReviewDiagnosticsTests: XCTestCase {
 
     func testShippedGeneralLaunchPreservesMutationAndFailureWithoutStoredOutput() throws {
         #if DEBUG
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: directory) }
             try GitXTestGitFixture.run(["init", "--quiet"], in: directory)
@@ -243,7 +243,7 @@ final class PushReviewDiagnosticsTests: XCTestCase {
             XCTAssertNil(result.diagnosticArtifact)
             let retainedCapture = try XCTUnwrap(repository.tasks.last?.diagnosticCapture?.artifact)
             XCTAssertFalse(retainedCapture.captureComplete, "Successful output is discarded after extracting the browser hint")
-            XCTAssertThrowsError(try retainedCapture.writeRedactedReport(to: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)))
+            XCTAssertThrowsError(try retainedCapture.writeRedactedReport(to: GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)))
         #else
             throw XCTSkip("Shipped runner boundary is exposed by the Debug harness")
         #endif
@@ -268,7 +268,7 @@ final class PushReviewDiagnosticsTests: XCTestCase {
     }
 
     func testMissingCommitTreeAndOptionalReferencesBridgeAsNil() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         try GitXTestGitFixture.run(["init", "--quiet"], in: directory)
@@ -379,7 +379,7 @@ final class PushReviewDiagnosticsTests: XCTestCase {
 
     func testProtectedHistoryOutputContainsOnlyStandardOutput() throws {
         #if DEBUG
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: directory) }
             try GitXTestGitFixture.run(["init", "--quiet"], in: directory)

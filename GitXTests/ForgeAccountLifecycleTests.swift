@@ -1122,7 +1122,7 @@ final class ForgeAccountLifecycleTests: XCTestCase {
 
     func testSystemCLIRunnerCancellationPreventsLaunchAndTerminatesRunningChild() async throws {
         let runner = SystemForgeCLICommandRunner()
-        let directory = FileManager.default.temporaryDirectory
+        let directory = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("gitx-cli-cancellation-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -1247,7 +1247,7 @@ final class ForgeAccountLifecycleTests: XCTestCase {
             )
         }
         defer { AccountsGitHubURLProtocol.setHandler(nil) }
-        let directory = FileManager.default.temporaryDirectory
+        let directory = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("ForgeAccountsServiceTests-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let defaults = try makeDefaults()
@@ -1412,7 +1412,7 @@ final class ForgeAccountLifecycleTests: XCTestCase {
     }
 
     func testAccountsServiceChecksGitHubAppCredentialRefreshAndRetainsAccountsAfterFailure() async throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("ForgeAccountsRefreshTests-\(UUID().uuidString)", isDirectory: true)
         let defaults = try makeDefaults()
         let baseServices = try await ForgeApplicationServiceFactory.make(

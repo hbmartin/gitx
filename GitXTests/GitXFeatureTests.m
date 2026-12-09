@@ -1,3 +1,4 @@
+#import "GitXTestTemporaryDirectory.h"
 #import <XCTest/XCTest.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <Security/Security.h>
@@ -1639,7 +1640,7 @@ static void PBFeatureSwapClassMethods(Class cls, SEL original, SEL replacement)
 - (void)testAutoFetchTaskUsesNoninteractiveEnvironmentAndGitTimeout
 {
 	PBAutoFetchManager *manager = [[PBAutoFetchManager alloc] init];
-	PBTask *task = [manager taskForRepositoryURL:[NSURL fileURLWithPath:NSTemporaryDirectory()]
+	PBTask *task = [manager taskForRepositoryURL:[NSURL fileURLWithPath:GitXTestTemporaryDirectory()]
 									   arguments:@[ @"--version" ]];
 
 	XCTAssertEqual(task.timeout, 10.0 * 60.0);
@@ -1647,7 +1648,7 @@ static void PBFeatureSwapClassMethods(Class cls, SEL original, SEL replacement)
 	XCTAssertEqualObjects(task.additionalEnvironment[@"GCM_INTERACTIVE"], @"never");
 	XCTAssertEqualObjects(task.additionalEnvironment[@"GIT_ASKPASS"], @"/usr/bin/false");
 	NSError *error = nil;
-	NSString *output = [manager outputForRepositoryURL:[NSURL fileURLWithPath:NSTemporaryDirectory()]
+	NSString *output = [manager outputForRepositoryURL:[NSURL fileURLWithPath:GitXTestTemporaryDirectory()]
 											 arguments:@[ @"--version" ]
 												 error:&error];
 	XCTAssertNotNil(output);
@@ -1681,7 +1682,7 @@ static void PBFeatureSwapClassMethods(Class cls, SEL original, SEL replacement)
 	manager.testTask.testOutput = nil;
 	NSError *error = nil;
 
-	NSString *output = [manager outputForRepositoryURL:[NSURL fileURLWithPath:NSTemporaryDirectory()]
+	NSString *output = [manager outputForRepositoryURL:[NSURL fileURLWithPath:GitXTestTemporaryDirectory()]
 											 arguments:@[ @"for-each-ref" ]
 												 error:&error];
 
@@ -1932,7 +1933,7 @@ static void PBFeatureSwapClassMethods(Class cls, SEL original, SEL replacement)
 	PBAutoFetchManager *manager = [[PBAutoFetchManager alloc] init];
 	XCTAssertFalse([manager isAncestor:@"missing-old"
 									of:@"missing-new"
-						 repositoryURL:[NSURL fileURLWithPath:NSTemporaryDirectory()]]);
+						 repositoryURL:[NSURL fileURLWithPath:GitXTestTemporaryDirectory()]]);
 }
 
 - (void)testAutoFetchNotificationActivationHandlesMissingOpenAndExistingRepositories
@@ -2057,7 +2058,7 @@ static void PBFeatureSwapClassMethods(Class cls, SEL original, SEL replacement)
 
 - (void)testRepositoryDocumentControllerCreatesRepositoryInChosenFolder
 {
-	NSURL *folder = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString]
+	NSURL *folder = [NSURL fileURLWithPath:[GitXTestTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString]
 							   isDirectory:YES];
 	XCTAssertTrue([[NSFileManager defaultManager] createDirectoryAtURL:folder withIntermediateDirectories:YES attributes:nil error:nil]);
 	PBRepositoryOpenPanelSpy *panel = PBNewRepositoryOpenPanelSpy();

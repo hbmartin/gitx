@@ -2272,6 +2272,41 @@ os.read(int(sys.argv[1]), 1)
             result = session.cache_paths(root)
             self.assertTrue(pathlib.Path(result["derivedData"]).is_relative_to(root / "verification-cache"))
 
+    def test_local_verification_storage_sets_external_cache_and_run_scratch(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {}, clear=True):
+            volume = pathlib.Path(directory).resolve()
+            root = volume / "gitx"
+            profile = root / "artifacts/verification.local.json"
+            session.atomic_json(profile, {"volume": str(volume)})
+            cache = volume / "Caches/GitX/Verification"
+            with mock.patch.object(pathlib.Path, "is_mount", return_value=True), \
+                    mock.patch.object(session, "verification_artifact_root", return_value=root / "artifacts/verification"), \
+                    mock.patch.object(session, "LOCK_ROOT", cache / "Locks"), \
+                    mock.patch.object(session, "native_fallback_root", return_value=cache / "NativeFallback"):
+                with session.local_verification_storage(root, scratch=False):
+                    self.assertEqual(session.verification_cache_root(root), cache)
+                    self.assertFalse((cache.parent / "tmp").exists())
+                    self.assertNotIn("TEST_RUNNER_GITX_TEST_SCRATCH_ROOT", os.environ)
+                with session.local_verification_storage(root):
+                    tools = pathlib.Path(os.environ["TMPDIR"])
+                    runner = pathlib.Path(os.environ["TEST_RUNNER_GITX_TEST_SCRATCH_ROOT"])
+                    self.assertEqual(session.verification_cache_root(root), cache)
+                    self.assertEqual(pathlib.Path(tempfile.gettempdir()), tools)
+                    self.assertEqual(tools.parent, cache.parent / "tmp")
+                    self.assertEqual(runner.parent, cache.parent / "TestScratch")
+                    self.assertEqual(os.environ["GITX_TEST_FIXTURE_STORAGE_ROOT"], str(runner.parent))
+                    self.assertTrue(runner.is_dir())
+                self.assertNotIn("TMPDIR", os.environ)
+                self.assertNotIn("GITX_VERIFICATION_CACHE_ROOT", os.environ)
+                with mock.patch.dict(os.environ, {"GITX_DERIVED_DATA": str(volume.parent / "elsewhere")}):
+                    with self.assertRaisesRegex(ValueError, "must be on"):
+                        with session.local_verification_storage(root):
+                            self.fail("Accepted an off-volume override")
+            with mock.patch.object(pathlib.Path, "is_mount", return_value=False):
+                with self.assertRaisesRegex(ValueError, "Mount .* before running"):
+                    with session.local_verification_storage(root):
+                        self.fail("Accepted an unmounted target")
+
     def test_interruption_stops_descendants_in_separate_process_groups(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)

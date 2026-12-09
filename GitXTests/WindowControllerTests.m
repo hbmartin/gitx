@@ -1,3 +1,4 @@
+#import "GitXTestTemporaryDirectory.h"
 #import <Cocoa/Cocoa.h>
 #import <ObjectiveGit/ObjectiveGit.h>
 #import <XCTest/XCTest.h>
@@ -1538,7 +1539,7 @@ static PBRepositoryDocumentController *PBWindowInstalledDocumentController;
 	[NSUserDefaults.standardUserDefaults setObject:@NO forKey:@"PBRefreshOnApplicationFocus"];
 
 	NSString *name = [NSString stringWithFormat:@"GitXWindowController-%@", NSUUID.UUID.UUIDString];
-	self.repositoryURL = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:name] isDirectory:YES];
+	self.repositoryURL = [NSURL fileURLWithPath:[GitXTestTemporaryDirectory() stringByAppendingPathComponent:name] isDirectory:YES];
 	self.remoteURL = [self.repositoryURL URLByAppendingPathExtension:@"remote.git"];
 	[NSFileManager.defaultManager createDirectoryAtURL:self.repositoryURL withIntermediateDirectories:YES attributes:nil error:NULL];
 	[self git:@[ @"init", @"--quiet", @"--initial-branch=main" ] directory:self.repositoryURL];
@@ -1880,7 +1881,7 @@ static PBRepositoryDocumentController *PBWindowInstalledDocumentController;
 	XCTAssertTrue([PBForgeWindowFixtureTools requireAuthenticationFor:controller]);
 	[controller showForgeStatusDetails:self];
 	XCTAssertEqualObjects(PBWindowPresentedAlerts.lastObject.messageText, @"Sign In Required");
-	NSURL *recoveryCopyURL = [NSURL fileURLWithPath:[NSTemporaryDirectory()
+	NSURL *recoveryCopyURL = [NSURL fileURLWithPath:[GitXTestTemporaryDirectory()
 														stringByAppendingPathComponent:[NSString stringWithFormat:@"Forge-recovery-%@.sqlite3", NSUUID.UUID.UUIDString]]];
 	XCTAssertTrue([[NSData dataWithBytes:"recovery" length:8] writeToURL:recoveryCopyURL atomically:YES]);
 	[self addTeardownBlock:^{
@@ -1904,7 +1905,7 @@ static PBRepositoryDocumentController *PBWindowInstalledDocumentController;
 	XCTAssertEqual(PBWindowWorkspaceRevealCount, (NSUInteger)0);
 	[controller presentForgeRecoveryStatusDetailsWithCopyURL:recoveryCopyURL];
 	XCTAssertEqual(PBWindowWorkspaceRevealCount, (NSUInteger)1);
-	NSURL *secondRecoveryCopyURL = [NSURL fileURLWithPath:[NSTemporaryDirectory()
+	NSURL *secondRecoveryCopyURL = [NSURL fileURLWithPath:[GitXTestTemporaryDirectory()
 															  stringByAppendingPathComponent:[NSString stringWithFormat:@"Forge-recovery-%@.sqlite3", NSUUID.UUID.UUIDString]]];
 	XCTAssertTrue([[NSData dataWithBytes:"second" length:6] writeToURL:secondRecoveryCopyURL atomically:YES]);
 	[self addTeardownBlock:^{
@@ -1924,7 +1925,7 @@ static PBRepositoryDocumentController *PBWindowInstalledDocumentController;
 	PBWindowAlertPresentationHook = nil;
 	XCTAssertEqualObjects(revealedRecoveryCopyURL, secondRecoveryCopyURL);
 	revealedRecoveryCopyURL = nil;
-	NSURL *staleRecoveryCopyURL = [NSURL fileURLWithPath:[NSTemporaryDirectory()
+	NSURL *staleRecoveryCopyURL = [NSURL fileURLWithPath:[GitXTestTemporaryDirectory()
 															 stringByAppendingPathComponent:[NSString stringWithFormat:@"Forge-recovery-stale-%@.sqlite3", NSUUID.UUID.UUIDString]]];
 	[controller presentForgeRecoveryStatusDetailsWithCopyURL:staleRecoveryCopyURL
 											   revealHandler:^(NSURL *copyURL) {
@@ -3366,7 +3367,7 @@ static PBRepositoryDocumentController *PBWindowInstalledDocumentController;
 															   error:NULL]);
 
 	NSString *linkedName = [NSString stringWithFormat:@"GitXLinkedOpening-%@", NSUUID.UUID.UUIDString];
-	NSURL *linkedURL = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:linkedName] isDirectory:YES];
+	NSURL *linkedURL = [NSURL fileURLWithPath:[GitXTestTemporaryDirectory() stringByAppendingPathComponent:linkedName] isDirectory:YES];
 	NSString *linkedBranch = [NSString stringWithFormat:@"linked-opening-%@", NSUUID.UUID.UUIDString];
 	[self git:@[ @"worktree", @"add", @"--quiet", @"-b", linkedBranch, linkedURL.path, @"HEAD" ]
 		directory:self.repositoryURL];
@@ -3602,7 +3603,7 @@ static PBRepositoryDocumentController *PBWindowInstalledDocumentController;
 - (void)testRepositoryDocumentOpensUnbornRepository
 {
 	NSString *name = [NSString stringWithFormat:@"GitXUnbornOpening-%@", NSUUID.UUID.UUIDString];
-	NSURL *unbornURL = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:name] isDirectory:YES];
+	NSURL *unbornURL = [NSURL fileURLWithPath:[GitXTestTemporaryDirectory() stringByAppendingPathComponent:name] isDirectory:YES];
 	XCTAssertTrue([NSFileManager.defaultManager createDirectoryAtURL:unbornURL
 										 withIntermediateDirectories:YES
 														  attributes:nil
@@ -3626,7 +3627,7 @@ static PBRepositoryDocumentController *PBWindowInstalledDocumentController;
 - (void)testRepositoryDocumentNamesDetachedRepository
 {
 	NSString *name = [NSString stringWithFormat:@"GitXDetachedNaming-%@", NSUUID.UUID.UUIDString];
-	NSURL *detachedURL = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:name] isDirectory:YES];
+	NSURL *detachedURL = [NSURL fileURLWithPath:[GitXTestTemporaryDirectory() stringByAppendingPathComponent:name] isDirectory:YES];
 	XCTAssertTrue([NSFileManager.defaultManager createDirectoryAtURL:detachedURL
 										 withIntermediateDirectories:YES
 														  attributes:nil
@@ -3663,7 +3664,7 @@ static PBRepositoryDocumentController *PBWindowInstalledDocumentController;
 	// (including its live FSEvents watcher) every time a document closed. The mutation service now holds
 	// the repository `unowned`, matching every sibling repository service, so the graph must deallocate.
 	NSString *name = [NSString stringWithFormat:@"GitXRetainCycle-%@", NSUUID.UUID.UUIDString];
-	NSURL *repoURL = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:name] isDirectory:YES];
+	NSURL *repoURL = [NSURL fileURLWithPath:[GitXTestTemporaryDirectory() stringByAppendingPathComponent:name] isDirectory:YES];
 	XCTAssertTrue([NSFileManager.defaultManager createDirectoryAtURL:repoURL
 										 withIntermediateDirectories:YES
 														  attributes:nil
@@ -3699,7 +3700,7 @@ static PBRepositoryDocumentController *PBWindowInstalledDocumentController;
 - (void)testRepositoryDocumentRejectsPlainAndMalformedFoldersWithoutMutation
 {
 	NSString *name = [NSString stringWithFormat:@"GitXInvalidOpening-%@", NSUUID.UUID.UUIDString];
-	NSURL *rootURL = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:name] isDirectory:YES];
+	NSURL *rootURL = [NSURL fileURLWithPath:[GitXTestTemporaryDirectory() stringByAppendingPathComponent:name] isDirectory:YES];
 	NSURL *plainURL = [rootURL URLByAppendingPathComponent:@"Plain Folder" isDirectory:YES];
 	NSURL *plainFileURL = [plainURL URLByAppendingPathComponent:@"existing-ü.txt"];
 	NSURL *malformedURL = [rootURL URLByAppendingPathComponent:@"Malformed Folder" isDirectory:YES];
@@ -3744,7 +3745,7 @@ static PBRepositoryDocumentController *PBWindowInstalledDocumentController;
 - (void)testRepositoryOpeningOffersAndCreatesEmptyAndNonemptyFoldersInOrder
 {
 	NSString *name = [NSString stringWithFormat:@"GitXInitializableOpening-%@", NSUUID.UUID.UUIDString];
-	NSURL *rootURL = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:name] isDirectory:YES];
+	NSURL *rootURL = [NSURL fileURLWithPath:[GitXTestTemporaryDirectory() stringByAppendingPathComponent:name] isDirectory:YES];
 	NSURL *emptyURL = [rootURL URLByAppendingPathComponent:@"Empty Folder" isDirectory:YES];
 	NSURL *nonemptyURL = [rootURL URLByAppendingPathComponent:@"Nonempty Ünicode" isDirectory:YES];
 	NSURL *existingFileURL = [nonemptyURL URLByAppendingPathComponent:@"keep.txt"];
@@ -3804,7 +3805,7 @@ static PBRepositoryDocumentController *PBWindowInstalledDocumentController;
 - (void)testRepositoryOpeningCancelIsAppModalLeavesFolderUntouchedAndContinues
 {
 	NSString *name = [NSString stringWithFormat:@"GitXCancelledOpening-%@", NSUUID.UUID.UUIDString];
-	NSURL *plainURL = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:name] isDirectory:YES];
+	NSURL *plainURL = [NSURL fileURLWithPath:[GitXTestTemporaryDirectory() stringByAppendingPathComponent:name] isDirectory:YES];
 	NSURL *existingFileURL = [plainURL URLByAppendingPathComponent:@"keep.txt"];
 	NSData *existingContents = [@"do not change\n" dataUsingEncoding:NSUTF8StringEncoding];
 	XCTAssertTrue([NSFileManager.defaultManager createDirectoryAtURL:plainURL
@@ -3844,7 +3845,7 @@ static PBRepositoryDocumentController *PBWindowInstalledDocumentController;
 - (void)testRepositoryOpeningRejectsMalformedMetadataAndInvalidInputsWithoutOfferingCreation
 {
 	NSString *name = [NSString stringWithFormat:@"GitXRejectedOpening-%@", NSUUID.UUID.UUIDString];
-	NSURL *rootURL = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:name] isDirectory:YES];
+	NSURL *rootURL = [NSURL fileURLWithPath:[GitXTestTemporaryDirectory() stringByAppendingPathComponent:name] isDirectory:YES];
 	NSURL *malformedDirectoryURL = [rootURL URLByAppendingPathComponent:@"Malformed Directory" isDirectory:YES];
 	NSURL *malformedFileURL = [rootURL URLByAppendingPathComponent:@"Malformed File" isDirectory:YES];
 	NSURL *regularFileURL = [rootURL URLByAppendingPathComponent:@"regular.txt"];
@@ -3901,7 +3902,7 @@ static PBRepositoryDocumentController *PBWindowInstalledDocumentController;
 - (void)testRepositoryOpeningRejectsUnreadableFolderWithoutOfferingCreation
 {
 	NSString *name = [NSString stringWithFormat:@"GitXUnreadableOpening-%@", NSUUID.UUID.UUIDString];
-	NSURL *folderURL = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:name]
+	NSURL *folderURL = [NSURL fileURLWithPath:[GitXTestTemporaryDirectory() stringByAppendingPathComponent:name]
 								  isDirectory:YES];
 	NSFileManager *fileManager = NSFileManager.defaultManager;
 	XCTAssertTrue([fileManager createDirectoryAtURL:folderURL
@@ -3937,7 +3938,7 @@ static PBRepositoryDocumentController *PBWindowInstalledDocumentController;
 - (void)testRepositoryOpeningReportsInitializationFailureAndContinues
 {
 	NSString *name = [NSString stringWithFormat:@"GitXFailedInitialization-%@", NSUUID.UUID.UUIDString];
-	NSURL *plainURL = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:name] isDirectory:YES];
+	NSURL *plainURL = [NSURL fileURLWithPath:[GitXTestTemporaryDirectory() stringByAppendingPathComponent:name] isDirectory:YES];
 	XCTAssertTrue([NSFileManager.defaultManager createDirectoryAtURL:plainURL
 										 withIntermediateDirectories:YES
 														  attributes:nil
@@ -4356,7 +4357,7 @@ static PBRepositoryDocumentController *PBWindowInstalledDocumentController;
 	XCTAssertEqual(PBWindowWorkspaceOpenedURLs.count, openCount);
 
 	NSString *emptyName = [NSString stringWithFormat:@"GitXForgeUnborn-%@", NSUUID.UUID.UUIDString];
-	NSURL *emptyURL = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:emptyName]
+	NSURL *emptyURL = [NSURL fileURLWithPath:[GitXTestTemporaryDirectory() stringByAppendingPathComponent:emptyName]
 								 isDirectory:YES];
 	XCTAssertTrue([NSFileManager.defaultManager createDirectoryAtURL:emptyURL
 										 withIntermediateDirectories:YES
@@ -4971,7 +4972,7 @@ static PBRepositoryDocumentController *PBWindowInstalledDocumentController;
 {
 	GLFileView *fileView = [GLFileView new];
 	PBNativeContentView *contentView = [[PBNativeContentView alloc] initWithFrame:NSZeroRect];
-	NSURL *directory = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString] isDirectory:YES];
+	NSURL *directory = [NSURL fileURLWithPath:[GitXTestTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString] isDirectory:YES];
 	XCTAssertTrue([NSFileManager.defaultManager createDirectoryAtURL:directory withIntermediateDirectories:YES attributes:nil error:NULL]);
 	@try {
 		NSData *expected = [@"image-bytes" dataUsingEncoding:NSUTF8StringEncoding];

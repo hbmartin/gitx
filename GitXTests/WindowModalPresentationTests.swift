@@ -137,7 +137,7 @@ final class WindowModalPresentationTests: XCTestCase, @unchecked Sendable {
         ApplicationSettings.terminalBundleIdentifier = nil
         ApplicationSettings.customTerminalExecutable = "/usr/bin/true"
         ApplicationSettings.customTerminalArguments = ""
-        let directory = FileManager.default.temporaryDirectory
+        let directory = GitXTestGitEnvironment.temporaryDirectory
 
         TerminalLauncher.shared.open(directory: directory, presenting: window)
         let cancelled = try XCTUnwrap(window.attachedSheet)
@@ -158,7 +158,7 @@ final class WindowModalPresentationTests: XCTestCase, @unchecked Sendable {
     }
 
     func testModifiedRaycastScriptIsReplacedOnlyAfterTheSheetIsAccepted() throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("GitXRaycast-Sheet-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         ApplicationSettings.raycastScriptsDirectory = directory.path
@@ -187,7 +187,7 @@ final class WindowModalPresentationTests: XCTestCase, @unchecked Sendable {
     }
 
     func testRaycastFolderChoicesAttachToTheirWindowAndCancellingInstallsNothing() throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("GitXRaycast-Choice-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         ApplicationSettings.raycastScriptsDirectory = ""

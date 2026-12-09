@@ -106,7 +106,7 @@ final class RepositoryLFSSheetsTests: XCTestCase {
     }
 
     func testProgressSheetRunsTheOperationAndClosesWithItsFinalPhase() throws {
-        let fake = FileManager.default.temporaryDirectory.appendingPathComponent("GitXLFSSheet-\(UUID().uuidString)")
+        let fake = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXLFSSheet-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: fake, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: fake) }
         let executable = fake.appendingPathComponent("git")
@@ -189,7 +189,7 @@ final class RepositoryLFSSheetsTests: XCTestCase {
         let ready = expectation(description: "Git is available")
         PBGitBinary.whenAvailable { _, _ in ready.fulfill() }
         wait(for: [ready], timeout: 10)
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("GitXLFSWindow-\(UUID().uuidString)")
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXLFSWindow-\(UUID().uuidString)")
         let checkoutURL = directory.appendingPathComponent("checkout", isDirectory: true)
         try FileManager.default.createDirectory(at: checkoutURL, withIntermediateDirectories: true)
         try GitXTestGitFixture.run(["init", "-q", "-b", "main"], in: checkoutURL)
@@ -400,7 +400,7 @@ final class RepositoryLFSSheetsTests: XCTestCase {
         let ready = expectation(description: "Git is available")
         PBGitBinary.whenAvailable { _, _ in ready.fulfill() }
         wait(for: [ready], timeout: 10)
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("GitXLFSStatusBar-\(UUID().uuidString)")
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXLFSStatusBar-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         try GitXTestGitFixture.run(["init", "-q", "-b", "main"], in: directory)

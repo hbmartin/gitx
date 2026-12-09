@@ -24,7 +24,7 @@ final class RepositoryLFSStatusTests: XCTestCase, @unchecked Sendable {
     }
 
     private func prepareFixture() throws {
-        directory = FileManager.default.temporaryDirectory.appendingPathComponent("GitXLFSStatus-\(UUID().uuidString)")
+        directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXLFSStatus-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try git(["init", "-q", "-b", "main"])
     }
@@ -176,7 +176,7 @@ final class RepositoryLFSStatusTests: XCTestCase, @unchecked Sendable {
         let cancelled = RepositoryLFSStatusScan(executablePath: "/usr/bin/git", workingDirectory: directory.path, knownTool: nil)
         cancelled.cancel()
         XCTAssertNil(cancelled.run())
-        let notARepository = FileManager.default.temporaryDirectory.appendingPathComponent("GitXLFSNotARepository-\(UUID().uuidString)")
+        let notARepository = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXLFSNotARepository-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: notARepository, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: notARepository) }
         XCTAssertNil(RepositoryLFSStatusScan(executablePath: "/usr/bin/git", workingDirectory: notARepository.path, knownTool: nil).run())

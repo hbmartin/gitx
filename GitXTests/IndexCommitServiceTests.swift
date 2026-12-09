@@ -128,7 +128,7 @@ final class IndexCommitServiceTests: XCTestCase {
 
     override func setUpWithError() throws {
         try super.setUpWithError()
-        rootURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        rootURL = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         gitDirectory = rootURL.appendingPathComponent("repo.git")
         temporaryDirectory = rootURL.appendingPathComponent("temporary")
         try FileManager.default.createDirectory(at: gitDirectory, withIntermediateDirectories: true)

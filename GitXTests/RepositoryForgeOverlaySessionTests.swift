@@ -628,7 +628,7 @@ final class RepositoryForgeOverlaySessionTests: XCTestCase, @unchecked Sendable 
     }
 
     func testLoaderPreparesUnboundUnsupportedPublicMissingAndAuthenticatedContexts() async throws {
-        let root = FileManager.default.temporaryDirectory
+        let root = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("RepositoryForgeOverlayLoaderTests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -747,7 +747,7 @@ final class RepositoryForgeOverlaySessionTests: XCTestCase, @unchecked Sendable 
     }
 
     func testSQLiteOverlayCacheRoundTripsFactsAndHistoryWithinTheExactPartition() async throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("RepositoryForgeOverlayCacheTests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }

@@ -203,7 +203,7 @@ final class IndexMutationServiceTests: XCTestCase {
     }
 
     func testPathAliasesShareAWriterAndSeparateWorktreeGitDirectoriesRemainIndependent() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("GitXWriterAliases-\(UUID().uuidString)")
+        let root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXWriterAliases-\(UUID().uuidString)")
         let first = root.appendingPathComponent("first")
         let second = root.appendingPathComponent("second")
         let alias = root.appendingPathComponent("alias")
@@ -236,7 +236,7 @@ final class IndexMutationServiceTests: XCTestCase {
     }
 
     func testRepeatedWriterAdmissionUsesTheCachedRepositoryIdentity() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let repository = LocatedRepository(directory: root) { _ in {} }
@@ -902,7 +902,7 @@ final class IndexMutationServiceTests: XCTestCase {
     }
 
     func testCapabilityCacheIdentityTracksSymlinkTargetReplacement() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("GitXCapabilityIdentity-\(UUID().uuidString)")
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXCapabilityIdentity-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let target = directory.appendingPathComponent("git-target")
@@ -919,7 +919,7 @@ final class IndexMutationServiceTests: XCTestCase {
     }
 
     func testCapabilityCacheIdentityIncludesFractionalTargetModificationTime() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("GitXCapabilityTime-\(UUID().uuidString)")
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXCapabilityTime-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let target = directory.appendingPathComponent("git-target")

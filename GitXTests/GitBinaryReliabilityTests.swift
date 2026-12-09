@@ -1014,7 +1014,7 @@ final class GitBinaryReliabilityTests: XCTestCase {
     }
 
     func testLiveProbeCancellationReapsItsOwnedProcess() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let pidFile = directory.appendingPathComponent("pid")
@@ -1362,7 +1362,7 @@ final class AutoFetchGitSelectionTests: XCTestCase {
     }
 
     @MainActor func testActualFetchCommandsKeepTheirInjectedSelectionAfterItChanges() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let repository = directory.appendingPathComponent("repository")

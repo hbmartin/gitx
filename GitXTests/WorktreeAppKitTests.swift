@@ -3959,7 +3959,7 @@ final class WorktreeAppKitTests: XCTestCase {
         let main: URL
         let linked: URL
         init() throws {
-            root = FileManager.default.temporaryDirectory.appendingPathComponent("gitx-worktree-app-\(UUID().uuidString)")
+            root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("gitx-worktree-app-\(UUID().uuidString)")
             main = root.appendingPathComponent("main"); linked = root.appendingPathComponent("linked")
             try FileManager.default.createDirectory(at: main, withIntermediateDirectories: true)
             _ = try git(["init", "-b", "main"])

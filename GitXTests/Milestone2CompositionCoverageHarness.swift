@@ -2028,7 +2028,7 @@
         let defaultsSuite: String
 
         static func make(fixture: CompositionCoverageFixture) async throws -> Self {
-            let root = FileManager.default.temporaryDirectory
+            let root = GitXTestGitEnvironment.temporaryDirectory
                 .appendingPathComponent("GitX-M2-Composition-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             let defaultsSuite = "GitX-M2-Composition-\(UUID().uuidString)"

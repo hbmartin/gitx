@@ -38,7 +38,7 @@ final class GitBinaryTestIsolationTests: XCTestCase {
         let original = try XCTUnwrap(PBGitBinary.path())
         let defaults = UserDefaults.standard
         let previous = defaults.object(forKey: "gitExecutable")
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         // Apple's tool shim dispatches by basename, so preserve the name "git".
         let executable = directory.appendingPathComponent("git")

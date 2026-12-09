@@ -79,7 +79,7 @@ final class IndexReferenceTransactionTests: XCTestCase {
 
     #if DEBUG
         func testCancelledAndFailedLaunchCapabilityProbesRemainRetryable() throws {
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: directory) }
             let executable = directory.appendingPathComponent("peer")
@@ -103,7 +103,7 @@ final class IndexReferenceTransactionTests: XCTestCase {
         }
 
         func testMergeCleanupRemovesOnlyUnchangedCapturedMarkers() throws {
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: directory) }
             for replacement in [nil, "newer merge\n"] as [String?] {
@@ -130,7 +130,7 @@ final class IndexReferenceTransactionTests: XCTestCase {
         }
 
         func testFailedCapabilityProbesAreRetriedAndSuccessIsCachedByExecutableIdentity() throws {
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("GitXCapability-\(UUID().uuidString)")
+            let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXCapability-\(UUID().uuidString)")
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: directory) }
             let executable = directory.appendingPathComponent("peer")
@@ -166,7 +166,7 @@ final class IndexReferenceTransactionTests: XCTestCase {
         }
 
         func testDefinitivelyUnsupportedCapabilityIsCached() throws {
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: directory) }
             let executable = directory.appendingPathComponent("peer")
@@ -179,7 +179,7 @@ final class IndexReferenceTransactionTests: XCTestCase {
         }
 
         func testCapabilityProbesCoalescePerExecutableWithoutBlockingOtherExecutables() throws {
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: directory) }
             let entered = directory.appendingPathComponent("entered")
@@ -225,7 +225,7 @@ final class IndexReferenceTransactionTests: XCTestCase {
         }
 
         func testAbortAllowsCooperativePeerCleanupBeforeEscalation() throws {
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("GitXAbort-\(UUID().uuidString)")
+            let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXAbort-\(UUID().uuidString)")
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: directory) }
             let script = "read command; printf 'wrong\\n'; read command; test \"$command\" = abort || exit 7; /bin/sleep 0.3; printf cleaned > cleanup"
@@ -234,7 +234,7 @@ final class IndexReferenceTransactionTests: XCTestCase {
         }
 
         func testPublishedCommitDoesNotFailWhenAnOwnedDescendantRetainsStderr() throws {
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("GitXPublished-\(UUID().uuidString)")
+            let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXPublished-\(UUID().uuidString)")
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: directory) }
             let script = "read command; printf 'commit: ok\\n'; /bin/sh -c 'trap \"\" TERM; printf \"%s\" \"$$\" > writer.pid; exec /bin/sleep 30' >&2 & exit 0"
@@ -275,7 +275,7 @@ final class IndexReferenceTransactionTests: XCTestCase {
         }
 
         func testIndependentDeadlineTerminatesAndReapsThePeerBeforeWorkerCleanup() throws {
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("GitXBackstop-\(UUID().uuidString)")
+            let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXBackstop-\(UUID().uuidString)")
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: directory) }
             let result = try PBIndexReferenceTransactionTestHarness.exerciseIndependentDeadline(directory: directory.path, timeout: 1)
@@ -289,7 +289,7 @@ final class IndexReferenceTransactionTests: XCTestCase {
         }
 
         func testControlledPeerObservationRefusesMissingExitAndReapsOwnedProcess() throws {
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("GitXExitObservation-\(UUID().uuidString)")
+            let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXExitObservation-\(UUID().uuidString)")
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: directory) }
             // The five-second backstop cannot supply the two-second observation
@@ -315,7 +315,7 @@ final class IndexReferenceTransactionTests: XCTestCase {
         }
 
         func testAWriterInheritedFromAnExitedPeerCannotKeepPublicationOpen() throws {
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("GitXReferencePeer-\(UUID().uuidString)")
+            let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXReferencePeer-\(UUID().uuidString)")
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: directory) }
             let script = "read command; printf 'ready\\n'; /bin/sh -c 'trap \"\" TERM; printf \"%s\" \"$$\" > writer.pid; exec /bin/sleep 30' & exit 0"

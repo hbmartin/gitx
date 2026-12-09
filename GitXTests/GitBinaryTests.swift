@@ -229,7 +229,7 @@ extension GitXPerformanceTests {
         let ready = expectation(description: "Validated Git before the Release fixture")
         PBGitBinary.whenAvailable { path, error in XCTAssertNotNil(path); XCTAssertNil(error); ready.fulfill() }
         wait(for: [ready], timeout: 10)
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("Toolbar-benchmark-\(UUID())", isDirectory: true)
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("Toolbar-benchmark-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         try GitXTestGitFixture.run(["init", "--initial-branch=main"], in: directory)
@@ -377,7 +377,7 @@ final class GitBinaryTests: XCTestCase {
             sharedReady.fulfill()
         }
         wait(for: [sharedReady], timeout: 35)
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         _ = try GTRepository.initializeEmpty(atFileURL: directory, options: nil)
@@ -562,7 +562,7 @@ final class GitBinaryTests: XCTestCase {
 
     func testToolVersionThroughASymlinkMatchesDirectInvocation() throws {
         let tool = try XCTUnwrap(Bundle.main.url(forResource: "gitx", withExtension: nil))
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let link = directory.appendingPathComponent("gitx with spaces")
@@ -812,7 +812,7 @@ final class RepositoryDocumentScriptingCharacterizationTests: XCTestCase {
     }
 
     private func createRepositoryFixture() throws {
-        directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try GitXTestGitFixture.run(["init", "--initial-branch=main"], in: directory)
         try GitXTestGitFixture.run(["commit", "--allow-empty", "-m", "fixture"], in: directory)
@@ -1759,7 +1759,7 @@ final class RepositoryDocumentScriptingCharacterizationTests: XCTestCase {
         try Data("keep".utf8).write(to: file)
         XCTAssertThrowsError(try PBGitRepositoryDocument(contentsOf: file, ofType: PBGitRepositoryDocumentType))
         XCTAssertEqual(try Data(contentsOf: file), Data("keep".utf8))
-        let malformed = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let malformed = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: malformed, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: malformed) }
         XCTAssertThrowsError(try PBGitRepositoryDocument(contentsOf: malformed, ofType: PBGitRepositoryDocumentType))
@@ -2002,7 +2002,7 @@ final class RepositoryDocumentScriptingCharacterizationTests: XCTestCase {
     func testOverriddenRepositoryIdentityReconcilesAndSelectionLossClearsStatus() throws {
         try prepareFixture()
         defer { try? removeFixture() }
-        let other = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let other = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: other) }
         try GitXTestGitFixture.run(["init", "--initial-branch=override-owner"], in: other)
@@ -2215,7 +2215,7 @@ final class RepositoryDocumentScriptingCharacterizationTests: XCTestCase {
         func testTransientLocationLossRevokesTheCurrentRepositoryAndRestoresMatchingPanes() throws {
             try prepareFixture()
             defer { try? removeFixture() }
-            let other = FileManager.default.temporaryDirectory.appendingPathComponent("gitx-owner-location-" + UUID().uuidString)
+            let other = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("gitx-owner-location-" + UUID().uuidString)
             try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
             var drainedService = true
             defer {
@@ -2263,7 +2263,7 @@ final class RepositoryDocumentScriptingCharacterizationTests: XCTestCase {
             defer { foregroundObservers.forEach(NSWorkspace.shared.notificationCenter.removeObserver) }
             try prepareFixture()
             defer { try? removeFixture() }
-            let other = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let other = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
             var drainedService = true
             defer {
@@ -2489,7 +2489,7 @@ final class RepositoryDocumentScriptingCharacterizationTests: XCTestCase {
     }
 
     private final nonisolated class ColdForgeQueryRepository: PBGitRepository {
-        let location = FileManager.default.temporaryDirectory.appendingPathComponent("cold-forge-query-\(UUID())")
+        let location = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("cold-forge-query-\(UUID())")
         let remoteReads = Mutex(0)
         override func gitURL() -> URL? {
             location.appendingPathComponent(".git")
@@ -3944,7 +3944,7 @@ final class RepositoryDocumentScriptingCharacterizationTests: XCTestCase {
         }
         try prepareFixture()
         defer { try? removeFixture() }
-        let controls = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let controls = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: controls, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: controls) }
         let commands = controls.appendingPathComponent("commands")
@@ -4305,7 +4305,7 @@ final class RepositoryDocumentScriptingCharacterizationTests: XCTestCase {
         let previousRefresh = UserDefaults.standard.object(forKey: "PBRefreshOnApplicationFocus")
         UserDefaults.standard.set(true, forKey: "PBRefreshOnApplicationFocus")
         defer { UserDefaults.standard.set(previousRefresh, forKey: "PBRefreshOnApplicationFocus") }
-        let controls = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let controls = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: controls, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: controls) }
         let executable = controls.appendingPathComponent("git")
@@ -4381,7 +4381,7 @@ final class RepositoryDocumentScriptingCharacterizationTests: XCTestCase {
         let previousRefresh = UserDefaults.standard.object(forKey: "PBRefreshOnApplicationFocus")
         UserDefaults.standard.set(false, forKey: "PBRefreshOnApplicationFocus")
         defer { UserDefaults.standard.set(previousRefresh, forKey: "PBRefreshOnApplicationFocus") }
-        let controls = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let controls = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: controls, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: controls) }
         let commands = controls.appendingPathComponent("commands")
@@ -4432,7 +4432,7 @@ final class RepositoryDocumentScriptingCharacterizationTests: XCTestCase {
         let previousRefresh = UserDefaults.standard.object(forKey: "PBRefreshOnApplicationFocus")
         UserDefaults.standard.set(false, forKey: "PBRefreshOnApplicationFocus")
         defer { UserDefaults.standard.set(previousRefresh, forKey: "PBRefreshOnApplicationFocus") }
-        let other = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let other = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: other) }
         try GitXTestGitFixture.run(["init", "--initial-branch=replacement"], in: other)
@@ -4526,7 +4526,7 @@ final class RepositoryDocumentScriptingCharacterizationTests: XCTestCase {
     func testAdmittedFetchKeepsItsRepositoryWhileReplacementRevokesFurtherAdmission() throws {
         try prepareFixture()
         defer { try? removeFixture() }
-        let fixtures = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let fixtures = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: fixtures, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: fixtures) }
         let remote = fixtures.appendingPathComponent("remote.git")
@@ -4574,7 +4574,7 @@ final class RepositoryDocumentScriptingCharacterizationTests: XCTestCase {
         let previousRefresh = UserDefaults.standard.object(forKey: "PBRefreshOnApplicationFocus")
         UserDefaults.standard.set(false, forKey: "PBRefreshOnApplicationFocus")
         defer { UserDefaults.standard.set(previousRefresh, forKey: "PBRefreshOnApplicationFocus") }
-        let controls = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let controls = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: controls, withIntermediateDirectories: true)
         let gate = controls.appendingPathComponent("gate")
         let marker = controls.appendingPathComponent("pid")
@@ -4623,7 +4623,7 @@ final class RepositoryDocumentScriptingCharacterizationTests: XCTestCase {
         let previousRefresh = UserDefaults.standard.object(forKey: "PBRefreshOnApplicationFocus")
         UserDefaults.standard.set(false, forKey: "PBRefreshOnApplicationFocus")
         defer { UserDefaults.standard.set(previousRefresh, forKey: "PBRefreshOnApplicationFocus") }
-        let controls = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let controls = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: controls, withIntermediateDirectories: true)
         var controlsCanBeRemoved = true
         defer {

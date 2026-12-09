@@ -49,7 +49,7 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
             defaults.removeObject(forKey: key)
         }
         savedChooser = FlowDeltaAdapterView.chooseExportDestination
-        let directory = FileManager.default.temporaryDirectory
+        let directory = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("GitXFlowReview-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         temporaryDirectory = directory

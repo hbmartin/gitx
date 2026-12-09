@@ -64,7 +64,7 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
 
         init(inheritedEnvironment: [String: String] = ProcessInfo.processInfo.environment) throws {
             self.inheritedEnvironment = inheritedEnvironment
-            url = FileManager.default.temporaryDirectory
+            url = GitXTestGitEnvironment.temporaryDirectory
                 .appendingPathComponent("gitx-history-flow-provider-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
             _ = try git(["init", "-q"])
@@ -136,7 +136,7 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
     }
 
     func testFixtureGitIgnoresInheritedSigningAndHooks() throws {
-        let root = FileManager.default.temporaryDirectory
+        let root = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("gitx-history-flow-poison-\(UUID().uuidString)", isDirectory: true)
         let hooks = root.appendingPathComponent("hooks", isDirectory: true)
         try FileManager.default.createDirectory(at: hooks, withIntermediateDirectories: true)
@@ -242,7 +242,7 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
     }
 
     func testMissingRepositoryIsRejectedBeforeLaunchingGit() async {
-        let repositoryURL = FileManager.default.temporaryDirectory
+        let repositoryURL = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("gitx-missing-history-flow-repository-\(UUID().uuidString)")
 
         let message = await failedComparison(repositoryURL: repositoryURL)

@@ -5,7 +5,7 @@
 	<!-- Only the sandboxed test runner receives fixture and managed diagnostic-directory write access. -->
 	<key>com.apple.security.temporary-exception.files.absolute-path.read-write</key>
 	<array>
-		<string>/private/tmp/gitx-ui-fixtures/</string>
+		<string>$(GITX_TEST_FIXTURE_STORAGE_ROOT)/</string>
 		<string>$(GITX_TEST_NATIVE_STORAGE_ROOT)/</string>
 		<string>$(GITX_TEST_NATIVE_FALLBACK_ROOT)/</string>
 	</array>

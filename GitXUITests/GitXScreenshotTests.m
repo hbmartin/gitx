@@ -15,7 +15,10 @@
 #import "GitXUITests-Swift.h"
 
 // The app needs fixtures outside the runner's container, which macOS protects as another app's data.
-static NSString *const GitXUIFixtureRoot = @"/private/tmp/gitx-ui-fixtures";
+static NSString *GitXUIFixtureRoot(void)
+{
+	return NSProcessInfo.processInfo.environment[@"GITX_TEST_SCRATCH_ROOT"] ?: @"/private/tmp/gitx-ui-fixtures";
+}
 
 static NSDictionary<NSString *, NSString *> *GitXIsolatedScreenshotGitEnvironment(NSDictionary<NSString *, NSString *> *inherited)
 {
@@ -43,6 +46,8 @@ static NSDictionary<NSString *, NSString *> *GitXIsolatedScreenshotGitEnvironmen
 		@"GIT_TERMINAL_PROMPT" : @"0",
 		@"LC_ALL" : @"C",
 	}];
+	NSString *scratch = NSProcessInfo.processInfo.environment[@"GITX_TEST_SCRATCH_ROOT"];
+	if (scratch.length) environment[@"TMPDIR"] = scratch;
 	return environment;
 }
 
@@ -115,7 +120,7 @@ static NSDictionary<NSString *, NSString *> *GitXIsolatedScreenshotGitEnvironmen
 
 - (NSDictionary<NSString *, NSString *> *)launchEnvironmentForRepository:(NSString *)repositoryPath
 {
-	NSString *isolatedHome = [GitXUIFixtureRoot stringByAppendingPathComponent:
+	NSString *isolatedHome = [GitXUIFixtureRoot() stringByAppendingPathComponent:
 													[NSString stringWithFormat:@"gitx-screenshot-home-%@", NSUUID.UUID.UUIDString]];
 	NSError *error = nil;
 	XCTAssertTrue([[NSFileManager defaultManager] createDirectoryAtPath:[isolatedHome stringByAppendingPathComponent:@"Library/Preferences"]
@@ -247,7 +252,7 @@ static NSDictionary<NSString *, NSString *> *GitXIsolatedScreenshotGitEnvironmen
 
 - (NSString *)makeDirtyRepositoryFixture
 {
-	NSString *repositoryPath = [GitXUIFixtureRoot stringByAppendingPathComponent:[NSString stringWithFormat:@"gitx-dirty-%@", NSUUID.UUID.UUIDString]];
+	NSString *repositoryPath = [GitXUIFixtureRoot() stringByAppendingPathComponent:[NSString stringWithFormat:@"gitx-dirty-%@", NSUUID.UUID.UUIDString]];
 	[[NSFileManager defaultManager] createDirectoryAtPath:repositoryPath withIntermediateDirectories:YES attributes:nil error:nil];
 	[self.temporaryRepositoryPaths addObject:repositoryPath];
 	XCTAssertTrue(([self runGit:@[ @"init", @"-q", @"-b", @"main" ] inDirectory:repositoryPath]));
@@ -380,7 +385,7 @@ static NSDictionary<NSString *, NSString *> *GitXIsolatedScreenshotGitEnvironmen
 	[self prepareDefaultLaunchEnvironment];
 	NSString *repository = self.app.launchEnvironment[@"GITX_UITEST_REPO"];
 	NSString *statusBefore = [self gitOutput:@[ @"status", @"--porcelain" ] inDirectory:repository];
-	NSString *directory = [GitXUIFixtureRoot stringByAppendingPathComponent:
+	NSString *directory = [GitXUIFixtureRoot() stringByAppendingPathComponent:
 												 [NSString stringWithFormat:@"git-discovery-controls-%@", NSUUID.UUID.UUIDString]];
 	XCTAssertTrue([NSFileManager.defaultManager createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:NULL]);
 	[self.temporaryRepositoryPaths addObject:directory];

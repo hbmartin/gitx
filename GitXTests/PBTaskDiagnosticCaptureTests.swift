@@ -323,7 +323,7 @@ final class PBTaskDiagnosticCaptureTests: XCTestCase {
             let artifact = try XCTUnwrap(capture.artifact)
             XCTAssertFalse(artifact.captureComplete)
             XCTAssertNotNil(artifact.captureFailureDescription)
-            XCTAssertThrowsError(try artifact.writeRedactedReport(to: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)))
+            XCTAssertThrowsError(try artifact.writeRedactedReport(to: GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)))
         }
 
     #endif
@@ -1018,7 +1018,7 @@ final class PBTaskDiagnosticCaptureTests: XCTestCase {
     }
 
     private func temporaryDirectory() throws -> URL {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("gitx-capture-tests-\(UUID().uuidString)", isDirectory: true)
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("gitx-capture-tests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         return directory
     }

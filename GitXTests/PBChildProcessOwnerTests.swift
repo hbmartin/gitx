@@ -1220,7 +1220,7 @@ final class PBChildProcessOwnerTests: XCTestCase {
     }
 
     func testPosixSpawnLegacyWorkingDirectoryRejectsANonDirectoryWithoutClosingStdout() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: directory) }
         let regularFile = directory.appendingPathComponent("regular-file")
@@ -1254,7 +1254,7 @@ final class PBChildProcessOwnerTests: XCTestCase {
     }
 
     private func assertSpawnRunsInConfiguredWorkingDirectory(system: PBPosixChildProcessSystem) throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: directory) }
         let outputPipe = try makePOSIXPipe()
@@ -1344,7 +1344,7 @@ final class PBChildProcessOwnerTests: XCTestCase {
     }
 
     func testAppSupervisorSchedulesTerminationWithOptionalForceKillDelay() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: directory) }
 

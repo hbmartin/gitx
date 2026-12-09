@@ -23,7 +23,7 @@ final class PBQLOutlineViewTests: XCTestCase {
         private var retainedRoots: [PBGitTree] = []
 
         init() throws {
-            directory = FileManager.default.temporaryDirectory
+            directory = GitXTestGitEnvironment.temporaryDirectory
                 .appendingPathComponent("GitXQuickLookCharacterization-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
             try Self.runGit(["init", "--quiet", "--initial-branch=main"], in: directory)
@@ -1594,7 +1594,7 @@ final class PBQLOutlineViewTests: XCTestCase {
     }
 
     private func temporaryDirectory() throws -> URL {
-        let url = FileManager.default.temporaryDirectory
+        let url = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("gitx-file-promise-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
         return url

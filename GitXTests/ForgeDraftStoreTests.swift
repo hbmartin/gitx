@@ -36,7 +36,7 @@ import XCTest
             let forge = try ForgeIdentity(kind: .github, origin: ForgeOrigin(host: "github.com"))
             let repository = try ForgeRepositoryIdentity(forge: forge, owner: "fixture", name: "submission")
             let identity = try ForgeDraftIdentity(accountID: ForgeAccountID(forge: forge, value: "fixture"), destination: .pullRequest(repository: repository, number: ForgeItemNumber(1)))
-            let root = FileManager.default.temporaryDirectory.appendingPathComponent("shipped-draft-\(UUID())")
+            let root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("shipped-draft-\(UUID())")
             defer { try? FileManager.default.removeItem(at: root) }
             let configuration = ForgeSQLiteConfiguration(databaseURL: root.appendingPathComponent("drafts.sqlite"), recoveryDirectoryURL: root.appendingPathComponent("recovery"))
             let database = try ForgeSQLiteStore(configuration: configuration)
@@ -68,7 +68,7 @@ import XCTest
             let repository = try ForgeRepositoryIdentity(forge: forge, owner: "fixture", name: "unavailable")
             let identity = try ForgeDraftIdentity(accountID: ForgeAccountID(forge: forge, value: "fixture"), destination: .pullRequest(repository: repository, number: ForgeItemNumber(1)))
             let content = ForgeDraftContent(title: "Draft", body: "Draft")
-            let root = FileManager.default.temporaryDirectory.appendingPathComponent("unavailable-draft-\(UUID())")
+            let root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("unavailable-draft-\(UUID())")
             defer { try? FileManager.default.removeItem(at: root) }
             let database = try ForgeSQLiteStore(configuration: ForgeSQLiteConfiguration(databaseURL: root.appendingPathComponent("drafts.sqlite"), recoveryDirectoryURL: root.appendingPathComponent("recovery")))
             let store = GitX.ForgeSQLitePullRequestDraftStore(database: database)
