@@ -357,7 +357,9 @@ def record_check(root, path, payload, name, command, current, toolchain, reason,
     if status:
         payload.setdefault("firstFailureAt", step["finishedAt"])
     if not payload.get("firstFailureAt") or payload["firstFailureAt"] == step["finishedAt"]:
-        payload["status"] = step["status"] if status else "running"
+        # Evidence problems can turn a zero exit into 76 after the step recorded "passed".
+        outcome = "blocked" if step["status"] == "blocked" else status_for_exit(status)
+        payload["status"] = outcome if status else "running"
     payload.update(inputsAfter=after, updatedAt=records.now())
     session.atomic_json(path, payload)
     return status, step
@@ -370,7 +372,7 @@ def offscreen_environment(root, name, toolchain):
     return {
         "GITX_DERIVED_DATA": paths["derivedData"],
         "GITX_SWIFTPM_BUILD_ROOT": paths["swiftPM"],
-        "GITX_SOURCE_PACKAGE_CACHE": os.environ.get("GITX_SOURCE_PACKAGE_CACHE", str(packages.with_name(packages.name + "-" + partition))),
+        "GITX_SOURCE_PACKAGE_CACHE": os.environ.get("GITX_SOURCE_PACKAGE_CACHE") or str(packages.with_name(packages.name + "-" + partition)),
     }
 
 
@@ -388,7 +390,7 @@ def permitted_check(name, running, pending):
     if name in OFFSCREEN_CHECKS:
         if name == "analyze" and (set(running) | set(pending)) & EARLY_CHECKS:
             return False
-        if name in OFFSCREEN_BUILDS and any(key in os.environ for key in ("GITX_DERIVED_DATA", "GITX_SWIFTPM_BUILD_ROOT", "GITX_SOURCE_PACKAGE_CACHE")):
+        if name in OFFSCREEN_BUILDS and any(os.environ.get(key) for key in ("GITX_DERIVED_DATA", "GITX_SWIFTPM_BUILD_ROOT", "GITX_SOURCE_PACKAGE_CACHE")):
             return not running and not (set(pending) - OFFSCREEN_CHECKS - EXCLUSIVE_CHECKS)
         return not set(running) & OFFSCREEN_CHECKS
     return not (set(running) - OFFSCREEN_CHECKS)

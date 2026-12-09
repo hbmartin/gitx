@@ -14,7 +14,8 @@ if [[ -n "${GITX_TEST_FIXTURE_STORAGE_ROOT+x}" ]]; then
 fi
 for argument in "$@"; do
 	case "$argument" in
-		GITX_TEST_NATIVE_STORAGE_ROOT=*|GITX_TEST_NATIVE_FALLBACK_ROOT=*|GITX_TEST_FIXTURE_STORAGE_ROOT=*)
+		GITX_TEST_NATIVE_STORAGE_ROOT=*|GITX_TEST_NATIVE_FALLBACK_ROOT=*|GITX_TEST_FIXTURE_STORAGE_ROOT=*|\
+		GITX_TEST_NATIVE_STORAGE_ROOT\[*=*|GITX_TEST_NATIVE_FALLBACK_ROOT\[*=*|GITX_TEST_FIXTURE_STORAGE_ROOT\[*=*)
 			echo "Native diagnostic sandbox paths are managed by scripts/xcodebuild.sh." >&2
 			exit 2
 			;;
@@ -53,8 +54,11 @@ For a mounted local volume, set "volume" to its absolute path in
 artifacts/verification.local.json. The profile resolves relative storage
 overrides against the checkout and keeps build output on that volume. Relative raw
 Xcode output paths also resolve against the checkout on unprofiled runs.
-Use explicit raw output options with the profile. Xcode output build settings
-and custom xcconfig files are unavailable in profiled runs.
+Use explicit raw output options with the profile. Xcode output build settings,
+including conditional NAME[condition]=value forms, custom xcconfig files and
+SwiftPM report options such as --xunit-output are unavailable in profiled runs.
+Raw test actions verify the products in DerivedData, so -testProductsPath is
+available only to raw build-for-testing.
 Shared verification locks coordinate profiled and unprofiled runs.
 The UI test sandbox gets its fixture grant from the profile and uses
 /private/tmp/gitx-ui-fixtures by default. TEST_RUNNER_GITX_TEST_SCRATCH_ROOT
@@ -995,13 +999,10 @@ case "$command" in
 						index=$((index + 1)); continue ;;
 					-resultStreamPath=*)
 						suite_arguments+=("$argument"); continue ;;
-					-testProductsPath)
-						test_products=${raw_arguments[$((index + 1))]}
-						suite_arguments+=("$argument" "$test_products")
-						compile_arguments+=("$argument" "$test_products")
-						index=$((index + 1)); continue ;;
-					-testProductsPath=*)
-						suite_arguments+=("$argument"); compile_arguments+=("$argument"); continue ;;
+					-testProductsPath|-testProductsPath=*)
+						# Signatures, snapshots and validation cover the DerivedData products the suite runs.
+						echo "-testProductsPath is unavailable for raw test actions; they verify the products in DerivedData. Export test products with raw build-for-testing." >&2
+						exit 2 ;;
 				esac
 				suite_arguments+=("$argument")
 				compile_arguments+=("$argument")

@@ -635,9 +635,14 @@ def native_fallback_root(root=ROOT):
     if storage is not None:
         return storage.native_fallback
     fallback = native_fallback_in(default_verification_cache_root(), root)
-    if fallback.resolve() != fallback:
-        raise StorageConfigurationError(f"Native diagnostic fallback was redirected: {fallback}")
-    return fallback
+    try:
+        if fallback.is_symlink():
+            raise StorageConfigurationError(f"Native diagnostic fallback is a symbolic link: {fallback}")
+        # A linked cache folder such as ~/Library/Caches/GitX stays usable. The sandbox
+        # grant names the real location, and the fallback directory itself is never a link.
+        return fallback.parent.resolve() / fallback.name
+    except (OSError, RuntimeError) as error:
+        raise StorageConfigurationError(f"Cannot resolve native diagnostic fallback {fallback}: {error}") from error
 
 
 def native_fallback_in(cache_root, checkout):
@@ -687,9 +692,14 @@ XCODE_WRAPPER_VALUES = {"--configuration", "-configuration", "--destination", "-
                         "--developer-dir", "--run-id", "--compilation-cache", "--resume-analysis"}
 XCODE_WRAPPER_SWITCHES = {"--stage-app", "--profile-rules", "--fresh-on-stale-analysis", "--raw", "--raw-output"}
 RAW_STORAGE_FLAGS = {"-derivedDataPath", "-clonedSourcePackagesDirPath", "-resultBundlePath", "-archivePath",
-                     "-resultStreamPath", "-exportPath", "-testProductsPath"}
+                     "-resultStreamPath", "-exportPath", "-testProductsPath", "-packageCachePath",
+                     "-test-enumeration-output-path"}
+# "-" asks Xcode to print the enumeration instead of writing a file.
+STANDARD_OUTPUT_FLAGS = {"-test-enumeration-output-path"}
 PROFILED_PACKAGE_PATH_FLAGS = {"--scratch-path", "--build-path", "--cache-path", "--package-path",
                                "--config-path", "--security-path"}
+PROFILED_PACKAGE_OUTPUT_FLAGS = {"--xunit-output", "--attachments-path", "--experimental-codesize-profile-output-dir",
+                                 "--event-stream-output-path"}
 PROFILED_XCODE_REDIRECTIONS = {
     "-xcconfig", "-output", "-localizationPath", "-codesizeProfileOutputDir", "XCODE_XCCONFIG_FILE",
     "SYMROOT", "OBJROOT", "DSTROOT", "BUILD_DIR", "BUILD_ROOT", "BUILT_PRODUCTS_DIR",
@@ -699,6 +709,11 @@ PROFILED_XCODE_REDIRECTIONS = {
 }
 MANAGED_XCODE_DIAGNOSTIC_SETTINGS = {"GITX_TEST_NATIVE_STORAGE_ROOT", "GITX_TEST_NATIVE_FALLBACK_ROOT",
                                      "GITX_TEST_FIXTURE_STORAGE_ROOT"}
+
+
+def build_setting_name(argument):
+    """The option or build setting an argument names, without a NAME[condition]=value condition."""
+    return argument.partition("=")[0].partition("[")[0]
 
 
 def xcode_command_index(arguments):
@@ -726,6 +741,11 @@ def raw_xcode_arguments(arguments):
             yield argument, None, None
             continue
         value = value if separator else next(remaining, "")
+        if option in STANDARD_OUTPUT_FLAGS and value == "-":
+            yield argument, None, None
+            if not separator:
+                yield value, None, None
+            continue
         if not value or (not separator and value.startswith("-")):
             raise StorageConfigurationError(f"{option} requires a path.")
         yield option, separator, value
@@ -733,8 +753,7 @@ def raw_xcode_arguments(arguments):
 
 def xcode_storage_arguments(arguments, root, storage=None):
     root = pathlib.Path(root).resolve()
-    if any(option in MANAGED_XCODE_DIAGNOSTIC_SETTINGS and separator
-           for option, separator, _ in (arg.partition("=") for arg in arguments)):
+    if any(build_setting_name(arg) in MANAGED_XCODE_DIAGNOSTIC_SETTINGS and "=" in arg for arg in arguments):
         raise StorageConfigurationError("Native diagnostic sandbox paths are managed by scripts/xcodebuild.sh.")
     if storage and os.environ.get("XCODE_XCCONFIG_FILE"):
         raise StorageConfigurationError("XCODE_XCCONFIG_FILE can redirect profiled Xcode output.")
@@ -744,8 +763,8 @@ def xcode_storage_arguments(arguments, root, storage=None):
         normalized, seen = list(arguments[:command + 1]), set()
         for option, separator, value in raw_xcode_arguments(rest):
             if value is None:
-                if storage and option.partition("=")[0] in PROFILED_XCODE_REDIRECTIONS:
-                    raise StorageConfigurationError(f"{option.partition('=')[0]} can redirect profiled Xcode output.")
+                if storage and build_setting_name(option) in PROFILED_XCODE_REDIRECTIONS:
+                    raise StorageConfigurationError(f"{build_setting_name(option)} can redirect profiled Xcode output.")
                 normalized.append(option)
                 continue
             if storage and option in seen:
@@ -767,9 +786,11 @@ def xcode_storage_arguments(arguments, root, storage=None):
                 option = argument.partition("=")[0]
                 if option in PROFILED_PACKAGE_PATH_FLAGS:
                     raise StorageConfigurationError(f"{option} is managed by the profile. Use GITX_SWIFTPM_BUILD_ROOT for package storage.")
+                if option in PROFILED_PACKAGE_OUTPUT_FLAGS:
+                    raise StorageConfigurationError(f"{option} can write outside the profiled volume. Remove it from profiled package tests.")
         else:
             for argument in passthrough:
-                option = argument.partition("=")[0]
+                option = build_setting_name(argument)
                 if option in PROFILED_XCODE_REDIRECTIONS:
                     raise StorageConfigurationError(f"{option} can redirect profiled Xcode output.")
                 if option in RAW_STORAGE_FLAGS:
@@ -811,9 +832,12 @@ def profiled_environment(storage):
     return environment
 
 
+def verification_scratch_roots(storage):
+    return storage.path(storage.volume / "Caches/GitX/tmp"), storage.fixture_root
+
+
 def verification_scratch_environment(storage):
-    tools_root = storage.path(storage.volume / "Caches/GitX/tmp")
-    fixtures_root = storage.fixture_root
+    tools_root, fixtures_root = verification_scratch_roots(storage)
     try:
         tools_root.mkdir(parents=True, exist_ok=True)
         fixtures_root.mkdir(parents=True, exist_ok=True)
@@ -828,6 +852,35 @@ def verification_scratch_environment(storage):
 
 
 @contextlib.contextmanager
+def verification_scratch(storage):
+    """One run's tool and fixture scratch on the profiled volume, removed when the run ends."""
+    roots = verification_scratch_roots(storage)
+    environment = verification_scratch_environment(storage)
+    try:
+        yield environment
+    finally:
+        for key, parent in zip(("TMPDIR", "GITX_TEST_SCRATCH_ROOT"), roots):
+            remove_verification_scratch(pathlib.Path(environment[key]), parent)
+
+
+def remove_verification_scratch(directory, parent):
+    if not directory.exists() and not directory.is_symlink():
+        return
+    if directory.parent != parent or not directory.name.startswith("v."):
+        reason = f"outside {parent}"
+    elif directory.is_symlink() or not directory.is_dir():
+        reason = "it is no longer a directory"
+    else:
+        try:
+            shutil.rmtree(directory)
+        except OSError as error:
+            reason = str(error)
+        else:
+            return
+    print(f"Left GitX verification scratch {directory}: {reason}", file=sys.stderr, flush=True)
+
+
+@contextlib.contextmanager
 def local_verification_storage(root=ROOT, *, scratch=True):
     if "GITX_TEST_FIXTURE_STORAGE_ROOT" in os.environ:
         raise StorageConfigurationError("Native diagnostic sandbox paths are managed by scripts/xcodebuild.sh.")
@@ -838,12 +891,13 @@ def local_verification_storage(root=ROOT, *, scratch=True):
 
     try:
         environment = profiled_environment(storage)
-        if scratch:
-            environment.update(verification_scratch_environment(storage))
     except OSError as error:
         raise StorageConfigurationError(f"Cannot prepare profiled GitX storage: {error}") from error
-    with applied_environment(environment):
-        yield storage
+    with contextlib.ExitStack() as stack:
+        if scratch:
+            environment.update(stack.enter_context(verification_scratch(storage)))
+        with applied_environment(environment):
+            yield storage
 
 
 @contextlib.contextmanager
@@ -3755,12 +3809,14 @@ def guard(entry, arguments):
         with local_verification_storage(root, scratch=False) if not help_only else contextlib.nullcontext() as storage:
             if entry_path.name == "xcodebuild.sh" and not help_only:
                 arguments = xcode_storage_arguments(arguments, root, storage)
-            with applied_environment(verification_scratch_environment(storage) if storage else {}):
+            # Leases are released inside run_guarded, before the run's scratch is removed.
+            with verification_scratch(storage) if storage else contextlib.nullcontext({}) as scratch, \
+                    applied_environment(scratch):
                 return run_guarded(entry_path, arguments, root, run_id, receipt, owner, storage)
     except (ResourceBusy, ResourceDefinitionError) as error:
         failure = resource_failure_fields(error)
-        write_blocker_receipt(root, receipt, owner | failure)
         print(error, file=sys.stderr)
+        write_blocker_receipt(root, receipt, owner | failure)
         return failure["exitCode"]
 
 
@@ -3771,7 +3827,8 @@ def write_blocker_receipt(root, path, payload):
         if storage:
             storage.path(path.parent)
         atomic_json(path, payload)
-    except (OSError, ValueError, RuntimeError):
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f"Blocker receipt not written: {error}", file=sys.stderr, flush=True)
         return False
     return True
 

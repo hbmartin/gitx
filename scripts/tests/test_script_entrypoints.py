@@ -195,7 +195,9 @@ fi
                 receipt = self.receipt(run_id)
                 self.assertEqual(receipt['status'], 'passed')
                 primary = pathlib.Path(environment['GITX_DERIVED_DATA']).parent / 'NativeDiagnostics'
-                fallback = pathlib.Path.home() / 'Library/Caches/GitX/Verification' / hashlib.sha256(str(self.root).encode()).hexdigest()[:16] / 'NativeFallback'
+                # The default cache folder may be a link to another disk; the grant names its real location.
+                partition = pathlib.Path.home() / 'Library/Caches/GitX/Verification' / hashlib.sha256(str(self.root).encode()).hexdigest()[:16]
+                fallback = partition.resolve() / 'NativeFallback'
                 commands = [step['command'] for step in receipt['steps']
                             if 'build-for-testing' in step['command'] or 'test-without-building' in step['command']]
                 self.assertTrue(commands)
@@ -226,6 +228,14 @@ fi
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 self.assertIn('Native diagnostic sandbox paths are managed', result.stderr)
                 self.assertFalse((self.root / 'artifacts/verification' / run_id).exists())
+                for guarded in (False, True):
+                    conditional = setting + '[arch=arm64]=/'
+                    environment = self.environment | ({'GITX_GUARDED_ENTRY': str(script)} if guarded else {})
+                    result = subprocess.run([script, '--run-id', run_id + '-conditional', 'test', 'correctness', conditional],
+                                            env=environment, capture_output=True, text=True, timeout=20)
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertIn('Native diagnostic sandbox paths are managed', result.stderr)
+                    self.assertFalse((self.root / 'artifacts/verification' / (run_id + '-conditional')).exists())
 
     def test_inherited_fixture_grant_is_rejected_with_a_coordination_receipt(self):
         script = self.install_script("xcodebuild.sh")
@@ -289,6 +299,8 @@ fi
         fallback = next(argument.partition("=")[2] for argument in arguments
                         if argument.startswith("GITX_TEST_NATIVE_FALLBACK_ROOT="))
         self.assertTrue(pathlib.Path(fallback).is_relative_to(self.root / "Caches/GitX/Verification"))
+        for scratch in ("Caches/GitX/tmp", "Caches/GitX/TestScratch"):
+            self.assertEqual(list((self.root / scratch).glob("v.*")), [], scratch)
 
     def test_unprofiled_raw_matches_leases_and_xcode_paths_from_another_directory(self):
         script = self.install_script("xcodebuild.sh")
@@ -1124,8 +1136,7 @@ fi
         stream.touch()
         subprocess.run(
             [script, "--raw", "--run-id", "raw-protected", "raw", "--", "test", "-testPlan", "GitXThreadSanitizer",
-             "-only-testing:GitXTests/Contract", "CODE_SIGN_IDENTITY=-", "-resultStreamPath", "stream.json",
-             "-testProductsPath=Suite.xctestproducts"],
+             "-only-testing:GitXTests/Contract", "CODE_SIGN_IDENTITY=-", "-resultStreamPath", "stream.json"],
             check=True, capture_output=True, text=True, env=self.environment,
         )
         invocations = captured.read_text().split("__INVOCATION__")
@@ -1133,12 +1144,10 @@ fi
         self.assertIn("-enableThreadSanitizer\nYES", host_build)
         self.assertNotIn("-only-testing:GitXTests/Contract", host_build)
         self.assertNotIn("-resultStreamPath", host_build)
-        self.assertNotIn("-testProductsPath", host_build)
         self.assertIn("CODE_SIGN_IDENTITY=-", host_build)
         suite = next(value for value in invocations if "\ntest-without-building\n" in value and "GitXThreadSanitizer" in value)
         self.assertIn("-only-testing:GitXTests/Contract", suite)
         self.assertIn(f"-resultStreamPath\n{stream}", suite)
-        self.assertIn(f"-testProductsPath={self.root / 'Suite.xctestproducts'}", suite)
         receipt = self.receipt("raw-protected")
         names = [step["name"] for step in receipt["steps"]]
         self.assertLess(names.index("compile:raw"), names.index("host-preflight"))
@@ -1640,6 +1649,23 @@ fi
                                 env=self.environment | {"GITX_TEST_COMPETING_PIDS": "12345"})
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("running GitX pid(s): 12345", result.stdout + result.stderr)
+
+    def test_raw_tests_reject_test_products_that_bypass_product_verification(self) -> None:
+        script = self.install_script("xcodebuild.sh")
+        captured = self.install_mock_xcodebuild(self.root / "Products")
+        for index, arguments in enumerate((["-testProductsPath", "Suite.xctestproducts"],
+                                           ["-testProductsPath=Suite.xctestproducts"])):
+            for action in ("test", "test-without-building"):
+                with self.subTest(arguments=arguments, action=action):
+                    result = subprocess.run(
+                        [script, "--raw", "--run-id", f"raw-products-{action}-{index}", "raw", "--", action, *arguments],
+                        check=False, capture_output=True, text=True, env=self.environment,
+                    )
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertIn("-testProductsPath is unavailable for raw test actions", result.stderr)
+                    invocations = captured.read_text().split("__INVOCATION__")[1:] if captured.exists() else []
+                    # Only the destination probe may run; nothing is built or tested.
+                    self.assertTrue(all("-showdestinations" in value for value in invocations), invocations)
 
     def test_wrapper_rejects_caller_owned_workspace_scheme_and_test_plan(self) -> None:
         script = self.install_script("xcodebuild.sh")
