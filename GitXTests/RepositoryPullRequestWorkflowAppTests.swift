@@ -5225,9 +5225,17 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         let initiallyFocused = expectation(for: NSPredicate { _, _ in NSApp.isActive && picker.isKeyWindow }, evaluatedWith: nil)
         try await waitForBoundedExpectations([initiallyFocused])
 
-        try await activateTestHost(focusing: other)
+        func parentIsFrontmost() -> Bool {
+            NSApp.orderedWindows.first { $0 === parent || $0 === other } === parent
+        }
+
+        other.orderFrontRegardless()
+        let covered = expectation(for: NSPredicate { _, _ in parent.isVisible && other.isVisible && !parentIsFrontmost() }, evaluatedWith: nil)
+        try await waitForBoundedExpectations([covered])
         controller.present(using: service) { XCTFail("Unexpected clone catalog error: \($0)") }
-        let focused = expectation(for: NSPredicate { _, _ in NSApp.isActive && picker.isKeyWindow }, evaluatedWith: nil)
+        let focused = expectation(for: NSPredicate { _, _ in
+            NSApp.isActive && picker.isKeyWindow && parentIsFrontmost()
+        }, evaluatedWith: nil)
         try await waitForBoundedExpectations([focused])
         try attachScreenshot(of: picker, named: "GitHub Clone - Picker Focus Restored")
         XCTAssertEqual(pickers().map(ObjectIdentifier.init), [ObjectIdentifier(picker)])

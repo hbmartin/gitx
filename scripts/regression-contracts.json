@@ -4676,7 +4676,7 @@
           "source": "GitXTests/RepositoryPullRequestWorkflowAppTests.swift",
           "identifier": "GitXTests/RepositoryPullRequestSheetAppTests/testReopeningTheClonePickerFocusesTheOpenPicker",
           "role": "failure",
-          "oracle": "Present the picker twice. Give another window keyboard focus, then present again. The original picker becomes key, its Cancel still works, and no catalog loads. After it closes, a new picker loads."
+          "oracle": "Present the picker, order another window in front of its parent, then present again. The original parent comes forward and its picker is key. Cancel still works, and another catalog loads only after the picker closes."
         },
         {
           "source": "GitXTests/RepositoryPullRequestWorkflowAppTests.swift",
