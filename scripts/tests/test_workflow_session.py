@@ -2272,6 +2272,24 @@ os.read(int(sys.argv[1]), 1)
             result = session.cache_paths(root)
             self.assertTrue(pathlib.Path(result["derivedData"]).is_relative_to(root / "verification-cache"))
 
+    def test_cache_paths_use_profile_and_ignore_empty_overrides(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {
+            "GITX_VERIFICATION_CACHE_ROOT": "", "GITX_DERIVED_DATA": "",
+            "GITX_SWIFTPM_BUILD_ROOT": "", "GITX_SOURCE_PACKAGE_CACHE": "",
+        }, clear=True):
+            parent = pathlib.Path(directory).resolve()
+            volume = parent / "volume"
+            root = volume / "gitx"
+            session.atomic_json(root / "artifacts/verification.local.json", {"volume": str(volume)})
+            cache = volume / "Caches/GitX/Verification"
+            with mock.patch.object(pathlib.Path, "is_mount", return_value=True):
+                self.assertEqual(session.verification_cache_root(root), cache)
+                paths = session.cache_paths(root, instrumentation="version-contract", toolchain="test")
+                for name, basename in (("derivedData", "DerivedData"), ("swiftPM", "SwiftPM"),
+                                       ("sourcePackages", "SourcePackages")):
+                    self.assertTrue(pathlib.Path(paths[name]).is_relative_to(cache))
+                    self.assertEqual(pathlib.Path(paths[name]).name, basename)
+
     def test_local_verification_storage_sets_external_cache_and_run_scratch(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {}, clear=True):
             volume = pathlib.Path(directory).resolve()
@@ -2328,7 +2346,8 @@ os.read(int(sys.argv[1]), 1)
                     self.assertEqual(paths["swiftPM"], str(root / "custom/SwiftPM"))
                     self.assertEqual(paths["sourcePackages"], str(root / "custom/Packages"))
                     self.assertEqual(os.environ["TEST_RUNNER_GITX_UITEST_FORGE_STORAGE_ROOT"], str(root / "custom/Forge"))
-                    for flag in ("-derivedDataPath", "-clonedSourcePackagesDirPath", "-resultBundlePath", "-archivePath"):
+                    for flag in ("-derivedDataPath", "-clonedSourcePackagesDirPath", "-resultBundlePath", "-archivePath",
+                                 "-testProductsPath", "-resultStreamPath", "-exportPath"):
                         with self.subTest(flag=flag):
                             self.assertEqual(
                                 storage.xcode_arguments(["raw", "--", flag, "custom/Output"]),
@@ -2340,28 +2359,59 @@ os.read(int(sys.argv[1]), 1)
                             )
                             with self.assertRaisesRegex(ValueError, "must be on"):
                                 storage.xcode_arguments(["raw", "--", flag, "redirect/Output"])
-                    with self.assertRaisesRegex(ValueError, "GITX_SWIFTPM_BUILD_ROOT"):
-                        storage.xcode_arguments(["test", "core", "--scratch-path", "custom/Package"])
+                    for preset in ("core", "forgekit"):
+                        for flag in ("--scratch-path", "--build-path", "--cache-path"):
+                            for command in (["test", preset, flag, "custom/Package"],
+                                            ["test", "--configuration", "Debug", preset, f"{flag}=custom/Package"]):
+                                with self.subTest(command=command), self.assertRaisesRegex(
+                                        session.StorageConfigurationError, "GITX_SWIFTPM_BUILD_ROOT"):
+                                    storage.xcode_arguments(command)
+                    for argument in ("SYMROOT=/tmp/out", "OBJROOT=/tmp/out", "-xcconfig"):
+                        with self.subTest(argument=argument), self.assertRaisesRegex(
+                                session.StorageConfigurationError, "redirect profiled Xcode output"):
+                            storage.xcode_arguments(["raw", "--", "build", argument])
+                    with mock.patch.dict(os.environ, {"XCODE_XCCONFIG_FILE": "/tmp/local.xcconfig"}):
+                        with self.assertRaisesRegex(session.StorageConfigurationError, "XCODE_XCCONFIG_FILE"):
+                            storage.xcode_arguments(["raw", "--", "build"])
             self.assertEqual(os.environ["GITX_DERIVED_DATA"], "custom/DD")
 
     def test_profiled_and_unprofiled_runs_contend_for_the_same_lock(self):
-        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        with tempfile.TemporaryDirectory() as directory:
             parent = pathlib.Path(directory).resolve()
             volume = parent / "external"
             root = volume / "gitx"
-            lock_root = parent / "internal" / "Locks"
-            resource = str(root / "build")
-            owner = {"runId": "unprofiled", "pid": os.getpid()}
-            with session.Leases([resource], owner, lock_root=lock_root, inherited={}):
-                session.atomic_json(root / "artifacts/verification.local.json", {"volume": str(volume)})
-                with mock.patch.object(pathlib.Path, "is_mount", return_value=True), \
-                        mock.patch.object(session, "verification_artifact_root", return_value=root / "artifacts/verification"), \
-                        mock.patch.dict(os.environ, {}, clear=True):
-                    with session.local_verification_storage(root, scratch=False):
-                        with self.assertRaises(session.ResourceBusy) as raised:
-                            with session.Leases([resource], owner | {"runId": "profiled"}, lock_root=lock_root, inherited={}):
-                                self.fail("Acquired the resource already held by the unprofiled run")
-                        self.assertEqual(raised.exception.owner["runId"], "unprofiled")
+            root.mkdir(parents=True)
+            runner, _, _ = self.capture_fixture(root)
+            runner.write_text(runner.read_text().replace(".is_mount()", ".is_dir()"))
+            entry = root / "scripts/observe_app.sh"
+            entry.write_text('printf ready > "$GITX_FIXTURE_READY"\n'
+                             'for ((attempt=0; attempt<400; attempt++)); do\n'
+                             '  if [[ -f "$GITX_FIXTURE_RELEASE" ]]; then exit 0; fi\n'
+                             '  sleep .05\n'
+                             'done\nexit 1\n')
+            ready, release = parent / "ready", parent / "release"
+            environment = {"HOME": str(parent / "internal"), "PATH": os.environ["PATH"],
+                           "TMPDIR": str(parent), "GITX_COMMAND_TIMEOUT": "20",
+                           "GITX_FIXTURE_READY": str(ready), "GITX_FIXTURE_RELEASE": str(release)}
+            command = [sys.executable, runner, "guard", entry, "--run-id"]
+            with subprocess.Popen([*command, "unprofiled"], env=environment,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as owner:
+                try:
+                    deadline = time.monotonic() + 10
+                    while not ready.exists() and owner.poll() is None and time.monotonic() < deadline:
+                        time.sleep(.02)
+                    self.assertTrue(ready.is_file(), "Unprofiled wrapper never acquired its resource")
+                    session.atomic_json(root / "artifacts/verification.local.json", {"volume": str(volume)})
+                    contender = subprocess.run([*command, "profiled"], env=environment,
+                                               capture_output=True, text=True, timeout=10)
+                    self.assertEqual(contender.returncode, 75, contender.stdout + contender.stderr)
+                    receipt = json.loads((root / "artifacts/verification/Coordination/profiled.json").read_text())
+                    self.assertEqual(receipt["owner"]["runId"], "unprofiled")
+                    self.assertEqual(receipt["resource"], str(root / "build/GitX.app"))
+                finally:
+                    release.touch()
+                    stdout, stderr = owner.communicate(timeout=10)
+                self.assertEqual(owner.returncode, 0, stdout + stderr)
 
     def test_interruption_stops_descendants_in_separate_process_groups(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -3292,6 +3342,19 @@ native.close()
                     finally:
                         native.close()
             self.assertEqual(blocked.read_text(), "keep")
+
+    def test_native_diagnostics_does_not_resolve_an_unneeded_fallback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            _, output, _ = self.capture_fixture(root)
+            with mock.patch.object(session, "ROOT", root), mock.patch.object(
+                    session, "native_fallback_root", side_effect=session.StorageConfigurationError("unavailable")) as fallback:
+                native = session.NativeTestDiagnostics(root / "primary", output.parent / "Native", "session", ["bundle"], True)
+                try:
+                    self.assertEqual(native.root.parent, (root / "primary").resolve())
+                finally:
+                    native.close()
+                fallback.assert_not_called()
 
     def test_partial_native_collection_warns_without_failing_the_command(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -227,56 +227,147 @@ fi
                 self.assertIn('Native diagnostic sandbox paths are managed', result.stderr)
                 self.assertFalse((self.root / 'artifacts/verification' / run_id).exists())
 
-    def test_inherited_fixture_grant_is_rejected_before_guard(self):
+    def test_inherited_fixture_grant_is_rejected_with_a_coordination_receipt(self):
         script = self.install_script("xcodebuild.sh")
         captured = self.install_mock_xcodebuild(self.root / "Products")
-        for value in (str(self.root / "Fixtures"), ""):
+        for index, value in enumerate((str(self.root / "Fixtures"), "")):
             with self.subTest(value=value):
+                run_id = f"inherited-grant-{index}"
                 result = subprocess.run(
-                    [script, "--run-id", "inherited-grant", "build-tests"],
+                    [script, "--run-id", run_id, "build-tests"],
                     env=self.environment | {"GITX_TEST_FIXTURE_STORAGE_ROOT": value},
                     capture_output=True, text=True, timeout=20,
                 )
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 self.assertIn("Native diagnostic sandbox paths are managed", result.stderr)
                 self.assertFalse(captured.exists())
-                self.assertFalse((self.root / "artifacts/verification").exists())
+                self.assertFalse((self.root / "artifacts/verification" / run_id).exists())
+                blocker = self.coordination_receipt(run_id)
+                self.assertEqual(blocker["status"], "blocked")
+                self.assertEqual(blocker["category"], "resource-definition-unavailable")
+
+    def enable_storage_profile(self, volume):
+        profile = self.root / "artifacts/verification.local.json"
+        profile.parent.mkdir(exist_ok=True)
+        profile.write_text(json.dumps({"volume": str(volume)}))
+        # Model a mount without needing a real disk or changing host state.
+        session_path = self.scripts / "workflow_session.py"
+        session_path.write_text(session_path.read_text().replace(".is_mount()", ".is_dir()"))
 
     def test_profiled_raw_passes_only_validated_storage_to_xcode(self):
         script = self.install_script("xcodebuild.sh")
         captured = self.install_mock_xcodebuild(self.root / "Products")
-        profile = self.root / "artifacts/verification.local.json"
-        profile.parent.mkdir()
-        profile.write_text(json.dumps({"volume": str(self.root)}))
-        # Model a mount without needing a real disk or changing host state.
-        session_path = self.scripts / "workflow_session.py"
-        session_path.write_text(session_path.read_text().replace(".is_mount()", ".is_dir()"))
+        self.enable_storage_profile(self.root)
         environment = self.environment | {
             "GITX_VERIFICATION_CACHE_ROOT": str(self.root / "Caches/GitX/Verification"),
         }
-        command = [script, "--run-id", "profiled-raw", "raw", "--"]
         rejected = subprocess.run(
-            [*command, "build", "-resultBundlePath", str(self.root.parent / "off-volume.xcresult")],
+            [script, "--run-id", "off-volume", "raw", "--", "build",
+             "-resultBundlePath", str(self.root.parent / "off-volume.xcresult")],
             cwd=self.root.parent, env=environment, capture_output=True, text=True, timeout=20,
         )
         self.assertEqual(rejected.returncode, 2, rejected.stdout + rejected.stderr)
         self.assertIn("must be on", rejected.stderr)
         self.assertFalse(captured.exists())
         self.assertFalse((self.root / "Caches").exists())
-        self.assertFalse((self.root / "artifacts/verification").exists())
+        self.assertEqual(self.coordination_receipt("off-volume")["status"], "blocked")
         accepted = subprocess.run(
-            [*command, "build-for-testing", "-derivedDataPath", "custom/DD", "-clonedSourcePackagesDirPath=custom/Packages"],
+            [script, "--run-id", "profiled-raw", "raw", "--", "build-for-testing",
+             "-derivedDataPath", "custom/DD", "-clonedSourcePackagesDirPath=custom/Packages",
+             "-testProductsPath=custom/Tests", "-resultStreamPath", "custom/Stream", "-exportPath", "custom/Export"],
             cwd=self.root.parent, env=environment, capture_output=True, text=True, timeout=20,
         )
         self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
         arguments = captured.read_text().splitlines()
         self.assertIn(str(self.root / "custom/DD"), arguments)
         self.assertIn(f"-clonedSourcePackagesDirPath={self.root / 'custom/Packages'}", arguments)
+        self.assertIn(f"-testProductsPath={self.root / 'custom/Tests'}", arguments)
+        self.assertIn(str(self.root / "custom/Stream"), arguments)
+        self.assertIn(str(self.root / "custom/Export"), arguments)
         fixture_grant = self.root / "Caches/GitX/TestScratch"
         self.assertIn(f"GITX_TEST_FIXTURE_STORAGE_ROOT={fixture_grant}", arguments)
         fallback = next(argument.partition("=")[2] for argument in arguments
                         if argument.startswith("GITX_TEST_NATIVE_FALLBACK_ROOT="))
         self.assertTrue(pathlib.Path(fallback).is_relative_to(self.root / "Caches/GitX/Verification"))
+
+    def test_unprofiled_raw_matches_leases_and_xcode_paths_from_another_directory(self):
+        script = self.install_script("xcodebuild.sh")
+        captured = self.install_mock_xcodebuild(self.root / "Products")
+        result = subprocess.run(
+            [script, "--run-id", "relative-raw", "raw", "--", "build",
+             "-derivedDataPath", "custom/DD", "-clonedSourcePackagesDirPath=custom/Packages"],
+            cwd=self.root.parent, env=self.environment, capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        arguments = captured.read_text().splitlines()
+        coordination = self.coordination_receipt("relative-raw")
+        derived, packages = (str(self.root / path) for path in ("custom/DD", "custom/Packages"))
+        self.assertIn(derived, arguments)
+        self.assertIn(f"-clonedSourcePackagesDirPath={packages}", arguments)
+        self.assertEqual(coordination["paths"]["derivedData"], derived)
+        self.assertEqual(coordination["paths"]["sourcePackages"], packages)
+        self.assertTrue({derived, packages}.issubset(coordination["resources"]))
+
+    def test_unmounted_storage_profile_leaves_no_receipt(self):
+        script = self.install_script("xcodebuild.sh")
+        captured = self.install_mock_xcodebuild(self.root / "Products")
+        self.enable_storage_profile(self.root / "absent")
+        result = subprocess.run([script, "--run-id", "unmounted", "build"], env=self.environment,
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("Mount", result.stderr)
+        self.assertFalse((self.root / "artifacts/verification").exists())
+        self.assertFalse(captured.exists())
+
+    def test_profiled_swiftpm_test_and_coverage_use_the_same_managed_paths(self):
+        script = self.install_script("xcodebuild.sh")
+        self.install_mock_xcodebuild(self.root / "Products")
+        self.enable_storage_profile(self.root)
+        package = self.root / "GitXCore"
+        package.mkdir()
+        (package / "Package.swift").touch()
+        (self.scripts / "check_core_coverage.py").write_text("import sys\nassert open(sys.argv[1]).read() == '{}\\n'\n")
+        coverage = self.root / "mock-coverage.json"
+        coverage.write_text("{}\n")
+        arguments = self.root / "swiftpm.args"
+        xcrun = self.bin / "xcrun"
+        xcrun.write_text('#!/bin/bash\n'
+                         'if [[ "$1 $2" == "swift test" ]]; then\n'
+                         '  printf "%s\\n" "$*" >> "$SWIFTPM_ARGUMENTS"\n'
+                         '  if [[ " $* " == *" --show-codecov-path "* ]]; then echo "$SWIFTPM_COVERAGE"; fi\n'
+                         '  exit 0\n'
+                         'fi\n'
+                         'exec /usr/bin/xcrun "$@"\n')
+        result = subprocess.run(
+            [script, "--run-id", "profiled-core", "test", "--configuration", "Debug", "core"],
+            env=self.environment | {"GITX_VERIFICATION_CACHE_ROOT": str(self.root / "Cache"),
+                                    "SWIFTPM_ARGUMENTS": str(arguments), "SWIFTPM_COVERAGE": str(coverage)},
+            capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        test, query = arguments.read_text().splitlines()
+        shared = (f"--scratch-path {self.root / 'build/SwiftPM/GitXCore'} "
+                  f"--cache-path {self.root / 'build/SwiftPM/SharedCache'}")
+        self.assertIn(shared + " --enable-code-coverage", test)
+        self.assertIn(shared + " --show-codecov-path", query)
+
+    def test_optional_fallback_failure_signs_only_the_primary_root(self):
+        script = self.install_script("xcodebuild.sh")
+        captured = self.install_mock_xcodebuild(self.root / "Products")
+        self.enable_storage_profile(self.root)
+        cache = self.root / "cache"
+        checkout_cache = cache / hashlib.sha256(str(self.root).encode()).hexdigest()[:16]
+        checkout_cache.mkdir(parents=True)
+        (checkout_cache / "NativeFallback").symlink_to(self.root.parent, target_is_directory=True)
+        result = subprocess.run(
+            [script, "--run-id", "primary-only", "raw", "--", "build-for-testing"],
+            env=self.environment | {"GITX_VERIFICATION_CACHE_ROOT": str(cache)},
+            capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Native diagnostic fallback is unavailable", result.stdout + result.stderr)
+        self.assertIn(f"GITX_TEST_NATIVE_FALLBACK_ROOT={self.root / 'build/NativeDiagnostics'}",
+                      captured.read_text().splitlines())
 
     def test_ui_runner_native_write_exceptions_are_scoped_to_test_settings(self):
         key = 'com.apple.security.temporary-exception.files.absolute-path.read-write'
@@ -646,6 +737,9 @@ fi
     def receipt(self, run_id: str) -> dict[str, object]:
         path = self.root / "artifacts" / "verification" / run_id / "receipt.json"
         return json.loads(path.read_text())
+
+    def coordination_receipt(self, run_id):
+        return json.loads((self.root / "artifacts/verification/Coordination" / f"{run_id}.json").read_text())
 
     def install_mock_ditto(self, exit_status: int) -> None:
         mock = self.bin / "ditto"
@@ -1026,17 +1120,25 @@ fi
     def test_raw_tests_compile_and_validate_before_bounded_execution(self) -> None:
         script = self.install_script("xcodebuild.sh")
         captured = self.install_mock_xcodebuild(self.root / "Products")
+        stream = self.root / "stream.json"
+        stream.touch()
         subprocess.run(
-            [script, "--raw", "--run-id", "raw-protected", "raw", "--", "test", "-testPlan", "GitXThreadSanitizer", "-only-testing:GitXTests/Contract", "CODE_SIGN_IDENTITY=-"],
+            [script, "--raw", "--run-id", "raw-protected", "raw", "--", "test", "-testPlan", "GitXThreadSanitizer",
+             "-only-testing:GitXTests/Contract", "CODE_SIGN_IDENTITY=-", "-resultStreamPath", "stream.json",
+             "-testProductsPath=Suite.xctestproducts"],
             check=True, capture_output=True, text=True, env=self.environment,
         )
         invocations = captured.read_text().split("__INVOCATION__")
         host_build = next(value for value in invocations if "\nbuild-for-testing\n" in value and "GitXHostPreflight" in value)
         self.assertIn("-enableThreadSanitizer\nYES", host_build)
         self.assertNotIn("-only-testing:GitXTests/Contract", host_build)
+        self.assertNotIn("-resultStreamPath", host_build)
+        self.assertNotIn("-testProductsPath", host_build)
         self.assertIn("CODE_SIGN_IDENTITY=-", host_build)
         suite = next(value for value in invocations if "\ntest-without-building\n" in value and "GitXThreadSanitizer" in value)
         self.assertIn("-only-testing:GitXTests/Contract", suite)
+        self.assertIn(f"-resultStreamPath\n{stream}", suite)
+        self.assertIn(f"-testProductsPath={self.root / 'Suite.xctestproducts'}", suite)
         receipt = self.receipt("raw-protected")
         names = [step["name"] for step in receipt["steps"]]
         self.assertLess(names.index("compile:raw"), names.index("host-preflight"))

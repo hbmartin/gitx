@@ -1079,7 +1079,7 @@ def proof_resources(root, receipt):
     return resources
 
 
-def journal_paths(value, directory):
+def journal_paths(value, directory, *, allow_legacy_cache=True):
     if value.get("schemaVersion") != 1 or value.get("state") not in {"prepared", "quarantined", "complete"}:
         raise ValueError("Unrecognized deletion journal")
     original, quarantine = pathlib.Path(value["originalPath"]), pathlib.Path(value["quarantinePath"])
@@ -1107,8 +1107,11 @@ def journal_paths(value, directory):
     if not root.is_absolute() or state_directory(root) != directory:
         raise ValueError("Deletion journal belongs to another checkout")
     artifact = session.verification_artifact_root(root)
-    cache = session.verification_cache_root(root) / session.digest(str(root.resolve()).encode())[:16]
-    if not any(original.is_relative_to(base) and original != base for base in (artifact, root / "build", cache)):
+    partition = session.digest(str(root.resolve()).encode())[:16]
+    managed = [artifact, root / "build", session.verification_cache_root(root) / partition]
+    if allow_legacy_cache:
+        managed.append(session.default_verification_cache_root().resolve() / partition)
+    if not any(original.is_relative_to(base) and original != base for base in managed):
         raise ValueError("Deletion journal is outside managed output")
     if overlap(original, root / "build/GitX.app"):
         raise ValueError("Deletion journal targets the staged app")
@@ -1152,7 +1155,7 @@ def prepare_journal(path, snapshot, root, receipt, pending, protection):
                                "receipt": str(receipt), "receiptIdentity": session.tree_identity(receipt),
                                "snapshot": snapshot, "protectionDigest": protection_digest(protection)}}
     journal = directory / "journals" / (identity + ".json")
-    journal_paths(value, directory)
+    journal_paths(value, directory, allow_legacy_cache=False)
     if directory_identity(path) != snapshot["directory"]:
         raise ValueError("Original object changed before journal preparation")
     persist_journal(journal, value)
