@@ -406,6 +406,7 @@ nonisolated enum RepositoryForgeCloneError: String, LocalizedError {
     case destinationCheckBusy
     case destinationCloneInProgress
     case destinationNoLongerAvailable
+    case destinationRepositoryFolderIsSymbolicLink
 
     var errorDescription: String? {
         switch self {
@@ -424,6 +425,7 @@ nonisolated enum RepositoryForgeCloneError: String, LocalizedError {
         case .destinationCheckBusy: "Earlier destination checks are still running. Reconnect any unavailable volumes or try again later."
         case .destinationCloneInProgress: "A clone is already using this destination. Wait for it to finish or choose another folder."
         case .destinationNoLongerAvailable: "The destination folder is no longer available. Reconnect its volume or choose another folder, then clone again."
+        case .destinationRepositoryFolderIsSymbolicLink: "The repository folder is a symbolic link. Choose a different destination folder."
         }
     }
 
@@ -612,11 +614,48 @@ nonisolated struct RepositoryForgeCloneDestination: Hashable, Sendable {
     fileprivate func createFinalFolder() throws(RepositoryForgeCloneError) {
         do {
             try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+        } catch let error as CocoaError where error.code == .fileWriteFileExists {
+            Self.logger.info("Checking a clone destination entry that appeared after the recheck")
         } catch {
-            // Another process may have created the same folder after preflight.
-            guard (try? Self.directoryStatus(at: url)) == .directory else {
-                throw .destinationCreationFailed
+            throw .destinationCreationFailed
+        }
+
+        // Creation approval covers this directory entry. A new link may point outside the reservation.
+        switch try Self.writeLeafStatus(at: url) {
+        case .directory: return
+        case .symbolicLink, .missing: throw .destinationNoLongerAvailable
+        case .other: throw .destinationCreationFailed
+        }
+    }
+
+    fileprivate static func rejectRepositoryFolderSymlink(at url: URL) throws(RepositoryForgeCloneError) {
+        guard try writeLeafStatus(at: url) != .symbolicLink else {
+            throw .destinationRepositoryFolderIsSymbolicLink
+        }
+    }
+
+    private enum WriteLeafStatus {
+        case missing, directory, symbolicLink, other
+    }
+
+    /// Checks the final component itself, including dangling links. The selected destination's
+    /// checked aliases remain valid as intermediate components of the repository path.
+    private static func writeLeafStatus(at url: URL) throws(RepositoryForgeCloneError) -> WriteLeafStatus {
+        var metadata = stat()
+        guard lstat(url.path, &metadata) == 0 else {
+            let code = errno
+            switch code {
+            case ENOENT: return .missing
+            case ENOTDIR, ELOOP: throw .destinationNoLongerAvailable
+            default:
+                logger.notice("Clone directory entry lookup failed errno=\(code, privacy: .public)")
+                throw .destinationUnavailable
             }
+        }
+        return switch metadata.st_mode & S_IFMT {
+        case S_IFDIR: .directory
+        case S_IFLNK: .symbolicLink
+        default: .other
         }
     }
 
@@ -1100,7 +1139,9 @@ nonisolated struct RepositoryForgeCloneExecutor: Sendable {
             try plan.destination.requireReservedDirectory(plan.reservedDirectory, creatingDestination: plan.createsFinalFolder)
             if plan.createsFinalFolder {
                 try plan.destination.createFinalFolder()
+                try plan.destination.requireReservedDirectory(plan.reservedDirectory, creatingDestination: true)
             }
+            try RepositoryForgeCloneDestination.rejectRepositoryFolderSymlink(at: plan.repositoryDirectory)
         } catch {
             Self.logger.notice("Refused clone write before running Git reason=\(error.rawValue, privacy: .public)")
             throw error
