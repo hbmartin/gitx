@@ -53,11 +53,11 @@ final class RepositoryLFSStatusTests: XCTestCase, @unchecked Sendable {
     /// A `git` that answers `git lfs version` itself and passes everything else to /usr/bin/git.
     private func gitWrapper(lfsVersion: String) throws -> (executable: String, lfsLog: URL) {
         let executable = directory.appendingPathComponent(".git/fake-git")
-        let lfsLog = directory.appendingPathComponent(".git/lfs-invocations")
+        let lfsLog = directory.appendingPathComponent(".git/Git LFS's invocations")
         let script = """
         #!/bin/sh
         if [ "$1" = lfs ]; then
-          echo "$*" >> '\(lfsLog.path)'
+          echo "$*" >> \(PBTerminalUtil.shellQuote(lfsLog.path))
           \(lfsVersion)
           exit $?
         fi

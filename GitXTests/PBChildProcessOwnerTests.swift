@@ -1349,7 +1349,7 @@ final class PBChildProcessOwnerTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
 
         for resistsTermination in [false, true] {
-            let record = directory.appendingPathComponent("pid-\(resistsTermination)")
+            let record = directory.appendingPathComponent("child process's pid-\(resistsTermination)")
             let ready = directory.appendingPathComponent("ready-\(resistsTermination)")
             let completed = expectation(description: "supervisor reaped the \(resistsTermination ? "resistant" : "cooperative") child")
             completed.assertForOverFulfill = true
@@ -1358,10 +1358,10 @@ final class PBChildProcessOwnerTests: XCTestCase {
                 launchPath: "/bin/sh",
                 arguments: ["-eu", "-c", """
                 trap '\(resistsTermination ? "" : "exit 143")' TERM
-                printf '%s\\n' "$$" > '\(record.path)'
-                : > '\(ready.path)'
+                printf '%s\\n' "$$" > "$1"
+                : > "$2"
                 while :; do :; done
-                """],
+                """, "sh", record.path, ready.path],
                 environment: ProcessInfo.processInfo.environment, workingDirectory: nil,
                 standardInputFileDescriptor: nil, standardOutputFileDescriptor: STDOUT_FILENO,
                 standardErrorFileDescriptor: NSNumber(value: STDERR_FILENO), terminationHandler: { recorder.record($0, error: $1.map { $0 as NSError }) }

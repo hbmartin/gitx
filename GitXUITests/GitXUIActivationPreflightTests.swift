@@ -34,6 +34,14 @@ final class GitXUIActivationPreflightTests: XCTestCase, @unchecked Sendable {
         super.tearDown()
     }
 
+    func testFixtureStorageUsesTheSandboxFallbackForMissingOrEmptyScratch() {
+        let fallback = "/private/tmp/gitx-ui-fixtures"
+        XCTAssertEqual(GitXUITestFixtureStorage.root(configuredScratch: nil), fallback)
+        XCTAssertEqual(GitXUITestFixtureStorage.root(configuredScratch: ""), fallback)
+        let configured = "/Volumes/Test Volume's Scratch/Fixtures"
+        XCTAssertEqual(GitXUITestFixtureStorage.root(configuredScratch: configured), configured)
+    }
+
     func testManagedObserverRegistersBeforeUIBundleStartup() throws {
         GitXManagedTestObserver.install()
         let environment = ProcessInfo.processInfo.environment

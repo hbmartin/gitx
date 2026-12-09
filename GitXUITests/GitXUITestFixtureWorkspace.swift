@@ -82,6 +82,15 @@ public final nonisolated class GitXUITestRepositoryPolicy: NSObject {
     }
 }
 
+@objc(GitXUITestFixtureStorage)
+public final nonisolated class GitXUITestFixtureStorage: NSObject {
+    @objc(rootForConfiguredScratch:)
+    public static func root(configuredScratch: String?) -> String {
+        guard let configuredScratch, !configuredScratch.isEmpty else { return "/private/tmp/gitx-ui-fixtures" }
+        return configuredScratch
+    }
+}
+
 @MainActor
 final class GitXUITestFixtureWorkspace {
     private let prefix: String
@@ -93,7 +102,9 @@ final class GitXUITestFixtureWorkspace {
 
     func makeDirectory(named name: String) throws -> URL {
         // The app cannot read the runner's container when macOS protects another app's data.
-        let root = ProcessInfo.processInfo.environment["GITX_TEST_SCRATCH_ROOT"] ?? "/private/tmp/gitx-ui-fixtures"
+        let root = GitXUITestFixtureStorage.root(
+            configuredScratch: ProcessInfo.processInfo.environment["GITX_TEST_SCRATCH_ROOT"]
+        )
         let directory = URL(fileURLWithPath: root, isDirectory: true)
             .appendingPathComponent("\(prefix)-\(UUID().uuidString)-\(name)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

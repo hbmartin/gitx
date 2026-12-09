@@ -227,6 +227,57 @@ fi
                 self.assertIn('Native diagnostic sandbox paths are managed', result.stderr)
                 self.assertFalse((self.root / 'artifacts/verification' / run_id).exists())
 
+    def test_inherited_fixture_grant_is_rejected_before_guard(self):
+        script = self.install_script("xcodebuild.sh")
+        captured = self.install_mock_xcodebuild(self.root / "Products")
+        for value in (str(self.root / "Fixtures"), ""):
+            with self.subTest(value=value):
+                result = subprocess.run(
+                    [script, "--run-id", "inherited-grant", "build-tests"],
+                    env=self.environment | {"GITX_TEST_FIXTURE_STORAGE_ROOT": value},
+                    capture_output=True, text=True, timeout=20,
+                )
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("Native diagnostic sandbox paths are managed", result.stderr)
+                self.assertFalse(captured.exists())
+                self.assertFalse((self.root / "artifacts/verification").exists())
+
+    def test_profiled_raw_passes_only_validated_storage_to_xcode(self):
+        script = self.install_script("xcodebuild.sh")
+        captured = self.install_mock_xcodebuild(self.root / "Products")
+        profile = self.root / "artifacts/verification.local.json"
+        profile.parent.mkdir()
+        profile.write_text(json.dumps({"volume": str(self.root)}))
+        # Model a mount without needing a real disk or changing host state.
+        session_path = self.scripts / "workflow_session.py"
+        session_path.write_text(session_path.read_text().replace(".is_mount()", ".is_dir()"))
+        environment = self.environment | {
+            "GITX_VERIFICATION_CACHE_ROOT": str(self.root / "Caches/GitX/Verification"),
+        }
+        command = [script, "--run-id", "profiled-raw", "raw", "--"]
+        rejected = subprocess.run(
+            [*command, "build", "-resultBundlePath", str(self.root.parent / "off-volume.xcresult")],
+            cwd=self.root.parent, env=environment, capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(rejected.returncode, 2, rejected.stdout + rejected.stderr)
+        self.assertIn("must be on", rejected.stderr)
+        self.assertFalse(captured.exists())
+        self.assertFalse((self.root / "Caches").exists())
+        self.assertFalse((self.root / "artifacts/verification").exists())
+        accepted = subprocess.run(
+            [*command, "build-for-testing", "-derivedDataPath", "custom/DD", "-clonedSourcePackagesDirPath=custom/Packages"],
+            cwd=self.root.parent, env=environment, capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
+        arguments = captured.read_text().splitlines()
+        self.assertIn(str(self.root / "custom/DD"), arguments)
+        self.assertIn(f"-clonedSourcePackagesDirPath={self.root / 'custom/Packages'}", arguments)
+        fixture_grant = self.root / "Caches/GitX/TestScratch"
+        self.assertIn(f"GITX_TEST_FIXTURE_STORAGE_ROOT={fixture_grant}", arguments)
+        fallback = next(argument.partition("=")[2] for argument in arguments
+                        if argument.startswith("GITX_TEST_NATIVE_FALLBACK_ROOT="))
+        self.assertTrue(pathlib.Path(fallback).is_relative_to(self.root / "Caches/GitX/Verification"))
+
     def test_ui_runner_native_write_exceptions_are_scoped_to_test_settings(self):
         key = 'com.apple.security.temporary-exception.files.absolute-path.read-write'
         entitlements = plistlib.loads((ROOT / 'GitXUITests/GitXUITests.entitlements').read_bytes())
