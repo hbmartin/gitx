@@ -1024,7 +1024,8 @@ def runtime_scratch(operation, *, verified=False, log_stopped=False):
     if phase not in ("prepared", "launching", "launching-log", "launching-app", "stopped"):
         raise ValueError("Invalid runtime scratch phase")
     if not (verified or phase in ("prepared", "stopped") or phase == "launching-log" and log_stopped):
-        raise ValueError("Cannot verify that the runtime scratch is no longer in use")
+        raise ValueError(f"Cannot verify that the runtime scratch at {ownership.get('path')} is no longer in use "
+                         f"(launch phase {phase})")
     path = pathlib.Path(ownership.get("path", ""))
     parent_identity, identity = ownership.get("parentIdentity"), ownership.get("identity")
     if (not path.is_absolute() or not re.fullmatch(re.escape(RUNTIME_SCRATCH_PREFIX) + r"[a-f0-9]{32}", path.name)

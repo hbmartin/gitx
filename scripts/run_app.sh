@@ -232,8 +232,50 @@ runtime_scratch() {
 	python3 "$root/scripts/workflow_session.py" runtime-scratch "$@"
 }
 
+# The launch below streams with this predicate. Recovery finds that stream by its
+# command line when no record of it exists, so keep the two in step.
+log_stream_predicate='subsystem BEGINSWITH "com.gitx"'
+log_stream_pattern='(^|/)log stream --predicate subsystem BEGINSWITH "com\.gitx"'
+
+# A launch arms its scratch before starting each process, so an interruption
+# can leave the scratch armed for a process whose identity was never recorded:
+# a fork failure, a signal between the two steps, a failed record write, or
+# SIGKILL. With no record to check, only the absence of every candidate process
+# proves the scratch is idle. That is the launch rule too: no other GitX may run.
+# Candidates that are still running are appended to the caller's
+# unverified_processes for its recovery instructions.
+unrecorded_process_absent() {
+	local kind=$1 description pids status
+	case "$kind" in
+		app)
+			description=GitX
+			pids=$(pgrep -x GitX 2>/dev/null)
+			status=$?
+			;;
+		log)
+			description="harness log stream"
+			pids=$(pgrep -f -- "$log_stream_pattern" 2>/dev/null)
+			status=$?
+			;;
+		*) return 1 ;;
+	esac
+	if (( status == 1 )); then
+		echo "No $description is running, so an unrecorded one cannot be using the runtime scratch."
+		return 0
+	fi
+	if (( status == 0 )); then
+		pids=$(printf '%s' "$pids" | tr '\n' ' ')
+		description="$description (pid(s): ${pids% })"
+	else
+		description="$description (process search failed with status $status)"
+	fi
+	unverified_processes="${unverified_processes:+$unverified_processes; }$description"
+	return 1
+}
+
 stop_session() {
 	local stopped=0 failed=0 result legacy_home app_recorded=0 log_recorded=0 require_absence=0
+	local app_absent log_absent unverified_processes=
 	if [[ ! -f "$session_file" && ( -e "$scratch_record" || -L "$scratch_record" ) ]]; then
 		require_absence=1
 	fi
@@ -268,10 +310,24 @@ stop_session() {
 		if [[ -e "$scratch_record" || -L "$scratch_record" ]]; then
 			if [[ -f "$session_file" ]] || (( app_recorded && log_recorded )); then
 				runtime_scratch retire --verified || failed=1
-			elif (( log_recorded )); then
-				runtime_scratch retire --log-stopped || failed=1
 			else
-				runtime_scratch retire || failed=1
+				# A record that was present has already been stopped or proven
+				# absent above; prove the unrecorded ones absent system-wide.
+				app_absent=$app_recorded
+				log_absent=$log_recorded
+				if (( ! app_absent )) && unrecorded_process_absent app; then app_absent=1; fi
+				if (( ! log_absent )) && unrecorded_process_absent log; then log_absent=1; fi
+				if (( app_absent && log_absent )); then
+					runtime_scratch retire --verified || failed=1
+				elif (( log_absent )); then
+					runtime_scratch retire --log-stopped || failed=1
+				else
+					runtime_scratch retire || failed=1
+				fi
+				if (( failed )) && [[ -n "$unverified_processes" ]]; then
+					echo "An interrupted launch may still be running: $unverified_processes." >&2
+					echo "Quit or stop it, then run scripts/run_app.sh --stop." >&2
+				fi
 			fi
 		elif legacy_home=$(recorded_isolated_home); then
 			echo "Left legacy runtime home without scratch ownership: $legacy_home" >&2
@@ -459,7 +515,7 @@ cleanup_unfinished_launch() {
 			if write_session_record; then session_recorded=1; fi
 		fi
 		if (( session_recorded )); then
-			stop_session || echo "Launch cleanup could not verify GitX; preserving session and isolated home for retry." >&2
+			stop_session || echo "Launch cleanup could not verify GitX; preserving session and isolated home. Stop it, then run scripts/run_app.sh --stop." >&2
 		else
 			local app_stopped=1 log_stopped=1 result
 			if [[ -f "$app_pid_file" ]]; then
@@ -502,10 +558,11 @@ cleanup_unfinished_launch() {
 				if (( retired )); then
 					rm -f -- "$app_pid_file" "$log_pid_file"
 				else
-					echo "Preserving runtime scratch and process records for a later stop." >&2
+					echo "Preserving runtime scratch and process records; run scripts/run_app.sh --stop to retire them." >&2
 				fi
 			else
 				echo "Launch cleanup could not verify both processes stopped; preserving isolated home: $isolated_home" >&2
+				echo "Stop them, then run scripts/run_app.sh --stop." >&2
 			fi
 		fi
 	fi
@@ -569,7 +626,7 @@ printf 'os_log=%s\nstdout=%s\n' "$log_file" "$stdout_file" >"$last_session_file"
 runtime_scratch arm || exit $?
 launch_armed=1
 log stream \
-	--predicate 'subsystem BEGINSWITH "com.gitx"' \
+	--predicate "$log_stream_predicate" \
 	--style compact \
 	--level "$log_level" \
 	>>"$log_file" 2>&1 9>&- &
