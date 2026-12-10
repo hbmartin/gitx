@@ -2070,17 +2070,16 @@ func establishHandledWorktreeRepairOffer(_ owner: NSWindowController) -> Bool {
             let item = NSMenuItem(); item.representedObject = tree
             let removeArguments = ["worktree", "remove", tree.path]
             origin.gate.holdNextArguments = removeArguments
-            let originRepository = origin.repository
             @MainActor func admitRemovalAndCloseOwner() async throws {
                 let (controller, window) = autoreleasepool {
                     let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 260), styleMask: [.titled, .closable], backing: .buffered, defer: false)
                     window.isReleasedWhenClosed = false
                     let controller = RecordingWindowController(window: window)
                     controller.presentsErrors = false
-                    controller.repository = originRepository
-                    controller.showWindow(nil)
                     return (controller, window)
                 }
+                controller.repository = origin.repository
+                autoreleasepool { controller.showWindow(nil) }
                 releasedController = controller
                 defer {
                     autoreleasepool {
