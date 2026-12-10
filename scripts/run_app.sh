@@ -142,7 +142,7 @@ write_pid_file() {
 }
 
 stop_pid_file() {
-	local pid_file=$1 expected=$2 pid recorded_start_time executable current_start_time
+	local pid_file=$1 expected=$2 require_absence=${3:-0} pid recorded_start_time executable current_start_time
 	[[ -f "$pid_file" ]] || return 4
 	IFS=$'\t' read -r pid recorded_start_time <"$pid_file" || return 3
 	if [[ ! "$pid" =~ ^[0-9]+$ ]]; then
@@ -150,7 +150,7 @@ stop_pid_file() {
 		return 3
 	fi
 	if ! kill -0 "$pid" 2>/dev/null; then
-		if ps -p "$pid" -o pid= 2>/dev/null | grep -q '[0-9]'; then
+		if [[ "$(ps -p "$pid" -o pid= 2>/dev/null)" =~ [0-9] ]]; then
 			echo "Cannot verify whether process $pid can be stopped." >&2
 			return 3
 		fi
@@ -162,13 +162,14 @@ stop_pid_file() {
 	fi
 	executable=$(ps -p "$pid" -o comm= 2>/dev/null)
 	[[ -n "$executable" ]] || return 3
-	case "$executable" in
-		"$expected" | */"$expected") ;;
-		*) return 1 ;;
-	esac
 	current_start_time=$(process_start_time "$pid") || return 3
 	[[ -n "$current_start_time" ]] || return 3
-	if [[ "$current_start_time" != "$recorded_start_time" ]]; then
+	if [[ ( "$executable" != "$expected" && "$executable" != */"$expected" )
+		|| "$current_start_time" != "$recorded_start_time" ]]; then
+		if (( require_absence )) && ! process_is_absent "$pid"; then
+			echo "Cannot verify the recorded $expected process $pid is stopped." >&2
+			return 3
+		fi
 		return 1
 	fi
 	kill "$pid" 2>/dev/null || return 2
@@ -190,7 +191,7 @@ process_is_absent() {
 		[[ "$process_state" == *Z* ]]
 		return
 	fi
-	if ps -p "$pid" -o pid= 2>/dev/null | grep -q '[0-9]'; then return 1; fi
+	if [[ "$(ps -p "$pid" -o pid= 2>/dev/null)" =~ [0-9] ]]; then return 1; fi
 	return 0
 }
 
@@ -232,8 +233,13 @@ runtime_scratch() {
 }
 
 stop_session() {
-	local stopped=0 failed=0 result legacy_home
-	if stop_pid_file "$app_pid_file" GitX; then
+	local stopped=0 failed=0 result legacy_home app_recorded=0 log_recorded=0 require_absence=0
+	if [[ ! -f "$session_file" && ( -e "$scratch_record" || -L "$scratch_record" ) ]]; then
+		require_absence=1
+	fi
+	[[ ! -f "$app_pid_file" ]] || app_recorded=1
+	[[ ! -f "$log_pid_file" ]] || log_recorded=1
+	if stop_pid_file "$app_pid_file" GitX "$require_absence"; then
 		stopped=1
 	else
 		result=$?
@@ -243,7 +249,7 @@ stop_session() {
 			*) failed=1 ;;
 		esac
 	fi
-	if stop_pid_file "$log_pid_file" log; then
+	if stop_pid_file "$log_pid_file" log "$require_absence"; then
 		stopped=1
 	else
 		result=$?
@@ -260,8 +266,10 @@ stop_session() {
 	recorded_process_is_absent log_pid || failed=1
 	if (( failed == 0 )); then
 		if [[ -e "$scratch_record" || -L "$scratch_record" ]]; then
-			if [[ -f "$session_file" ]]; then
+			if [[ -f "$session_file" ]] || (( app_recorded && log_recorded )); then
 				runtime_scratch retire --verified || failed=1
+			elif (( log_recorded )); then
+				runtime_scratch retire --log-stopped || failed=1
 			else
 				runtime_scratch retire || failed=1
 			fi
@@ -458,14 +466,17 @@ cleanup_unfinished_launch() {
 				log_stopped=0
 			fi
 			if (( app_stopped && log_stopped )); then
+				local retired=0
 				if [[ -n "$log_pid" ]]; then
-					runtime_scratch retire --verified || true
+					runtime_scratch retire --verified && retired=1
 				elif (( ! launch_armed )); then
-					runtime_scratch retire || true
-				else
-					echo "Launch stopped during process handoff; preserving runtime scratch for inspection." >&2
+					runtime_scratch retire && retired=1
 				fi
-				rm -f -- "$app_pid_file" "$log_pid_file"
+				if (( retired )); then
+					rm -f -- "$app_pid_file" "$log_pid_file"
+				else
+					echo "Preserving runtime scratch and process records for a later stop." >&2
+				fi
 			else
 				echo "Launch cleanup could not verify both processes stopped; preserving isolated home: $isolated_home" >&2
 			fi
@@ -542,6 +553,7 @@ if ! write_pid_file "$log_pid_file" "$log_pid"; then
 fi
 
 : >"$stdout_file"
+runtime_scratch arm-app || exit $?
 app_launch_armed=1
 env "${environment[@]}" "$app_binary" "${arguments[@]}" >>"$stdout_file" 2>&1 9>&- &
 app_pid=$!
@@ -576,8 +588,8 @@ while (( SECONDS < deadline )); do
 		echo "GitX exited during launch. See $stdout_file" >&2
 		exit 1
 	fi
-	if (( can_observe )) && peekaboo list windows --app "PID:$app_pid" 2>/dev/null \
-		| grep -qF "$repository_name"; then
+	if (( can_observe )) && windows=$(peekaboo list windows --app "PID:$app_pid" 2>/dev/null) \
+		&& grep -qF -- "$repository_name" <<<"$windows"; then
 		ready=1
 		break
 	fi

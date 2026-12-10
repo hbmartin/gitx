@@ -340,6 +340,9 @@ fi
                 self.assertNotIn(f"desktop:{os.getuid()}", coordination["resources"])
                 if exit_code == 0 and output == "-":
                     self.assertEqual(json.loads(result.stdout), enumeration)
+                    listing_path = pathlib.Path(listing[listing.index("-test-enumeration-output-path") + 1])
+                    self.assertTrue(listing_path.is_relative_to(self.root / "artifacts/verification" / run_id / "Results"))
+                    self.assertEqual(listing_path.read_bytes(), result.stdout.encode())
                 if output != "-":
                     self.assertEqual(json.loads(report.read_text()), enumeration)
                     self.assertIn(str(report), coordination["resources"])
@@ -1895,6 +1898,35 @@ fi
 
         self.assertEqual(process.wait(timeout=2), -15)
         self.assertFalse((session_directory / "app.pid").exists())
+
+    def test_run_app_retries_retirement_with_only_a_log_record(self) -> None:
+        script = self.install_script("run_app.sh")
+        scratch = [sys.executable, self.scripts / "workflow_session.py", "runtime-scratch"]
+        created = subprocess.run([*scratch, "create"], check=True, capture_output=True, text=True,
+                                 env=self.environment)
+        home = pathlib.Path(created.stdout.strip())
+        subprocess.run([*scratch, "arm"], check=True, env=self.environment)
+        records = self.root / "build/Logs/run-app"
+        log_record = records / "logstream.pid"
+        process = subprocess.Popen(["/bin/sleep", "60"])
+        self.addCleanup(self._terminate_process, process)
+        start_time = subprocess.run(["ps", "-p", str(process.pid), "-o", "lstart="], check=True,
+                                    capture_output=True, text=True).stdout.strip()
+        log_record.write_text(f"{process.pid}\t{start_time}\n")
+
+        refused = subprocess.run([script, "--stop"], capture_output=True, text=True,
+                                 env=self.environment, timeout=10)
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertTrue(home.is_dir())
+        self.assertTrue(log_record.is_file())
+        self.assertIsNone(process.poll())
+
+        self._terminate_process(process)
+        stopped = subprocess.run([script, "--stop"], capture_output=True, text=True,
+                                 env=self.environment, timeout=10)
+        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        self.assertFalse(home.exists())
+        self.assertFalse(log_record.exists())
 
     def test_run_app_stop_without_a_session_is_a_noop(self) -> None:
         script = self.install_script("run_app.sh")

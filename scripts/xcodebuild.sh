@@ -997,6 +997,7 @@ case "$command" in
 			# Raw test actions use the same desktop/provenance protections while
 			# retaining explicit project, scheme, paths, signing and test options.
 			suite_arguments=() compile_arguments=() probe_arguments=()
+			enumeration_output_index=-1
 			raw_arguments=("${raw_common[@]}" "MACOSX_DEPLOYMENT_TARGET=$deployment_target" "${extra[@]}")
 			raw_plan=GitX
 			for ((index=0; index < ${#raw_arguments[@]}; index++)); do
@@ -1005,10 +1006,19 @@ case "$command" in
 					test|test-without-building) continue ;;
 					-enumerate-tests)
 						suite_arguments+=("$argument"); continue ;;
-					-test-enumeration-style|-test-enumeration-format|-test-enumeration-output-path)
+					-test-enumeration-output-path|-test-enumeration-output-path=*)
+						enumeration_output_index=$((${#suite_arguments[@]} + 1))
+						if [[ "$argument" == *=* ]]; then
+							suite_arguments+=("-test-enumeration-output-path" "${argument#*=}")
+						else
+							suite_arguments+=("$argument" "${raw_arguments[$((index + 1))]}")
+							index=$((index + 1))
+						fi
+						continue ;;
+					-test-enumeration-style|-test-enumeration-format)
 						suite_arguments+=("$argument" "${raw_arguments[$((index + 1))]}")
 						index=$((index + 1)); continue ;;
-					-test-enumeration-style=*|-test-enumeration-format=*|-test-enumeration-output-path=*)
+					-test-enumeration-style=*|-test-enumeration-format=*)
 						suite_arguments+=("${argument%%=*}" "${argument#*=}"); continue ;;
 					-resultBundlePath)
 						result_path=${raw_arguments[$((index + 1))]}
@@ -1047,8 +1057,21 @@ case "$command" in
 					run_step compile:enumeration "$logs/raw-build.log" "" "$xcodebuild" build-for-testing \
 						"${compile_arguments[@]}" || exit $?
 				fi
-				run_supervised_step 1 --separate-stderr enumerate:raw "$logs/raw-enumeration.log" "$result_path" \
-					"$xcodebuild" test-without-building "${suite_arguments[@]}" >&3 || exit $?
+				listing=
+				if (( enumeration_output_index < 0 )); then
+					enumeration_output_index=$((${#suite_arguments[@]} + 1))
+					suite_arguments+=(-test-enumeration-output-path -)
+				fi
+				if [[ "${suite_arguments[$enumeration_output_index]}" == - ]]; then
+					# Keep the listing separate from the bounded console mirror.
+					listing="$results/raw-enumeration.json"
+					suite_arguments[enumeration_output_index]=$listing
+				fi
+				run_step enumerate:raw "$logs/raw-enumeration.log" "$result_path" \
+					"$xcodebuild" test-without-building "${suite_arguments[@]}" || exit $?
+				if [[ -n "$listing" ]]; then
+					cat -- "$listing" >&3 || exit $?
+				fi
 				exit 0
 			fi
 			raw_configuration="$configuration"
