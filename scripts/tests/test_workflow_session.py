@@ -2448,6 +2448,40 @@ os.read(int(sys.argv[1]), 1)
                 self.assertIn("Left GitX verification scratch", stderr.getvalue())
                 self.assertFalse(pathlib.Path(environment["GITX_TEST_SCRATCH_ROOT"]).exists())
 
+    def test_profiled_scratch_rolls_back_a_partial_allocation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            volume = pathlib.Path(directory).resolve()
+            storage = session.LocalVerificationStorage(volume, volume, volume.stat().st_dev)
+            tools, fixtures = volume / "tools", volume / "fixtures"
+            fixtures.write_text("blocks allocation")
+            with mock.patch.object(session, "verification_scratch_roots", return_value=(tools, fixtures)):
+                with self.assertRaisesRegex(session.StorageConfigurationError, "Cannot prepare"):
+                    with session.verification_scratch(storage):
+                        self.fail("Incomplete scratch must not be admitted")
+            self.assertEqual(list(tools.iterdir()), [])
+            self.assertEqual(fixtures.read_text(), "blocks allocation")
+
+    def test_scratch_retirement_preserves_changed_directory_and_parent(self):
+        for change in ("directory", "parent"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as directory:
+                root = pathlib.Path(directory).resolve()
+                parent = root / "parent"
+                scratch = session.OwnedScratchDirectory.allocate(parent, "v.")
+                relocated = root / "relocated"
+                if change == "directory":
+                    scratch.path.rename(relocated)
+                    scratch.path.mkdir()
+                else:
+                    parent.rename(relocated)
+                    scratch.path.mkdir(parents=True)
+                unrelated = scratch.path / "keep"
+                unrelated.write_text("replacement")
+                with contextlib.redirect_stderr(io.StringIO()) as diagnostic:
+                    self.assertEqual(scratch.remove(), scratch.path)
+                self.assertEqual(unrelated.read_text(), "replacement")
+                self.assertTrue(relocated.is_dir())
+                self.assertIn("Left GitX verification scratch", diagnostic.getvalue())
+
     def test_profiled_and_unprofiled_runs_contend_for_the_same_lock(self):
         with tempfile.TemporaryDirectory() as directory:
             parent = pathlib.Path(directory).resolve()

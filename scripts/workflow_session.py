@@ -836,48 +836,170 @@ def verification_scratch_roots(storage):
     return storage.path(storage.volume / "Caches/GitX/tmp"), storage.fixture_root
 
 
-def verification_scratch_environment(storage):
-    tools_root, fixtures_root = verification_scratch_roots(storage)
-    try:
-        tools_root.mkdir(parents=True, exist_ok=True)
-        fixtures_root.mkdir(parents=True, exist_ok=True)
-        tools_directory = tempfile.mkdtemp(prefix="v.", dir=tools_root) + "/"
-        fixture_directory = tempfile.mkdtemp(prefix="v.", dir=fixtures_root) + "/"
-    except OSError as error:
-        raise StorageConfigurationError(f"Cannot prepare profiled GitX scratch: {error}") from error
-    print(f"GitX verification scratch is on {storage.volume}. XCTest fixtures are in "
-          f"{fixture_directory}", file=sys.stderr, flush=True)
-    return {"TMPDIR": tools_directory, "GITX_TEST_SCRATCH_ROOT": fixture_directory,
-            "TEST_RUNNER_GITX_TEST_SCRATCH_ROOT": fixture_directory}
+SCRATCH_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+RUNTIME_SCRATCH_PREFIX = "gitx-run-app-home."
+
+
+@dataclasses.dataclass(frozen=True)
+class OwnedScratchDirectory:
+    path: pathlib.Path
+    parent_identity: tuple[int, int]
+    identity: tuple[int, int]
+
+    @staticmethod
+    def directory_identity(info):
+        return (info.st_dev, info.st_ino)
+
+    @classmethod
+    def allocate(cls, parent, prefix, *, device=None):
+        parent = parent.resolve()
+        parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.ExitStack() as handles:
+            descriptor = os.open(parent, SCRATCH_DIRECTORY_FLAGS)
+            handles.callback(os.close, descriptor)
+            parent_info = os.fstat(descriptor)
+            if device is not None and parent_info.st_dev != device:
+                raise OSError(errno.EXDEV, "Scratch parent moved off the configured volume", parent)
+            name = prefix + uuid.uuid4().hex
+            os.mkdir(name, mode=0o700, dir_fd=descriptor)
+            info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+            native_directory_stat_identity(info)
+            return cls(parent / name, cls.directory_identity(parent_info), cls.directory_identity(info))
+
+    def remove(self):
+        """Return the retained location, or None after removal or verified absence."""
+        location = self.path
+        try:
+            with contextlib.ExitStack() as handles:
+                parent = os.open(location.parent, SCRATCH_DIRECTORY_FLAGS)
+                handles.callback(os.close, parent)
+                if self.directory_identity(os.fstat(parent)) != self.parent_identity:
+                    raise ValueError("scratch parent identity changed")
+                try:
+                    source = os.open(location.name, SCRATCH_DIRECTORY_FLAGS, dir_fd=parent)
+                except FileNotFoundError:
+                    return None
+                handles.callback(os.close, source)
+                native_directory_stat_identity(os.fstat(source), expected=self.identity)
+                quarantine_name = ".retire-scratch." + uuid.uuid4().hex
+                os.mkdir(quarantine_name, mode=0o700, dir_fd=parent)
+                quarantine = os.open(quarantine_name, SCRATCH_DIRECTORY_FLAGS, dir_fd=parent)
+                handles.callback(os.close, quarantine)
+                quarantine_identity = native_directory_stat_identity(os.fstat(quarantine))
+                try:
+                    if self.directory_identity(location.parent.lstat()) != self.parent_identity:
+                        raise ValueError("scratch parent moved before retirement")
+                    native_directory_stat_identity(
+                        os.stat(quarantine_name, dir_fd=parent, follow_symlinks=False), expected=quarantine_identity
+                    )
+                    native_exclusive_rename(parent, location.name, quarantine, "scratch")
+                    location = location.parent / quarantine_name / "scratch"
+                    native_directory_stat_identity(
+                        os.stat("scratch", dir_fd=quarantine, follow_symlinks=False), expected=self.identity
+                    )
+                    remove_scratch_contents(source, self.identity[0])
+                    native_directory_stat_identity(
+                        os.stat("scratch", dir_fd=quarantine, follow_symlinks=False), expected=self.identity
+                    )
+                    os.rmdir("scratch", dir_fd=quarantine)
+                finally:
+                    # A failed claim or removal may leave recoverable contents.
+                    with contextlib.suppress(OSError):
+                        native_directory_stat_identity(
+                            os.stat(quarantine_name, dir_fd=parent, follow_symlinks=False), expected=quarantine_identity
+                        )
+                        os.rmdir(quarantine_name, dir_fd=parent)
+        except (OSError, ValueError) as error:
+            print(f"Left GitX verification scratch {location}: {error}", file=sys.stderr, flush=True)
+            return location
+        return None
+
+
+def remove_scratch_contents(directory, device):
+    for name in os.listdir(directory):
+        metadata = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        if metadata.st_dev != device:
+            raise OSError(errno.EXDEV, "Scratch entry is on another volume", name)
+        if stat.S_ISDIR(metadata.st_mode):
+            child = os.open(name, SCRATCH_DIRECTORY_FLAGS, dir_fd=directory)
+            try:
+                identity = OwnedScratchDirectory.directory_identity(metadata)
+                native_directory_stat_identity(os.fstat(child), expected=identity)
+                remove_scratch_contents(child, device)
+                native_directory_stat_identity(
+                    os.stat(name, dir_fd=directory, follow_symlinks=False), expected=identity
+                )
+                os.rmdir(name, dir_fd=directory)
+            finally:
+                os.close(child)
+        else:
+            os.unlink(name, dir_fd=directory)
 
 
 @contextlib.contextmanager
 def verification_scratch(storage):
-    """One run's tool and fixture scratch on the profiled volume, removed when the run ends."""
-    roots = verification_scratch_roots(storage)
-    environment = verification_scratch_environment(storage)
-    try:
-        yield environment
-    finally:
-        for key, parent in zip(("TMPDIR", "GITX_TEST_SCRATCH_ROOT"), roots):
-            remove_verification_scratch(pathlib.Path(environment[key]), parent)
-
-
-def remove_verification_scratch(directory, parent):
-    if not directory.exists() and not directory.is_symlink():
-        return
-    if directory.parent != parent or not directory.name.startswith("v."):
-        reason = f"outside {parent}"
-    elif directory.is_symlink() or not directory.is_dir():
-        reason = "it is no longer a directory"
-    else:
+    """Own tool and fixture scratch immediately, including during partial setup."""
+    with contextlib.ExitStack() as scratch:
         try:
-            shutil.rmtree(directory)
+            tools, fixtures = (
+                allocate_run_scratch(scratch, parent, storage.device)
+                for parent in verification_scratch_roots(storage)
+            )
         except OSError as error:
-            reason = str(error)
-        else:
-            return
-    print(f"Left GitX verification scratch {directory}: {reason}", file=sys.stderr, flush=True)
+            raise StorageConfigurationError(f"Cannot prepare profiled GitX scratch: {error}") from error
+        print(f"GitX verification scratch is on {storage.volume}. XCTest fixtures are in "
+              f"{fixtures}", file=sys.stderr, flush=True)
+        yield {"TMPDIR": tools, "GITX_TEST_SCRATCH_ROOT": fixtures, "TEST_RUNNER_GITX_TEST_SCRATCH_ROOT": fixtures}
+
+
+def allocate_run_scratch(stack, parent, device):
+    scratch = OwnedScratchDirectory.allocate(parent, "v.", device=device)
+    stack.callback(scratch.remove)
+    return str(scratch.path) + "/"
+
+
+def runtime_scratch(operation, *, verified=False):
+    record = ROOT / "build/Logs/run-app/runtime-scratch.json"
+    if operation == "create":
+        if record.exists() or record.is_symlink():
+            raise ValueError("A previous runtime scratch record needs reconciliation")
+        storage = read_local_verification_storage()
+        parent = verification_scratch_roots(storage)[0] if storage else pathlib.Path(os.environ.get("TMPDIR") or "/tmp")
+        scratch = OwnedScratchDirectory.allocate(parent, RUNTIME_SCRATCH_PREFIX, device=storage.device if storage else None)
+        try:
+            atomic_json(record, {"checkout": str(ROOT), "phase": "prepared", "path": str(scratch.path),
+                                 "parentIdentity": scratch.parent_identity, "identity": scratch.identity})
+        except (OSError, ValueError):
+            scratch.remove()
+            raise
+        print(scratch.path)
+        return
+    if not record.exists() and not record.is_symlink() and operation == "retire":
+        return
+    descriptor, _ = open_owned_regular(record, maximum=4096)
+    with os.fdopen(descriptor) as stream:
+        ownership = json.load(stream)
+    if not isinstance(ownership, dict) or ownership.get("checkout") != str(ROOT):
+        raise ValueError("Invalid runtime scratch owner")
+    if operation == "arm":
+        if ownership.get("phase") != "prepared":
+            raise ValueError("Runtime scratch is already armed")
+        atomic_json(record, ownership | {"phase": "launching"})
+        return
+    if ownership.get("phase") not in ("prepared", "launching"):
+        raise ValueError("Invalid runtime scratch phase")
+    if ownership["phase"] == "launching" and not verified:
+        raise ValueError("Cannot verify that the runtime scratch is no longer in use")
+    path = pathlib.Path(ownership.get("path", ""))
+    parent_identity, identity = ownership.get("parentIdentity"), ownership.get("identity")
+    if (not path.is_absolute() or not re.fullmatch(re.escape(RUNTIME_SCRATCH_PREFIX) + r"[a-f0-9]{32}", path.name)
+            or not native_identity_shape(parent_identity) or not native_identity_shape(identity)):
+        raise ValueError("Invalid runtime scratch identity")
+    retained = OwnedScratchDirectory(path, tuple(parent_identity), tuple(identity)).remove()
+    if retained:
+        archived = record.with_name("retained-" + path.name + ".json")
+        atomic_json(archived, ownership | {"retainedPath": str(retained)})
+    record.unlink()
 
 
 @contextlib.contextmanager
@@ -3810,7 +3932,8 @@ def guard(entry, arguments):
             if entry_path.name == "xcodebuild.sh" and not help_only:
                 arguments = xcode_storage_arguments(arguments, root, storage)
             # Leases are released inside run_guarded, before the run's scratch is removed.
-            with verification_scratch(storage) if storage else contextlib.nullcontext({}) as scratch, \
+            scratch_scope = verification_scratch(storage) if storage and entry_path.name != "run_app.sh" else contextlib.nullcontext({})
+            with scratch_scope as scratch, \
                     applied_environment(scratch):
                 return run_guarded(entry_path, arguments, root, run_id, receipt, owner, storage)
     except (ResourceBusy, ResourceDefinitionError) as error:
@@ -3920,6 +4043,9 @@ def main():
     paths.add_argument("--instrumentation", default="plain")
     native_storage = sub.add_parser("native-storage")
     native_storage.add_argument("directory", choices=("fallback", "fixtures"))
+    runtime = sub.add_parser("runtime-scratch")
+    runtime.add_argument("operation", choices=("create", "arm", "retire"))
+    runtime.add_argument("--verified", action="store_true")
     counters = sub.add_parser("coverage-mode")
     counters.add_argument("arguments", nargs=argparse.REMAINDER)
     signature = sub.add_parser("signatures")
@@ -3942,6 +4068,8 @@ def main():
                 print(native_fallback_root())
             elif storage := read_local_verification_storage():
                 print(storage.fixture_root)
+        if args.command == "runtime-scratch":
+            runtime_scratch(args.operation, verified=args.verified)
         if args.command == "coverage-mode":
             print("atomic" if uses_atomic_coverage(args.arguments) else "unchanged")
         if args.command == "run":
