@@ -2738,9 +2738,10 @@ final class WorktreeAppKitTests: XCTestCase {
         table.testRow = row; table.revisionCell.referenceIndex = Int32(referenceIndex)
         let interactions = try XCTUnwrap(history.commitList.delegate as? PBHistoryTableInteractionCoordinator)
         interactions.didDoubleClickCommitList(table)
+        let linkedURL = fixture.linked.resolvingSymlinksInPath()
         await waitUntil {
             opened = NSDocumentController.shared.documents.compactMap { $0 as? PBGitRepositoryDocument }.first {
-                $0.repository.workingDirectoryURL()?.resolvingSymlinksInPath() == fixture.linked.resolvingSymlinksInPath()
+                $0.repository.workingDirectoryURL()?.resolvingSymlinksInPath() == linkedURL
             }
             return opened?.windowController()?.window?.isVisible == true
         }

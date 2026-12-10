@@ -2448,6 +2448,82 @@ os.read(int(sys.argv[1]), 1)
                 self.assertIn("Left GitX verification scratch", stderr.getvalue())
                 self.assertFalse(pathlib.Path(environment["GITX_TEST_SCRATCH_ROOT"]).exists())
 
+    def test_profiled_scratch_rolls_back_a_partial_allocation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            volume = pathlib.Path(directory).resolve()
+            storage = session.LocalVerificationStorage(volume, volume, volume.stat().st_dev)
+            tools, fixtures = volume / "tools", volume / "fixtures"
+            fixtures.write_text("blocks allocation")
+            with mock.patch.object(session, "verification_scratch_roots", return_value=(tools, fixtures)):
+                with self.assertRaisesRegex(session.StorageConfigurationError, "Cannot prepare"):
+                    with session.verification_scratch(storage):
+                        self.fail("Incomplete scratch must not be admitted")
+            self.assertEqual(list(tools.iterdir()), [])
+            self.assertEqual(fixtures.read_text(), "blocks allocation")
+
+    def test_scratch_retirement_preserves_changed_directory_and_parent(self):
+        for change in ("directory", "parent"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as directory:
+                root = pathlib.Path(directory).resolve()
+                parent = root / "parent"
+                scratch = session.OwnedScratchDirectory.allocate(parent, "v.")
+                relocated = root / "relocated"
+                if change == "directory":
+                    scratch.path.rename(relocated)
+                    scratch.path.mkdir()
+                else:
+                    parent.rename(relocated)
+                    scratch.path.mkdir(parents=True)
+                unrelated = scratch.path / "keep"
+                unrelated.write_text("replacement")
+                with contextlib.redirect_stderr(io.StringIO()) as diagnostic:
+                    self.assertEqual(scratch.remove(), scratch.path)
+                self.assertEqual(unrelated.read_text(), "replacement")
+                self.assertTrue(relocated.is_dir())
+                self.assertIn("Left GitX verification scratch", diagnostic.getvalue())
+
+    def test_runtime_scratch_resumes_after_interrupted_retirement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory).resolve()
+            with mock.patch.object(session, "ROOT", root), mock.patch.dict(os.environ, {"TMPDIR": str(root)}), \
+                    mock.patch.object(session, "read_local_verification_storage", return_value=None):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    session.runtime_scratch("create")
+                home = pathlib.Path(output.getvalue().strip())
+                (home / "kept-until-retry").write_text("fixture")
+                session.runtime_scratch("arm")
+                with mock.patch.object(session, "remove_scratch_contents", side_effect=KeyboardInterrupt):
+                    with self.assertRaises(KeyboardInterrupt):
+                        session.runtime_scratch("retire", verified=True)
+                record = root / "build/Logs/run-app/runtime-scratch.json"
+                checkpoint = json.loads(record.read_text())
+                self.assertEqual(checkpoint["phase"], "stopped")
+                quarantine = root / checkpoint["retirement"]["name"]
+                self.assertFalse(home.exists())
+                self.assertEqual((quarantine / "scratch/kept-until-retry").read_text(), "fixture")
+                session.runtime_scratch("retire")
+                self.assertFalse(quarantine.exists())
+                self.assertFalse(record.exists())
+
+    def test_scratch_reports_retained_path_when_allocation_identity_is_unavailable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = pathlib.Path(directory).resolve()
+            real_stat = os.stat
+
+            def fail_child_stat(path, *args, **kwargs):
+                if kwargs.get("dir_fd") is not None and str(path).startswith("v."):
+                    raise OSError(errno.EIO, "metadata unavailable")
+                return real_stat(path, *args, **kwargs)
+
+            message = io.StringIO()
+            with mock.patch.object(session.os, "stat", side_effect=fail_child_stat), contextlib.redirect_stderr(message):
+                with self.assertRaises(OSError):
+                    session.OwnedScratchDirectory.allocate(parent, "v.")
+            retained, = parent.iterdir()
+            self.assertIn(str(retained), message.getvalue())
+            self.assertIn("metadata unavailable", message.getvalue())
+
     def test_profiled_and_unprofiled_runs_contend_for_the_same_lock(self):
         with tempfile.TemporaryDirectory() as directory:
             parent = pathlib.Path(directory).resolve()

@@ -61,10 +61,9 @@ class ScriptEntrypointTests(unittest.TestCase):
         self.environment = os.environ.copy()
         self.environment["PATH"] = f"{self.bin}:{self.environment['PATH']}"
         self.environment["GITX_DEVELOPER_DIR"] = str(self.developer_directory)
-        # Fixture ownership and fail-fast probes must not inherit a waiting
-        # parent coordinator's leases or wait policy.
+        # Each fixture owns its storage and resource admission.
         for key in ("GITX_RESOURCE_LEASES", "GITX_SESSION_ID", "GITX_GUARDED_ENTRY",
-                    "GITX_RESOURCE_WAIT_SECONDS"):
+                    "GITX_RESOURCE_WAIT_SECONDS", "GITX_VERIFICATION_CACHE_ROOT"):
             self.environment.pop(key, None)
         self.environment["GITX_DERIVED_DATA"] = str(self.root / "build/DerivedData")
         self.environment["GITX_SWIFTPM_BUILD_ROOT"] = str(self.root / "build/SwiftPM")
@@ -302,6 +301,70 @@ fi
         for scratch in ("Caches/GitX/tmp", "Caches/GitX/TestScratch"):
             self.assertEqual(list((self.root / scratch).glob("v.*")), [], scratch)
 
+    def test_raw_enumeration_skips_native_test_preflight(self):
+        script = self.install_script("xcodebuild.sh")
+        captured = self.install_mock_xcodebuild(self.root / "Products")
+        self.enable_storage_profile(self.root)
+        report = self.root / "enumerated.json"
+        enumeration = {"tests": ["GitXTests/SelectedTests/testChosen"]}
+        for action, output, exit_code in (("test", "enumerated.json", 0),
+                                          ("test-without-building", "-", 0),
+                                          ("test-without-building", "-", 43)):
+            with self.subTest(action=action, output=output, exit_code=exit_code):
+                captured.write_text("")
+                run_id = "enumerate-" + action + "-" + str(exit_code)
+                result = subprocess.run(
+                    [script, "--run-id", run_id, "raw", "--", action, "-testPlan", "GitX",
+                     "-only-testing:GitXTests/SelectedTests", "-enumerate-tests",
+                     "-test-enumeration-style=flat", "-test-enumeration-format", "json",
+                     "-test-enumeration-output-path", output],
+                    cwd=self.root.parent, env=self.environment | {"MOCK_ENUMERATION_EXIT": str(exit_code)},
+                    capture_output=True, text=True, timeout=20,
+                )
+                self.assertEqual(result.returncode, exit_code, result.stdout + result.stderr)
+                commands = [chunk.splitlines() for chunk in captured.read_text().split("__INVOCATION__\n")[1:]]
+                commands = [command for command in commands if "-showdestinations" not in command]
+                self.assertEqual(len(commands), 2 if action == "test" else 1, commands)
+                listing = commands[-1]
+                self.assertIn("test-without-building", listing)
+                self.assertIn("-only-testing:GitXTests/SelectedTests", listing)
+                self.assertEqual(listing[listing.index("-test-enumeration-style") + 1], "flat")
+                self.assertIn("json", listing)
+                self.assertFalse(any("GitXHostPreflight" in command for command in commands))
+                for command in commands[:-1]:
+                    self.assertIn("build-for-testing", command)
+                    self.assertNotIn("-enumerate-tests", command)
+                    self.assertNotIn("-test-enumeration-format", command)
+                    self.assertNotIn("-test-enumeration-output-path", command)
+                coordination = self.coordination_receipt(run_id)
+                self.assertNotIn(f"desktop:{os.getuid()}", coordination["resources"])
+                if exit_code == 0 and output == "-":
+                    self.assertEqual(json.loads(result.stdout), enumeration)
+                    listing_path = pathlib.Path(listing[listing.index("-test-enumeration-output-path") + 1])
+                    self.assertTrue(listing_path.is_relative_to(self.root / "artifacts/verification" / run_id / "Results"))
+                    self.assertEqual(listing_path.read_bytes(), result.stdout.encode())
+                if output != "-":
+                    self.assertEqual(json.loads(report.read_text()), enumeration)
+                    self.assertIn(str(report), coordination["resources"])
+                receipt = json.loads((self.root / "artifacts" / "verification" / run_id / "receipt.json").read_text())
+                self.assertEqual(receipt["testOutcome"], "not-run")
+                self.assertFalse(receipt["deliveryEligible"])
+
+    def test_profiled_swiftpm_trace_output_is_rejected_before_scratch(self):
+        script = self.install_script("xcodebuild.sh")
+        captured = self.install_mock_xcodebuild(self.root / "Products")
+        self.enable_storage_profile(self.root)
+        for package in ("core", "forgekit"):
+            for option in ("--experimental-trace-events-file", "--trace-events-file"):
+                for form in ([option, "test.json"], [option + "=test.json"]):
+                    with self.subTest(package=package, form=form):
+                        result = subprocess.run([script, "test", package, *form], env=self.environment,
+                                                capture_output=True, text=True, timeout=10)
+                        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                        self.assertIn(f"{option} can write outside the profiled volume", result.stderr)
+                        self.assertFalse(captured.exists())
+                        self.assertFalse((self.root / "Caches").exists())
+
     def test_unprofiled_raw_matches_leases_and_xcode_paths_from_another_directory(self):
         script = self.install_script("xcodebuild.sh")
         captured = self.install_mock_xcodebuild(self.root / "Products")
@@ -362,6 +425,19 @@ fi
                   f"--cache-path {self.root / 'build/SwiftPM/SharedCache'}")
         self.assertIn(shared + " --enable-code-coverage", test)
         self.assertIn(shared + " --show-codecov-path", query)
+
+        (self.root / "artifacts/verification.local.json").unlink()
+        result = subprocess.run(
+            [script, "--run-id", "unprofiled-core", "test", "core",
+             "--experimental-trace-events-file", "first.json", "--trace-events-file=second.json"],
+            env=self.environment | {"GITX_VERIFICATION_CACHE_ROOT": str(self.root / "Cache"),
+                                    "SWIFTPM_ARGUMENTS": str(arguments), "SWIFTPM_COVERAGE": str(coverage)},
+            capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        forwarded, _ = arguments.read_text().splitlines()[-2:]
+        self.assertIn("--experimental-trace-events-file first.json", forwarded)
+        self.assertIn("--trace-events-file=second.json", forwarded)
 
     def test_optional_fallback_failure_signs_only_the_primary_root(self):
         script = self.install_script("xcodebuild.sh")
@@ -722,6 +798,22 @@ fi
             "fi\n"
         )
         mock.write_text(mock.read_text() + r'''
+if [[ " $* " == *" -enumerate-tests "* ]]; then
+    output=-
+    for ((index=0; index < ${#arguments[@]}; index++)); do
+        if [[ "${arguments[$index]}" == "-test-enumeration-output-path" ]]; then
+            output=${arguments[$((index+1))]}
+        fi
+    done
+    if [[ "$MOCK_ENUMERATION_EXIT" != 0 ]]; then exit "$MOCK_ENUMERATION_EXIT"; fi
+    payload='{"tests":["GitXTests/SelectedTests/testChosen"]}'
+    if [[ "$output" == "-" ]]; then
+        printf '%s\n' "$payload"
+    else
+        printf '%s\n' "$payload" >"$output"
+    fi
+    exit 0
+fi
 if [[ " $* " == *" test-without-building "* ]]; then
 python3 - "$@" <<'PYTHON'
 import json, os, pathlib, sys
@@ -1738,6 +1830,48 @@ fi
         self.assertEqual(result.returncode, 37)
         self.assertNotIn("Staged app:", result.stdout)
 
+    def test_profiled_run_app_keeps_scratch_until_stop(self) -> None:
+        script = self.install_script("run_app.sh")
+        self.enable_storage_profile(self.root)
+        repository = self.root / "selected-repository"
+        repository.mkdir()
+        subprocess.run(["git", "init", "--quiet", repository], check=True, env=self.fixture_environment)
+        app = self.root / "build" / "GitX.app" / "Contents"
+        self.install_sleeping_executable(app / "MacOS" / "GitXFixture")
+        with (app / "Info.plist").open("wb") as handle:
+            plistlib.dump({"CFBundleIdentifier": "me.haroldmartin.HalfDark.Tests"}, handle)
+        self.install_sleeping_executable(self.bin / "log")
+        records = self.root / "build" / "Logs" / "run-app"
+        stop_root = self.root / "stop-temporary-directory"
+        stop_root.mkdir()
+        peekaboo = self.bin / "peekaboo"
+
+        for options, ready in (([], True), (["--repo", str(repository)], True), ([], False)):
+            with self.subTest(options=options, ready=ready):
+                peekaboo.write_text("#!/bin/bash\n" + (
+                    "printf '%s\\n' gitx-fixture selected-repository\n" if ready else "exit 1\n"
+                ))
+                peekaboo.chmod(0o755)
+                launched = subprocess.run([script, "--no-build", "--timeout", "2", *options],
+                                          capture_output=True, text=True, env=self.environment, timeout=10)
+                self.assertTrue((records / "session.txt").is_file(), launched.stdout + launched.stderr)
+                session = dict(line.split("=", 1) for line in (records / "session.txt").read_text().splitlines())
+                for key in ("app_pid", "log_pid"):
+                    self.addCleanup(self.terminate_pid, int(session[key]))
+                home, fixture = (pathlib.Path(session[key]) for key in ("isolated_home", "repository"))
+                try:
+                    self.assertEqual(launched.returncode, 0 if ready else 1, launched.stdout + launched.stderr)
+                    self.assertTrue(self.process_is_running(int(session["app_pid"])))
+                    self.assertTrue((home / "Library/Preferences").is_dir())
+                    self.assertTrue((fixture / ".git/HEAD").is_file())
+                finally:
+                    stopped = subprocess.run([script, "--stop"], capture_output=True, text=True, timeout=10,
+                                             env=self.environment | {"TMPDIR": str(stop_root)})
+                    self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+                self.assertFalse(home.exists())
+                self.assertEqual(fixture.exists(), bool(options))
+                self.assertTrue((repository / ".git/HEAD").is_file())
+
     def test_run_app_stop_terminates_a_recorded_process_identity(self) -> None:
         script = self.install_script("run_app.sh")
         session_directory = self.root / "build" / "Logs" / "run-app"
@@ -1765,12 +1899,41 @@ fi
         self.assertEqual(process.wait(timeout=2), -15)
         self.assertFalse((session_directory / "app.pid").exists())
 
+    def test_run_app_retries_retirement_with_only_a_log_record(self) -> None:
+        script = self.install_script("run_app.sh")
+        scratch = [sys.executable, self.scripts / "workflow_session.py", "runtime-scratch"]
+        created = subprocess.run([*scratch, "create"], check=True, capture_output=True, text=True,
+                                 env=self.environment)
+        home = pathlib.Path(created.stdout.strip())
+        subprocess.run([*scratch, "arm"], check=True, env=self.environment)
+        records = self.root / "build/Logs/run-app"
+        log_record = records / "logstream.pid"
+        process = subprocess.Popen(["/bin/sleep", "60"])
+        self.addCleanup(self._terminate_process, process)
+        start_time = subprocess.run(["ps", "-p", str(process.pid), "-o", "lstart="], check=True,
+                                    capture_output=True, text=True).stdout.strip()
+        log_record.write_text(f"{process.pid}\t{start_time}\n")
+
+        refused = subprocess.run([script, "--stop"], capture_output=True, text=True,
+                                 env=self.environment, timeout=10)
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertTrue(home.is_dir())
+        self.assertTrue(log_record.is_file())
+        self.assertIsNone(process.poll())
+
+        self._terminate_process(process)
+        stopped = subprocess.run([script, "--stop"], capture_output=True, text=True,
+                                 env=self.environment, timeout=10)
+        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        self.assertFalse(home.exists())
+        self.assertFalse(log_record.exists())
+
     def test_run_app_stop_without_a_session_is_a_noop(self) -> None:
         script = self.install_script("run_app.sh")
 
         subprocess.run([script, "--stop"], check=True, capture_output=True, text=True, env=self.environment)
 
-    def test_run_app_stop_cleans_a_stale_pid_and_its_home(self) -> None:
+    def test_run_app_stop_clears_a_stale_pid_and_preserves_its_legacy_home(self) -> None:
         script = self.install_script("run_app.sh")
         session_directory = self.root / "build" / "Logs" / "run-app"
         session_directory.mkdir(parents=True)
@@ -1790,7 +1953,7 @@ fi
             env=self.environment | {"TMPDIR": str(temporary_root)},
         )
 
-        self.assertFalse(isolated_home.exists())
+        self.assertTrue(isolated_home.exists())
         self.assertFalse(pid_record.exists())
         self.assertFalse(session.exists())
 
@@ -1932,12 +2095,15 @@ fi
         self.assertTrue(isolated_home.exists())
         self.assertTrue(session.exists())
 
-    def test_run_app_stop_removes_validated_home_and_session_metadata(self) -> None:
+    def test_run_app_stop_removes_owned_home_and_session_metadata(self) -> None:
         script = self.install_script("run_app.sh")
         process, session_directory = self.create_live_run_app_session()
         temporary_root = self.root / "runtime-tmp"
         temporary_root.mkdir()
-        isolated_home = pathlib.Path(tempfile.mkdtemp(prefix="gitx-run-app-home.", dir=temporary_root))
+        isolated_home = pathlib.Path(subprocess.run(
+            [sys.executable, self.scripts / "workflow_session.py", "runtime-scratch", "create"],
+            check=True, capture_output=True, text=True, env=self.environment | {"TMPDIR": str(temporary_root)},
+        ).stdout.strip())
         session = session_directory / "session.txt"
         session.write_text(session.read_text() + f"isolated_home={isolated_home}\n")
         environment = self.environment | {"TMPDIR": str(temporary_root)}
@@ -1976,45 +2142,32 @@ fi
         self.assertEqual(process.wait(timeout=2), -signal.SIGTERM)
         self.assertTrue(unvalidated_home.exists())
         self.assertFalse(session.exists())
-        self.assertIn("Refusing to remove unvalidated runtime home", result.stderr)
+        self.assertIn("Left legacy runtime home without scratch ownership", result.stderr)
 
-    def test_run_app_stop_retains_session_until_validated_home_removal_succeeds(self) -> None:
+    def test_run_app_stop_retains_a_replacement_at_an_owned_scratch_path(self) -> None:
         script = self.install_script("run_app.sh")
         process, session_directory = self.create_live_run_app_session()
-        temporary_root = self.root / "runtime-tmp"
-        temporary_root.mkdir()
-        isolated_home = pathlib.Path(tempfile.mkdtemp(prefix="gitx-run-app-home.", dir=temporary_root))
+        allocated = subprocess.run(
+            [sys.executable, self.scripts / "workflow_session.py", "runtime-scratch", "create"],
+            check=True, capture_output=True, text=True, env=self.environment | {"TMPDIR": str(self.root)},
+        )
+        home = pathlib.Path(allocated.stdout.strip())
+        home.rename(self.root / "original-home")
+        home.mkdir()
+        sentinel = home / "keep"
+        sentinel.write_text("replacement")
         session = session_directory / "session.txt"
-        session.write_text(session.read_text() + f"isolated_home={isolated_home}\n")
-        mock_rm = self.bin / "rm"
-        mock_rm.write_text(
-            "#!/bin/bash\n"
-            "for arg in \"$@\"; do\n"
-            "  [[ \"$arg\" == \"${FAIL_REMOVAL_PATH:-}\" ]] && exit 73\n"
-            "done\n"
-            "exec /bin/rm \"$@\"\n"
-        )
-        mock_rm.chmod(0o755)
-        environment = self.environment | {"TMPDIR": str(temporary_root)}
+        session.write_text(session.read_text() + f"isolated_home={home}\n")
 
-        failed = subprocess.run(
-            [script, "--stop"],
-            capture_output=True,
-            text=True,
-            env=environment | {"FAIL_REMOVAL_PATH": str(isolated_home)},
-        )
+        result = subprocess.run([script, "--stop"], check=True, capture_output=True, text=True,
+                                env=self.environment, timeout=10)
 
-        self.assertNotEqual(failed.returncode, 0)
         self.assertEqual(process.wait(timeout=2), -signal.SIGTERM)
-        self.assertTrue(isolated_home.exists())
-        self.assertTrue(session.exists())
-        self.assertTrue((session_directory / "app.pid").exists())
-
-        subprocess.run([script, "--stop"], check=True, capture_output=True, text=True, env=environment)
-
-        self.assertFalse(isolated_home.exists())
+        self.assertEqual(sentinel.read_text(), "replacement")
         self.assertFalse(session.exists())
-        self.assertFalse((session_directory / "app.pid").exists())
+        self.assertIn("Left GitX verification scratch", result.stderr)
+        retained, = session_directory.glob("retained-*.json")
+        self.assertEqual(json.loads(retained.read_text())["retainedPath"], str(home))
 
     def test_run_app_documents_explicit_git_environment_mode(self) -> None:
         script = self.install_script("run_app.sh")

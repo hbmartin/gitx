@@ -603,7 +603,9 @@ def command_receipt_finish(arguments: argparse.Namespace) -> int:
                 payload["status"] = "invalid"
                 payload["exitCode"] = 76
         else:
-            payload["deliveryEligible"] = payload["status"] == "passed" and not payload["invocation"].get("analysisProfiling", False)
+            payload["deliveryEligible"] = (payload["status"] == "passed"
+                                           and not payload["invocation"].get("analysisProfiling", False)
+                                           and payload["invocation"].get("preset") != "raw:enumeration")
         if getattr(arguments, "record_staged_app", False):
             staged = ROOT / "build/GitX.app"
             try:

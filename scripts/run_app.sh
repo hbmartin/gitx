@@ -7,10 +7,9 @@
 # by hand matches what CI observes. It also starts an os_log stream before the
 # app launches, so startup logging is never missed.
 #
-# The generated fixture repository and the isolated preferences home both live
-# under $TMPDIR. That is deliberate: $TMPDIR is not a TCC-protected location,
-# so a debug-signed build never triggers a consent prompt. Pointing --repo at a
-# path on an external volume, the Desktop, or Documents re-introduces prompts.
+# The generated repository and isolated preferences live in session-owned
+# scratch. An active verification profile puts that scratch on its volume.
+# Pointing --repo at a protected location can require macOS consent.
 #
 # Usage:
 #   scripts/run_app.sh                          # build, launch on a fresh fixture
@@ -50,9 +49,7 @@ app_pid_file=$session_dir/app.pid
 log_pid_file=$session_dir/logstream.pid
 session_file=$session_dir/session.txt
 last_session_file=$session_dir/last-session.txt
-temporary_root=${TMPDIR:-/tmp}
-temporary_root=${temporary_root%/}
-[[ -n "$temporary_root" ]] || temporary_root=/
+scratch_record=$session_dir/runtime-scratch.json
 
 repository=
 fixture_name=gitx-fixture
@@ -145,7 +142,7 @@ write_pid_file() {
 }
 
 stop_pid_file() {
-	local pid_file=$1 expected=$2 pid recorded_start_time executable current_start_time
+	local pid_file=$1 expected=$2 require_absence=${3:-0} pid recorded_start_time executable current_start_time
 	[[ -f "$pid_file" ]] || return 4
 	IFS=$'\t' read -r pid recorded_start_time <"$pid_file" || return 3
 	if [[ ! "$pid" =~ ^[0-9]+$ ]]; then
@@ -153,7 +150,7 @@ stop_pid_file() {
 		return 3
 	fi
 	if ! kill -0 "$pid" 2>/dev/null; then
-		if ps -p "$pid" -o pid= 2>/dev/null | grep -q '[0-9]'; then
+		if [[ "$(ps -p "$pid" -o pid= 2>/dev/null)" =~ [0-9] ]]; then
 			echo "Cannot verify whether process $pid can be stopped." >&2
 			return 3
 		fi
@@ -165,13 +162,14 @@ stop_pid_file() {
 	fi
 	executable=$(ps -p "$pid" -o comm= 2>/dev/null)
 	[[ -n "$executable" ]] || return 3
-	case "$executable" in
-		"$expected" | */"$expected") ;;
-		*) return 1 ;;
-	esac
 	current_start_time=$(process_start_time "$pid") || return 3
 	[[ -n "$current_start_time" ]] || return 3
-	if [[ "$current_start_time" != "$recorded_start_time" ]]; then
+	if [[ ( "$executable" != "$expected" && "$executable" != */"$expected" )
+		|| "$current_start_time" != "$recorded_start_time" ]]; then
+		if (( require_absence )) && ! process_is_absent "$pid"; then
+			echo "Cannot verify the recorded $expected process $pid is stopped." >&2
+			return 3
+		fi
 		return 1
 	fi
 	kill "$pid" 2>/dev/null || return 2
@@ -193,7 +191,7 @@ process_is_absent() {
 		[[ "$process_state" == *Z* ]]
 		return
 	fi
-	if ps -p "$pid" -o pid= 2>/dev/null | grep -q '[0-9]'; then return 1; fi
+	if [[ "$(ps -p "$pid" -o pid= 2>/dev/null)" =~ [0-9] ]]; then return 1; fi
 	return 0
 }
 
@@ -230,24 +228,18 @@ recorded_isolated_home() {
 	' "$session_file"
 }
 
-remove_isolated_home() {
-	local candidate=$1 parent name
-	[[ -n "$candidate" ]] || return 1
-	parent=$(dirname "$candidate")
-	name=$(basename "$candidate")
-	if [[ "$parent" != "$temporary_root" || ! "$name" =~ ^gitx-run-app-home\.[A-Za-z0-9._-]+$ ]]; then
-		echo "Refusing to remove unvalidated runtime home: $candidate" >&2
-		return 1
-	fi
-	rm -rf -- "$candidate" || {
-		echo "Could not remove validated runtime home: $candidate" >&2
-		return 2
-	}
+runtime_scratch() {
+	python3 "$root/scripts/workflow_session.py" runtime-scratch "$@"
 }
 
 stop_session() {
-	local stopped=0 failed=0 result isolated_home
-	if stop_pid_file "$app_pid_file" GitX; then
+	local stopped=0 failed=0 result legacy_home app_recorded=0 log_recorded=0 require_absence=0
+	if [[ ! -f "$session_file" && ( -e "$scratch_record" || -L "$scratch_record" ) ]]; then
+		require_absence=1
+	fi
+	[[ ! -f "$app_pid_file" ]] || app_recorded=1
+	[[ ! -f "$log_pid_file" ]] || log_recorded=1
+	if stop_pid_file "$app_pid_file" GitX "$require_absence"; then
 		stopped=1
 	else
 		result=$?
@@ -257,7 +249,7 @@ stop_session() {
 			*) failed=1 ;;
 		esac
 	fi
-	if stop_pid_file "$log_pid_file" log; then
+	if stop_pid_file "$log_pid_file" log "$require_absence"; then
 		stopped=1
 	else
 		result=$?
@@ -273,10 +265,16 @@ stop_session() {
 	recorded_process_is_absent app_pid || failed=1
 	recorded_process_is_absent log_pid || failed=1
 	if (( failed == 0 )); then
-		if isolated_home=$(recorded_isolated_home); then
-			remove_isolated_home "$isolated_home"
-			result=$?
-			(( result == 2 )) && failed=1
+		if [[ -e "$scratch_record" || -L "$scratch_record" ]]; then
+			if [[ -f "$session_file" ]] || (( app_recorded && log_recorded )); then
+				runtime_scratch retire --verified || failed=1
+			elif (( log_recorded )); then
+				runtime_scratch retire --log-stopped || failed=1
+			else
+				runtime_scratch retire || failed=1
+			fi
+		elif legacy_home=$(recorded_isolated_home); then
+			echo "Left legacy runtime home without scratch ownership: $legacy_home" >&2
 		fi
 		if (( failed == 0 )); then
 			if [[ -f "$session_file" ]]; then
@@ -378,8 +376,7 @@ fi
 
 make_fixture() {
 	local target=$1
-	rm -rf "$target"
-	mkdir -p "$target"
+	mkdir -p -- "$(dirname "$target")" && mkdir -- "$target" || return 1
 	(
 		# Any failing command must fail the fixture: without set -e the
 		# subshell's status is that of the final printf, and GitX would launch
@@ -409,30 +406,10 @@ make_fixture() {
 	) || return 1
 }
 
-if [[ -z "$repository" ]]; then
-	if [[ -z "$fixture_name" || ! "$fixture_name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
-		echo "Invalid fixture name '$fixture_name': use only letters, numbers, dots, underscores, and hyphens, starting with a letter or number." >&2
-		exit 2
-	fi
-	repository=${TMPDIR:-/tmp}/$fixture_name
-	echo "Creating fixture repository at $repository"
-	if ! make_fixture "$repository"; then
-		echo "Could not create the fixture repository." >&2
-		exit 1
-	fi
-elif ! git -C "$repository" rev-parse --git-dir >/dev/null 2>&1; then
-	# rev-parse accepts what a bare `.git` directory test rejects: linked
-	# worktrees and submodules keep a `.git` file, and GitX opens both.
-	echo "Not a git repository: $repository" >&2
-	exit 2
-fi
-
-isolated_home=$(mktemp -d "$temporary_root/gitx-run-app-home.XXXXXX") || {
-	echo "Could not create an isolated runtime home." >&2
-	exit 1
-}
 session_recorded=0
 launch_finished=0
+launch_armed=0
+app_launch_armed=0
 log_pid=
 app_pid=
 write_session_record() {
@@ -466,7 +443,9 @@ cleanup_unfinished_launch() {
 					1) [[ -z "$app_pid" ]] || process_is_absent "$app_pid" || app_stopped=0 ;;
 					*) app_stopped=0 ;;
 				esac
-			elif [[ -n "$app_pid" ]] && ! process_is_absent "$app_pid"; then
+			elif [[ -n "$app_pid" ]]; then
+				process_is_absent "$app_pid" || app_stopped=0
+			elif (( app_launch_armed )); then
 				app_stopped=0
 			fi
 			if [[ -f "$log_pid_file" ]]; then
@@ -487,8 +466,17 @@ cleanup_unfinished_launch() {
 				log_stopped=0
 			fi
 			if (( app_stopped && log_stopped )); then
-				remove_isolated_home "$isolated_home" || true
-				rm -f -- "$app_pid_file" "$log_pid_file"
+				local retired=0
+				if [[ -n "$log_pid" ]]; then
+					runtime_scratch retire --verified && retired=1
+				elif (( ! launch_armed )); then
+					runtime_scratch retire && retired=1
+				fi
+				if (( retired )); then
+					rm -f -- "$app_pid_file" "$log_pid_file"
+				else
+					echo "Preserving runtime scratch and process records for a later stop." >&2
+				fi
 			else
 				echo "Launch cleanup could not verify both processes stopped; preserving isolated home: $isolated_home" >&2
 			fi
@@ -499,15 +487,30 @@ cleanup_unfinished_launch() {
 trap cleanup_unfinished_launch EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-mkdir -p "$isolated_home/Library/Preferences"
+isolated_home=$(runtime_scratch create) || exit $?
+app_temporary_directory=$isolated_home/Temporary
+mkdir -p -- "$isolated_home/Library/Preferences" "$app_temporary_directory" || exit 1
 
-# -ApplePersistenceIgnoreState redirects saved window state into $TMPDIR rather
-# than disabling it, so it survives between runs and AppKit restores windows from
-# the previous launch. A launch that inherits the last run's windows is not the
-# deterministic launch this harness promises.
-rm -rf "${TMPDIR:-/tmp}/${bundle_identifier}.savedState"
+if [[ -z "$repository" ]]; then
+	if [[ -z "$fixture_name" || ! "$fixture_name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+		echo "Invalid fixture name '$fixture_name': use only letters, numbers, dots, underscores, and hyphens, starting with a letter or number." >&2
+		exit 2
+	fi
+	repository=$isolated_home/Repositories/$fixture_name
+	echo "Creating fixture repository at $repository"
+	if ! make_fixture "$repository"; then
+		echo "Could not create the fixture repository." >&2
+		exit 1
+	fi
+elif ! git -C "$repository" rev-parse --git-dir >/dev/null 2>&1; then
+	# rev-parse accepts what a bare `.git` directory test rejects: linked
+	# worktrees and submodules keep a `.git` file, and GitX opens both.
+	echo "Not a git repository: $repository" >&2
+	exit 2
+fi
 
 environment=(
+	"TMPDIR=$app_temporary_directory/"
 	"CFFIXED_USER_HOME=$isolated_home"
 	"CFPREFERENCES_AVOID_DAEMON=1"
 	"GITX_UITEST_FORGE_STORAGE_ROOT=$isolated_home/Library/Application Support/GitX/Forge"
@@ -536,6 +539,8 @@ log_file=$session_dir/gitx-oslog-$run_identifier.txt
 stdout_file=$session_dir/gitx-stdout-$run_identifier.txt
 printf 'os_log=%s\nstdout=%s\n' "$log_file" "$stdout_file" >"$last_session_file"
 : >"$log_file"
+runtime_scratch arm || exit $?
+launch_armed=1
 log stream \
 	--predicate 'subsystem BEGINSWITH "com.gitx"' \
 	--style compact \
@@ -548,6 +553,8 @@ if ! write_pid_file "$log_pid_file" "$log_pid"; then
 fi
 
 : >"$stdout_file"
+runtime_scratch arm-app || exit $?
+app_launch_armed=1
 env "${environment[@]}" "$app_binary" "${arguments[@]}" >>"$stdout_file" 2>&1 9>&- &
 app_pid=$!
 if ! write_session_record; then
@@ -581,8 +588,8 @@ while (( SECONDS < deadline )); do
 		echo "GitX exited during launch. See $stdout_file" >&2
 		exit 1
 	fi
-	if (( can_observe )) && peekaboo list windows --app "PID:$app_pid" 2>/dev/null \
-		| grep -qF "$repository_name"; then
+	if (( can_observe )) && windows=$(peekaboo list windows --app "PID:$app_pid" 2>/dev/null) \
+		&& grep -qF -- "$repository_name" <<<"$windows"; then
 		ready=1
 		break
 	fi

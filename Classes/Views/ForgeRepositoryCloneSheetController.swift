@@ -347,7 +347,7 @@ final class ForgeRepositoryCloneSheetController: NSWindowController, NSWindowDel
     }
 
     func tableViewSelectionDidChange(_: Notification) {
-        invalidateSubmission()
+        repositorySelectionChanged()
         updateEligibility()
     }
 
@@ -362,7 +362,7 @@ final class ForgeRepositoryCloneSheetController: NSWindowController, NSWindowDel
     }
 
     @objc private func accountChanged(_: Any?) {
-        invalidateSubmission()
+        repositorySelectionChanged()
         applyCatalogSelection()
     }
 
@@ -531,6 +531,13 @@ final class ForgeRepositoryCloneSheetController: NSWindowController, NSWindowDel
         destinationStatus.isHidden = presentation.message.isEmpty
         destinationField.setAccessibilityHelp(presentation.message.isEmpty ? nil : presentation.message)
         cloneButton.isEnabled = presentation.isCloneEnabled
+    }
+
+    private func repositorySelectionChanged() {
+        if destinationError?.concernsRepositoryName == true {
+            destinationError = nil
+        }
+        invalidateSubmission()
     }
 
     private func invalidateSubmission() {
