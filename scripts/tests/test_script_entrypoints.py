@@ -61,10 +61,9 @@ class ScriptEntrypointTests(unittest.TestCase):
         self.environment = os.environ.copy()
         self.environment["PATH"] = f"{self.bin}:{self.environment['PATH']}"
         self.environment["GITX_DEVELOPER_DIR"] = str(self.developer_directory)
-        # Fixture ownership and fail-fast probes must not inherit a waiting
-        # parent coordinator's leases or wait policy.
+        # Each fixture owns its storage and resource admission.
         for key in ("GITX_RESOURCE_LEASES", "GITX_SESSION_ID", "GITX_GUARDED_ENTRY",
-                    "GITX_RESOURCE_WAIT_SECONDS"):
+                    "GITX_RESOURCE_WAIT_SECONDS", "GITX_VERIFICATION_CACHE_ROOT"):
             self.environment.pop(key, None)
         self.environment["GITX_DERIVED_DATA"] = str(self.root / "build/DerivedData")
         self.environment["GITX_SWIFTPM_BUILD_ROOT"] = str(self.root / "build/SwiftPM")
@@ -423,6 +422,19 @@ fi
                   f"--cache-path {self.root / 'build/SwiftPM/SharedCache'}")
         self.assertIn(shared + " --enable-code-coverage", test)
         self.assertIn(shared + " --show-codecov-path", query)
+
+        (self.root / "artifacts/verification.local.json").unlink()
+        result = subprocess.run(
+            [script, "--run-id", "unprofiled-core", "test", "core",
+             "--experimental-trace-events-file", "first.json", "--trace-events-file=second.json"],
+            env=self.environment | {"GITX_VERIFICATION_CACHE_ROOT": str(self.root / "Cache"),
+                                    "SWIFTPM_ARGUMENTS": str(arguments), "SWIFTPM_COVERAGE": str(coverage)},
+            capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        forwarded, _ = arguments.read_text().splitlines()[-2:]
+        self.assertIn("--experimental-trace-events-file first.json", forwarded)
+        self.assertIn("--trace-events-file=second.json", forwarded)
 
     def test_optional_fallback_failure_signs_only_the_primary_root(self):
         script = self.install_script("xcodebuild.sh")

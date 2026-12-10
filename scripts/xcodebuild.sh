@@ -313,7 +313,7 @@ fi
 preset=$command
 raw_enumeration=0
 if [[ "$command" == raw ]]; then
-	for argument in "${command_arguments[@]}"; do
+	for argument in ${command_arguments[@]+"${command_arguments[@]}"}; do
 		if [[ "$argument" == -enumerate-tests ]]; then
 			raw_enumeration=1
 			preset=raw:enumeration

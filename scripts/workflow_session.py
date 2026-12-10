@@ -1218,7 +1218,7 @@ class Leases:
                     raise
                 notice = (error.resource, error.owner.get("runId"), error.owner.get("pid"))
                 if notice != last_owner:
-                    print(f"Waiting up to {self.wait_limit:g}s: {error}", flush=True)
+                    print(f"Waiting up to {self.wait_limit:g}s: {error}", file=sys.stderr, flush=True)
                     last_owner = notice
                 time.sleep(min(.2, self.wait_limit - elapsed))
 
