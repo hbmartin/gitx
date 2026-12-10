@@ -344,6 +344,33 @@ if [[ -n "$existing" ]]; then
 	exit 2
 fi
 
+# -ApplePersistenceIgnoreState redirects saved window state into
+# NSTemporaryDirectory() rather than disabling it, and AppKit restores windows
+# from it on the next launch. On macOS that directory is the per-user confstr
+# temporary directory: it ignores the TMPDIR given to the app, so the state
+# outlives each run's scratch and would reopen a fixture that no longer exists.
+# No GitX is running at this point, so nothing else can be using it.
+clear_saved_window_state() {
+	local user_temporary_directory saved_state
+	if [[ ! "$bundle_identifier" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]]; then
+		echo "Refusing to clear saved window state for unsafe bundle identifier '$bundle_identifier'." >&2
+		return 1
+	fi
+	user_temporary_directory=$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null) || user_temporary_directory=
+	user_temporary_directory=${user_temporary_directory%/}
+	if [[ "$user_temporary_directory" != /?* ]]; then
+		echo "Cannot find the per-user temporary directory that holds saved window state." >&2
+		return 1
+	fi
+	saved_state=$user_temporary_directory/$bundle_identifier.savedState
+	if ! rm -rf -- "$saved_state"; then
+		echo "Could not clear saved window state at $saved_state." >&2
+		return 1
+	fi
+	echo "Cleared saved window state at $saved_state"
+}
+clear_saved_window_state || exit 1
+
 if (( reset_tcc )); then
 	# Clears any previous Allow *or* Don't Allow decision for this bundle id.
 	# Use this to recover from a stale "Don't Allow", which otherwise denies
