@@ -232,8 +232,50 @@ runtime_scratch() {
 	python3 "$root/scripts/workflow_session.py" runtime-scratch "$@"
 }
 
+# The launch below streams with this predicate. Recovery finds that stream by its
+# command line when no record of it exists, so keep the two in step.
+log_stream_predicate='subsystem BEGINSWITH "com.gitx"'
+log_stream_pattern='(^|/)log stream --predicate subsystem BEGINSWITH "com\.gitx"'
+
+# A launch arms its scratch before starting each process, so an interruption
+# can leave the scratch armed for a process whose identity was never recorded:
+# a fork failure, a signal between the two steps, a failed record write, or
+# SIGKILL. With no record to check, only the absence of every candidate process
+# proves the scratch is idle. That is the launch rule too: no other GitX may run.
+# Candidates that are still running are appended to the caller's
+# unverified_processes for its recovery instructions.
+unrecorded_process_absent() {
+	local kind=$1 description pids status
+	case "$kind" in
+		app)
+			description=GitX
+			pids=$(pgrep -x GitX 2>/dev/null)
+			status=$?
+			;;
+		log)
+			description="harness log stream"
+			pids=$(pgrep -f -- "$log_stream_pattern" 2>/dev/null)
+			status=$?
+			;;
+		*) return 1 ;;
+	esac
+	if (( status == 1 )); then
+		echo "No $description is running, so an unrecorded one cannot be using the runtime scratch."
+		return 0
+	fi
+	if (( status == 0 )); then
+		pids=$(printf '%s' "$pids" | tr '\n' ' ')
+		description="$description (pid(s): ${pids% })"
+	else
+		description="$description (process search failed with status $status)"
+	fi
+	unverified_processes="${unverified_processes:+$unverified_processes; }$description"
+	return 1
+}
+
 stop_session() {
 	local stopped=0 failed=0 result legacy_home app_recorded=0 log_recorded=0 require_absence=0
+	local app_absent log_absent unverified_processes=
 	if [[ ! -f "$session_file" && ( -e "$scratch_record" || -L "$scratch_record" ) ]]; then
 		require_absence=1
 	fi
@@ -268,10 +310,24 @@ stop_session() {
 		if [[ -e "$scratch_record" || -L "$scratch_record" ]]; then
 			if [[ -f "$session_file" ]] || (( app_recorded && log_recorded )); then
 				runtime_scratch retire --verified || failed=1
-			elif (( log_recorded )); then
-				runtime_scratch retire --log-stopped || failed=1
 			else
-				runtime_scratch retire || failed=1
+				# A record that was present has already been stopped or proven
+				# absent above; prove the unrecorded ones absent system-wide.
+				app_absent=$app_recorded
+				log_absent=$log_recorded
+				if (( ! app_absent )) && unrecorded_process_absent app; then app_absent=1; fi
+				if (( ! log_absent )) && unrecorded_process_absent log; then log_absent=1; fi
+				if (( app_absent && log_absent )); then
+					runtime_scratch retire --verified || failed=1
+				elif (( log_absent )); then
+					runtime_scratch retire --log-stopped || failed=1
+				else
+					runtime_scratch retire || failed=1
+				fi
+				if (( failed )) && [[ -n "$unverified_processes" ]]; then
+					echo "An interrupted launch may still be running: $unverified_processes." >&2
+					echo "Quit or stop it, then run scripts/run_app.sh --stop." >&2
+				fi
 			fi
 		elif legacy_home=$(recorded_isolated_home); then
 			echo "Left legacy runtime home without scratch ownership: $legacy_home" >&2
@@ -343,6 +399,33 @@ if [[ -n "$existing" ]]; then
 	echo "Quit it first (or: kill $(echo "$existing" | head -1)), then re-run." >&2
 	exit 2
 fi
+
+# -ApplePersistenceIgnoreState redirects saved window state into
+# NSTemporaryDirectory() rather than disabling it, and AppKit restores windows
+# from it on the next launch. On macOS that directory is the per-user confstr
+# temporary directory: it ignores the TMPDIR given to the app, so the state
+# outlives each run's scratch and would reopen a fixture that no longer exists.
+# No GitX is running at this point, so nothing else can be using it.
+clear_saved_window_state() {
+	local user_temporary_directory saved_state
+	if [[ ! "$bundle_identifier" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]]; then
+		echo "Refusing to clear saved window state for unsafe bundle identifier '$bundle_identifier'." >&2
+		return 1
+	fi
+	user_temporary_directory=$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null) || user_temporary_directory=
+	user_temporary_directory=${user_temporary_directory%/}
+	if [[ "$user_temporary_directory" != /?* ]]; then
+		echo "Cannot find the per-user temporary directory that holds saved window state." >&2
+		return 1
+	fi
+	saved_state=$user_temporary_directory/$bundle_identifier.savedState
+	if ! rm -rf -- "$saved_state"; then
+		echo "Could not clear saved window state at $saved_state." >&2
+		return 1
+	fi
+	echo "Cleared saved window state at $saved_state"
+}
+clear_saved_window_state || exit 1
 
 if (( reset_tcc )); then
 	# Clears any previous Allow *or* Don't Allow decision for this bundle id.
@@ -432,7 +515,7 @@ cleanup_unfinished_launch() {
 			if write_session_record; then session_recorded=1; fi
 		fi
 		if (( session_recorded )); then
-			stop_session || echo "Launch cleanup could not verify GitX; preserving session and isolated home for retry." >&2
+			stop_session || echo "Launch cleanup could not verify GitX; preserving session and isolated home. Stop it, then run scripts/run_app.sh --stop." >&2
 		else
 			local app_stopped=1 log_stopped=1 result
 			if [[ -f "$app_pid_file" ]]; then
@@ -475,10 +558,11 @@ cleanup_unfinished_launch() {
 				if (( retired )); then
 					rm -f -- "$app_pid_file" "$log_pid_file"
 				else
-					echo "Preserving runtime scratch and process records for a later stop." >&2
+					echo "Preserving runtime scratch and process records; run scripts/run_app.sh --stop to retire them." >&2
 				fi
 			else
 				echo "Launch cleanup could not verify both processes stopped; preserving isolated home: $isolated_home" >&2
+				echo "Stop them, then run scripts/run_app.sh --stop." >&2
 			fi
 		fi
 	fi
@@ -542,7 +626,7 @@ printf 'os_log=%s\nstdout=%s\n' "$log_file" "$stdout_file" >"$last_session_file"
 runtime_scratch arm || exit $?
 launch_armed=1
 log stream \
-	--predicate 'subsystem BEGINSWITH "com.gitx"' \
+	--predicate "$log_stream_predicate" \
 	--style compact \
 	--level "$log_level" \
 	>>"$log_file" 2>&1 9>&- &

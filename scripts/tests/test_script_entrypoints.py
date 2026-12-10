@@ -38,9 +38,30 @@ class ScriptEntrypointTests(unittest.TestCase):
             '  printf "%s\\n" "$GITX_TEST_COMPETING_PIDS"\n'
             '  exit 0\n'
             'fi\n'
+            # Harness log streams from other checkouts must not decide recovery either.
+            'if [[ "${1:-}" == -f && "${3:-}" == *"log stream --predicate"* ]]; then\n'
+            '  [[ -n "${GITX_TEST_COMPETING_LOG_PIDS:-}" ]] || exit 1\n'
+            '  printf "%s\\n" "$GITX_TEST_COMPETING_LOG_PIDS"\n'
+            '  exit 0\n'
+            'fi\n'
             'exec /usr/bin/pgrep "$@"\n'
         )
         pgrep.chmod(0o755)
+        # run_app.sh clears AppKit's saved window state from the per-user
+        # temporary directory; never let a test touch the real one.
+        self.user_temporary_directory = self.root / "user-temporary"
+        self.user_temporary_directory.mkdir()
+        getconf = self.bin / "getconf"
+        getconf.write_text(
+            '#!/bin/bash\n'
+            'if [[ "$*" == DARWIN_USER_TEMP_DIR ]]; then\n'
+            '  [[ "${GITX_TEST_GETCONF_FAIL:-0}" == 1 ]] && exit 1\n'
+            f"  printf '%s/\\n' '{self.user_temporary_directory}'\n"
+            '  exit 0\n'
+            'fi\n'
+            'exec /usr/bin/getconf "$@"\n'
+        )
+        getconf.chmod(0o755)
         self.developer_directory = self.root / "Xcode.app" / "Contents" / "Developer"
         self.developer_directory.mkdir(parents=True)
         workspace_data = self.root / "GitX.xcworkspace" / "xcshareddata" / "swiftpm"
@@ -1928,6 +1949,179 @@ fi
         self.assertFalse(home.exists())
         self.assertFalse(log_record.exists())
 
+    def install_saved_state_launch_fixture(self, bundle_identifier: str) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+        """Install an app that reports whether its saved window state survived until launch."""
+        script = self.install_script("run_app.sh")
+        self.install_mock_peekaboo()
+        repository = self.root / "fixture-repo"
+        repository.mkdir()
+        subprocess.run(["git", "init", "--quiet", repository], check=True, env=self.fixture_environment)
+        saved_state = self.user_temporary_directory / f"{bundle_identifier}.savedState"
+        probe = self.root / "saved-state-at-launch.txt"
+        app_contents = self.root / "build" / "GitX.app" / "Contents"
+        app_binary = app_contents / "MacOS" / "GitXFixture"
+        app_binary.parent.mkdir(parents=True)
+        with (app_contents / "Info.plist").open("wb") as handle:
+            plistlib.dump({"CFBundleIdentifier": bundle_identifier}, handle)
+        app_binary.write_text(
+            "#!/bin/bash\n"
+            f"if [[ -e '{saved_state}' ]]; then state=present; else state=absent; fi\n"
+            f"printf '%s\\n' \"$state\" >'{probe}'\n"
+            "exec /bin/sleep 60\n"
+        )
+        app_binary.chmod(0o755)
+        self.install_sleeping_executable(self.bin / "log")
+        return script, repository, probe
+
+    def test_run_app_clears_saved_window_state_before_launch(self) -> None:
+        # -ApplePersistenceIgnoreState writes to NSTemporaryDirectory(), which
+        # ignores the TMPDIR the app is given, so state survives between runs.
+        bundle_identifier = "me.haroldmartin.HalfDark.Tests"
+        script, repository, probe = self.install_saved_state_launch_fixture(bundle_identifier)
+        saved_state = self.user_temporary_directory / f"{bundle_identifier}.savedState"
+        saved_state.mkdir()
+        (saved_state / "windows.plist").write_text("previous run\n")
+        unrelated = self.user_temporary_directory / "com.example.Other.savedState"
+        unrelated.mkdir()
+        temporary_root = self.root / "runtime-tmp"
+        temporary_root.mkdir()
+        environment = self.environment | {"TMPDIR": str(temporary_root), "GITX_TEST_READY_FILE": str(probe)}
+
+        launched = subprocess.run([script, "--no-build", "--repo", str(repository), "--timeout", "15"],
+                                  capture_output=True, text=True, env=environment, timeout=30)
+        session_file = self.root / "build" / "Logs" / "run-app" / "session.txt"
+        if session_file.is_file():
+            session = dict(line.split("=", 1) for line in session_file.read_text().splitlines())
+            for key in ("app_pid", "log_pid"):
+                self.addCleanup(self.terminate_pid, int(session[key]))
+                self.terminate_pid(int(session[key]))
+        stopped = subprocess.run([script, "--stop"], capture_output=True, text=True, env=environment, timeout=10)
+
+        self.assertEqual(launched.returncode, 0, launched.stdout + launched.stderr)
+        self.assertEqual(probe.read_text().strip(), "absent")
+        self.assertFalse(saved_state.exists())
+        self.assertTrue(unrelated.is_dir())
+        self.assertIn(f"Cleared saved window state at {saved_state}", launched.stdout)
+        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+
+    def assert_saved_state_failure_refuses_launch(self, bundle_identifier: str,
+                                                  environment_override: dict[str, str], reason: str) -> None:
+        script, repository, probe = self.install_saved_state_launch_fixture(bundle_identifier)
+        saved_state = self.user_temporary_directory / f"{bundle_identifier}.savedState"
+        saved_state.mkdir()
+        temporary_root = self.root / "runtime-tmp"
+        temporary_root.mkdir()
+
+        result = subprocess.run(
+            [script, "--no-build", "--repo", str(repository), "--timeout", "5"],
+            capture_output=True, text=True, timeout=30,
+            env=self.environment | {"TMPDIR": str(temporary_root)} | environment_override,
+        )
+
+        records = self.root / "build" / "Logs" / "run-app"
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(reason, result.stderr)
+        self.assertFalse(probe.exists(), "GitX launched without clearing its saved window state")
+        self.assertTrue(saved_state.is_dir())
+        self.assertFalse((records / "session.txt").exists())
+        self.assertFalse((records / "runtime-scratch.json").exists())
+        self.assertEqual(list(temporary_root.iterdir()), [])
+
+    def test_run_app_refuses_launch_without_the_per_user_temporary_directory(self) -> None:
+        self.assert_saved_state_failure_refuses_launch(
+            "me.haroldmartin.HalfDark.Tests", {"GITX_TEST_GETCONF_FAIL": "1"}, "per-user temporary directory")
+
+    def test_run_app_refuses_to_clear_saved_state_for_an_unsafe_bundle_identifier(self) -> None:
+        self.assert_saved_state_failure_refuses_launch("../escape", {}, "unsafe bundle identifier")
+
+    def arm_runtime_scratch(self, *operations: str) -> tuple[pathlib.Path, pathlib.Path, dict[str, str]]:
+        """Leave the scratch record where an interrupted launch would, without process records."""
+        temporary_root = self.root / "runtime-tmp"
+        temporary_root.mkdir(exist_ok=True)
+        environment = self.environment | {"TMPDIR": str(temporary_root)}
+        scratch = [sys.executable, self.scripts / "workflow_session.py", "runtime-scratch"]
+        created = subprocess.run([*scratch, "create"], check=True, capture_output=True, text=True, env=environment)
+        for operation in operations:
+            subprocess.run([*scratch, operation], check=True, env=environment)
+        return pathlib.Path(created.stdout.strip()), self.root / "build/Logs/run-app/runtime-scratch.json", environment
+
+    def record_exited_log_stream(self) -> pathlib.Path:
+        process = subprocess.Popen(["/bin/sleep", "60"])
+        self.addCleanup(self._terminate_process, process)
+        start_time = subprocess.run(["ps", "-p", str(process.pid), "-o", "lstart="], check=True,
+                                    capture_output=True, text=True).stdout.strip()
+        log_record = self.root / "build/Logs/run-app/logstream.pid"
+        log_record.write_text(f"{process.pid}\t{start_time}\n")
+        self._terminate_process(process)
+        return log_record
+
+    def test_run_app_stop_recovers_scratch_armed_before_the_log_stream_was_recorded(self) -> None:
+        # A fork failure or signal between arming and recording leaves no log record.
+        script = self.install_script("run_app.sh")
+        home, record, environment = self.arm_runtime_scratch("arm")
+
+        stopped = subprocess.run([script, "--stop"], capture_output=True, text=True, env=environment, timeout=10)
+
+        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        self.assertFalse(home.exists())
+        self.assertFalse(record.exists())
+
+    def test_run_app_stop_waits_for_an_unrecorded_log_stream_before_retiring_armed_scratch(self) -> None:
+        script = self.install_script("run_app.sh")
+        home, record, environment = self.arm_runtime_scratch("arm")
+
+        refused = subprocess.run([script, "--stop"], capture_output=True, text=True, timeout=10,
+                                 env=environment | {"GITX_TEST_COMPETING_LOG_PIDS": "4343"})
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn("4343", refused.stderr)
+        self.assertIn("scripts/run_app.sh --stop", refused.stderr)
+        self.assertTrue(home.is_dir())
+        self.assertTrue(record.is_file())
+
+        stopped = subprocess.run([script, "--stop"], capture_output=True, text=True, env=environment, timeout=10)
+        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        self.assertFalse(home.exists())
+        self.assertFalse(record.exists())
+
+    def test_run_app_stop_waits_for_an_unrecorded_gitx_before_retiring_armed_scratch(self) -> None:
+        # Arming the app precedes its launch, so the app record can be missing
+        # while a GitX using this scratch is alive.
+        script = self.install_script("run_app.sh")
+        home, record, environment = self.arm_runtime_scratch("arm")
+        log_record = self.record_exited_log_stream()
+        subprocess.run([sys.executable, self.scripts / "workflow_session.py", "runtime-scratch", "arm-app"],
+                       check=True, env=environment)
+
+        refused = subprocess.run([script, "--stop"], capture_output=True, text=True, timeout=10,
+                                 env=environment | {"GITX_TEST_COMPETING_PIDS": "4242"})
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn("4242", refused.stderr)
+        self.assertIn("scripts/run_app.sh --stop", refused.stderr)
+        self.assertTrue(home.is_dir())
+        self.assertTrue(record.is_file())
+
+        stopped = subprocess.run([script, "--stop"], capture_output=True, text=True, env=environment, timeout=10)
+        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        self.assertFalse(home.exists())
+        self.assertFalse(record.exists())
+        self.assertFalse(log_record.exists())
+
+    def test_run_app_recognizes_its_own_log_stream_without_a_record(self) -> None:
+        process, session_directory, _ = self.start_pending_run_app_launch()
+        log_pid = int((session_directory / "logstream.pid").read_text().split("\t", maxsplit=1)[0])
+        self.addCleanup(self.terminate_pid, log_pid)
+        pattern = re.search(r"^log_stream_pattern='(.+)'$", (self.scripts / "run_app.sh").read_text(), re.MULTILINE)
+        try:
+            self.assertIsNotNone(pattern, "run_app.sh must define log_stream_pattern")
+            # Real pgrep, so the pattern is checked against the launched argv.
+            # Other checkouts' sessions may also match; only membership matters.
+            matches = subprocess.run(["/usr/bin/pgrep", "-f", "--", pattern.group(1)],
+                                     capture_output=True, text=True, timeout=10)
+            self.assertIn(str(log_pid), matches.stdout.split())
+        finally:
+            process.send_signal(signal.SIGINT)
+            process.communicate(timeout=10)
+
     def test_run_app_stop_without_a_session_is_a_noop(self) -> None:
         script = self.install_script("run_app.sh")
 
@@ -2511,6 +2705,21 @@ fi
         self.assertTrue(self.process_is_running(log_pid))
         self.assertEqual(len(list(temporary_root.glob("gitx-run-app-home.*"))), 1)
         self.assertFalse((self.root / "build" / "Logs" / "run-app" / "session.txt").exists())
+        self.assertIn("scripts/run_app.sh --stop", result.stderr)
+
+        # Without a log record, recovery waits for the log stream to be gone and
+        # then retires the armed scratch instead of refusing forever.
+        recovery = self.environment | {"TMPDIR": str(temporary_root)}
+        refused = subprocess.run([script, "--stop"], capture_output=True, text=True, timeout=10,
+                                 env=recovery | {"GITX_TEST_COMPETING_LOG_PIDS": str(log_pid)})
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn(str(log_pid), refused.stderr)
+        self.assertEqual(len(list(temporary_root.glob("gitx-run-app-home.*"))), 1)
+        self.terminate_pid(log_pid)
+        stopped = subprocess.run([script, "--stop"], capture_output=True, text=True, env=recovery, timeout=10)
+        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        self.assertEqual(list(temporary_root.glob("gitx-run-app-home.*")), [])
+        self.assertFalse((self.root / "build/Logs/run-app/runtime-scratch.json").exists())
 
     def test_run_app_removes_home_when_log_exits_before_identity_can_be_recorded(self) -> None:
         script = self.install_script("run_app.sh")
@@ -2626,6 +2835,23 @@ fi
         self.assertTrue(self.process_is_running(app_pid))
         self.assertEqual(len(list(temporary_root.glob("gitx-run-app-home.*"))), 1)
         self.assertTrue((session_directory / "session.txt").is_dir())
+        self.assertIn("scripts/run_app.sh --stop", result.stderr)
+
+        # The app was armed but never recorded. Recovery waits until no GitX
+        # remains, then retires the scratch instead of refusing forever.
+        recovery = self.environment | {"TMPDIR": str(temporary_root)}
+        refused = subprocess.run([script, "--stop"], capture_output=True, text=True, timeout=10,
+                                 env=recovery | {"GITX_TEST_COMPETING_PIDS": str(app_pid)})
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn(str(app_pid), refused.stderr)
+        self.assertEqual(len(list(temporary_root.glob("gitx-run-app-home.*"))), 1)
+        self.terminate_pid(app_pid)
+        (session_directory / "session.txt").rmdir()  # The injected write failure.
+        stopped = subprocess.run([script, "--stop"], capture_output=True, text=True, env=recovery, timeout=10)
+        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        self.assertEqual(list(temporary_root.glob("gitx-run-app-home.*")), [])
+        self.assertFalse((session_directory / "runtime-scratch.json").exists())
+        self.assertFalse((session_directory / "logstream.pid").exists())
 
     def test_observe_app_logs_remain_available_after_the_app_exits(self) -> None:
         script = self.install_script("observe_app.sh")
