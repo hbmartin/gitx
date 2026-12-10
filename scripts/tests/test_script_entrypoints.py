@@ -302,6 +302,67 @@ fi
         for scratch in ("Caches/GitX/tmp", "Caches/GitX/TestScratch"):
             self.assertEqual(list((self.root / scratch).glob("v.*")), [], scratch)
 
+    def test_raw_enumeration_skips_native_test_preflight(self):
+        script = self.install_script("xcodebuild.sh")
+        captured = self.install_mock_xcodebuild(self.root / "Products")
+        self.enable_storage_profile(self.root)
+        report = self.root / "enumerated.json"
+        enumeration = {"tests": ["GitXTests/SelectedTests/testChosen"]}
+        for action, output, exit_code in (("test", "enumerated.json", 0),
+                                          ("test-without-building", "-", 0),
+                                          ("test-without-building", "-", 43)):
+            with self.subTest(action=action, output=output, exit_code=exit_code):
+                captured.write_text("")
+                run_id = "enumerate-" + action + "-" + str(exit_code)
+                result = subprocess.run(
+                    [script, "--run-id", run_id, "raw", "--", action, "-testPlan", "GitX",
+                     "-only-testing:GitXTests/SelectedTests", "-enumerate-tests",
+                     "-test-enumeration-style=flat", "-test-enumeration-format", "json",
+                     "-test-enumeration-output-path", output],
+                    cwd=self.root.parent, env=self.environment | {"MOCK_ENUMERATION_EXIT": str(exit_code)},
+                    capture_output=True, text=True, timeout=20,
+                )
+                self.assertEqual(result.returncode, exit_code, result.stdout + result.stderr)
+                commands = [chunk.splitlines() for chunk in captured.read_text().split("__INVOCATION__\n")[1:]]
+                commands = [command for command in commands if "-showdestinations" not in command]
+                self.assertEqual(len(commands), 2 if action == "test" else 1, commands)
+                listing = commands[-1]
+                self.assertIn("test-without-building", listing)
+                self.assertIn("-only-testing:GitXTests/SelectedTests", listing)
+                self.assertEqual(listing[listing.index("-test-enumeration-style") + 1], "flat")
+                self.assertIn("json", listing)
+                self.assertFalse(any("GitXHostPreflight" in command for command in commands))
+                for command in commands[:-1]:
+                    self.assertIn("build-for-testing", command)
+                    self.assertNotIn("-enumerate-tests", command)
+                    self.assertNotIn("-test-enumeration-format", command)
+                    self.assertNotIn("-test-enumeration-output-path", command)
+                coordination = self.coordination_receipt(run_id)
+                self.assertNotIn(f"desktop:{os.getuid()}", coordination["resources"])
+                if exit_code == 0 and output == "-":
+                    self.assertEqual(json.loads(result.stdout), enumeration)
+                if output != "-":
+                    self.assertEqual(json.loads(report.read_text()), enumeration)
+                    self.assertIn(str(report), coordination["resources"])
+                receipt = json.loads((self.root / "artifacts" / "verification" / run_id / "receipt.json").read_text())
+                self.assertEqual(receipt["testOutcome"], "not-run")
+                self.assertFalse(receipt["deliveryEligible"])
+
+    def test_profiled_swiftpm_trace_output_is_rejected_before_scratch(self):
+        script = self.install_script("xcodebuild.sh")
+        captured = self.install_mock_xcodebuild(self.root / "Products")
+        self.enable_storage_profile(self.root)
+        for package in ("core", "forgekit"):
+            for option in ("--experimental-trace-events-file", "--trace-events-file"):
+                for form in ([option, "test.json"], [option + "=test.json"]):
+                    with self.subTest(package=package, form=form):
+                        result = subprocess.run([script, "test", package, *form], env=self.environment,
+                                                capture_output=True, text=True, timeout=10)
+                        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                        self.assertIn(f"{option} can write outside the profiled volume", result.stderr)
+                        self.assertFalse(captured.exists())
+                        self.assertFalse((self.root / "Caches").exists())
+
     def test_unprofiled_raw_matches_leases_and_xcode_paths_from_another_directory(self):
         script = self.install_script("xcodebuild.sh")
         captured = self.install_mock_xcodebuild(self.root / "Products")
@@ -722,6 +783,22 @@ fi
             "fi\n"
         )
         mock.write_text(mock.read_text() + r'''
+if [[ " $* " == *" -enumerate-tests "* ]]; then
+    output=-
+    for ((index=0; index < ${#arguments[@]}; index++)); do
+        if [[ "${arguments[$index]}" == "-test-enumeration-output-path" ]]; then
+            output=${arguments[$((index+1))]}
+        fi
+    done
+    if [[ "$MOCK_ENUMERATION_EXIT" != 0 ]]; then exit "$MOCK_ENUMERATION_EXIT"; fi
+    payload='{"tests":["GitXTests/SelectedTests/testChosen"]}'
+    if [[ "$output" == "-" ]]; then
+        printf '%s\n' "$payload"
+    else
+        printf '%s\n' "$payload" >"$output"
+    fi
+    exit 0
+fi
 if [[ " $* " == *" test-without-building "* ]]; then
 python3 - "$@" <<'PYTHON'
 import json, os, pathlib, sys

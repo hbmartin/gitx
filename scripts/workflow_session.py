@@ -699,7 +699,7 @@ STANDARD_OUTPUT_FLAGS = {"-test-enumeration-output-path"}
 PROFILED_PACKAGE_PATH_FLAGS = {"--scratch-path", "--build-path", "--cache-path", "--package-path",
                                "--config-path", "--security-path"}
 PROFILED_PACKAGE_OUTPUT_FLAGS = {"--xunit-output", "--attachments-path", "--experimental-codesize-profile-output-dir",
-                                 "--event-stream-output-path"}
+                                 "--event-stream-output-path", "--experimental-trace-events-file", "--trace-events-file"}
 PROFILED_XCODE_REDIRECTIONS = {
     "-xcconfig", "-output", "-localizationPath", "-codesizeProfileOutputDir", "XCODE_XCCONFIG_FILE",
     "SYMROOT", "OBJROOT", "DSTROOT", "BUILD_DIR", "BUILD_ROOT", "BUILT_PRODUCTS_DIR",
@@ -3906,7 +3906,10 @@ def entry_resources(entry, arguments, root=ROOT, toolchain=None):
         resources.append(str(pathlib.Path(root) / "build/GitX.app"))
     if entry == "xcodebuild.sh" and "--profile-rules" in arguments:
         resources.append(str(pathlib.Path(root).resolve() / "artifacts/verification/.swiftlint-profile-output"))
-    if entry == "run_app.sh" or (any(v in arguments for v in ("test", "test-without-building")) and not any(v in arguments for v in ("core", "forgekit"))):
+    enumeration = raw is not None and "-enumerate-tests" in raw
+    native_test = (not enumeration and any(v in arguments for v in ("test", "test-without-building"))
+                   and not any(v in arguments for v in ("core", "forgekit")))
+    if entry == "run_app.sh" or native_test:
         resources.append(f"desktop:{os.getuid()}")
     return resources, paths
 
@@ -4037,6 +4040,7 @@ def main():
     bounded.add_argument("--native-artifact-directory", type=pathlib.Path)
     bounded.add_argument("--native-test-bundle", action="append")
     bounded.add_argument("--capture-native-stderr", action="store_true")
+    bounded.add_argument("--separate-stderr", action="store_true")
     bounded.add_argument("arguments", nargs=argparse.REMAINDER)
     paths = sub.add_parser("paths")
     paths.add_argument("--configuration", default="Debug")
@@ -4081,7 +4085,8 @@ def main():
                 try:
                     with Leases(lock, owner, wait_seconds=args.timeout) as leases:
                         return supervise(command, args.timeout, args.startup_timeout, args.desktop, args.diagnostics,
-                                         env=leases.environment(), pass_fds=leases.descriptors(), output_log=args.output_log)
+                                         env=leases.environment(), pass_fds=leases.descriptors(),
+                                         output_log=args.output_log, merge_stderr=not args.separate_stderr)
                 except ResourceBusy as error:
                     fields = resource_failure_fields(error)
                     print(f"Verification blocker: {fields['category']}. {error}", file=sys.stderr)
@@ -4096,7 +4101,7 @@ def main():
                              pass_fds=inherited.descriptors(), output_log=args.output_log,
                              native_test_root=args.native_test_root, native_artifact_directory=args.native_artifact_directory,
                              native_test_bundles=args.native_test_bundle, capture_native_stderr=args.capture_native_stderr,
-                             native_test_fallback=args.native_test_fallback)
+                             native_test_fallback=args.native_test_fallback, merge_stderr=not args.separate_stderr)
         if args.command == "signatures":
             print(json.dumps(verify_signatures(args.derived_data)))
         if args.command == "desktop":

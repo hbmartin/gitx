@@ -311,6 +311,18 @@ if [[ -z "${signing_mode:-}" ]]; then
 fi
 
 preset=$command
+raw_enumeration=0
+if [[ "$command" == raw ]]; then
+	for argument in "${command_arguments[@]}"; do
+		if [[ "$argument" == -enumerate-tests ]]; then
+			raw_enumeration=1
+			preset=raw:enumeration
+			# Keep wrapper diagnostics out of the listing's stdout.
+			exec 3>&1 1>&2
+			break
+		fi
+	done
+fi
 if [[ "$command" == "test" ]]; then
 	case "${command_arguments[0]:-}" in
 			correctness|host-preflight|ui|address-undefined|thread-sanitizer|performance|core|forgekit|version-contract)
@@ -544,7 +556,9 @@ case "$command" in
 		;;
 	raw)
 		for argument in ${command_arguments[@]+"${command_arguments[@]}"}; do
-			case "$argument" in test|test-without-building) doctor_mode="test" ;; esac
+			case "$argument" in
+				test|test-without-building) (( raw_enumeration )) || doctor_mode="test" ;;
+			esac
 		done
 		;;
 	analyze|archive|smoke|build|build-tests)
@@ -933,6 +947,7 @@ case "$command" in
 		has_result_bundle=0
 		has_resolved_versions=0
 		is_test_action=0
+		raw_test_action=
 		is_test_build=0
 		for argument in "${extra[@]}"; do
 			case "$argument" in
@@ -945,7 +960,7 @@ case "$command" in
 				-clonedSourcePackagesDirPath|-clonedSourcePackagesDirPath=*) has_package_cache=1 ;;
 				-resultBundlePath|-resultBundlePath=*) has_result_bundle=1 ;;
 				-onlyUsePackageVersionsFromResolvedFile|-disableAutomaticPackageResolution) has_resolved_versions=1 ;;
-				test|test-without-building) is_test_action=1; is_test_build=1 ;;
+				test|test-without-building) is_test_action=1; is_test_build=1; raw_test_action=$argument ;;
 				build-for-testing) is_test_build=1 ;;
 			esac
 		done
@@ -955,7 +970,7 @@ case "$command" in
 		# Release Swift packages also need testable interfaces for app-hosted
 		# XCTest imports; ordinary release builds retain their normal settings.
 		if (( is_test_build )); then
-			if (( is_test_action )); then
+			if (( is_test_action && ! raw_enumeration )); then
 				configure_test_forge_storage || exit $?
 			else
 				configure_native_test_storage || exit $?
@@ -974,7 +989,7 @@ case "$command" in
 		(( has_derived_data )) || raw_common+=( -derivedDataPath "$derived_data" )
 		(( has_package_cache )) || raw_common+=( -clonedSourcePackagesDirPath "$source_package_cache" )
 		result_path=
-		if (( is_test_action && ! has_result_bundle )); then
+		if (( is_test_action && ! has_result_bundle && ! raw_enumeration )); then
 			result_path="$results/raw.xcresult"
 			raw_common+=( -resultBundlePath "$result_path" )
 		fi
@@ -988,6 +1003,13 @@ case "$command" in
 				argument=${raw_arguments[$index]}
 				case "$argument" in
 					test|test-without-building) continue ;;
+					-enumerate-tests)
+						suite_arguments+=("$argument"); continue ;;
+					-test-enumeration-style|-test-enumeration-format|-test-enumeration-output-path)
+						suite_arguments+=("$argument" "${raw_arguments[$((index + 1))]}")
+						index=$((index + 1)); continue ;;
+					-test-enumeration-style=*|-test-enumeration-format=*|-test-enumeration-output-path=*)
+						suite_arguments+=("${argument%%=*}" "${argument#*=}"); continue ;;
 					-resultBundlePath)
 						result_path=${raw_arguments[$((index + 1))]}
 						suite_arguments+=("$argument" "$result_path")
@@ -1020,6 +1042,15 @@ case "$command" in
 					*) probe_arguments+=("$argument") ;;
 				esac
 			done
+			if (( raw_enumeration )); then
+				if [[ "$raw_test_action" == test ]]; then
+					run_step compile:enumeration "$logs/raw-build.log" "" "$xcodebuild" build-for-testing \
+						"${compile_arguments[@]}" || exit $?
+				fi
+				run_supervised_step 1 --separate-stderr enumerate:raw "$logs/raw-enumeration.log" "$result_path" \
+					"$xcodebuild" test-without-building "${suite_arguments[@]}" >&3 || exit $?
+				exit 0
+			fi
 			raw_configuration="$configuration"
 			for ((index=0; index < ${#raw_arguments[@]}; index++)); do
 				case "${raw_arguments[$index]}" in
