@@ -621,17 +621,50 @@ nonisolated struct RepositoryForgeCloneDestination: Hashable, Sendable {
         return .init(device: metadata.st_dev, inode: metadata.st_ino)
     }
 
-    /// Returns whether GitX created the folder or an entry was already present.
-    fileprivate func createFinalFolder() throws(RepositoryForgeCloneError) -> Bool {
-        do {
-            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
-        } catch let error as CocoaError where error.code == .fileWriteFileExists {
-            Self.logger.info("Checking a clone destination entry that appeared after the recheck")
-            return false
-        } catch {
+    /// Creates the approved folder through a handle to its parent, after checking that the handle is
+    /// the reserved parent. A parent alias repointed after the last check then cannot place the folder
+    /// anywhere else. Returns whether GitX created the folder or an entry was already present.
+    fileprivate func createFinalFolder(
+        in reserved: RepositoryForgeCloneWriteKey.Directory,
+        afterOpeningParent: () -> Void
+    ) throws(RepositoryForgeCloneError) -> Bool {
+        let parent = url.deletingLastPathComponent().withUnsafeFileSystemRepresentation { path in
+            path.map { Darwin.open($0, O_RDONLY | O_DIRECTORY | O_CLOEXEC) } ?? -1
+        }
+        guard parent >= 0 else {
+            let code = errno
+            switch code {
+            // The checked parent vanished, became a file, or now loops.
+            case ENOENT, ENOTDIR, ELOOP:
+                Self.logger.notice("Refused clone write because the approved folder's parent disappeared")
+                throw .destinationNoLongerAvailable
+            default:
+                Self.logger.notice("Clone destination parent could not be opened errno=\(code, privacy: .public)")
+                throw .destinationUnavailable
+            }
+        }
+        defer { Darwin.close(parent) }
+        var metadata = stat()
+        guard fstat(parent, &metadata) == 0 else {
+            let code = errno
+            Self.logger.notice("Clone destination parent identity lookup failed errno=\(code, privacy: .public)")
+            throw .destinationUnavailable
+        }
+        guard RepositoryForgeCloneWriteKey.Directory(device: metadata.st_dev, inode: metadata.st_ino) == reserved else {
+            Self.logger.notice("Refused clone write because the approved folder's parent now resolves to another folder")
+            throw .destinationNoLongerAvailable
+        }
+        afterOpeningParent()
+        guard url.lastPathComponent.withCString({ mkdirat(parent, $0, 0o777) }) == 0 else {
+            let code = errno
+            if code == EEXIST {
+                Self.logger.info("Checking a clone destination entry that appeared after the recheck")
+                return false
+            }
+            Self.logger.notice("Could not create the approved clone destination folder errno=\(code, privacy: .public)")
             throw .destinationCreationFailed
         }
-        Self.logger.info("Created the approved clone destination folder")
+        Self.logger.info("Created the approved clone destination folder in its reserved parent")
         return true
     }
 
@@ -660,7 +693,7 @@ nonisolated struct RepositoryForgeCloneDestination: Hashable, Sendable {
             throw .destinationNoLongerAvailable
         case .other:
             Self.logger.notice("Refused clone write because the approved destination folder is not a directory")
-            throw .destinationCreationFailed
+            throw .destinationIsNotDirectory
         }
     }
 
@@ -1185,6 +1218,8 @@ nonisolated struct RepositoryForgeCloneExecutor: Sendable {
     /// Points between the write checks where tests change the filesystem.
     enum Checkpoint: Sendable {
         case beforeCreatingDestination
+        /// The reserved parent is open and verified; the folder does not exist yet.
+        case afterOpeningReservedParent
         case afterCreatingDestination
     }
 
@@ -1227,7 +1262,9 @@ nonisolated struct RepositoryForgeCloneExecutor: Sendable {
     /// Creates the approved folder and checks it again before handing off to Git.
     private func createApprovedFolder(for plan: RepositoryForgeCloneExecutionPlan) throws(RepositoryForgeCloneError) {
         checkpoint(.beforeCreatingDestination)
-        let created = try plan.destination.createFinalFolder()
+        let created = try plan.destination.createFinalFolder(in: plan.reservedDirectory) {
+            checkpoint(.afterOpeningReservedParent)
+        }
         do throws(RepositoryForgeCloneError) {
             checkpoint(.afterCreatingDestination)
             try plan.destination.requireCreatedFinalFolder()
@@ -1235,7 +1272,7 @@ nonisolated struct RepositoryForgeCloneExecutor: Sendable {
             try RepositoryForgeCloneDestination.requireUsableRepositoryEntry(at: plan.repositoryDirectory)
         } catch {
             if created {
-                Self.logger.notice("Left the created clone destination in place after refusing the write")
+                Self.logger.notice("Left the created clone destination in its reserved parent after refusing the write")
             }
             throw error
         }
