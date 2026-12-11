@@ -36,6 +36,10 @@ class ScriptEntrypointTests(unittest.TestCase):
             '#!/bin/bash\n'
             'if [[ "$*" == "-x GitX" ]]; then\n'
             '  [[ -z "${GITX_TEST_PGREP_STATUS:-}" ]] || exit "$GITX_TEST_PGREP_STATUS"\n'
+            '  if [[ -n "${GITX_TEST_PGREP_COUNT_FILE:-}" ]]; then\n'
+            '    echo call >>"$GITX_TEST_PGREP_COUNT_FILE"\n'
+            '    (( $(wc -l <"$GITX_TEST_PGREP_COUNT_FILE") >= GITX_TEST_PGREP_RUNNING_FROM_CALL )) || exit 1\n'
+            '  fi\n'
             '  [[ -n "${GITX_TEST_COMPETING_PIDS:-}" ]] || exit 1\n'
             '  printf "%s\\n" "$GITX_TEST_COMPETING_PIDS"\n'
             '  exit 0\n'
@@ -2089,7 +2093,7 @@ fi
         self.assertEqual(list(temporary_root.iterdir()), [])
 
     def assert_refused_launch_keeps_saved_state(self, arguments: list[str], environment_override: dict[str, str],
-                                                reason: str) -> None:
+                                                reason: str, *, build: bool = False) -> None:
         bundle_identifier = "me.haroldmartin.HalfDark.Tests"
         script, repository, probe = self.install_saved_state_launch_fixture(bundle_identifier)
         saved_state = self.user_temporary_directory / f"{bundle_identifier}.savedState"
@@ -2099,8 +2103,12 @@ fi
         temporary_root.mkdir()
 
         # Without --no-build, the guard needs a toolchain, and a request that
-        # reached the build would fail there: this fixture has no xcodebuild.sh.
+        # reached the build would fail there unless the fixture can build.
         self.install_mock_xcodebuild(self.root / "Products")
+        if build:
+            builder = self.scripts / "xcodebuild.sh"
+            builder.write_text("#!/bin/bash\nexit 0\n")
+            builder.chmod(0o755)
         result = subprocess.run(
             [script, *[str(repository) if argument == "{repository}" else argument for argument in arguments]],
             capture_output=True, text=True, timeout=30,
@@ -2109,7 +2117,7 @@ fi
 
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn(reason, result.stderr)
-        self.assertNotIn("Building GitX", result.stdout)
+        (self.assertIn if build else self.assertNotIn)("Building GitX", result.stdout)
         self.assertNotIn("Cleared saved window state", result.stdout)
         self.assertEqual((saved_state / "windows.plist").read_text(), "previous run\n")
         self.assertFalse(probe.exists(), "GitX launched after a refused request")
@@ -2120,8 +2128,18 @@ fi
         # A failed search proves nothing about other instances, so it cannot
         # authorize clearing their saved state or a second instance.
         self.assert_refused_launch_keeps_saved_state(
-            ["--no-build", "--repo", "{repository}"], {"GITX_TEST_PGREP_STATUS": "3"},
+            ["--repo", "{repository}"], {"GITX_TEST_PGREP_STATUS": "3"},
             "process search failed with status 3")
+
+    def test_run_app_searches_again_after_the_build_before_clearing_saved_state(self) -> None:
+        # A build can take minutes, and GitX can be started meanwhile.
+        calls = self.root / "pgrep-calls"
+        self.assert_refused_launch_keeps_saved_state(
+            ["--repo", "{repository}"],
+            {"GITX_TEST_PGREP_COUNT_FILE": str(calls), "GITX_TEST_PGREP_RUNNING_FROM_CALL": "2",
+             "GITX_TEST_COMPETING_PIDS": "4242"},
+            "GitX is already running (pid(s): 4242", build=True)
+        self.assertEqual(calls.read_text().splitlines(), ["call", "call"])
 
     def test_run_app_validates_the_repository_before_building_or_clearing_saved_state(self) -> None:
         self.assert_refused_launch_keeps_saved_state(
@@ -2306,6 +2324,29 @@ fi
         stopped = subprocess.run([script, "--stop"], capture_output=True, text=True, env=self.environment, timeout=10)
         self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
         self.assertFalse(any(path.exists() for path in records.values()))
+
+    def test_run_app_stop_searches_for_the_log_stream_a_cut_short_session_record_omits(self) -> None:
+        # Before records were published atomically, a launcher interrupted
+        # between its app_pid and log_pid lines left only the first.
+        script = self.install_script("run_app.sh")
+        records = self.root / "build/Logs/run-app"
+        records.mkdir(parents=True, exist_ok=True)
+        session = records / "session.txt"
+        exited = subprocess.Popen(["/usr/bin/true"])
+        exited.wait()
+        session.write_text(f"app_pid={exited.pid}\n")
+
+        refused = subprocess.run([script, "--stop"], capture_output=True, text=True, timeout=10,
+                                 env=self.environment | {"GITX_TEST_COMPETING_LOG_PIDS": "4343"})
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn("names no log_pid", refused.stderr)
+        self.assertEqual(refused.stderr.count("names no log_pid"), 1, refused.stderr)
+        self.assertIn("4343", refused.stderr)
+        self.assertTrue(session.is_file())
+
+        stopped = subprocess.run([script, "--stop"], capture_output=True, text=True, env=self.environment, timeout=10)
+        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        self.assertFalse(session.exists())
 
     def test_run_app_never_publishes_a_partial_process_record(self) -> None:
         script = self.install_script("run_app.sh")

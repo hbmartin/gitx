@@ -223,14 +223,28 @@ session_record_is_readable() {
 	[[ -f "$session_file" && ! -L "$session_file" ]] && grep -Eq '^app_pid=[0-9]+$' "$session_file" 2>/dev/null
 }
 
+# Set once a record without its log_pid line has been checked system-wide.
+missing_log_pid_absent=
+
 # An unreadable session record proves nothing; stop_session then requires the
 # system-wide absence check instead.
 recorded_process_is_absent() {
 	local key=$1 pid
 	session_record_is_readable || return 0
 	if ! pid=$(awk -F= -v wanted="$key" '$1 == wanted { print $2; found = 1; exit } END { if (!found) exit 1 }' "$session_file"); then
-		# A readable record always has app_pid, so only log_pid can be absent.
-		return 0
+		# A readable record always names app_pid. Records written before they
+		# were published atomically could stop before their log_pid line; such
+		# a record names no log stream, so prove none is running anywhere.
+		if [[ -z "$missing_log_pid_absent" ]]; then
+			if unrecorded_process_absent log; then
+				missing_log_pid_absent=1
+			else
+				missing_log_pid_absent=0
+				echo "Cannot verify the log stream: $session_file names no log_pid, and a search found ${unverified_processes##*; }." >&2
+			fi
+		fi
+		(( missing_log_pid_absent ))
+		return
 	fi
 	if [[ ! "$pid" =~ ^[0-9]+$ ]]; then
 		echo "Cannot verify malformed $key in $session_file." >&2
@@ -441,6 +455,29 @@ apply_git_environment() {
 	fi
 }
 
+# Peekaboo resolves targets by bundle identifier, so a second GitX process makes
+# window lookups ambiguous and `see` returns an empty element list even when the
+# correct window id is supplied. Leftover debug instances are the usual cause,
+# and launching alongside one produces a session that cannot be observed, so
+# this refuses rather than warns.
+# A failed search proves nothing, so it cannot authorize a build, a launch, or
+# clearing the saved window state.
+require_no_other_gitx() {
+	local existing existing_status
+	existing=$(pgrep -x GitX 2>/dev/null)
+	existing_status=$?
+	if (( existing_status == 0 )); then
+		echo "GitX is already running (pid(s): $(echo "$existing" | tr '\n' ' '))." >&2
+		echo "A second instance makes UI observation report an empty element list." >&2
+		echo "Quit it first (or: kill $(echo "$existing" | head -1)), then re-run." >&2
+		exit 2
+	elif (( existing_status != 1 )); then
+		echo "Cannot verify that no other GitX is running (process search failed with status $existing_status)." >&2
+		echo "Saved window state was left in place; re-run once process search works." >&2
+		exit 2
+	fi
+}
+
 # Validate the request before it builds, clears saved window state, or
 # allocates scratch, so a request that cannot launch changes nothing.
 if [[ -z "$repository" ]]; then
@@ -455,6 +492,7 @@ elif ! ( apply_git_environment >/dev/null && git -C "$repository" rev-parse --gi
 	echo "Not a git repository: $repository" >&2
 	exit 2
 fi
+require_no_other_gitx
 
 mkdir -p "$session_dir"
 
@@ -487,25 +525,9 @@ bundle_identifier=$(
 )
 bundle_identifier=${bundle_identifier:-me.haroldmartin.HalfDark}
 
-# Peekaboo resolves targets by bundle identifier, so a second GitX process makes
-# window lookups ambiguous and `see` returns an empty element list even when the
-# correct window id is supplied. Leftover debug instances are the usual cause,
-# and launching alongside one produces a session that cannot be observed, so
-# this refuses rather than warns.
-# A failed search proves nothing, so it cannot authorize a launch or clearing
-# the saved window state below.
-existing=$(pgrep -x GitX 2>/dev/null)
-existing_status=$?
-if (( existing_status == 0 )); then
-	echo "GitX is already running (pid(s): $(echo "$existing" | tr '\n' ' '))." >&2
-	echo "A second instance makes UI observation report an empty element list." >&2
-	echo "Quit it first (or: kill $(echo "$existing" | head -1)), then re-run." >&2
-	exit 2
-elif (( existing_status != 1 )); then
-	echo "Cannot verify that no other GitX is running (process search failed with status $existing_status)." >&2
-	echo "Saved window state was left in place; re-run once process search works." >&2
-	exit 2
-fi
+# A build can take minutes and GitX can be started meanwhile, so search again
+# just before clearing the saved window state.
+require_no_other_gitx
 
 # -ApplePersistenceIgnoreState redirects saved window state into
 # NSTemporaryDirectory() rather than disabling it, and AppKit restores windows
