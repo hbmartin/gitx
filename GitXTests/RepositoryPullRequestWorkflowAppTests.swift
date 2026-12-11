@@ -1091,6 +1091,38 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
         XCTAssertEqual(runner.commands.count, 1)
     }
 
+    func testCloneExecutorReportsAParentItCannotSearchAsUnavailable() async throws {
+        let fixture = try PullRequestAppFixture()
+        let request = try ForgeCloneRequest(accountID: fixture.accountID, repository: fixture.repository, relationship: .owned, transport: .https)
+        let files = FileManager.default
+        let root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitX Clone Unsearchable Parent \(UUID())", isDirectory: true)
+        let parent = root.appendingPathComponent("Locked", isDirectory: true)
+        try files.createDirectory(at: parent, withIntermediateDirectories: true)
+        defer {
+            try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path)
+            try? files.removeItem(at: root)
+        }
+        let choice = try GitX.RepositoryForgeCloneChoice(request: request, destinationDirectory: parent.appendingPathComponent("New", isDirectory: true))
+        let plan = try await GitX.RepositoryForgeCloneDestinationProbe.live.recheck(choice.approvingDestinationCreation())
+        let runner = RecordingPullRequestGitRunner(head: fixture.headCommit.value)
+        let executor = GitX.RepositoryForgeCloneExecutor(runner: runner) { checkpoint in
+            guard checkpoint == .beforeCreatingDestination else { return }
+            // Its identity is still readable, but nothing inside it can be reached.
+            do {
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: parent.path)
+            } catch {
+                XCTFail("Could not lock the parent: \(error)")
+            }
+        }
+
+        XCTAssertThrowsError(try executor.clone(plan)) {
+            XCTAssertEqual($0 as? GitX.RepositoryForgeCloneError, .destinationUnavailable)
+        }
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path)
+        XCTAssertTrue(try files.contentsOfDirectory(atPath: parent.path).isEmpty)
+        XCTAssertTrue(runner.commands.isEmpty)
+    }
+
     func testCloneExecutorRefusesWhenTheApprovedFoldersParentDisappearsBeforeCreation() async throws {
         let fixture = try PullRequestAppFixture()
         let request = try ForgeCloneRequest(accountID: fixture.accountID, repository: fixture.repository, relationship: .owned, transport: .https)

@@ -647,13 +647,11 @@ nonisolated struct RepositoryForgeCloneDestination: Hashable, Sendable {
         }
         defer { Darwin.close(parent) }
         var metadata = stat()
-        guard fstat(parent, &metadata) == 0 else {
-            let code = errno
-            Self.logger.notice("Clone destination parent identity lookup failed errno=\(code, privacy: .public)")
-            throw .destinationUnavailable
-        }
-        guard RepositoryForgeCloneWriteKey.Directory(device: metadata.st_dev, inode: metadata.st_ino) == reserved else {
-            Self.logger.notice("Refused clone write because the approved folder's parent now resolves to another folder")
+        // A handle whose identity cannot be read cannot be confirmed as the reserved parent either.
+        guard fstat(parent, &metadata) == 0,
+              RepositoryForgeCloneWriteKey.Directory(device: metadata.st_dev, inode: metadata.st_ino) == reserved
+        else {
+            Self.logger.notice("Refused clone write because the approved folder's parent is no longer the reserved folder")
             throw .destinationNoLongerAvailable
         }
         afterOpeningParent()

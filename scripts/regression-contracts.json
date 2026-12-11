@@ -4728,6 +4728,12 @@
         },
         {
           "source": "GitXTests/RepositoryPullRequestWorkflowAppTests.swift",
+          "identifier": "GitXTests/RepositoryPullRequestWorkflowAppTests/testCloneExecutorReportsAParentItCannotSearchAsUnavailable",
+          "role": "failure",
+          "oracle": "Remove search permission from the approved folder's parent after the last check. Require an unavailable destination error, no folder and no Git call."
+        },
+        {
+          "source": "GitXTests/RepositoryPullRequestWorkflowAppTests.swift",
           "identifier": "GitXTests/RepositoryPullRequestWorkflowAppTests/testCloneExecutorRefusesWhenTheApprovedFoldersParentDisappearsBeforeCreation",
           "role": "boundary",
           "oracle": "Remove the approved folder's parent after the last check. Require an unavailable destination error, no folder and no Git call."
