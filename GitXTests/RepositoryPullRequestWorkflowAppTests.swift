@@ -1068,6 +1068,29 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
         XCTAssertTrue(runner.commands.isEmpty)
     }
 
+    func testCloneExecutorCreatesTheApprovedFolderInAParentItCannotList() async throws {
+        let fixture = try PullRequestAppFixture()
+        let request = try ForgeCloneRequest(accountID: fixture.accountID, repository: fixture.repository, relationship: .owned, transport: .https)
+        let files = FileManager.default
+        let root = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitX Clone Unlistable Parent \(UUID())", isDirectory: true)
+        let parent = root.appendingPathComponent("Drop Box", isDirectory: true)
+        try files.createDirectory(at: parent, withIntermediateDirectories: true)
+        defer {
+            try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path)
+            try? files.removeItem(at: root)
+        }
+        // The parent allows creating and entering folders, but not listing them.
+        try files.setAttributes([.posixPermissions: 0o300], ofItemAtPath: parent.path)
+        let choice = try GitX.RepositoryForgeCloneChoice(request: request, destinationDirectory: parent.appendingPathComponent("New", isDirectory: true))
+        let plan = try await GitX.RepositoryForgeCloneDestinationProbe.live.recheck(choice.approvingDestinationCreation())
+        let runner = RecordingPullRequestGitRunner(head: fixture.headCommit.value)
+
+        _ = try GitX.RepositoryForgeCloneExecutor(runner: runner).clone(plan)
+
+        XCTAssertTrue(files.fileExists(atPath: parent.appendingPathComponent("New", isDirectory: true).path))
+        XCTAssertEqual(runner.commands.count, 1)
+    }
+
     func testCloneExecutorRefusesWhenTheApprovedFoldersParentDisappearsBeforeCreation() async throws {
         let fixture = try PullRequestAppFixture()
         let request = try ForgeCloneRequest(accountID: fixture.accountID, repository: fixture.repository, relationship: .owned, transport: .https)
