@@ -416,6 +416,42 @@ if (( stop_only )); then
 	exit 0
 fi
 
+# Preferences stay isolated in either mode. Only explicit existing-repository
+# launches may retain the caller's Git identity, signing, config, and helpers.
+apply_git_environment() {
+	if (( preserve_git_environment )); then
+		echo "Preserving caller Git identity, dates, signing configuration, authentication, and helpers; repository/storage selectors are cleared."
+	else
+		for gitx_git_environment_key in "${!GIT_@}"; do
+			unset "$gitx_git_environment_key"
+		done
+		export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1
+		export GIT_CONFIG_COUNT=3
+		export GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false
+		export GIT_CONFIG_KEY_1=tag.gpgsign GIT_CONFIG_VALUE_1=false
+		export GIT_CONFIG_KEY_2=init.templateDir GIT_CONFIG_VALUE_2=/dev/null
+		export GIT_AUTHOR_NAME="GitX Tests" GIT_AUTHOR_EMAIL="gitx-tests@example.invalid"
+		export GIT_COMMITTER_NAME="GitX Tests" GIT_COMMITTER_EMAIL="gitx-tests@example.invalid"
+		export GCM_INTERACTIVE=never GIT_ASKPASS=/usr/bin/false GIT_TERMINAL_PROMPT=0 LC_ALL=C
+		echo "Using deterministic Git fixture identity and configuration (signing disabled)."
+	fi
+}
+
+# Validate the request before it builds, clears saved window state, or
+# allocates scratch, so a request that cannot launch changes nothing.
+if [[ -z "$repository" ]]; then
+	if [[ -z "$fixture_name" || ! "$fixture_name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+		echo "Invalid fixture name '$fixture_name': use only letters, numbers, dots, underscores, and hyphens, starting with a letter or number." >&2
+		exit 2
+	fi
+# Check with the Git configuration GitX will get. rev-parse accepts what a bare
+# `.git` directory test rejects: linked worktrees and submodules keep a `.git`
+# file, and GitX opens both.
+elif ! ( apply_git_environment >/dev/null && git -C "$repository" rev-parse --git-dir ) >/dev/null 2>&1; then
+	echo "Not a git repository: $repository" >&2
+	exit 2
+fi
+
 mkdir -p "$session_dir"
 
 if (( should_build )); then
@@ -452,11 +488,18 @@ bundle_identifier=${bundle_identifier:-me.haroldmartin.HalfDark}
 # correct window id is supplied. Leftover debug instances are the usual cause,
 # and launching alongside one produces a session that cannot be observed, so
 # this refuses rather than warns.
+# A failed search proves nothing, so it cannot authorize a launch or clearing
+# the saved window state below.
 existing=$(pgrep -x GitX 2>/dev/null)
-if [[ -n "$existing" ]]; then
+existing_status=$?
+if (( existing_status == 0 )); then
 	echo "GitX is already running (pid(s): $(echo "$existing" | tr '\n' ' '))." >&2
 	echo "A second instance makes UI observation report an empty element list." >&2
 	echo "Quit it first (or: kill $(echo "$existing" | head -1)), then re-run." >&2
+	exit 2
+elif (( existing_status != 1 )); then
+	echo "Cannot verify that no other GitX is running (process search failed with status $existing_status)." >&2
+	echo "Saved window state was left in place; re-run once process search works." >&2
 	exit 2
 fi
 
@@ -465,7 +508,7 @@ fi
 # from it on the next launch. On macOS that directory is the per-user confstr
 # temporary directory: it ignores the TMPDIR given to the app, so the state
 # outlives each run's scratch and would reopen a fixture that no longer exists.
-# No GitX is running at this point, so nothing else can be using it.
+# The search above proved no GitX is running, so nothing else can be using it.
 clear_saved_window_state() {
 	local user_temporary_directory saved_state
 	if [[ ! "$bundle_identifier" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]]; then
@@ -498,24 +541,7 @@ if (( reset_tcc )); then
 	echo "Reset TCC decisions for $bundle_identifier."
 fi
 
-# Preferences stay isolated in either mode. Only explicit existing-repository
-# launches may retain the caller's Git identity, signing, config, and helpers.
-if (( preserve_git_environment )); then
-	echo "Preserving caller Git identity, dates, signing configuration, authentication, and helpers; repository/storage selectors are cleared."
-else
-	for gitx_git_environment_key in "${!GIT_@}"; do
-		unset "$gitx_git_environment_key"
-	done
-	export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1
-	export GIT_CONFIG_COUNT=3
-	export GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false
-	export GIT_CONFIG_KEY_1=tag.gpgsign GIT_CONFIG_VALUE_1=false
-	export GIT_CONFIG_KEY_2=init.templateDir GIT_CONFIG_VALUE_2=/dev/null
-	export GIT_AUTHOR_NAME="GitX Tests" GIT_AUTHOR_EMAIL="gitx-tests@example.invalid"
-	export GIT_COMMITTER_NAME="GitX Tests" GIT_COMMITTER_EMAIL="gitx-tests@example.invalid"
-	export GCM_INTERACTIVE=never GIT_ASKPASS=/usr/bin/false GIT_TERMINAL_PROMPT=0 LC_ALL=C
-	echo "Using deterministic Git fixture identity and configuration (signing disabled)."
-fi
+apply_git_environment
 
 make_fixture() {
 	local target=$1
@@ -636,21 +662,13 @@ app_temporary_directory=$isolated_home/Temporary
 mkdir -p -- "$isolated_home/Library/Preferences" "$app_temporary_directory" || exit 1
 
 if [[ -z "$repository" ]]; then
-	if [[ -z "$fixture_name" || ! "$fixture_name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
-		echo "Invalid fixture name '$fixture_name': use only letters, numbers, dots, underscores, and hyphens, starting with a letter or number." >&2
-		exit 2
-	fi
+	# The fixture name was validated with the rest of the request.
 	repository=$isolated_home/Repositories/$fixture_name
 	echo "Creating fixture repository at $repository"
 	if ! make_fixture "$repository"; then
 		echo "Could not create the fixture repository." >&2
 		exit 1
 	fi
-elif ! git -C "$repository" rev-parse --git-dir >/dev/null 2>&1; then
-	# rev-parse accepts what a bare `.git` directory test rejects: linked
-	# worktrees and submodules keep a `.git` file, and GitX opens both.
-	echo "Not a git repository: $repository" >&2
-	exit 2
 fi
 
 environment=(

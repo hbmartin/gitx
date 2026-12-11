@@ -34,6 +34,7 @@ class ScriptEntrypointTests(unittest.TestCase):
         pgrep.write_text(
             '#!/bin/bash\n'
             'if [[ "$*" == "-x GitX" ]]; then\n'
+            '  [[ -z "${GITX_TEST_PGREP_STATUS:-}" ]] || exit "$GITX_TEST_PGREP_STATUS"\n'
             '  [[ -n "${GITX_TEST_COMPETING_PIDS:-}" ]] || exit 1\n'
             '  printf "%s\\n" "$GITX_TEST_COMPETING_PIDS"\n'
             '  exit 0\n'
@@ -2029,6 +2030,48 @@ fi
         self.assertFalse((records / "runtime-scratch.json").exists())
         self.assertEqual(list(temporary_root.iterdir()), [])
 
+    def assert_refused_launch_keeps_saved_state(self, arguments: list[str], environment_override: dict[str, str],
+                                                reason: str) -> None:
+        bundle_identifier = "me.haroldmartin.HalfDark.Tests"
+        script, repository, probe = self.install_saved_state_launch_fixture(bundle_identifier)
+        saved_state = self.user_temporary_directory / f"{bundle_identifier}.savedState"
+        saved_state.mkdir()
+        (saved_state / "windows.plist").write_text("previous run\n")
+        temporary_root = self.root / "runtime-tmp"
+        temporary_root.mkdir()
+
+        # Without --no-build, the guard needs a toolchain, and a request that
+        # reached the build would fail there: this fixture has no xcodebuild.sh.
+        self.install_mock_xcodebuild(self.root / "Products")
+        result = subprocess.run(
+            [script, *[str(repository) if argument == "{repository}" else argument for argument in arguments]],
+            capture_output=True, text=True, timeout=30,
+            env=self.environment | {"TMPDIR": str(temporary_root)} | environment_override,
+        )
+
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn(reason, result.stderr)
+        self.assertNotIn("Building GitX", result.stdout)
+        self.assertNotIn("Cleared saved window state", result.stdout)
+        self.assertEqual((saved_state / "windows.plist").read_text(), "previous run\n")
+        self.assertFalse(probe.exists(), "GitX launched after a refused request")
+        self.assertFalse((self.root / "build/Logs/run-app/runtime-scratch.json").exists())
+        self.assertEqual(list(temporary_root.iterdir()), [])
+
+    def test_run_app_refuses_launch_when_the_process_search_fails(self) -> None:
+        # A failed search proves nothing about other instances, so it cannot
+        # authorize clearing their saved state or a second instance.
+        self.assert_refused_launch_keeps_saved_state(
+            ["--no-build", "--repo", "{repository}"], {"GITX_TEST_PGREP_STATUS": "3"},
+            "process search failed with status 3")
+
+    def test_run_app_validates_the_repository_before_building_or_clearing_saved_state(self) -> None:
+        self.assert_refused_launch_keeps_saved_state(
+            ["--repo", str(self.root / "not-a-repository")], {}, "Not a git repository")
+
+    def test_run_app_validates_the_fixture_name_before_building_or_clearing_saved_state(self) -> None:
+        self.assert_refused_launch_keeps_saved_state(["--fixture", "../escape"], {}, "Invalid fixture name")
+
     def test_run_app_refuses_launch_without_the_per_user_temporary_directory(self) -> None:
         self.assert_saved_state_failure_refuses_launch(
             "me.haroldmartin.HalfDark.Tests", {"GITX_TEST_GETCONF_FAIL": "1"}, "per-user temporary directory")
@@ -2084,6 +2127,19 @@ fi
         self.assertTrue(record.is_file())
 
         stopped = subprocess.run([script, "--stop"], capture_output=True, text=True, env=environment, timeout=10)
+        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        self.assertFalse(home.exists())
+        self.assertFalse(record.exists())
+
+    def test_run_app_stop_retires_log_phase_scratch_while_an_unrelated_gitx_runs(self) -> None:
+        # Before the app phase is armed, this launch started no GitX, so another
+        # GitX cannot be using its scratch. Only the log stream must be gone.
+        script = self.install_script("run_app.sh")
+        home, record, environment = self.arm_runtime_scratch("arm")
+
+        stopped = subprocess.run([script, "--stop"], capture_output=True, text=True, timeout=10,
+                                 env=environment | {"GITX_TEST_COMPETING_PIDS": "4242"})
+
         self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
         self.assertFalse(home.exists())
         self.assertFalse(record.exists())
