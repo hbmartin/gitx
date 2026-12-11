@@ -1998,6 +1998,33 @@ os.read(int(sys.argv[1]), 1)
             self.assertEqual(manifest['outputCapture']['capturedBytes'], output.stat().st_size)
             self.assertEqual(json.loads(output.with_name(output.name + '.capture.json').read_text()), manifest['outputCapture'])
 
+    def test_blocked_stdout_cannot_disable_the_watchdog_or_receive_its_diagnostic(self):
+        with tempfile.TemporaryDirectory() as directory:
+            diagnostics = pathlib.Path(directory) / 'diagnostics'
+            manifest = diagnostics / 'diagnostic-owner.json'
+            payload = b'x' * (1024 * 1024)
+            command = f'import os, time; os.write(1, b"x" * {len(payload)}); time.sleep(30)'
+            with subprocess.Popen([sys.executable, str(ROOT / 'scripts/workflow_session.py'), 'run', '--timeout', '0.5',
+                                   '--diagnostics', str(diagnostics), '--', sys.executable, '-c', command],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+                try:
+                    # Read nothing until the watchdog has fired, as a stalled consumer would.
+                    deadline = time.monotonic() + 10
+                    status = {}
+                    while time.monotonic() < deadline and status.get('status') != 'failed':
+                        time.sleep(0.05)
+                        with contextlib.suppress(OSError, ValueError):
+                            status = json.loads(manifest.read_text())
+                    self.assertEqual(status.get('category'), 'command-timeout', 'The watchdog stalled behind stdout')
+                    stdout, stderr = process.communicate(timeout=20)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.communicate()
+            self.assertEqual(process.returncode, 124, stderr)
+            self.assertEqual(stdout, payload, 'Relayed output must stay complete and free of diagnostics')
+            self.assertIn(b'Verification blocker: command-timeout', stderr)
+
     def test_captured_output_retains_watchdog_failure_and_rejects_symlink_logs(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)

@@ -1063,8 +1063,19 @@ case "$command" in
 					suite_arguments+=(-test-enumeration-output-path -)
 				fi
 				if [[ "${suite_arguments[$enumeration_output_index]}" == - ]]; then
-					# Keep the listing separate from the bounded console mirror.
-					listing="$results/raw-enumeration.json"
+					# Keep the listing separate from the bounded console mirror,
+					# named for its format: Xcode lists text unless asked for JSON.
+					listing_extension=txt
+					for ((index=0; index + 1 < ${#suite_arguments[@]}; index++)); do
+						if [[ "${suite_arguments[$index]}" == -test-enumeration-format ]]; then
+							if [[ "${suite_arguments[$((index + 1))]}" == json ]]; then
+								listing_extension=json
+							else
+								listing_extension=txt
+							fi
+						fi
+					done
+					listing="$results/raw-enumeration.$listing_extension"
 					suite_arguments[enumeration_output_index]=$listing
 				fi
 				run_step enumerate:raw "$logs/raw-enumeration.log" "$result_path" \

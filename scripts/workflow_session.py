@@ -8,6 +8,7 @@ lock descriptors never escape into external tools or their persistent daemons.
 from __future__ import annotations
 
 import argparse
+import atexit
 import contextlib
 import copy
 import ctypes
@@ -1656,6 +1657,87 @@ class CapturedConsole:
                 "flushError": flush_error, "closeError": close_error,
                 "consoleComplete": not self.worker.is_alive() and self.mirrored_bytes == self.captured_bytes}
 
+
+
+class ConsoleRelay:
+    """Relay command output to stdout without ever blocking the supervisor.
+
+    Output is spooled to an unlinked file and one daemon thread writes it to
+    stdout, so a reader that stops reading cannot hold up the watchdog,
+    interruption or process cleanup. Nothing is dropped: callers drain once
+    they hold no shared resources, and process exit drains as a backstop.
+    """
+
+    def __init__(self, spool_directory):
+        descriptor, name = tempfile.mkstemp(prefix=".console-relay-", dir=spool_directory)
+        os.unlink(name)
+        self.spool = descriptor
+        self.console = sys.stdout.fileno()
+        self.condition = threading.Condition()
+        self.spooled = 0
+        self.mirrored = 0
+        self.console_error = None
+        self.worker = threading.Thread(target=self.mirror, daemon=True, name="verification-relay")
+        self.worker.start()
+
+    def write(self, data):
+        with self.condition:
+            if self.console_error is not None:
+                return  # The reader is gone; there is nowhere left to deliver output.
+            view = memoryview(data)
+            while view:
+                written = os.pwrite(self.spool, view, self.spooled)
+                self.spooled += written
+                view = view[written:]
+            self.condition.notify_all()
+
+    def mirror(self):
+        while True:
+            with self.condition:
+                while self.mirrored == self.spooled:
+                    if self.spooled:
+                        # Caught up: reclaim the spool before waiting.
+                        os.ftruncate(self.spool, 0)
+                        self.spooled = self.mirrored = 0
+                    self.condition.wait()
+                offset, size = self.mirrored, min(65536, self.spooled - self.mirrored)
+            try:
+                data = os.pread(self.spool, size, offset)
+                written = os.write(self.console, data)
+            except OSError as error:
+                with self.condition:
+                    self.console_error = type(error).__name__
+                    self.condition.notify_all()
+                return
+            with self.condition:
+                self.mirrored += written
+                self.condition.notify_all()
+
+    def drain(self):
+        """Wait until every relayed byte reached stdout or stdout failed."""
+        with self.condition:
+            while self.mirrored != self.spooled and self.console_error is None and self.worker.is_alive():
+                self.condition.wait(timeout=1)
+
+
+CONSOLE_RELAY = None
+CONSOLE_RELAY_LOCK = threading.Lock()
+
+
+def console_relay(spool_directory):
+    """The process's one relay, so output from successive commands stays in order."""
+    global CONSOLE_RELAY
+    with CONSOLE_RELAY_LOCK:
+        if CONSOLE_RELAY is None:
+            CONSOLE_RELAY = ConsoleRelay(spool_directory)
+            atexit.register(CONSOLE_RELAY.drain)
+        return CONSOLE_RELAY
+
+
+def drain_console_relay():
+    """Deliver relayed output. Call only once shared resources are released: the reader sets the pace."""
+    if CONSOLE_RELAY is not None:
+        CONSOLE_RELAY.drain()
 
 
 def test_output_started(data):
@@ -3717,6 +3799,13 @@ def supervise_command(command, timeout, startup_timeout, desktop, directory, env
             atomic_json(manifest, ownership)
             output_log = output_log or directory / 'command.log'
         capture = CapturedConsole(output_log) if output_log else None
+        relay = None
+        if capture is None and sys.stdout is sys.__stdout__:
+            # Only the process's own stdout can have a reader that stops
+            # reading. An in-process caller that redirected stdout into its own
+            # file (benchmark logs) keeps synchronous writes to that file.
+            relay = console_relay(directory)
+            sys.stdout.flush()  # Earlier prints precede the command's relayed output.
         if native_diagnostics:
             native_diagnostics.output = capture.write
         if interruption[0]:
@@ -3791,6 +3880,8 @@ def supervise_command(command, timeout, startup_timeout, desktop, directory, env
                     except OSError:
                         category = "output-capture-failed"
                         break
+                elif relay is not None:
+                    relay.write(data)
                 else:
                     sys.stdout.buffer.write(data)
                     sys.stdout.buffer.flush()
@@ -3822,7 +3913,9 @@ def supervise_command(command, timeout, startup_timeout, desktop, directory, env
                 with contextlib.suppress(OSError):
                     capture.write(message.encode())
             else:
-                print(message, end='', flush=True)
+                # Keep relayed stdout byte for byte: it can be a test listing.
+                # A caller's own redirected log keeps the blocker beside the output.
+                print(message, end='', file=sys.stderr if relay is not None else sys.stdout, flush=True)
             # Diagnostic collection can outlast a natural command failure. Sample
             # again before any owned process receives a termination signal.
             exited_before_stop = child.poll()
@@ -4262,6 +4355,10 @@ def main():
             print(f"Verification blocker: {category}.", file=sys.stderr)
         print(error, file=sys.stderr)
         return 2
+    finally:
+        # Every command has released its leases and scratch by now, so a slow
+        # reader of relayed output delays only this process.
+        drain_console_relay()
 
 
 if __name__ == "__main__":

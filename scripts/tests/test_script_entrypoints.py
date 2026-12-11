@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -322,6 +323,59 @@ fi
         self.assertTrue(pathlib.Path(fallback).is_relative_to(self.root / "Caches/GitX/Verification"))
         for scratch in ("Caches/GitX/tmp", "Caches/GitX/TestScratch"):
             self.assertEqual(list((self.root / scratch).glob("v.*")), [], scratch)
+
+    def test_raw_enumeration_names_its_retained_listing_by_format(self):
+        script = self.install_script("xcodebuild.sh")
+        self.install_mock_xcodebuild(self.root / "Products")
+        self.enable_storage_profile(self.root)
+        for run_id, format_arguments, extension in (("listing-default", [], "txt"),
+                                                    ("listing-text", ["-test-enumeration-format=text"], "txt"),
+                                                    ("listing-json", ["-test-enumeration-format", "json"], "json")):
+            with self.subTest(format_arguments=format_arguments):
+                result = subprocess.run(
+                    [script, "--run-id", run_id, "raw", "--", "test-without-building", "-testPlan", "GitX",
+                     "-enumerate-tests", *format_arguments, "-test-enumeration-output-path", "-"],
+                    cwd=self.root.parent, env=self.environment | {"MOCK_ENUMERATION_EXIT": "0"},
+                    capture_output=True, timeout=20,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                listing, = (self.root / "artifacts/verification" / run_id / "Results").glob("raw-enumeration.*")
+                self.assertEqual(listing.name, f"raw-enumeration.{extension}")
+                self.assertEqual(listing.read_bytes(), result.stdout)
+
+    def test_raw_enumeration_releases_build_leases_before_relaying_its_listing(self):
+        script = self.install_script("xcodebuild.sh")
+        self.install_mock_xcodebuild(self.root / "Products")
+        self.enable_storage_profile(self.root)
+        arguments = ["raw", "--", "test-without-building", "-testPlan", "GitX", "-enumerate-tests",
+                     "-test-enumeration-format", "json", "-test-enumeration-output-path"]
+        # Larger than a pipe buffer, so an unread stdout stalls the relay.
+        environment = self.environment | {"MOCK_ENUMERATION_EXIT": "0", "MOCK_ENUMERATION_PADDING": str(256 * 1024)}
+        receipt = self.root / "artifacts/verification/Coordination/stalled-listing.json"
+        with subprocess.Popen([script, "--run-id", "stalled-listing", *arguments, "-"], cwd=self.root.parent,
+                              env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as stalled:
+            try:
+                deadline = time.monotonic() + 30
+                state = {}
+                while time.monotonic() < deadline and state.get("status") != "passed":
+                    time.sleep(0.05)
+                    with contextlib.suppress(OSError, ValueError):
+                        state = json.loads(receipt.read_text())
+                self.assertEqual(state.get("status"), "passed", "The listing run stalled behind its unread stdout")
+                # The same DerivedData and package leases are free while the listing still waits for a reader.
+                second = subprocess.run([script, "--run-id", "second-listing", *arguments, str(self.root / "second.json")],
+                                        cwd=self.root.parent, capture_output=True, text=True, timeout=30,
+                                        env=environment | {"GITX_RESOURCE_WAIT_SECONDS": "5"})
+                self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+                stdout, stderr = stalled.communicate(timeout=30)
+            finally:
+                if stalled.poll() is None:
+                    stalled.kill()
+                    stalled.communicate()
+        self.assertEqual(stalled.returncode, 0, stderr)
+        listing, = (self.root / "artifacts/verification/stalled-listing/Results").glob("raw-enumeration.*")
+        self.assertEqual(listing.read_bytes(), stdout)
+        self.assertNotIn(b"Verification blocker", stdout)
 
     def test_raw_enumeration_skips_native_test_preflight(self):
         script = self.install_script("xcodebuild.sh")
@@ -829,6 +883,10 @@ if [[ " $* " == *" -enumerate-tests "* ]]; then
     done
     if [[ "$MOCK_ENUMERATION_EXIT" != 0 ]]; then exit "$MOCK_ENUMERATION_EXIT"; fi
     payload='{"tests":["GitXTests/SelectedTests/testChosen"]}'
+    if [[ -n "${MOCK_ENUMERATION_PADDING:-}" ]]; then
+        padding=$(printf '%*s' "$MOCK_ENUMERATION_PADDING" '' | tr ' ' x)
+        payload='{"tests":["GitXTests/SelectedTests/testChosen"],"padding":"'"$padding"'"}'
+    fi
     if [[ "$output" == "-" ]]; then
         printf '%s\n' "$payload"
     else

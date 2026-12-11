@@ -704,6 +704,8 @@ def verify(args):
                     status = session.supervise(actual, timeout=args.timeout, directory=directory / "Diagnostics" / name,
                                                env=stage_env | env | {"GITX_RESOURCE_LEASES": stage_env.get("GITX_RESOURCE_LEASES", "{}"),
                                                                       "GITX_SESSION_ID": child_id}, pass_fds=proof.descriptors())
+                    # Keep this check's output ahead of the workflow's next report.
+                    session.drain_console_relay()
                     status, step = record_check(root, path, payload, name, command, current, selection["toolchain"],
                                                 reason, child_id, step_started, status)
                     if status:

@@ -835,6 +835,8 @@ def command_swiftlint_profile(arguments: argparse.Namespace) -> int:
         try:
             status = session.supervise(command, directory=output / "Diagnostics", env=leases.environment(), cwd=ROOT)
         finally:
+            # Keep the benchmark's output ahead of its report.
+            session.drain_console_relay()
             for path in ROOT.iterdir():
                 match = patterns.fullmatch(path.name)
                 if not match:
