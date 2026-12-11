@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -34,6 +35,7 @@ class ScriptEntrypointTests(unittest.TestCase):
         pgrep.write_text(
             '#!/bin/bash\n'
             'if [[ "$*" == "-x GitX" ]]; then\n'
+            '  [[ -z "${GITX_TEST_PGREP_STATUS:-}" ]] || exit "$GITX_TEST_PGREP_STATUS"\n'
             '  [[ -n "${GITX_TEST_COMPETING_PIDS:-}" ]] || exit 1\n'
             '  printf "%s\\n" "$GITX_TEST_COMPETING_PIDS"\n'
             '  exit 0\n'
@@ -321,6 +323,59 @@ fi
         self.assertTrue(pathlib.Path(fallback).is_relative_to(self.root / "Caches/GitX/Verification"))
         for scratch in ("Caches/GitX/tmp", "Caches/GitX/TestScratch"):
             self.assertEqual(list((self.root / scratch).glob("v.*")), [], scratch)
+
+    def test_raw_enumeration_names_its_retained_listing_by_format(self):
+        script = self.install_script("xcodebuild.sh")
+        self.install_mock_xcodebuild(self.root / "Products")
+        self.enable_storage_profile(self.root)
+        for run_id, format_arguments, extension in (("listing-default", [], "txt"),
+                                                    ("listing-text", ["-test-enumeration-format=text"], "txt"),
+                                                    ("listing-json", ["-test-enumeration-format", "json"], "json")):
+            with self.subTest(format_arguments=format_arguments):
+                result = subprocess.run(
+                    [script, "--run-id", run_id, "raw", "--", "test-without-building", "-testPlan", "GitX",
+                     "-enumerate-tests", *format_arguments, "-test-enumeration-output-path", "-"],
+                    cwd=self.root.parent, env=self.environment | {"MOCK_ENUMERATION_EXIT": "0"},
+                    capture_output=True, timeout=20,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                listing, = (self.root / "artifacts/verification" / run_id / "Results").glob("raw-enumeration.*")
+                self.assertEqual(listing.name, f"raw-enumeration.{extension}")
+                self.assertEqual(listing.read_bytes(), result.stdout)
+
+    def test_raw_enumeration_releases_build_leases_before_relaying_its_listing(self):
+        script = self.install_script("xcodebuild.sh")
+        self.install_mock_xcodebuild(self.root / "Products")
+        self.enable_storage_profile(self.root)
+        arguments = ["raw", "--", "test-without-building", "-testPlan", "GitX", "-enumerate-tests",
+                     "-test-enumeration-format", "json", "-test-enumeration-output-path"]
+        # Larger than a pipe buffer, so an unread stdout stalls the relay.
+        environment = self.environment | {"MOCK_ENUMERATION_EXIT": "0", "MOCK_ENUMERATION_PADDING": str(256 * 1024)}
+        receipt = self.root / "artifacts/verification/Coordination/stalled-listing.json"
+        with subprocess.Popen([script, "--run-id", "stalled-listing", *arguments, "-"], cwd=self.root.parent,
+                              env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as stalled:
+            try:
+                deadline = time.monotonic() + 30
+                state = {}
+                while time.monotonic() < deadline and state.get("status") != "passed":
+                    time.sleep(0.05)
+                    with contextlib.suppress(OSError, ValueError):
+                        state = json.loads(receipt.read_text())
+                self.assertEqual(state.get("status"), "passed", "The listing run stalled behind its unread stdout")
+                # The same DerivedData and package leases are free while the listing still waits for a reader.
+                second = subprocess.run([script, "--run-id", "second-listing", *arguments, str(self.root / "second.json")],
+                                        cwd=self.root.parent, capture_output=True, text=True, timeout=30,
+                                        env=environment | {"GITX_RESOURCE_WAIT_SECONDS": "5"})
+                self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+                stdout, stderr = stalled.communicate(timeout=30)
+            finally:
+                if stalled.poll() is None:
+                    stalled.kill()
+                    stalled.communicate()
+        self.assertEqual(stalled.returncode, 0, stderr)
+        listing, = (self.root / "artifacts/verification/stalled-listing/Results").glob("raw-enumeration.*")
+        self.assertEqual(listing.read_bytes(), stdout)
+        self.assertNotIn(b"Verification blocker", stdout)
 
     def test_raw_enumeration_skips_native_test_preflight(self):
         script = self.install_script("xcodebuild.sh")
@@ -828,6 +883,10 @@ if [[ " $* " == *" -enumerate-tests "* ]]; then
     done
     if [[ "$MOCK_ENUMERATION_EXIT" != 0 ]]; then exit "$MOCK_ENUMERATION_EXIT"; fi
     payload='{"tests":["GitXTests/SelectedTests/testChosen"]}'
+    if [[ -n "${MOCK_ENUMERATION_PADDING:-}" ]]; then
+        padding=$(printf '%*s' "$MOCK_ENUMERATION_PADDING" '' | tr ' ' x)
+        payload='{"tests":["GitXTests/SelectedTests/testChosen"],"padding":"'"$padding"'"}'
+    fi
     if [[ "$output" == "-" ]]; then
         printf '%s\n' "$payload"
     else
@@ -1923,8 +1982,10 @@ fi
     def test_run_app_retries_retirement_with_only_a_log_record(self) -> None:
         script = self.install_script("run_app.sh")
         scratch = [sys.executable, self.scripts / "workflow_session.py", "runtime-scratch"]
+        # A new session gives the record a process group that is empty once
+        # create exits, as an interrupted launcher's group is after recovery.
         created = subprocess.run([*scratch, "create"], check=True, capture_output=True, text=True,
-                                 env=self.environment)
+                                 env=self.environment, start_new_session=True)
         home = pathlib.Path(created.stdout.strip())
         subprocess.run([*scratch, "arm"], check=True, env=self.environment)
         records = self.root / "build/Logs/run-app"
@@ -2027,6 +2088,48 @@ fi
         self.assertFalse((records / "runtime-scratch.json").exists())
         self.assertEqual(list(temporary_root.iterdir()), [])
 
+    def assert_refused_launch_keeps_saved_state(self, arguments: list[str], environment_override: dict[str, str],
+                                                reason: str) -> None:
+        bundle_identifier = "me.haroldmartin.HalfDark.Tests"
+        script, repository, probe = self.install_saved_state_launch_fixture(bundle_identifier)
+        saved_state = self.user_temporary_directory / f"{bundle_identifier}.savedState"
+        saved_state.mkdir()
+        (saved_state / "windows.plist").write_text("previous run\n")
+        temporary_root = self.root / "runtime-tmp"
+        temporary_root.mkdir()
+
+        # Without --no-build, the guard needs a toolchain, and a request that
+        # reached the build would fail there: this fixture has no xcodebuild.sh.
+        self.install_mock_xcodebuild(self.root / "Products")
+        result = subprocess.run(
+            [script, *[str(repository) if argument == "{repository}" else argument for argument in arguments]],
+            capture_output=True, text=True, timeout=30,
+            env=self.environment | {"TMPDIR": str(temporary_root)} | environment_override,
+        )
+
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn(reason, result.stderr)
+        self.assertNotIn("Building GitX", result.stdout)
+        self.assertNotIn("Cleared saved window state", result.stdout)
+        self.assertEqual((saved_state / "windows.plist").read_text(), "previous run\n")
+        self.assertFalse(probe.exists(), "GitX launched after a refused request")
+        self.assertFalse((self.root / "build/Logs/run-app/runtime-scratch.json").exists())
+        self.assertEqual(list(temporary_root.iterdir()), [])
+
+    def test_run_app_refuses_launch_when_the_process_search_fails(self) -> None:
+        # A failed search proves nothing about other instances, so it cannot
+        # authorize clearing their saved state or a second instance.
+        self.assert_refused_launch_keeps_saved_state(
+            ["--no-build", "--repo", "{repository}"], {"GITX_TEST_PGREP_STATUS": "3"},
+            "process search failed with status 3")
+
+    def test_run_app_validates_the_repository_before_building_or_clearing_saved_state(self) -> None:
+        self.assert_refused_launch_keeps_saved_state(
+            ["--repo", str(self.root / "not-a-repository")], {}, "Not a git repository")
+
+    def test_run_app_validates_the_fixture_name_before_building_or_clearing_saved_state(self) -> None:
+        self.assert_refused_launch_keeps_saved_state(["--fixture", "../escape"], {}, "Invalid fixture name")
+
     def test_run_app_refuses_launch_without_the_per_user_temporary_directory(self) -> None:
         self.assert_saved_state_failure_refuses_launch(
             "me.haroldmartin.HalfDark.Tests", {"GITX_TEST_GETCONF_FAIL": "1"}, "per-user temporary directory")
@@ -2040,7 +2143,10 @@ fi
         temporary_root.mkdir(exist_ok=True)
         environment = self.environment | {"TMPDIR": str(temporary_root)}
         scratch = [sys.executable, self.scripts / "workflow_session.py", "runtime-scratch"]
-        created = subprocess.run([*scratch, "create"], check=True, capture_output=True, text=True, env=environment)
+        # A new session gives the record a process group that is empty once
+        # create exits, as an interrupted launcher's group is after recovery.
+        created = subprocess.run([*scratch, "create"], check=True, capture_output=True, text=True, env=environment,
+                                 start_new_session=True)
         for operation in operations:
             subprocess.run([*scratch, operation], check=True, env=environment)
         return pathlib.Path(created.stdout.strip()), self.root / "build/Logs/run-app/runtime-scratch.json", environment
@@ -2083,6 +2189,19 @@ fi
         self.assertFalse(home.exists())
         self.assertFalse(record.exists())
 
+    def test_run_app_stop_retires_log_phase_scratch_while_an_unrelated_gitx_runs(self) -> None:
+        # Before the app phase is armed, this launch started no GitX, so another
+        # GitX cannot be using its scratch. Only the log stream must be gone.
+        script = self.install_script("run_app.sh")
+        home, record, environment = self.arm_runtime_scratch("arm")
+
+        stopped = subprocess.run([script, "--stop"], capture_output=True, text=True, timeout=10,
+                                 env=environment | {"GITX_TEST_COMPETING_PIDS": "4242"})
+
+        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        self.assertFalse(home.exists())
+        self.assertFalse(record.exists())
+
     def test_run_app_stop_waits_for_an_unrecorded_gitx_before_retiring_armed_scratch(self) -> None:
         # Arming the app precedes its launch, so the app record can be missing
         # while a GitX using this scratch is alive.
@@ -2105,6 +2224,136 @@ fi
         self.assertFalse(home.exists())
         self.assertFalse(record.exists())
         self.assertFalse(log_record.exists())
+
+    def test_run_app_stop_waits_for_a_child_of_the_interrupted_launch(self) -> None:
+        # A launcher killed after forking a child but before recording it leaves
+        # the child as bash or env, which neither the GitX nor the log stream
+        # search recognizes. Until it execs, it stays in the launcher's group.
+        script = self.install_script("run_app.sh")
+        temporary_root = self.root / "runtime-tmp"
+        temporary_root.mkdir()
+        environment = self.environment | {"TMPDIR": str(temporary_root)}
+        launcher = subprocess.Popen(
+            ["/bin/bash", "-c",
+             '"$1" "$2" runtime-scratch create && "$1" "$2" runtime-scratch arm && '
+             '"$1" "$2" runtime-scratch arm-app && exec /bin/sleep 60',
+             "launcher", sys.executable, str(self.scripts / "workflow_session.py")],
+            stdout=subprocess.PIPE, text=True, env=environment, start_new_session=True)
+        self.addCleanup(self._terminate_process, launcher)
+        assert launcher.stdout is not None
+        home = pathlib.Path(launcher.stdout.readline().strip())
+        record = self.root / "build/Logs/run-app/runtime-scratch.json"
+        deadline = time.monotonic() + 10
+        while json.loads(record.read_text())["phase"] != "launching-app" and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(json.loads(record.read_text())["launcherProcessGroup"], launcher.pid)
+
+        refused = subprocess.run([script, "--stop"], capture_output=True, text=True, env=environment, timeout=10)
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn(f"process group {launcher.pid}", refused.stderr)
+        self.assertIn(f"pid(s): {launcher.pid}", refused.stderr)
+        self.assertTrue(home.is_dir())
+        self.assertTrue(record.is_file())
+
+        self._terminate_process(launcher)
+        stopped = subprocess.run([script, "--stop"], capture_output=True, text=True, env=environment, timeout=10)
+        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        self.assertFalse(home.exists())
+        self.assertFalse(record.exists())
+
+    def write_unreadable_run_app_records(self) -> dict[str, pathlib.Path]:
+        """Leave the records an interrupted or failed write could leave before records were published atomically."""
+        records = self.root / "build/Logs/run-app"
+        records.mkdir(parents=True, exist_ok=True)
+        written = {"app": records / "app.pid", "log": records / "logstream.pid", "session": records / "session.txt"}
+        written["app"].write_text("")
+        written["log"].write_text("4")  # Truncated before its start time and newline.
+        written["session"].write_text("isolated_ho")  # Truncated before any app_pid line.
+        return written
+
+    def test_run_app_stop_recovers_scratch_behind_unreadable_records(self) -> None:
+        script = self.install_script("run_app.sh")
+        home, record, environment = self.arm_runtime_scratch("arm", "arm-app")
+        records = self.write_unreadable_run_app_records()
+
+        # An unreadable record names no process, so recovery needs the same
+        # system-wide proof as a missing one.
+        refused = subprocess.run([script, "--stop"], capture_output=True, text=True, timeout=10,
+                                 env=environment | {"GITX_TEST_COMPETING_PIDS": "4242"})
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn("unreadable", refused.stderr)
+        self.assertIn("4242", refused.stderr)
+        self.assertTrue(home.is_dir())
+        self.assertTrue(record.is_file())
+        self.assertTrue(all(path.is_file() for path in records.values()))
+
+        stopped = subprocess.run([script, "--stop"], capture_output=True, text=True, env=environment, timeout=10)
+        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        self.assertFalse(home.exists())
+        self.assertFalse(record.exists())
+        self.assertFalse(any(path.exists() for path in records.values()))
+
+    def test_run_app_stop_clears_unreadable_records_only_after_no_candidate_runs(self) -> None:
+        script = self.install_script("run_app.sh")
+        records = self.write_unreadable_run_app_records()
+
+        refused = subprocess.run([script, "--stop"], capture_output=True, text=True, timeout=10,
+                                 env=self.environment | {"GITX_TEST_COMPETING_LOG_PIDS": "4343"})
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn("4343", refused.stderr)
+        self.assertTrue(all(path.is_file() for path in records.values()))
+
+        stopped = subprocess.run([script, "--stop"], capture_output=True, text=True, env=self.environment, timeout=10)
+        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        self.assertFalse(any(path.exists() for path in records.values()))
+
+    def test_run_app_never_publishes_a_partial_process_record(self) -> None:
+        script = self.install_script("run_app.sh")
+        self.install_mock_peekaboo()
+        temporary_root = self.root / "runtime-tmp"
+        temporary_root.mkdir()
+        repository = self.root / "fixture-repo"
+        repository.mkdir()
+        subprocess.run(["git", "init", "--quiet", repository], check=True)
+        app_contents = self.root / "build" / "GitX.app" / "Contents"
+        self.install_sleeping_executable(app_contents / "MacOS" / "GitXFixture")
+        with (app_contents / "Info.plist").open("wb") as handle:
+            plistlib.dump({"CFBundleIdentifier": "me.haroldmartin.HalfDark.Tests"}, handle)
+        self.install_sleeping_executable(self.bin / "log")
+        recorded_pid = self.root / "log-process.pid"
+        # Publishing the log record fails after its content was written in full.
+        mv = self.bin / "mv"
+        mv.write_text(
+            "#!/bin/bash\n"
+            "for argument; do destination=$argument; done\n"
+            "[[ \"${destination##*/}\" == logstream.pid ]] && exit 1\n"
+            "exec /bin/mv \"$@\"\n"
+        )
+        mv.chmod(0o755)
+        environment = self.environment | {"TMPDIR": str(temporary_root), "GITX_TEST_PROCESS_PID_FILE": str(recorded_pid)}
+
+        result = subprocess.run([script, "--no-build", "--repo", str(repository)],
+                                capture_output=True, text=True, env=environment, timeout=10)
+        deadline = time.monotonic() + 2
+        while not recorded_pid.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(recorded_pid.exists(), result.stdout + result.stderr)
+        log_pid = int(recorded_pid.read_text())
+        self.addCleanup(self.terminate_pid, log_pid)
+
+        session_directory = self.root / "build" / "Logs" / "run-app"
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Could not record the log stream process identity.", result.stderr)
+        self.assertFalse((session_directory / "logstream.pid").exists())
+        self.assertEqual(list(session_directory.glob("*.partial.*")), [])
+        self.assertEqual(len(list(temporary_root.glob("gitx-run-app-home.*"))), 1)
+
+        self.terminate_pid(log_pid)
+        mv.unlink()
+        stopped = subprocess.run([script, "--stop"], capture_output=True, text=True, timeout=10,
+                                 env=self.environment | {"TMPDIR": str(temporary_root)})
+        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        self.assertEqual(list(temporary_root.glob("gitx-run-app-home.*")), [])
 
     def test_run_app_recognizes_its_own_log_stream_without_a_record(self) -> None:
         process, session_directory, _ = self.start_pending_run_app_launch()
@@ -2361,7 +2610,34 @@ fi
         self.assertFalse(session.exists())
         self.assertIn("Left GitX verification scratch", result.stderr)
         retained, = session_directory.glob("retained-*.json")
-        self.assertEqual(json.loads(retained.read_text())["retainedPath"], str(home))
+        archived = json.loads(retained.read_text())
+        self.assertEqual(archived["retainedPath"], str(home))
+        # An ownership conflict needs intervention, so later stops leave it.
+        self.assertIs(archived["retryable"], False)
+        self.assertEqual(archived["retainedError"]["type"], "NativeEvidenceError")
+        again = subprocess.run([script, "--stop"], capture_output=True, text=True, env=self.environment, timeout=10)
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertEqual(json.loads(retained.read_text()), archived)
+        self.assertEqual(sentinel.read_text(), "replacement")
+
+    def test_run_app_stop_retries_scratch_retained_after_a_transient_failure(self) -> None:
+        script = self.install_script("run_app.sh")
+        home, record, environment = self.arm_runtime_scratch()
+        (home / "kept-until-retry").write_text("fixture")
+        # What an earlier retirement archives after a retryable failure.
+        ownership = json.loads(record.read_text()) | {"phase": "stopped", "retainedPath": str(home),
+                                                       "retainedError": {"type": "OSError", "errno": 5},
+                                                       "retryable": True}
+        archived = record.with_name(f"retained-{home.name}.json")
+        archived.write_text(json.dumps(ownership))
+        record.unlink()
+
+        stopped = subprocess.run([script, "--stop"], capture_output=True, text=True, env=environment, timeout=10)
+
+        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        self.assertFalse(home.exists())
+        self.assertFalse(archived.exists())
+        self.assertIn("Retired retained runtime scratch", stopped.stderr)
 
     def test_run_app_documents_explicit_git_environment_mode(self) -> None:
         script = self.install_script("run_app.sh")

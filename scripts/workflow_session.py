@@ -8,6 +8,7 @@ lock descriptors never escape into external tools or their persistent daemons.
 from __future__ import annotations
 
 import argparse
+import atexit
 import contextlib
 import copy
 import ctypes
@@ -870,8 +871,11 @@ class OwnedScratchDirectory:
                 raise
             return cls(parent / name, cls.directory_identity(parent_info), cls.directory_identity(info))
 
-    def remove(self, retirement=None, *, save_retirement=None):
-        """Return the retained location, or None after removal or verified absence."""
+    def remove(self, retirement=None, *, save_retirement=None, on_failure=None):
+        """Return the retained location, or None after removal or verified absence.
+
+        on_failure receives the error that retained the location.
+        """
         location = self.path
         try:
             with contextlib.ExitStack() as handles:
@@ -943,8 +947,25 @@ class OwnedScratchDirectory:
                         os.rmdir(quarantine_name, dir_fd=parent)
         except (OSError, ValueError) as error:
             print(f"Left GitX verification scratch {location}: {error}", file=sys.stderr, flush=True)
+            if on_failure is not None:
+                on_failure(error)
             return location
         return None
+
+
+# Scratch that is no longer provably ours: a moved or replaced parent or entry,
+# a link, or contents on another volume. Retrying cannot resolve these.
+SCRATCH_CONFLICT_ERRNOS = frozenset({errno.EXDEV, errno.ELOOP, errno.ENOTDIR})
+
+
+def retained_scratch_failure(errors):
+    """Describe why scratch was retained, and whether removing it again may succeed."""
+    if not errors:
+        return {"type": None, "errno": None}, False
+    error = errors[-1]
+    code = getattr(error, "errno", None)
+    conflict = isinstance(error, (ValueError, NativeEvidenceError)) or code in SCRATCH_CONFLICT_ERRNOS
+    return {"type": type(error).__name__, "errno": code}, not conflict
 
 
 def remove_scratch_contents(directory, device):
@@ -999,12 +1020,19 @@ def runtime_scratch(operation, *, verified=False, log_stopped=False):
         parent = verification_scratch_roots(storage)[0] if storage else pathlib.Path(os.environ.get("TMPDIR") or "/tmp")
         scratch = OwnedScratchDirectory.allocate(parent, RUNTIME_SCRATCH_PREFIX, device=storage.device if storage else None)
         try:
+            # The launcher leads its own process group (the guard starts it in a
+            # new session), and every child it forks stays in that group until
+            # it execs. Recovery without process records waits for the group.
             atomic_json(record, {"checkout": str(ROOT), "phase": "prepared", "path": str(scratch.path),
-                                 "parentIdentity": scratch.parent_identity, "identity": scratch.identity})
+                                 "parentIdentity": scratch.parent_identity, "identity": scratch.identity,
+                                 "launcherProcessGroup": os.getpgrp()})
         except (OSError, ValueError):
             scratch.remove()
             raise
         print(scratch.path)
+        return
+    if operation == "retry-retained":
+        retry_retained_runtime_scratch(record.parent)
         return
     if not record.exists() and not record.is_symlink() and operation == "retire":
         return
@@ -1014,6 +1042,14 @@ def runtime_scratch(operation, *, verified=False, log_stopped=False):
     if not isinstance(ownership, dict) or ownership.get("checkout") != str(ROOT):
         raise ValueError("Invalid runtime scratch owner")
     phase = ownership.get("phase")
+    if operation == "launch-group":
+        group = ownership.get("launcherProcessGroup")
+        if group is None:
+            return  # Recorded before launches kept their process group.
+        if type(group) is not int or group <= 1:
+            raise ValueError("Invalid runtime scratch launch process group")
+        print(group)
+        return
     if operation in ("arm", "arm-app"):
         expected, next_phase = (("prepared", "launching-log") if operation == "arm"
                                 else ("launching-log", "launching-app"))
@@ -1026,6 +1062,35 @@ def runtime_scratch(operation, *, verified=False, log_stopped=False):
     if not (verified or phase in ("prepared", "stopped") or phase == "launching-log" and log_stopped):
         raise ValueError(f"Cannot verify that the runtime scratch at {ownership.get('path')} is no longer in use "
                          f"(launch phase {phase})")
+    scratch, retirement = runtime_scratch_owner(ownership, phase)
+    if phase != "stopped":
+        ownership = ownership | {"phase": "stopped"}
+        atomic_json(record, ownership)
+
+    def checkpoint(value):
+        nonlocal ownership
+        updated = ownership | {"retirement": value}
+        atomic_json(record, updated)
+        ownership = updated
+
+    errors = []
+    retained = scratch.remove(retirement, save_retirement=checkpoint, on_failure=errors.append)
+    if retained:
+        # Archive, rather than keep, the active record: a launch must not wait
+        # on scratch that is no longer in use. A retryable failure is retried
+        # by the next stop, which every launch also runs first.
+        details, retryable = retained_scratch_failure(errors)
+        archived = record.with_name("retained-" + scratch.path.name + ".json")
+        atomic_json(archived, ownership | {"retainedPath": str(retained), "retainedError": details,
+                                           "retryable": retryable})
+        print(f"Archived the retained runtime scratch record at {archived}; "
+              + ("the next stop or launch retries its removal." if retryable else
+                 "its ownership changed, so remove it by hand after checking it."), file=sys.stderr, flush=True)
+    record.unlink()
+
+
+def runtime_scratch_owner(ownership, phase):
+    """Return the owned scratch a runtime record names, and its retirement checkpoint."""
     path = pathlib.Path(ownership.get("path", ""))
     parent_identity, identity = ownership.get("parentIdentity"), ownership.get("identity")
     if (not path.is_absolute() or not re.fullmatch(re.escape(RUNTIME_SCRATCH_PREFIX) + r"[a-f0-9]{32}", path.name)
@@ -1037,22 +1102,38 @@ def runtime_scratch(operation, *, verified=False, log_stopped=False):
                                   or not re.fullmatch(r"\.retire-scratch\.[a-f0-9]{32}", retirement["name"])
                                   or not native_identity_shape(retirement.get("identity"))):
         raise ValueError("Invalid runtime scratch retirement location")
-    if phase != "stopped":
-        ownership = ownership | {"phase": "stopped"}
-        atomic_json(record, ownership)
+    return OwnedScratchDirectory(path, tuple(parent_identity), tuple(identity)), retirement
 
-    def checkpoint(value):
-        nonlocal ownership
-        updated = ownership | {"retirement": value}
-        atomic_json(record, updated)
-        ownership = updated
 
-    scratch = OwnedScratchDirectory(path, tuple(parent_identity), tuple(identity))
-    retained = scratch.remove(retirement, save_retirement=checkpoint)
-    if retained:
-        archived = record.with_name("retained-" + path.name + ".json")
-        atomic_json(archived, ownership | {"retainedPath": str(retained)})
-    record.unlink()
+def retry_retained_runtime_scratch(directory):
+    """Retry removing archived runtime scratch whose failure may have been transient. Never raises."""
+    for archived in sorted(directory.glob("retained-" + RUNTIME_SCRATCH_PREFIX + "*.json")):
+        try:
+            descriptor, _ = open_owned_regular(archived, maximum=8192)
+            with os.fdopen(descriptor) as stream:
+                ownership = json.load(stream)
+            if not isinstance(ownership, dict) or ownership.get("checkout") != str(ROOT):
+                raise ValueError("Invalid runtime scratch owner")
+            if ownership.get("retryable") is not True:
+                continue
+            scratch, retirement = runtime_scratch_owner(ownership, ownership.get("phase"))
+
+            def checkpoint(value, archived=archived):
+                nonlocal ownership
+                ownership = ownership | {"retirement": value}
+                atomic_json(archived, ownership)
+
+            errors = []
+            retained = scratch.remove(retirement, save_retirement=checkpoint, on_failure=errors.append)
+            if retained is None:
+                archived.unlink()
+                print(f"Retired retained runtime scratch {scratch.path}", file=sys.stderr, flush=True)
+            else:
+                details, retryable = retained_scratch_failure(errors)
+                atomic_json(archived, ownership | {"retainedPath": str(retained), "retainedError": details,
+                                                   "retryable": retryable})
+        except (OSError, ValueError) as error:
+            print(f"Cannot retry retained runtime scratch {archived}: {error}", file=sys.stderr, flush=True)
 
 
 @contextlib.contextmanager
@@ -1576,6 +1657,87 @@ class CapturedConsole:
                 "flushError": flush_error, "closeError": close_error,
                 "consoleComplete": not self.worker.is_alive() and self.mirrored_bytes == self.captured_bytes}
 
+
+
+class ConsoleRelay:
+    """Relay command output to stdout without ever blocking the supervisor.
+
+    Output is spooled to an unlinked file and one daemon thread writes it to
+    stdout, so a reader that stops reading cannot hold up the watchdog,
+    interruption or process cleanup. Nothing is dropped: callers drain once
+    they hold no shared resources, and process exit drains as a backstop.
+    """
+
+    def __init__(self, spool_directory):
+        descriptor, name = tempfile.mkstemp(prefix=".console-relay-", dir=spool_directory)
+        os.unlink(name)
+        self.spool = descriptor
+        self.console = sys.stdout.fileno()
+        self.condition = threading.Condition()
+        self.spooled = 0
+        self.mirrored = 0
+        self.console_error = None
+        self.worker = threading.Thread(target=self.mirror, daemon=True, name="verification-relay")
+        self.worker.start()
+
+    def write(self, data):
+        with self.condition:
+            if self.console_error is not None:
+                return  # The reader is gone; there is nowhere left to deliver output.
+            view = memoryview(data)
+            while view:
+                written = os.pwrite(self.spool, view, self.spooled)
+                self.spooled += written
+                view = view[written:]
+            self.condition.notify_all()
+
+    def mirror(self):
+        while True:
+            with self.condition:
+                while self.mirrored == self.spooled:
+                    if self.spooled:
+                        # Caught up: reclaim the spool before waiting.
+                        os.ftruncate(self.spool, 0)
+                        self.spooled = self.mirrored = 0
+                    self.condition.wait()
+                offset, size = self.mirrored, min(65536, self.spooled - self.mirrored)
+            try:
+                data = os.pread(self.spool, size, offset)
+                written = os.write(self.console, data)
+            except OSError as error:
+                with self.condition:
+                    self.console_error = type(error).__name__
+                    self.condition.notify_all()
+                return
+            with self.condition:
+                self.mirrored += written
+                self.condition.notify_all()
+
+    def drain(self):
+        """Wait until every relayed byte reached stdout or stdout failed."""
+        with self.condition:
+            while self.mirrored != self.spooled and self.console_error is None and self.worker.is_alive():
+                self.condition.wait(timeout=1)
+
+
+CONSOLE_RELAY = None
+CONSOLE_RELAY_LOCK = threading.Lock()
+
+
+def console_relay(spool_directory):
+    """The process's one relay, so output from successive commands stays in order."""
+    global CONSOLE_RELAY
+    with CONSOLE_RELAY_LOCK:
+        if CONSOLE_RELAY is None:
+            CONSOLE_RELAY = ConsoleRelay(spool_directory)
+            atexit.register(CONSOLE_RELAY.drain)
+        return CONSOLE_RELAY
+
+
+def drain_console_relay():
+    """Deliver relayed output. Call only once shared resources are released: the reader sets the pace."""
+    if CONSOLE_RELAY is not None:
+        CONSOLE_RELAY.drain()
 
 
 def test_output_started(data):
@@ -3637,6 +3799,13 @@ def supervise_command(command, timeout, startup_timeout, desktop, directory, env
             atomic_json(manifest, ownership)
             output_log = output_log or directory / 'command.log'
         capture = CapturedConsole(output_log) if output_log else None
+        relay = None
+        if capture is None and sys.stdout is sys.__stdout__:
+            # Only the process's own stdout can have a reader that stops
+            # reading. An in-process caller that redirected stdout into its own
+            # file (benchmark logs) keeps synchronous writes to that file.
+            relay = console_relay(directory)
+            sys.stdout.flush()  # Earlier prints precede the command's relayed output.
         if native_diagnostics:
             native_diagnostics.output = capture.write
         if interruption[0]:
@@ -3711,6 +3880,8 @@ def supervise_command(command, timeout, startup_timeout, desktop, directory, env
                     except OSError:
                         category = "output-capture-failed"
                         break
+                elif relay is not None:
+                    relay.write(data)
                 else:
                     sys.stdout.buffer.write(data)
                     sys.stdout.buffer.flush()
@@ -3742,7 +3913,9 @@ def supervise_command(command, timeout, startup_timeout, desktop, directory, env
                 with contextlib.suppress(OSError):
                     capture.write(message.encode())
             else:
-                print(message, end='', flush=True)
+                # Keep relayed stdout byte for byte: it can be a test listing.
+                # A caller's own redirected log keeps the blocker beside the output.
+                print(message, end='', file=sys.stderr if relay is not None else sys.stdout, flush=True)
             # Diagnostic collection can outlast a natural command failure. Sample
             # again before any owned process receives a termination signal.
             exited_before_stop = child.poll()
@@ -4100,7 +4273,7 @@ def main():
     native_storage = sub.add_parser("native-storage")
     native_storage.add_argument("directory", choices=("fallback", "fixtures"))
     runtime = sub.add_parser("runtime-scratch")
-    runtime.add_argument("operation", choices=("create", "arm", "arm-app", "retire"))
+    runtime.add_argument("operation", choices=("create", "arm", "arm-app", "launch-group", "retire", "retry-retained"))
     runtime.add_argument("--verified", action="store_true")
     runtime.add_argument("--log-stopped", action="store_true")
     counters = sub.add_parser("coverage-mode")
@@ -4182,6 +4355,10 @@ def main():
             print(f"Verification blocker: {category}.", file=sys.stderr)
         print(error, file=sys.stderr)
         return 2
+    finally:
+        # Every command has released its leases and scratch by now, so a slow
+        # reader of relayed output delays only this process.
+        drain_console_relay()
 
 
 if __name__ == "__main__":

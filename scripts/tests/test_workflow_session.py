@@ -1998,6 +1998,33 @@ os.read(int(sys.argv[1]), 1)
             self.assertEqual(manifest['outputCapture']['capturedBytes'], output.stat().st_size)
             self.assertEqual(json.loads(output.with_name(output.name + '.capture.json').read_text()), manifest['outputCapture'])
 
+    def test_blocked_stdout_cannot_disable_the_watchdog_or_receive_its_diagnostic(self):
+        with tempfile.TemporaryDirectory() as directory:
+            diagnostics = pathlib.Path(directory) / 'diagnostics'
+            manifest = diagnostics / 'diagnostic-owner.json'
+            payload = b'x' * (1024 * 1024)
+            command = f'import os, time; os.write(1, b"x" * {len(payload)}); time.sleep(30)'
+            with subprocess.Popen([sys.executable, str(ROOT / 'scripts/workflow_session.py'), 'run', '--timeout', '0.5',
+                                   '--diagnostics', str(diagnostics), '--', sys.executable, '-c', command],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+                try:
+                    # Read nothing until the watchdog has fired, as a stalled consumer would.
+                    deadline = time.monotonic() + 10
+                    status = {}
+                    while time.monotonic() < deadline and status.get('status') != 'failed':
+                        time.sleep(0.05)
+                        with contextlib.suppress(OSError, ValueError):
+                            status = json.loads(manifest.read_text())
+                    self.assertEqual(status.get('category'), 'command-timeout', 'The watchdog stalled behind stdout')
+                    stdout, stderr = process.communicate(timeout=20)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.communicate()
+            self.assertEqual(process.returncode, 124, stderr)
+            self.assertEqual(stdout, payload, 'Relayed output must stay complete and free of diagnostics')
+            self.assertIn(b'Verification blocker: command-timeout', stderr)
+
     def test_captured_output_retains_watchdog_failure_and_rejects_symlink_logs(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
@@ -2505,6 +2532,47 @@ os.read(int(sys.argv[1]), 1)
                 session.runtime_scratch("retire")
                 self.assertFalse(quarantine.exists())
                 self.assertFalse(record.exists())
+
+    def test_runtime_scratch_retries_a_transient_removal_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory).resolve()
+            with mock.patch.object(session, "ROOT", root), mock.patch.dict(os.environ, {"TMPDIR": str(root)}), \
+                    mock.patch.object(session, "read_local_verification_storage", return_value=None):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    session.runtime_scratch("create")
+                home = pathlib.Path(output.getvalue().strip())
+                (home / "kept-until-retry").write_text("fixture")
+                session.runtime_scratch("arm")
+                real_unlink = os.unlink
+                injected = []
+
+                def fail_once(name, *args, **kwargs):
+                    if not injected and name == "kept-until-retry":
+                        injected.append(name)
+                        raise OSError(errno.EIO, "transient I/O failure")
+                    return real_unlink(name, *args, **kwargs)
+
+                with mock.patch.object(session.os, "unlink", side_effect=fail_once), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    session.runtime_scratch("retire", verified=True)
+                record = root / "build/Logs/run-app/runtime-scratch.json"
+                self.assertEqual(injected, ["kept-until-retry"])
+                self.assertFalse(record.exists(), "Retained scratch must not block the next launch")
+                archived, = record.parent.glob("retained-*.json")
+                retained = json.loads(archived.read_text())
+                self.assertIs(retained["retryable"], True)
+                self.assertEqual(retained["retainedError"], {"type": "OSError", "errno": errno.EIO})
+                leftover = pathlib.Path(retained["retainedPath"])
+                self.assertEqual((leftover / "kept-until-retry").read_text(), "fixture")
+
+                message = io.StringIO()
+                with contextlib.redirect_stderr(message):
+                    session.runtime_scratch("retry-retained")
+                self.assertFalse(leftover.exists())
+                self.assertFalse(archived.exists())
+                self.assertEqual(sorted(entry.name for entry in root.iterdir()), ["build"])
+                self.assertIn("Retired retained runtime scratch", message.getvalue())
 
     def test_scratch_reports_retained_path_when_allocation_identity_is_unavailable(self):
         with tempfile.TemporaryDirectory() as directory:

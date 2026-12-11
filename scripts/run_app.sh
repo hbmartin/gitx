@@ -134,20 +134,42 @@ process_start_time() {
 	ps -p "$pid" -o lstart= 2>/dev/null | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
 }
 
+# Publish a record only once it is complete. An interruption or a failed write
+# leaves the previous record or none, never a partial one that names no process.
+# Standard input is the record's content.
+write_record() {
+	local destination=$1 temporary
+	if [[ -L "$destination" || ( -e "$destination" && ! -f "$destination" ) ]]; then
+		echo "Refusing to replace $destination: it is not a regular file." >&2
+		return 1
+	fi
+	temporary=$destination.partial.$$
+	if cat >"$temporary" && mv -f -- "$temporary" "$destination"; then
+		return 0
+	fi
+	rm -f -- "$temporary"
+	echo "Could not publish $destination." >&2
+	return 1
+}
+
 write_pid_file() {
 	local pid_file=$1 pid=$2 start_time
 	start_time=$(process_start_time "$pid") || return 1
 	[[ -n "$start_time" ]] || return 1
-	printf '%s\t%s\n' "$pid" "$start_time" >"$pid_file"
+	printf '%s\t%s\n' "$pid" "$start_time" | write_record "$pid_file"
 }
 
+# Returns 0 when it stopped the recorded process, 1 when that process is gone,
+# 2 when it would not stop, 3 when its identity cannot be verified, 4 when no
+# record exists, and 5 when the record is unreadable (empty, truncated, or
+# malformed). An unreadable record names no process, so callers treat it like
+# a missing one and prove the absence of every candidate instead.
 stop_pid_file() {
 	local pid_file=$1 expected=$2 require_absence=${3:-0} pid recorded_start_time executable current_start_time
 	[[ -f "$pid_file" ]] || return 4
-	IFS=$'\t' read -r pid recorded_start_time <"$pid_file" || return 3
-	if [[ ! "$pid" =~ ^[0-9]+$ ]]; then
-		echo "Cannot verify malformed process identity in $pid_file." >&2
-		return 3
+	if ! IFS=$'\t' read -r pid recorded_start_time <"$pid_file" || [[ ! "$pid" =~ ^[0-9]+$ ]]; then
+		echo "Ignoring unreadable process record $pid_file; it names no process that can be verified." >&2
+		return 5
 	fi
 	if ! kill -0 "$pid" 2>/dev/null; then
 		if [[ "$(ps -p "$pid" -o pid= 2>/dev/null)" =~ [0-9] ]]; then
@@ -195,15 +217,20 @@ process_is_absent() {
 	return 0
 }
 
+# Every complete session record starts with the app's pid. One without it was
+# cut short or damaged and names no process.
+session_record_is_readable() {
+	[[ -f "$session_file" && ! -L "$session_file" ]] && grep -Eq '^app_pid=[0-9]+$' "$session_file" 2>/dev/null
+}
+
+# An unreadable session record proves nothing; stop_session then requires the
+# system-wide absence check instead.
 recorded_process_is_absent() {
 	local key=$1 pid
-	[[ -f "$session_file" ]] || return 0
+	session_record_is_readable || return 0
 	if ! pid=$(awk -F= -v wanted="$key" '$1 == wanted { print $2; found = 1; exit } END { if (!found) exit 1 }' "$session_file"); then
-		if [[ "$key" == log_pid ]]; then
-			return 0
-		fi
-		echo "Cannot verify GitX without an app_pid in $session_file." >&2
-		return 1
+		# A readable record always has app_pid, so only log_pid can be absent.
+		return 0
 	fi
 	if [[ ! "$pid" =~ ^[0-9]+$ ]]; then
 		echo "Cannot verify malformed $key in $session_file." >&2
@@ -242,10 +269,15 @@ log_stream_pattern='(^|/)log stream --predicate subsystem BEGINSWITH "com\.gitx"
 # a fork failure, a signal between the two steps, a failed record write, or
 # SIGKILL. With no record to check, only the absence of every candidate process
 # proves the scratch is idle. That is the launch rule too: no other GitX may run.
+# A forked child is still bash or env until it execs, so neither name matches
+# it yet; the launch kind covers that window. The guard starts each launcher
+# as the leader of a new process group, and its children stay in that group,
+# so an empty group proves no child of the interrupted launch can still become
+# GitX, start the log stream, or write the fixture.
 # Candidates that are still running are appended to the caller's
 # unverified_processes for its recovery instructions.
 unrecorded_process_absent() {
-	local kind=$1 description pids status
+	local kind=$1 description pids status launch_group
 	case "$kind" in
 		app)
 			description=GitX
@@ -255,6 +287,20 @@ unrecorded_process_absent() {
 		log)
 			description="harness log stream"
 			pids=$(pgrep -f -- "$log_stream_pattern" 2>/dev/null)
+			status=$?
+			;;
+		launch)
+			description="process from the interrupted launch"
+			if ! launch_group=$(runtime_scratch launch-group); then
+				unverified_processes="${unverified_processes:+$unverified_processes; }$description (its process group could not be read)"
+				return 1
+			fi
+			if [[ -z "$launch_group" ]]; then
+				echo "The runtime scratch record predates launch process groups; relying on the GitX and log stream checks."
+				return 0
+			fi
+			description="$description (process group $launch_group)"
+			pids=$(pgrep -g "$launch_group" 2>/dev/null)
 			status=$?
 			;;
 		*) return 1 ;;
@@ -275,8 +321,15 @@ unrecorded_process_absent() {
 
 stop_session() {
 	local stopped=0 failed=0 result legacy_home app_recorded=0 log_recorded=0 require_absence=0
-	local app_absent log_absent unverified_processes=
-	if [[ ! -f "$session_file" && ( -e "$scratch_record" || -L "$scratch_record" ) ]]; then
+	local app_absent log_absent unverified_processes='' session_readable=0 records_unreadable=0 scratch_present=0
+	[[ ! -e "$scratch_record" && ! -L "$scratch_record" ]] || scratch_present=1
+	if session_record_is_readable; then
+		session_readable=1
+	elif [[ -f "$session_file" || -L "$session_file" ]]; then
+		echo "Ignoring unreadable session record $session_file; it names no process that can be verified." >&2
+		records_unreadable=1
+	fi
+	if (( ! session_readable && scratch_present )); then
 		require_absence=1
 	fi
 	[[ ! -f "$app_pid_file" ]] || app_recorded=1
@@ -286,8 +339,8 @@ stop_session() {
 	else
 		result=$?
 		case "$result" in
-			1) recorded_process_is_absent app_pid || failed=1 ;;
-			4) recorded_process_is_absent app_pid || failed=1 ;;
+			1|4) recorded_process_is_absent app_pid || failed=1 ;;
+			5) app_recorded=0; records_unreadable=1; recorded_process_is_absent app_pid || failed=1 ;;
 			*) failed=1 ;;
 		esac
 	fi
@@ -296,8 +349,8 @@ stop_session() {
 	else
 		result=$?
 		case "$result" in
-			1) recorded_process_is_absent log_pid || failed=1 ;;
-			4) recorded_process_is_absent log_pid || failed=1 ;;
+			1|4) recorded_process_is_absent log_pid || failed=1 ;;
+			5) log_recorded=0; records_unreadable=1; recorded_process_is_absent log_pid || failed=1 ;;
 			*) failed=1 ;;
 		esac
 	fi
@@ -307,39 +360,50 @@ stop_session() {
 	recorded_process_is_absent app_pid || failed=1
 	recorded_process_is_absent log_pid || failed=1
 	if (( failed == 0 )); then
-		if [[ -e "$scratch_record" || -L "$scratch_record" ]]; then
-			if [[ -f "$session_file" ]] || (( app_recorded && log_recorded )); then
-				runtime_scratch retire --verified || failed=1
-			else
-				# A record that was present has already been stopped or proven
-				# absent above; prove the unrecorded ones absent system-wide.
-				app_absent=$app_recorded
-				log_absent=$log_recorded
-				if (( ! app_absent )) && unrecorded_process_absent app; then app_absent=1; fi
-				if (( ! log_absent )) && unrecorded_process_absent log; then log_absent=1; fi
-				if (( app_absent && log_absent )); then
+		if (( scratch_present )) && { (( session_readable )) || (( app_recorded && log_recorded )); }; then
+			runtime_scratch retire --verified || failed=1
+		elif (( scratch_present || records_unreadable )); then
+			# A readable record has already been stopped or proven absent
+			# above. A missing or unreadable one names no process, so prove
+			# every candidate absent system-wide.
+			app_absent=$(( app_recorded || session_readable ))
+			log_absent=$(( log_recorded || session_readable ))
+			if (( ! app_absent )) && unrecorded_process_absent app; then app_absent=1; fi
+			if (( ! log_absent )) && unrecorded_process_absent log; then log_absent=1; fi
+			if (( scratch_present )); then
+				if ! unrecorded_process_absent launch; then
+					failed=1
+				elif (( app_absent && log_absent )); then
 					runtime_scratch retire --verified || failed=1
 				elif (( log_absent )); then
 					runtime_scratch retire --log-stopped || failed=1
 				else
 					runtime_scratch retire || failed=1
 				fi
-				if (( failed )) && [[ -n "$unverified_processes" ]]; then
-					echo "An interrupted launch may still be running: $unverified_processes." >&2
-					echo "Quit or stop it, then run scripts/run_app.sh --stop." >&2
-				fi
+			elif (( ! (app_absent && log_absent) )); then
+				failed=1
 			fi
-		elif legacy_home=$(recorded_isolated_home); then
+			if (( failed )) && [[ -n "$unverified_processes" ]]; then
+				echo "An interrupted launch may still be running: $unverified_processes." >&2
+				echo "Quit or stop it, then run scripts/run_app.sh --stop." >&2
+			fi
+		fi
+		if (( ! scratch_present )) && legacy_home=$(recorded_isolated_home); then
 			echo "Left legacy runtime home without scratch ownership: $legacy_home" >&2
 		fi
 		if (( failed == 0 )); then
 			if [[ -f "$session_file" ]]; then
-				cp "$session_file" "$last_session_file" || failed=1
+				write_record "$last_session_file" <"$session_file" || failed=1
 			fi
 			if (( failed == 0 )); then
-				rm -f -- "$session_file" "$app_pid_file" "$log_pid_file" || failed=1
+				# A launcher stopped mid-publish can leave its temporary record behind.
+				rm -f -- "$session_file" "$app_pid_file" "$log_pid_file" "$session_dir"/*.partial.* || failed=1
 			fi
 		fi
+	fi
+	if (( failed == 0 )); then
+		# Scratch an earlier stop retained after a possibly transient failure.
+		runtime_scratch retry-retained || echo "Could not retry retained runtime scratch; the next stop tries again." >&2
 	fi
 	(( failed == 0 ))
 }
@@ -354,6 +418,42 @@ if (( stop_status != 0 )); then
 fi
 if (( stop_only )); then
 	exit 0
+fi
+
+# Preferences stay isolated in either mode. Only explicit existing-repository
+# launches may retain the caller's Git identity, signing, config, and helpers.
+apply_git_environment() {
+	if (( preserve_git_environment )); then
+		echo "Preserving caller Git identity, dates, signing configuration, authentication, and helpers; repository/storage selectors are cleared."
+	else
+		for gitx_git_environment_key in "${!GIT_@}"; do
+			unset "$gitx_git_environment_key"
+		done
+		export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1
+		export GIT_CONFIG_COUNT=3
+		export GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false
+		export GIT_CONFIG_KEY_1=tag.gpgsign GIT_CONFIG_VALUE_1=false
+		export GIT_CONFIG_KEY_2=init.templateDir GIT_CONFIG_VALUE_2=/dev/null
+		export GIT_AUTHOR_NAME="GitX Tests" GIT_AUTHOR_EMAIL="gitx-tests@example.invalid"
+		export GIT_COMMITTER_NAME="GitX Tests" GIT_COMMITTER_EMAIL="gitx-tests@example.invalid"
+		export GCM_INTERACTIVE=never GIT_ASKPASS=/usr/bin/false GIT_TERMINAL_PROMPT=0 LC_ALL=C
+		echo "Using deterministic Git fixture identity and configuration (signing disabled)."
+	fi
+}
+
+# Validate the request before it builds, clears saved window state, or
+# allocates scratch, so a request that cannot launch changes nothing.
+if [[ -z "$repository" ]]; then
+	if [[ -z "$fixture_name" || ! "$fixture_name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+		echo "Invalid fixture name '$fixture_name': use only letters, numbers, dots, underscores, and hyphens, starting with a letter or number." >&2
+		exit 2
+	fi
+# Check with the Git configuration GitX will get. rev-parse accepts what a bare
+# `.git` directory test rejects: linked worktrees and submodules keep a `.git`
+# file, and GitX opens both.
+elif ! ( apply_git_environment >/dev/null && git -C "$repository" rev-parse --git-dir ) >/dev/null 2>&1; then
+	echo "Not a git repository: $repository" >&2
+	exit 2
 fi
 
 mkdir -p "$session_dir"
@@ -392,11 +492,18 @@ bundle_identifier=${bundle_identifier:-me.haroldmartin.HalfDark}
 # correct window id is supplied. Leftover debug instances are the usual cause,
 # and launching alongside one produces a session that cannot be observed, so
 # this refuses rather than warns.
+# A failed search proves nothing, so it cannot authorize a launch or clearing
+# the saved window state below.
 existing=$(pgrep -x GitX 2>/dev/null)
-if [[ -n "$existing" ]]; then
+existing_status=$?
+if (( existing_status == 0 )); then
 	echo "GitX is already running (pid(s): $(echo "$existing" | tr '\n' ' '))." >&2
 	echo "A second instance makes UI observation report an empty element list." >&2
 	echo "Quit it first (or: kill $(echo "$existing" | head -1)), then re-run." >&2
+	exit 2
+elif (( existing_status != 1 )); then
+	echo "Cannot verify that no other GitX is running (process search failed with status $existing_status)." >&2
+	echo "Saved window state was left in place; re-run once process search works." >&2
 	exit 2
 fi
 
@@ -405,7 +512,7 @@ fi
 # from it on the next launch. On macOS that directory is the per-user confstr
 # temporary directory: it ignores the TMPDIR given to the app, so the state
 # outlives each run's scratch and would reopen a fixture that no longer exists.
-# No GitX is running at this point, so nothing else can be using it.
+# The search above proved no GitX is running, so nothing else can be using it.
 clear_saved_window_state() {
 	local user_temporary_directory saved_state
 	if [[ ! "$bundle_identifier" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]]; then
@@ -438,24 +545,7 @@ if (( reset_tcc )); then
 	echo "Reset TCC decisions for $bundle_identifier."
 fi
 
-# Preferences stay isolated in either mode. Only explicit existing-repository
-# launches may retain the caller's Git identity, signing, config, and helpers.
-if (( preserve_git_environment )); then
-	echo "Preserving caller Git identity, dates, signing configuration, authentication, and helpers; repository/storage selectors are cleared."
-else
-	for gitx_git_environment_key in "${!GIT_@}"; do
-		unset "$gitx_git_environment_key"
-	done
-	export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1
-	export GIT_CONFIG_COUNT=3
-	export GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false
-	export GIT_CONFIG_KEY_1=tag.gpgsign GIT_CONFIG_VALUE_1=false
-	export GIT_CONFIG_KEY_2=init.templateDir GIT_CONFIG_VALUE_2=/dev/null
-	export GIT_AUTHOR_NAME="GitX Tests" GIT_AUTHOR_EMAIL="gitx-tests@example.invalid"
-	export GIT_COMMITTER_NAME="GitX Tests" GIT_COMMITTER_EMAIL="gitx-tests@example.invalid"
-	export GCM_INTERACTIVE=never GIT_ASKPASS=/usr/bin/false GIT_TERMINAL_PROMPT=0 LC_ALL=C
-	echo "Using deterministic Git fixture identity and configuration (signing disabled)."
-fi
+apply_git_environment
 
 make_fixture() {
 	local target=$1
@@ -504,7 +594,7 @@ write_session_record() {
 		echo "isolated_home=$isolated_home"
 		echo "os_log=$log_file"
 		echo "stdout=$stdout_file"
-	} >"$session_file"
+	} | write_record "$session_file"
 }
 # shellcheck disable=SC2329 # Invoked indirectly by the EXIT trap below.
 cleanup_unfinished_launch() {
@@ -576,21 +666,13 @@ app_temporary_directory=$isolated_home/Temporary
 mkdir -p -- "$isolated_home/Library/Preferences" "$app_temporary_directory" || exit 1
 
 if [[ -z "$repository" ]]; then
-	if [[ -z "$fixture_name" || ! "$fixture_name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
-		echo "Invalid fixture name '$fixture_name': use only letters, numbers, dots, underscores, and hyphens, starting with a letter or number." >&2
-		exit 2
-	fi
+	# The fixture name was validated with the rest of the request.
 	repository=$isolated_home/Repositories/$fixture_name
 	echo "Creating fixture repository at $repository"
 	if ! make_fixture "$repository"; then
 		echo "Could not create the fixture repository." >&2
 		exit 1
 	fi
-elif ! git -C "$repository" rev-parse --git-dir >/dev/null 2>&1; then
-	# rev-parse accepts what a bare `.git` directory test rejects: linked
-	# worktrees and submodules keep a `.git` file, and GitX opens both.
-	echo "Not a git repository: $repository" >&2
-	exit 2
 fi
 
 environment=(
@@ -621,7 +703,8 @@ arguments=(
 run_identifier="$(date +%Y%m%d%H%M%S)-$$"
 log_file=$session_dir/gitx-oslog-$run_identifier.txt
 stdout_file=$session_dir/gitx-stdout-$run_identifier.txt
-printf 'os_log=%s\nstdout=%s\n' "$log_file" "$stdout_file" >"$last_session_file"
+printf 'os_log=%s\nstdout=%s\n' "$log_file" "$stdout_file" | write_record "$last_session_file" ||
+	echo "Continuing without $last_session_file; the summary below lists the same logs." >&2
 : >"$log_file"
 runtime_scratch arm || exit $?
 launch_armed=1
