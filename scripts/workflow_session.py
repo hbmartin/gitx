@@ -999,8 +999,12 @@ def runtime_scratch(operation, *, verified=False, log_stopped=False):
         parent = verification_scratch_roots(storage)[0] if storage else pathlib.Path(os.environ.get("TMPDIR") or "/tmp")
         scratch = OwnedScratchDirectory.allocate(parent, RUNTIME_SCRATCH_PREFIX, device=storage.device if storage else None)
         try:
+            # The launcher leads its own process group (the guard starts it in a
+            # new session), and every child it forks stays in that group until
+            # it execs. Recovery without process records waits for the group.
             atomic_json(record, {"checkout": str(ROOT), "phase": "prepared", "path": str(scratch.path),
-                                 "parentIdentity": scratch.parent_identity, "identity": scratch.identity})
+                                 "parentIdentity": scratch.parent_identity, "identity": scratch.identity,
+                                 "launcherProcessGroup": os.getpgrp()})
         except (OSError, ValueError):
             scratch.remove()
             raise
@@ -1014,6 +1018,14 @@ def runtime_scratch(operation, *, verified=False, log_stopped=False):
     if not isinstance(ownership, dict) or ownership.get("checkout") != str(ROOT):
         raise ValueError("Invalid runtime scratch owner")
     phase = ownership.get("phase")
+    if operation == "launch-group":
+        group = ownership.get("launcherProcessGroup")
+        if group is None:
+            return  # Recorded before launches kept their process group.
+        if type(group) is not int or group <= 1:
+            raise ValueError("Invalid runtime scratch launch process group")
+        print(group)
+        return
     if operation in ("arm", "arm-app"):
         expected, next_phase = (("prepared", "launching-log") if operation == "arm"
                                 else ("launching-log", "launching-app"))
@@ -4100,7 +4112,7 @@ def main():
     native_storage = sub.add_parser("native-storage")
     native_storage.add_argument("directory", choices=("fallback", "fixtures"))
     runtime = sub.add_parser("runtime-scratch")
-    runtime.add_argument("operation", choices=("create", "arm", "arm-app", "retire"))
+    runtime.add_argument("operation", choices=("create", "arm", "arm-app", "launch-group", "retire"))
     runtime.add_argument("--verified", action="store_true")
     runtime.add_argument("--log-stopped", action="store_true")
     counters = sub.add_parser("coverage-mode")

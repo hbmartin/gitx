@@ -1923,8 +1923,10 @@ fi
     def test_run_app_retries_retirement_with_only_a_log_record(self) -> None:
         script = self.install_script("run_app.sh")
         scratch = [sys.executable, self.scripts / "workflow_session.py", "runtime-scratch"]
+        # A new session gives the record a process group that is empty once
+        # create exits, as an interrupted launcher's group is after recovery.
         created = subprocess.run([*scratch, "create"], check=True, capture_output=True, text=True,
-                                 env=self.environment)
+                                 env=self.environment, start_new_session=True)
         home = pathlib.Path(created.stdout.strip())
         subprocess.run([*scratch, "arm"], check=True, env=self.environment)
         records = self.root / "build/Logs/run-app"
@@ -2040,7 +2042,10 @@ fi
         temporary_root.mkdir(exist_ok=True)
         environment = self.environment | {"TMPDIR": str(temporary_root)}
         scratch = [sys.executable, self.scripts / "workflow_session.py", "runtime-scratch"]
-        created = subprocess.run([*scratch, "create"], check=True, capture_output=True, text=True, env=environment)
+        # A new session gives the record a process group that is empty once
+        # create exits, as an interrupted launcher's group is after recovery.
+        created = subprocess.run([*scratch, "create"], check=True, capture_output=True, text=True, env=environment,
+                                 start_new_session=True)
         for operation in operations:
             subprocess.run([*scratch, operation], check=True, env=environment)
         return pathlib.Path(created.stdout.strip()), self.root / "build/Logs/run-app/runtime-scratch.json", environment
@@ -2105,6 +2110,42 @@ fi
         self.assertFalse(home.exists())
         self.assertFalse(record.exists())
         self.assertFalse(log_record.exists())
+
+    def test_run_app_stop_waits_for_a_child_of_the_interrupted_launch(self) -> None:
+        # A launcher killed after forking a child but before recording it leaves
+        # the child as bash or env, which neither the GitX nor the log stream
+        # search recognizes. Until it execs, it stays in the launcher's group.
+        script = self.install_script("run_app.sh")
+        temporary_root = self.root / "runtime-tmp"
+        temporary_root.mkdir()
+        environment = self.environment | {"TMPDIR": str(temporary_root)}
+        launcher = subprocess.Popen(
+            ["/bin/bash", "-c",
+             '"$1" "$2" runtime-scratch create && "$1" "$2" runtime-scratch arm && '
+             '"$1" "$2" runtime-scratch arm-app && exec /bin/sleep 60',
+             "launcher", sys.executable, str(self.scripts / "workflow_session.py")],
+            stdout=subprocess.PIPE, text=True, env=environment, start_new_session=True)
+        self.addCleanup(self._terminate_process, launcher)
+        assert launcher.stdout is not None
+        home = pathlib.Path(launcher.stdout.readline().strip())
+        record = self.root / "build/Logs/run-app/runtime-scratch.json"
+        deadline = time.monotonic() + 10
+        while json.loads(record.read_text())["phase"] != "launching-app" and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(json.loads(record.read_text())["launcherProcessGroup"], launcher.pid)
+
+        refused = subprocess.run([script, "--stop"], capture_output=True, text=True, env=environment, timeout=10)
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn(f"process group {launcher.pid}", refused.stderr)
+        self.assertIn(f"pid(s): {launcher.pid}", refused.stderr)
+        self.assertTrue(home.is_dir())
+        self.assertTrue(record.is_file())
+
+        self._terminate_process(launcher)
+        stopped = subprocess.run([script, "--stop"], capture_output=True, text=True, env=environment, timeout=10)
+        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        self.assertFalse(home.exists())
+        self.assertFalse(record.exists())
 
     def write_unreadable_run_app_records(self) -> dict[str, pathlib.Path]:
         """Leave the records an interrupted or failed write could leave before records were published atomically."""

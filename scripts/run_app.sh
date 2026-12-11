@@ -269,10 +269,15 @@ log_stream_pattern='(^|/)log stream --predicate subsystem BEGINSWITH "com\.gitx"
 # a fork failure, a signal between the two steps, a failed record write, or
 # SIGKILL. With no record to check, only the absence of every candidate process
 # proves the scratch is idle. That is the launch rule too: no other GitX may run.
+# A forked child is still bash or env until it execs, so neither name matches
+# it yet; the launch kind covers that window. The guard starts each launcher
+# as the leader of a new process group, and its children stay in that group,
+# so an empty group proves no child of the interrupted launch can still become
+# GitX, start the log stream, or write the fixture.
 # Candidates that are still running are appended to the caller's
 # unverified_processes for its recovery instructions.
 unrecorded_process_absent() {
-	local kind=$1 description pids status
+	local kind=$1 description pids status launch_group
 	case "$kind" in
 		app)
 			description=GitX
@@ -282,6 +287,20 @@ unrecorded_process_absent() {
 		log)
 			description="harness log stream"
 			pids=$(pgrep -f -- "$log_stream_pattern" 2>/dev/null)
+			status=$?
+			;;
+		launch)
+			description="process from the interrupted launch"
+			if ! launch_group=$(runtime_scratch launch-group); then
+				unverified_processes="${unverified_processes:+$unverified_processes; }$description (its process group could not be read)"
+				return 1
+			fi
+			if [[ -z "$launch_group" ]]; then
+				echo "The runtime scratch record predates launch process groups; relying on the GitX and log stream checks."
+				return 0
+			fi
+			description="$description (process group $launch_group)"
+			pids=$(pgrep -g "$launch_group" 2>/dev/null)
 			status=$?
 			;;
 		*) return 1 ;;
@@ -352,7 +371,9 @@ stop_session() {
 			if (( ! app_absent )) && unrecorded_process_absent app; then app_absent=1; fi
 			if (( ! log_absent )) && unrecorded_process_absent log; then log_absent=1; fi
 			if (( scratch_present )); then
-				if (( app_absent && log_absent )); then
+				if ! unrecorded_process_absent launch; then
+					failed=1
+				elif (( app_absent && log_absent )); then
 					runtime_scratch retire --verified || failed=1
 				elif (( log_absent )); then
 					runtime_scratch retire --log-stopped || failed=1
