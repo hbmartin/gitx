@@ -2106,6 +2106,100 @@ fi
         self.assertFalse(record.exists())
         self.assertFalse(log_record.exists())
 
+    def write_unreadable_run_app_records(self) -> dict[str, pathlib.Path]:
+        """Leave the records an interrupted or failed write could leave before records were published atomically."""
+        records = self.root / "build/Logs/run-app"
+        records.mkdir(parents=True, exist_ok=True)
+        written = {"app": records / "app.pid", "log": records / "logstream.pid", "session": records / "session.txt"}
+        written["app"].write_text("")
+        written["log"].write_text("4")  # Truncated before its start time and newline.
+        written["session"].write_text("isolated_ho")  # Truncated before any app_pid line.
+        return written
+
+    def test_run_app_stop_recovers_scratch_behind_unreadable_records(self) -> None:
+        script = self.install_script("run_app.sh")
+        home, record, environment = self.arm_runtime_scratch("arm", "arm-app")
+        records = self.write_unreadable_run_app_records()
+
+        # An unreadable record names no process, so recovery needs the same
+        # system-wide proof as a missing one.
+        refused = subprocess.run([script, "--stop"], capture_output=True, text=True, timeout=10,
+                                 env=environment | {"GITX_TEST_COMPETING_PIDS": "4242"})
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn("unreadable", refused.stderr)
+        self.assertIn("4242", refused.stderr)
+        self.assertTrue(home.is_dir())
+        self.assertTrue(record.is_file())
+        self.assertTrue(all(path.is_file() for path in records.values()))
+
+        stopped = subprocess.run([script, "--stop"], capture_output=True, text=True, env=environment, timeout=10)
+        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        self.assertFalse(home.exists())
+        self.assertFalse(record.exists())
+        self.assertFalse(any(path.exists() for path in records.values()))
+
+    def test_run_app_stop_clears_unreadable_records_only_after_no_candidate_runs(self) -> None:
+        script = self.install_script("run_app.sh")
+        records = self.write_unreadable_run_app_records()
+
+        refused = subprocess.run([script, "--stop"], capture_output=True, text=True, timeout=10,
+                                 env=self.environment | {"GITX_TEST_COMPETING_LOG_PIDS": "4343"})
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn("4343", refused.stderr)
+        self.assertTrue(all(path.is_file() for path in records.values()))
+
+        stopped = subprocess.run([script, "--stop"], capture_output=True, text=True, env=self.environment, timeout=10)
+        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        self.assertFalse(any(path.exists() for path in records.values()))
+
+    def test_run_app_never_publishes_a_partial_process_record(self) -> None:
+        script = self.install_script("run_app.sh")
+        self.install_mock_peekaboo()
+        temporary_root = self.root / "runtime-tmp"
+        temporary_root.mkdir()
+        repository = self.root / "fixture-repo"
+        repository.mkdir()
+        subprocess.run(["git", "init", "--quiet", repository], check=True)
+        app_contents = self.root / "build" / "GitX.app" / "Contents"
+        self.install_sleeping_executable(app_contents / "MacOS" / "GitXFixture")
+        with (app_contents / "Info.plist").open("wb") as handle:
+            plistlib.dump({"CFBundleIdentifier": "me.haroldmartin.HalfDark.Tests"}, handle)
+        self.install_sleeping_executable(self.bin / "log")
+        recorded_pid = self.root / "log-process.pid"
+        # Publishing the log record fails after its content was written in full.
+        mv = self.bin / "mv"
+        mv.write_text(
+            "#!/bin/bash\n"
+            "for argument; do destination=$argument; done\n"
+            "[[ \"${destination##*/}\" == logstream.pid ]] && exit 1\n"
+            "exec /bin/mv \"$@\"\n"
+        )
+        mv.chmod(0o755)
+        environment = self.environment | {"TMPDIR": str(temporary_root), "GITX_TEST_PROCESS_PID_FILE": str(recorded_pid)}
+
+        result = subprocess.run([script, "--no-build", "--repo", str(repository)],
+                                capture_output=True, text=True, env=environment, timeout=10)
+        deadline = time.monotonic() + 2
+        while not recorded_pid.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(recorded_pid.exists(), result.stdout + result.stderr)
+        log_pid = int(recorded_pid.read_text())
+        self.addCleanup(self.terminate_pid, log_pid)
+
+        session_directory = self.root / "build" / "Logs" / "run-app"
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Could not record the log stream process identity.", result.stderr)
+        self.assertFalse((session_directory / "logstream.pid").exists())
+        self.assertEqual(list(session_directory.glob("*.partial.*")), [])
+        self.assertEqual(len(list(temporary_root.glob("gitx-run-app-home.*"))), 1)
+
+        self.terminate_pid(log_pid)
+        mv.unlink()
+        stopped = subprocess.run([script, "--stop"], capture_output=True, text=True, timeout=10,
+                                 env=self.environment | {"TMPDIR": str(temporary_root)})
+        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        self.assertEqual(list(temporary_root.glob("gitx-run-app-home.*")), [])
+
     def test_run_app_recognizes_its_own_log_stream_without_a_record(self) -> None:
         process, session_directory, _ = self.start_pending_run_app_launch()
         log_pid = int((session_directory / "logstream.pid").read_text().split("\t", maxsplit=1)[0])

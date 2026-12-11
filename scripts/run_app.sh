@@ -134,20 +134,42 @@ process_start_time() {
 	ps -p "$pid" -o lstart= 2>/dev/null | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
 }
 
+# Publish a record only once it is complete. An interruption or a failed write
+# leaves the previous record or none, never a partial one that names no process.
+# Standard input is the record's content.
+write_record() {
+	local destination=$1 temporary
+	if [[ -L "$destination" || ( -e "$destination" && ! -f "$destination" ) ]]; then
+		echo "Refusing to replace $destination: it is not a regular file." >&2
+		return 1
+	fi
+	temporary=$destination.partial.$$
+	if cat >"$temporary" && mv -f -- "$temporary" "$destination"; then
+		return 0
+	fi
+	rm -f -- "$temporary"
+	echo "Could not publish $destination." >&2
+	return 1
+}
+
 write_pid_file() {
 	local pid_file=$1 pid=$2 start_time
 	start_time=$(process_start_time "$pid") || return 1
 	[[ -n "$start_time" ]] || return 1
-	printf '%s\t%s\n' "$pid" "$start_time" >"$pid_file"
+	printf '%s\t%s\n' "$pid" "$start_time" | write_record "$pid_file"
 }
 
+# Returns 0 when it stopped the recorded process, 1 when that process is gone,
+# 2 when it would not stop, 3 when its identity cannot be verified, 4 when no
+# record exists, and 5 when the record is unreadable (empty, truncated, or
+# malformed). An unreadable record names no process, so callers treat it like
+# a missing one and prove the absence of every candidate instead.
 stop_pid_file() {
 	local pid_file=$1 expected=$2 require_absence=${3:-0} pid recorded_start_time executable current_start_time
 	[[ -f "$pid_file" ]] || return 4
-	IFS=$'\t' read -r pid recorded_start_time <"$pid_file" || return 3
-	if [[ ! "$pid" =~ ^[0-9]+$ ]]; then
-		echo "Cannot verify malformed process identity in $pid_file." >&2
-		return 3
+	if ! IFS=$'\t' read -r pid recorded_start_time <"$pid_file" || [[ ! "$pid" =~ ^[0-9]+$ ]]; then
+		echo "Ignoring unreadable process record $pid_file; it names no process that can be verified." >&2
+		return 5
 	fi
 	if ! kill -0 "$pid" 2>/dev/null; then
 		if [[ "$(ps -p "$pid" -o pid= 2>/dev/null)" =~ [0-9] ]]; then
@@ -195,15 +217,20 @@ process_is_absent() {
 	return 0
 }
 
+# Every complete session record starts with the app's pid. One without it was
+# cut short or damaged and names no process.
+session_record_is_readable() {
+	[[ -f "$session_file" && ! -L "$session_file" ]] && grep -Eq '^app_pid=[0-9]+$' "$session_file" 2>/dev/null
+}
+
+# An unreadable session record proves nothing; stop_session then requires the
+# system-wide absence check instead.
 recorded_process_is_absent() {
 	local key=$1 pid
-	[[ -f "$session_file" ]] || return 0
+	session_record_is_readable || return 0
 	if ! pid=$(awk -F= -v wanted="$key" '$1 == wanted { print $2; found = 1; exit } END { if (!found) exit 1 }' "$session_file"); then
-		if [[ "$key" == log_pid ]]; then
-			return 0
-		fi
-		echo "Cannot verify GitX without an app_pid in $session_file." >&2
-		return 1
+		# A readable record always has app_pid, so only log_pid can be absent.
+		return 0
 	fi
 	if [[ ! "$pid" =~ ^[0-9]+$ ]]; then
 		echo "Cannot verify malformed $key in $session_file." >&2
@@ -275,8 +302,15 @@ unrecorded_process_absent() {
 
 stop_session() {
 	local stopped=0 failed=0 result legacy_home app_recorded=0 log_recorded=0 require_absence=0
-	local app_absent log_absent unverified_processes=
-	if [[ ! -f "$session_file" && ( -e "$scratch_record" || -L "$scratch_record" ) ]]; then
+	local app_absent log_absent unverified_processes='' session_readable=0 records_unreadable=0 scratch_present=0
+	[[ ! -e "$scratch_record" && ! -L "$scratch_record" ]] || scratch_present=1
+	if session_record_is_readable; then
+		session_readable=1
+	elif [[ -f "$session_file" || -L "$session_file" ]]; then
+		echo "Ignoring unreadable session record $session_file; it names no process that can be verified." >&2
+		records_unreadable=1
+	fi
+	if (( ! session_readable && scratch_present )); then
 		require_absence=1
 	fi
 	[[ ! -f "$app_pid_file" ]] || app_recorded=1
@@ -286,8 +320,8 @@ stop_session() {
 	else
 		result=$?
 		case "$result" in
-			1) recorded_process_is_absent app_pid || failed=1 ;;
-			4) recorded_process_is_absent app_pid || failed=1 ;;
+			1|4) recorded_process_is_absent app_pid || failed=1 ;;
+			5) app_recorded=0; records_unreadable=1; recorded_process_is_absent app_pid || failed=1 ;;
 			*) failed=1 ;;
 		esac
 	fi
@@ -296,8 +330,8 @@ stop_session() {
 	else
 		result=$?
 		case "$result" in
-			1) recorded_process_is_absent log_pid || failed=1 ;;
-			4) recorded_process_is_absent log_pid || failed=1 ;;
+			1|4) recorded_process_is_absent log_pid || failed=1 ;;
+			5) log_recorded=0; records_unreadable=1; recorded_process_is_absent log_pid || failed=1 ;;
 			*) failed=1 ;;
 		esac
 	fi
@@ -307,16 +341,17 @@ stop_session() {
 	recorded_process_is_absent app_pid || failed=1
 	recorded_process_is_absent log_pid || failed=1
 	if (( failed == 0 )); then
-		if [[ -e "$scratch_record" || -L "$scratch_record" ]]; then
-			if [[ -f "$session_file" ]] || (( app_recorded && log_recorded )); then
-				runtime_scratch retire --verified || failed=1
-			else
-				# A record that was present has already been stopped or proven
-				# absent above; prove the unrecorded ones absent system-wide.
-				app_absent=$app_recorded
-				log_absent=$log_recorded
-				if (( ! app_absent )) && unrecorded_process_absent app; then app_absent=1; fi
-				if (( ! log_absent )) && unrecorded_process_absent log; then log_absent=1; fi
+		if (( scratch_present )) && { (( session_readable )) || (( app_recorded && log_recorded )); }; then
+			runtime_scratch retire --verified || failed=1
+		elif (( scratch_present || records_unreadable )); then
+			# A readable record has already been stopped or proven absent
+			# above. A missing or unreadable one names no process, so prove
+			# every candidate absent system-wide.
+			app_absent=$(( app_recorded || session_readable ))
+			log_absent=$(( log_recorded || session_readable ))
+			if (( ! app_absent )) && unrecorded_process_absent app; then app_absent=1; fi
+			if (( ! log_absent )) && unrecorded_process_absent log; then log_absent=1; fi
+			if (( scratch_present )); then
 				if (( app_absent && log_absent )); then
 					runtime_scratch retire --verified || failed=1
 				elif (( log_absent )); then
@@ -324,20 +359,24 @@ stop_session() {
 				else
 					runtime_scratch retire || failed=1
 				fi
-				if (( failed )) && [[ -n "$unverified_processes" ]]; then
-					echo "An interrupted launch may still be running: $unverified_processes." >&2
-					echo "Quit or stop it, then run scripts/run_app.sh --stop." >&2
-				fi
+			elif (( ! (app_absent && log_absent) )); then
+				failed=1
 			fi
-		elif legacy_home=$(recorded_isolated_home); then
+			if (( failed )) && [[ -n "$unverified_processes" ]]; then
+				echo "An interrupted launch may still be running: $unverified_processes." >&2
+				echo "Quit or stop it, then run scripts/run_app.sh --stop." >&2
+			fi
+		fi
+		if (( ! scratch_present )) && legacy_home=$(recorded_isolated_home); then
 			echo "Left legacy runtime home without scratch ownership: $legacy_home" >&2
 		fi
 		if (( failed == 0 )); then
 			if [[ -f "$session_file" ]]; then
-				cp "$session_file" "$last_session_file" || failed=1
+				write_record "$last_session_file" <"$session_file" || failed=1
 			fi
 			if (( failed == 0 )); then
-				rm -f -- "$session_file" "$app_pid_file" "$log_pid_file" || failed=1
+				# A launcher stopped mid-publish can leave its temporary record behind.
+				rm -f -- "$session_file" "$app_pid_file" "$log_pid_file" "$session_dir"/*.partial.* || failed=1
 			fi
 		fi
 	fi
@@ -504,7 +543,7 @@ write_session_record() {
 		echo "isolated_home=$isolated_home"
 		echo "os_log=$log_file"
 		echo "stdout=$stdout_file"
-	} >"$session_file"
+	} | write_record "$session_file"
 }
 # shellcheck disable=SC2329 # Invoked indirectly by the EXIT trap below.
 cleanup_unfinished_launch() {
@@ -621,7 +660,8 @@ arguments=(
 run_identifier="$(date +%Y%m%d%H%M%S)-$$"
 log_file=$session_dir/gitx-oslog-$run_identifier.txt
 stdout_file=$session_dir/gitx-stdout-$run_identifier.txt
-printf 'os_log=%s\nstdout=%s\n' "$log_file" "$stdout_file" >"$last_session_file"
+printf 'os_log=%s\nstdout=%s\n' "$log_file" "$stdout_file" | write_record "$last_session_file" ||
+	echo "Continuing without $last_session_file; the summary below lists the same logs." >&2
 : >"$log_file"
 runtime_scratch arm || exit $?
 launch_armed=1
