@@ -1,6 +1,7 @@
 """Characterize verification completion before adding commit-triggered cleanup."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import pathlib
@@ -44,6 +45,48 @@ class WorkflowCompletionTests(unittest.TestCase):
             code = workflow.verify(args)
         receipt = json.loads((self.root / "artifacts/verification/fixture/workflow.json").read_text())
         return code, receipt, execute
+
+    def test_verification_drains_relayed_output_only_after_releasing_its_leases(self):
+        app = self.root / "build/GitX.app"
+        app.mkdir(parents=True)
+        (app / "binary").write_bytes(b"fixture")
+        events = []
+        entered = session.Leases.return_value.__enter__.return_value
+
+        class Recorded:
+            def __enter__(self):
+                events.append("acquire")
+                return entered
+
+            def __exit__(self, *_):
+                events.append("release")
+
+        @contextlib.contextmanager
+        def relayed(directory):
+            events.append("relay")
+            try:
+                yield
+            finally:
+                events.append("restore")
+
+        def check(command, **_):
+            events.append("check")
+            return 0
+
+        args = workflow.parser().parse_args(["verify", "--run-id", "fixture", "--cleanup-mode", "preview"])
+        with mock.patch.object(session, "Leases", side_effect=lambda *_, **__: Recorded()), \
+                mock.patch.object(session, "relayed_console", side_effect=relayed, create=True), \
+                mock.patch.object(session, "drain_console_relay", side_effect=lambda: events.append("drain")), \
+                mock.patch.object(session, "supervise", side_effect=check), \
+                mock.patch.object(workflow.cleanup, "preview", return_value={"status": "preview"}):
+            self.assertEqual(workflow.verify(args), 0)
+        # The relay wraps the whole leased scope, so its drain runs only after
+        # every lease is released and a stalled reader holds nothing shared.
+        self.assertEqual(events[0], "relay")
+        self.assertEqual(events.count("check"), 2)
+        first, last = events.index("acquire"), len(events) - 1 - events[::-1].index("release")
+        self.assertNotIn("drain", events[first:last])
+        self.assertLess(last, events.index("restore"))
 
     def test_full_success_records_valid_delivery_and_staged_product(self):
         app = self.root / "build/GitX.app"

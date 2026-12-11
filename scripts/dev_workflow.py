@@ -11,6 +11,7 @@ import pathlib
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -407,6 +408,7 @@ def execute_parallel(root, path, payload, args, commands, selection, env, prior_
     directory = path.parent
     pending = dict(commands)
     running = {}
+    forwarders = {}
     completed = {}
     launched = set()
     stopped = 0
@@ -456,6 +458,7 @@ def execute_parallel(root, path, payload, args, commands, selection, env, prior_
                 if status is None:
                     continue
                 del running[name]
+                finish_forwarding(forwarders.pop(name, ()))
                 status = 128 - status if status < 0 else status
                 completed[name] = (prepared, status)
                 if status and not observed_failure and not sent_interrupt:
@@ -484,6 +487,7 @@ def execute_parallel(root, path, payload, args, commands, selection, env, prior_
                 terminate_interrupted_children()
                 for name, (process, prepared) in running.items():
                     status = process.wait()
+                    finish_forwarding(forwarders.pop(name, ()))
                     completed[name] = (prepared, 128 - status if status < 0 else status)
                 running.clear()
                 # Until there is a coherent input snapshot, exit codes are diagnostics
@@ -536,7 +540,7 @@ def execute_parallel(root, path, payload, args, commands, selection, env, prior_
                     if cancelled:
                         break
                     started = time.monotonic()
-                    process = subprocess.Popen(supervisor, env=os.environ | child_env, cwd=root, start_new_session=True)
+                    process, forwarders[name] = launch_check(supervisor, os.environ | child_env, root)
                     launched.add(name)
                     running[name] = (process, (command, current, selection["toolchain"], reason, child_id, started))
             if running or completed or (pending and not stopped):
@@ -548,8 +552,45 @@ def execute_parallel(root, path, payload, args, commands, selection, env, prior_
                 process.terminate()
         for process, _ in running.values():
             process.wait()
+        for threads in forwarders.values():
+            finish_forwarding(threads)
         for signum, handler in originals.items():
             signal.signal(signum, handler)
+
+
+def launch_check(command, env, root):
+    """Start a parallel check and return it with the threads forwarding its console.
+
+    Under a relayed console the check writes into pipes that are forwarded into
+    the workflow's relays, so a stalled reader never blocks the check or keeps it
+    alive draining while this workflow holds its leases.
+    """
+    relays = [stream.relay for stream in (sys.stdout, sys.stderr) if isinstance(stream, session.RelayedText)]
+    if len(relays) != 2:
+        return subprocess.Popen(command, env=env, cwd=root, start_new_session=True), ()
+    pipes = [os.pipe(), os.pipe()]
+    try:
+        process = subprocess.Popen(command, env=env, cwd=root, start_new_session=True,
+                                   stdout=pipes[0][1], stderr=pipes[1][1])
+    except BaseException:
+        for reader, _ in pipes:
+            os.close(reader)
+        raise
+    finally:
+        for _, writer in pipes:
+            os.close(writer)
+    threads = tuple(threading.Thread(target=session.forward_console, args=(reader, relay), daemon=True,
+                                     name="check-console") for (reader, _), relay in zip(pipes, relays))
+    for thread in threads:
+        thread.start()
+    return process, threads
+
+
+def finish_forwarding(threads):
+    """Let a finished check's last output reach the relay before its result is reported."""
+    for thread in threads:
+        # A descendant that kept the pipe open must not hold the workflow.
+        thread.join(timeout=5)
 
 
 def status_for_exit(status):
@@ -614,7 +655,10 @@ def verify(args):
     previous_caches = None
     owned_directory = False
     try:
-        with session.local_verification_storage(root), \
+        # The relay is entered first and left last: its drain waits on the
+        # reader only after every lease below has been released.
+        with session.relayed_console(session.verification_artifact_root(root)), \
+                session.local_verification_storage(root), \
                 selected_leases(args, root, directory, owner) as (leases, commands, selection), \
                 admitted_failure_receipt(path, lambda: payload, owner["producer"], attempt_started):
             owned_directory = True
@@ -704,8 +748,6 @@ def verify(args):
                     status = session.supervise(actual, timeout=args.timeout, directory=directory / "Diagnostics" / name,
                                                env=stage_env | env | {"GITX_RESOURCE_LEASES": stage_env.get("GITX_RESOURCE_LEASES", "{}"),
                                                                       "GITX_SESSION_ID": child_id}, pass_fds=proof.descriptors())
-                    # Keep this check's output ahead of the workflow's next report.
-                    session.drain_console_relay()
                     status, step = record_check(root, path, payload, name, command, current, selection["toolchain"],
                                                 reason, child_id, step_started, status)
                     if status:

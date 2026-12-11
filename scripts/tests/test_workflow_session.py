@@ -2082,6 +2082,40 @@ os.read(int(sys.argv[1]), 1)
             self.assertEqual(status, 74)
             self.assertEqual(json.loads((diagnostics / 'diagnostic-owner.json').read_text())['category'], 'output-capture-failed')
 
+    def test_relayed_console_keeps_a_workflow_moving_while_its_console_is_unread(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            marker = root / 'released'
+            script = root / 'workflow.py'
+            script.write_text('\n'.join([
+                'import pathlib, sys',
+                f'sys.path.insert(0, {str(ROOT / "scripts")!r})',
+                'import workflow_session as session',
+                f'with session.relayed_console({str(root / "spool")!r}):',
+                f'    print("x" * {1024 * 1024})',
+                '    status = session.supervise([sys.executable, "-c", "print(\'child\')"], timeout=20,',
+                f'                               directory=pathlib.Path({str(root / "diagnostics")!r}))',
+                f'    print("e" * {1024 * 1024}, file=sys.stderr)',
+                f'    pathlib.Path({str(marker)!r}).write_text(str(status))',
+                '',
+            ]))
+            # Neither stream is read until the workflow says it has moved on.
+            with subprocess.Popen([sys.executable, str(script)], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+                try:
+                    deadline = time.monotonic() + 15
+                    while time.monotonic() < deadline and not marker.exists():
+                        time.sleep(0.05)
+                    self.assertTrue(marker.exists(), 'The workflow blocked on its unread console')
+                    stdout, stderr = process.communicate(timeout=20)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.communicate()
+            self.assertEqual(process.returncode, 0, stderr[-400:])
+            self.assertEqual(marker.read_text(), '0')
+            self.assertEqual(stdout, b'x' * (1024 * 1024) + b'\nchild\n')
+            self.assertEqual(stderr, b'e' * (1024 * 1024) + b'\n')
+
     def test_blocked_stdout_cannot_disable_the_watchdog_or_receive_its_diagnostic(self):
         with tempfile.TemporaryDirectory() as directory:
             diagnostics = pathlib.Path(directory) / 'diagnostics'
