@@ -167,7 +167,7 @@ write_pid_file() {
 stop_pid_file() {
 	local pid_file=$1 expected=$2 require_absence=${3:-0} pid recorded_start_time executable current_start_time
 	[[ -f "$pid_file" ]] || return 4
-	if ! IFS=$'\t' read -r pid recorded_start_time <"$pid_file" || [[ ! "$pid" =~ ^[0-9]+$ ]]; then
+	if ! IFS=$'\t' read -r pid recorded_start_time <"$pid_file" || [[ ! "$pid" =~ ^[1-9][0-9]*$ ]]; then
 		echo "Ignoring unreadable process record $pid_file; it names no process that can be verified." >&2
 		return 5
 	fi
@@ -207,7 +207,7 @@ stop_pid_file() {
 
 process_is_absent() {
 	local pid=$1 process_state
-	[[ "$pid" =~ ^[0-9]+$ ]] || return 1
+	[[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
 	if kill -0 "$pid" 2>/dev/null; then
 		process_state=$(ps -p "$pid" -o stat= 2>/dev/null) || return 1
 		[[ "$process_state" == *Z* ]]
@@ -217,44 +217,23 @@ process_is_absent() {
 	return 0
 }
 
-# Every complete session record starts with the app's pid. One without it was
-# cut short or damaged and names no process.
-session_record_is_readable() {
-	[[ -f "$session_file" && ! -L "$session_file" ]] && grep -Eq '^app_pid=[0-9]+$' "$session_file" 2>/dev/null
+# A legacy session may end after either PID. Read each field independently
+# so one recorded process never stands in for the other.
+session_recorded_pid() {
+	[[ -f "$session_file" && ! -L "$session_file" ]] || return 0
+	awk -v key="$1=" '
+		index($0, key) == 1 { count++; pid = substr($0, length(key) + 1) }
+		END { if (count == 1 && pid ~ /^[1-9][0-9]*$/) print pid }
+	' "$session_file"
 }
 
-# Set once a record without its log_pid line has been checked system-wide.
-missing_log_pid_absent=
-
-# An unreadable session record proves nothing; stop_session then requires the
-# system-wide absence check instead.
 recorded_process_is_absent() {
-	local key=$1 pid
-	session_record_is_readable || return 0
-	if ! pid=$(awk -F= -v wanted="$key" '$1 == wanted { print $2; found = 1; exit } END { if (!found) exit 1 }' "$session_file"); then
-		# A readable record always names app_pid. Records written before they
-		# were published atomically could stop before their log_pid line; such
-		# a record names no log stream, so prove none is running anywhere.
-		if [[ -z "$missing_log_pid_absent" ]]; then
-			if unrecorded_process_absent log; then
-				missing_log_pid_absent=1
-			else
-				missing_log_pid_absent=0
-				echo "Cannot verify the log stream: $session_file names no log_pid, and a search found ${unverified_processes##*; }." >&2
-			fi
-		fi
-		(( missing_log_pid_absent ))
-		return
-	fi
-	if [[ ! "$pid" =~ ^[0-9]+$ ]]; then
-		echo "Cannot verify malformed $key in $session_file." >&2
-		return 1
-	fi
+	local key=$1 pid=$2
+	[[ -n "$pid" ]] || return 0
 	if ! process_is_absent "$pid"; then
 		echo "Cannot verify the recorded $key process $pid is stopped." >&2
 		return 1
 	fi
-	return 0
 }
 
 recorded_isolated_home() {
@@ -334,56 +313,63 @@ unrecorded_process_absent() {
 }
 
 stop_session() {
-	local stopped=0 failed=0 result legacy_home app_recorded=0 log_recorded=0 require_absence=0
-	local app_absent log_absent unverified_processes='' session_readable=0 records_unreadable=0 scratch_present=0
+	local stopped=0 failed=0 result legacy_home app_recorded=1 log_recorded=1 app_session_pid log_session_pid
+	local app_absent log_absent unverified_processes='' records_unreadable=0 scratch_present=0
 	[[ ! -e "$scratch_record" && ! -L "$scratch_record" ]] || scratch_present=1
-	if session_record_is_readable; then
-		session_readable=1
-	elif [[ -f "$session_file" || -L "$session_file" ]]; then
-		echo "Ignoring unreadable session record $session_file; it names no process that can be verified." >&2
-		records_unreadable=1
+	app_session_pid=$(session_recorded_pid app_pid)
+	log_session_pid=$(session_recorded_pid log_pid)
+	if [[ -f "$session_file" || -L "$session_file" ]]; then
+		if [[ -z "$app_session_pid" || -z "$log_session_pid" ]]; then
+			records_unreadable=1
+		fi
+		if [[ -z "$app_session_pid" && -z "$log_session_pid" ]]; then
+			echo "Ignoring unreadable session record $session_file; it names no process that can be verified." >&2
+		fi
 	fi
-	if (( ! session_readable && scratch_present )); then
-		require_absence=1
-	fi
-	[[ ! -f "$app_pid_file" ]] || app_recorded=1
-	[[ ! -f "$log_pid_file" ]] || log_recorded=1
-	if stop_pid_file "$app_pid_file" GitX "$require_absence"; then
+	if stop_pid_file "$app_pid_file" GitX "$(( scratch_present && ${#app_session_pid} == 0 ))"; then
 		stopped=1
 	else
 		result=$?
 		case "$result" in
-			1|4) recorded_process_is_absent app_pid || failed=1 ;;
-			5) app_recorded=0; records_unreadable=1; recorded_process_is_absent app_pid || failed=1 ;;
+			1) ;;
+			4) app_recorded=0 ;;
+			5) app_recorded=0; records_unreadable=1 ;;
 			*) failed=1 ;;
 		esac
 	fi
-	if stop_pid_file "$log_pid_file" log "$require_absence"; then
+	if stop_pid_file "$log_pid_file" log "$(( scratch_present && ${#log_session_pid} == 0 ))"; then
 		stopped=1
 	else
 		result=$?
 		case "$result" in
-			1|4) recorded_process_is_absent log_pid || failed=1 ;;
-			5) log_recorded=0; records_unreadable=1; recorded_process_is_absent log_pid || failed=1 ;;
+			1) ;;
+			4) log_recorded=0 ;;
+			5) log_recorded=0; records_unreadable=1 ;;
 			*) failed=1 ;;
 		esac
 	fi
 	if (( stopped )); then
 		echo "Stopped the previous GitX session."
 	fi
-	recorded_process_is_absent app_pid || failed=1
-	recorded_process_is_absent log_pid || failed=1
+	recorded_process_is_absent app_pid "$app_session_pid" || failed=1
+	recorded_process_is_absent log_pid "$log_session_pid" || failed=1
 	if (( failed == 0 )); then
-		if (( scratch_present )) && { (( session_readable )) || (( app_recorded && log_recorded )); }; then
+		app_absent=$(( app_recorded || ${#app_session_pid} > 0 ))
+		log_absent=$(( log_recorded || ${#log_session_pid} > 0 ))
+		if (( scratch_present && app_absent && log_absent )); then
 			runtime_scratch retire --verified || failed=1
 		elif (( scratch_present || records_unreadable )); then
-			# A readable record has already been stopped or proven absent
-			# above. A missing or unreadable one names no process, so prove
-			# every candidate absent system-wide.
-			app_absent=$(( app_recorded || session_readable ))
-			log_absent=$(( log_recorded || session_readable ))
+			# A name search cannot see a child that has yet to exec. When
+			# either record is missing, check both names and the launch group
+			# as needed before asking the scratch owner to retire it.
 			if (( ! app_absent )) && unrecorded_process_absent app; then app_absent=1; fi
-			if (( ! log_absent )) && unrecorded_process_absent log; then log_absent=1; fi
+			if (( ! log_absent )); then
+				if unrecorded_process_absent log; then
+					log_absent=1
+				elif [[ -n "$app_session_pid" ]]; then
+					echo "Cannot verify the log stream: $session_file names no log_pid, and a search found ${unverified_processes##*; }." >&2
+				fi
+			fi
 			if (( scratch_present )); then
 				if ! unrecorded_process_absent launch; then
 					failed=1
@@ -406,13 +392,12 @@ stop_session() {
 			echo "Left legacy runtime home without scratch ownership: $legacy_home" >&2
 		fi
 		if (( failed == 0 )); then
-			if [[ -f "$session_file" ]]; then
-				write_record "$last_session_file" <"$session_file" || failed=1
+			if [[ -f "$session_file" && ! -L "$session_file" ]]; then
+				write_record "$last_session_file" <"$session_file" ||
+					echo "Continuing without updating $last_session_file; the session is stopped." >&2
 			fi
-			if (( failed == 0 )); then
-				# A launcher stopped mid-publish can leave its temporary record behind.
-				rm -f -- "$session_file" "$app_pid_file" "$log_pid_file" "$session_dir"/*.partial.* || failed=1
-			fi
+			# A launcher stopped mid-publish can leave its temporary record behind.
+			rm -f -- "$session_file" "$app_pid_file" "$log_pid_file" "$session_dir"/*.partial.* || failed=1
 		fi
 	fi
 	if (( failed == 0 )); then
@@ -421,18 +406,6 @@ stop_session() {
 	fi
 	(( failed == 0 ))
 }
-
-# The outer process holds the desktop and staged-bundle leases through exit.
-/bin/mkdir -p "$session_dir" || exit 2
-
-stop_session
-stop_status=$?
-if (( stop_status != 0 )); then
-	exit "$stop_status"
-fi
-if (( stop_only )); then
-	exit 0
-fi
 
 # Preferences stay isolated in either mode. Only explicit existing-repository
 # launches may retain the caller's Git identity, signing, config, and helpers.
@@ -478,23 +451,33 @@ require_no_other_gitx() {
 	fi
 }
 
-# Validate the request before it builds, clears saved window state, or
-# allocates scratch, so a request that cannot launch changes nothing.
-if [[ -z "$repository" ]]; then
-	if [[ -z "$fixture_name" || ! "$fixture_name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
-		echo "Invalid fixture name '$fixture_name': use only letters, numbers, dots, underscores, and hyphens, starting with a letter or number." >&2
+# Reject invalid launch requests before replacing a previous session.
+if (( ! stop_only )); then
+	if [[ -z "$repository" ]]; then
+		if [[ -z "$fixture_name" || ! "$fixture_name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+			echo "Invalid fixture name '$fixture_name': use only letters, numbers, dots, underscores, and hyphens, starting with a letter or number." >&2
+			exit 2
+		fi
+	# Check under GitX's Git configuration. Worktrees and submodules can have a .git file.
+	elif ! ( apply_git_environment >/dev/null && git -C "$repository" rev-parse --git-dir ) >/dev/null 2>&1; then
+		echo "Not a git repository: $repository" >&2
 		exit 2
 	fi
-# Check with the Git configuration GitX will get. rev-parse accepts what a bare
-# `.git` directory test rejects: linked worktrees and submodules keep a `.git`
-# file, and GitX opens both.
-elif ! ( apply_git_environment >/dev/null && git -C "$repository" rev-parse --git-dir ) >/dev/null 2>&1; then
-	echo "Not a git repository: $repository" >&2
-	exit 2
 fi
-require_no_other_gitx
 
-mkdir -p "$session_dir"
+# The outer process holds the desktop and staged-bundle leases through exit.
+/bin/mkdir -p "$session_dir" || exit 2
+
+stop_session
+stop_status=$?
+if (( stop_status != 0 )); then
+	exit "$stop_status"
+fi
+if (( stop_only )); then
+	exit 0
+fi
+
+require_no_other_gitx
 
 if (( should_build )); then
 	echo "Building GitX (Debug)..."

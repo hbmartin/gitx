@@ -1115,6 +1115,10 @@ def retry_retained_runtime_scratch(directory):
                 ownership = json.load(stream)
             if not isinstance(ownership, dict) or ownership.get("checkout") != str(ROOT):
                 raise ValueError("Invalid runtime scratch owner")
+            if "retryable" not in ownership:
+                print(f"Retained runtime scratch archive {archived} has no retry classification; inspect it manually.",
+                      file=sys.stderr, flush=True)
+                continue
             if ownership.get("retryable") is not True:
                 continue
             scratch, retirement = runtime_scratch_owner(ownership, ownership.get("phase"))
@@ -1711,7 +1715,7 @@ class ConsoleRelay:
                 written = os.write(self.console, data)
             except OSError as error:
                 with self.condition:
-                    self.console_error = type(error).__name__
+                    self.console_error = error
                     self.condition.notify_all()
                 return
             with self.condition:
@@ -1723,6 +1727,32 @@ class ConsoleRelay:
         with self.condition:
             while self.mirrored != self.spooled and self.console_error is None and self.worker.is_alive():
                 self.condition.wait(timeout=1)
+            return self.console_error
+
+
+@dataclasses.dataclass
+class RequiredStdout:
+    """Report delivery separately from the result that the owned command produced."""
+
+    output: tuple[ConsoleRelay, pathlib.Path] | None = None
+
+    def finish(self, status):
+        # Call after the command has finalized its receipts and released its resources.
+        if self.output is None:
+            return status
+        relay, directory = self.output
+        error = relay.drain()
+        if error is None:
+            return status
+        report = directory / "stdout-delivery.json"
+        try:
+            atomic_json(report, {"category": "stdout-delivery-failed", "errno": error.errno, "commandExitCode": status})
+        except OSError as diagnostic_error:
+            with contextlib.suppress(OSError):
+                print(f"Cannot write stdout delivery diagnostics: {diagnostic_error}", file=sys.stderr)
+        with contextlib.suppress(OSError):
+            print(f"Verification blocker: stdout-delivery-failed ({error}). Diagnostics: {report}", file=sys.stderr)
+        return status or 74
 
 
 CONSOLE_RELAYS = {}
@@ -1791,19 +1821,19 @@ def relayed_console(spool_directory):
             drain_console_relay()
 
 
-def forward_console(descriptor, relay):
-    """Copy a child's console pipe into a relay until every writer has closed it."""
-    relaying = True
+def forward_console(descriptor, relay, failure):
+    """Copy a child's console pipe into a relay, retaining the first read or spool error."""
     try:
         while data := os.read(descriptor, 65536):
-            if relaying:
+            if not failure:
                 try:
                     relay.write(data)
-                except OSError:
+                except OSError as error:
                     # Keep reading so the child never blocks on its console.
-                    relaying = False
-    except OSError:
-        pass
+                    failure.update(operation="spool", errno=error.errno)
+    except OSError as error:
+        if not failure:
+            failure.update(operation="read", errno=error.errno)
     finally:
         os.close(descriptor)
 
@@ -3808,7 +3838,7 @@ class NativeTestDiagnostics:
 
 
 def supervise(command, timeout=7200, startup_timeout=None, desktop=False, directory=None, env=None, pass_fds=(), merge_stderr=True, cwd=None, output_log=None, native_test_root=None, native_artifact_directory=None,
-              native_test_bundles=None, capture_native_stderr=False, native_test_fallback=None):
+              native_test_bundles=None, capture_native_stderr=False, native_test_fallback=None, *, stdout_delivery=None):
     """Bound a process group, retaining diagnostics and settling its children."""
     interruption = [None]
 
@@ -3819,7 +3849,7 @@ def supervise(command, timeout=7200, startup_timeout=None, desktop=False, direct
     try:
         return supervise_command(command, timeout, startup_timeout, desktop, directory, env, pass_fds, merge_stderr, cwd,
                                  output_log, native_test_root, native_artifact_directory, native_test_bundles,
-                                 capture_native_stderr, interruption, native_test_fallback)
+                                 capture_native_stderr, interruption, native_test_fallback, stdout_delivery)
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
@@ -3827,7 +3857,7 @@ def supervise(command, timeout=7200, startup_timeout=None, desktop=False, direct
 
 def supervise_command(command, timeout, startup_timeout, desktop, directory, env, pass_fds, merge_stderr, cwd,
                       output_log, native_test_root, native_artifact_directory, native_test_bundles,
-                      capture_native_stderr, interruption, native_test_fallback=None):
+                      capture_native_stderr, interruption, native_test_fallback=None, stdout_delivery=None):
     directory = pathlib.Path(directory) if directory is not None else verification_artifact_root(ROOT) / "diagnostics" / ("owned-" + uuid.uuid4().hex)
     keeper = None
     child_env = dict(env or os.environ)
@@ -3878,6 +3908,8 @@ def supervise_command(command, timeout, startup_timeout, desktop, directory, env
             # file (benchmark logs) keeps synchronous writes to that file.
             relay = console_relay(directory)
             sys.stdout.flush()  # Earlier prints precede the command's relayed output.
+        if relay is not None and stdout_delivery is not None:
+            stdout_delivery.output = relay, directory
         if native_diagnostics:
             native_diagnostics.output = capture.write
         if interruption[0]:
@@ -4223,6 +4255,20 @@ def entry_resources(entry, arguments, root=ROOT, toolchain=None):
     return resources, paths
 
 
+def xcode_listing_uses_stdout(entry, arguments):
+    if entry.name != "xcodebuild.sh":
+        return False
+    command = xcode_command_index(arguments)
+    tail = arguments[command:]
+    if tail[:1] != ["raw"] or "-enumerate-tests" not in tail:
+        return False
+    destination = "-"
+    for option, _, value in raw_xcode_arguments(tail[1:]):
+        if option.partition("=")[0] == "-test-enumeration-output-path":
+            destination = value or "-"
+    return destination == "-"
+
+
 def guard(entry, arguments):
     entry_path = pathlib.Path(entry).resolve()
     root = entry_path.parent.parent
@@ -4247,7 +4293,9 @@ def guard(entry, arguments):
             scratch_scope = verification_scratch(storage) if storage and entry_path.name != "run_app.sh" else contextlib.nullcontext({})
             with scratch_scope as scratch, \
                     applied_environment(scratch):
-                return run_guarded(entry_path, arguments, root, run_id, receipt, owner, storage)
+                delivery = RequiredStdout() if xcode_listing_uses_stdout(entry_path, arguments) else None
+                status = run_guarded(entry_path, arguments, root, run_id, receipt, owner, storage, stdout_delivery=delivery)
+        return delivery.finish(status) if delivery is not None else status
     except (ResourceBusy, ResourceDefinitionError) as error:
         failure = resource_failure_fields(error)
         print(error, file=sys.stderr)
@@ -4268,7 +4316,7 @@ def write_blocker_receipt(root, path, payload):
     return True
 
 
-def run_guarded(entry, arguments, root, run_id, receipt, owner, storage):
+def run_guarded(entry, arguments, root, run_id, receipt, owner, storage, *, stdout_delivery=None):
     wait = float(os.environ.get("GITX_RESOURCE_WAIT_SECONDS", "0"))
     if not math.isfinite(wait) or wait < 0:
         raise ValueError("Resource wait must be finite and nonnegative")
@@ -4280,7 +4328,8 @@ def run_guarded(entry, arguments, root, run_id, receipt, owner, storage):
             changed = ({canonical_resource(value) for value in refreshed_resources} != set(leases.held) or
                        paths.get("toolchain") != refreshed_paths.get("toolchain"))
             if not changed:
-                return execute_guarded(entry, arguments, root, receipt, owner, resources, refreshed_paths, leases)
+                return execute_guarded(entry, arguments, root, receipt, owner, resources, refreshed_paths, leases,
+                                       stdout_delivery=stdout_delivery)
             if time.monotonic() >= deadline:
                 raise ResourceDefinitionError("Required resources changed while waiting; retry with stable inputs",
                                               "resource-definition-changed")
@@ -4301,7 +4350,7 @@ def guarded_resources(entry, arguments, root, run_id, storage):
     return resources, paths
 
 
-def execute_guarded(entry, arguments, root, receipt, owner, resources, paths, leases):
+def execute_guarded(entry, arguments, root, receipt, owner, resources, paths, leases, *, stdout_delivery=None):
     # Keep execution inside the acquired context; its return releases all
     # leases only after final evidence has been published.
     env = leases.environment() | {"GITX_GUARDED_ENTRY": str(pathlib.Path(entry).resolve()),
@@ -4321,7 +4370,8 @@ def execute_guarded(entry, arguments, root, receipt, owner, resources, paths, le
                                  "evidence": {"status": "pending", "inputsBefore": before}})
     interpreter = sys.executable if pathlib.Path(entry).suffix == ".py" else "bash"
     status = supervise([interpreter, str(pathlib.Path(entry).resolve()), *arguments], env=env, desktop=pathlib.Path(entry).name == "run_app.sh",
-                       pass_fds=leases.descriptors(), timeout=float(os.environ.get("GITX_COMMAND_TIMEOUT", "7200")), directory=receipt.parent / "Diagnostics" / receipt.stem, merge_stderr=False)
+                       pass_fds=leases.descriptors(), timeout=float(os.environ.get("GITX_COMMAND_TIMEOUT", "7200")),
+                       directory=receipt.parent / "Diagnostics" / receipt.stem, merge_stderr=False, stdout_delivery=stdout_delivery)
     after = inputs(root)
     changed = changed_inputs(before, after)
     if changed and status == 0:
@@ -4329,6 +4379,36 @@ def execute_guarded(entry, arguments, root, receipt, owner, resources, paths, le
     atomic_json(receipt, owner | {"status": "invalid" if changed else "passed" if status == 0 else "failed", "exitCode": status, "resources": resources, "paths": paths, "resourceWaitSeconds": round(leases.wait_seconds, 3), "deliveryEligible": False, "finishedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
         "evidence": {"status": "invalid" if changed else "valid", "inputsBefore": before, "inputsAfter": after, "changedInputs": changed}})
     return status
+
+
+def run_supervisor_cli(args):
+    command = args.arguments[1:] if args.arguments[:1] == ["--"] else args.arguments
+    owner = {"runId": os.environ.get("GITX_SESSION_ID", "command"), "pid": os.getpid(),
+             "producer": producer_identity()}
+    delivery = RequiredStdout()
+    if args.xcode_build:
+        try:
+            with Leases([shared_xcode_build_resource(ROOT)], owner, wait_seconds=args.timeout) as leases:
+                status = supervise(command, args.timeout, args.startup_timeout, args.desktop, args.diagnostics,
+                                   env=leases.environment(), pass_fds=leases.descriptors(), output_log=args.output_log,
+                                   stdout_delivery=delivery)
+        except ResourceBusy as error:
+            fields = resource_failure_fields(error)
+            print(f"Verification blocker: {fields['category']}. {error}", file=sys.stderr)
+            if args.diagnostics is not None:
+                try:
+                    atomic_json(args.diagnostics / "blocker.json", fields)
+                except (OSError, ValueError) as diagnostic_error:
+                    print(f"Cannot write blocker diagnostics: {diagnostic_error}", file=sys.stderr)
+            return fields["exitCode"]
+    else:
+        inherited = Leases([], owner)
+        status = supervise(command, args.timeout, args.startup_timeout, args.desktop, args.diagnostics,
+                           pass_fds=inherited.descriptors(), output_log=args.output_log,
+                           native_test_root=args.native_test_root, native_artifact_directory=args.native_artifact_directory,
+                           native_test_bundles=args.native_test_bundle, capture_native_stderr=args.capture_native_stderr,
+                           native_test_fallback=args.native_test_fallback, stdout_delivery=delivery)
+    return delivery.finish(status)
 
 
 def main():
@@ -4386,30 +4466,7 @@ def main():
         if args.command == "coverage-mode":
             print("atomic" if uses_atomic_coverage(args.arguments) else "unchanged")
         if args.command == "run":
-            command = args.arguments[1:] if args.arguments[:1] == ["--"] else args.arguments
-            lock = [shared_xcode_build_resource(ROOT)] if args.xcode_build else []
-            owner = {"runId": os.environ.get("GITX_SESSION_ID", "command"), "pid": os.getpid(),
-                     "producer": producer_identity()}
-            if args.xcode_build:
-                try:
-                    with Leases(lock, owner, wait_seconds=args.timeout) as leases:
-                        return supervise(command, args.timeout, args.startup_timeout, args.desktop, args.diagnostics,
-                                         env=leases.environment(), pass_fds=leases.descriptors(), output_log=args.output_log)
-                except ResourceBusy as error:
-                    fields = resource_failure_fields(error)
-                    print(f"Verification blocker: {fields['category']}. {error}", file=sys.stderr)
-                    if args.diagnostics is not None:
-                        try:
-                            atomic_json(args.diagnostics / "blocker.json", fields)
-                        except (OSError, ValueError) as diagnostic_error:
-                            print(f"Cannot write blocker diagnostics: {diagnostic_error}", file=sys.stderr)
-                    return fields["exitCode"]
-            inherited = Leases([], owner)
-            return supervise(command, args.timeout, args.startup_timeout, args.desktop, args.diagnostics,
-                             pass_fds=inherited.descriptors(), output_log=args.output_log,
-                             native_test_root=args.native_test_root, native_artifact_directory=args.native_artifact_directory,
-                             native_test_bundles=args.native_test_bundle, capture_native_stderr=args.capture_native_stderr,
-                             native_test_fallback=args.native_test_fallback)
+            return run_supervisor_cli(args)
         if args.command == "signatures":
             print(json.dumps(verify_signatures(args.derived_data)))
         if args.command == "desktop":

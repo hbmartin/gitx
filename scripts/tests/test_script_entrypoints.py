@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -332,20 +333,53 @@ fi
         script = self.install_script("xcodebuild.sh")
         self.install_mock_xcodebuild(self.root / "Products")
         self.enable_storage_profile(self.root)
-        for run_id, format_arguments, extension in (("listing-default", [], "txt"),
-                                                    ("listing-text", ["-test-enumeration-format=text"], "txt"),
-                                                    ("listing-json", ["-test-enumeration-format", "json"], "json")):
+        text_listing = b"GitXTests\n    SelectedTests\n        testChosen\n"
+        json_listing = b'{"tests":["GitXTests/SelectedTests/testChosen"]}\n'
+        cases = (
+            ("listing-default", [], "txt", text_listing),
+            ("listing-text", ["-test-enumeration-format=text", "-test-enumeration-output-path=-"], "txt", text_listing),
+            ("listing-json", ["-test-enumeration-format", "json", "-test-enumeration-output-path", "-"], "json", json_listing),
+        )
+        for run_id, format_arguments, extension, expected in cases:
             with self.subTest(format_arguments=format_arguments):
                 result = subprocess.run(
                     [script, "--run-id", run_id, "raw", "--", "test-without-building", "-testPlan", "GitX",
-                     "-enumerate-tests", *format_arguments, "-test-enumeration-output-path", "-"],
+                     "-enumerate-tests", *format_arguments],
                     cwd=self.root.parent, env=self.environment | {"MOCK_ENUMERATION_EXIT": "0"},
-                    capture_output=True, timeout=20,
+                    capture_output=True, timeout=30,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 listing, = (self.root / "artifacts/verification" / run_id / "Results").glob("raw-enumeration.*")
                 self.assertEqual(listing.name, f"raw-enumeration.{extension}")
-                self.assertEqual(listing.read_bytes(), result.stdout)
+                self.assertEqual(listing.read_bytes(), expected)
+                self.assertEqual(result.stdout, expected)
+
+    def test_raw_enumeration_fails_when_required_stdout_cannot_be_delivered(self):
+        script = self.install_script("xcodebuild.sh")
+        self.install_mock_xcodebuild(self.root / "Products")
+        self.enable_storage_profile(self.root)
+        run_id = "listing-closed"
+        reader, writer = os.pipe()
+        os.close(reader)
+        try:
+            result = subprocess.run(
+                [script, "--run-id", run_id, "raw", "--", "test-without-building",
+                 "-testPlan", "GitX", "-enumerate-tests", "-test-enumeration-format=json"],
+                stdout=writer, stderr=subprocess.PIPE, timeout=30,
+                env=self.environment | {"MOCK_ENUMERATION_EXIT": "0"},
+            )
+        finally:
+            os.close(writer)
+        self.assertEqual(result.returncode, 74, result.stderr)
+        self.assertEqual(self.coordination_receipt(run_id)["exitCode"], 0)
+        artifacts = self.root / "artifacts/verification"
+        listing = artifacts / run_id / "Results/raw-enumeration.json"
+        self.assertEqual(json.loads(listing.read_text()), {"tests": ["GitXTests/SelectedTests/testChosen"]})
+        failure = json.loads(
+            (artifacts / "Coordination/Diagnostics" / run_id / "stdout-delivery.json").read_text()
+        )
+        self.assertEqual(failure["errno"], errno.EPIPE)
+        self.assertEqual(failure["commandExitCode"], 0)
 
     def test_raw_enumeration_releases_build_leases_before_relaying_its_listing(self):
         script = self.install_script("xcodebuild.sh")
@@ -880,16 +914,22 @@ fi
         mock.write_text(mock.read_text() + r'''
 if [[ " $* " == *" -enumerate-tests "* ]]; then
     output=-
+    format=text
     for ((index=0; index < ${#arguments[@]}; index++)); do
-        if [[ "${arguments[$index]}" == "-test-enumeration-output-path" ]]; then
-            output=${arguments[$((index+1))]}
-        fi
+        case "${arguments[$index]}" in
+            -test-enumeration-output-path) output=${arguments[$((index+1))]} ;;
+            -test-enumeration-format) format=${arguments[$((index+1))]} ;;
+        esac
     done
     if [[ "$MOCK_ENUMERATION_EXIT" != 0 ]]; then exit "$MOCK_ENUMERATION_EXIT"; fi
-    payload='{"tests":["GitXTests/SelectedTests/testChosen"]}'
-    if [[ -n "${MOCK_ENUMERATION_PADDING:-}" ]]; then
-        padding=$(printf '%*s' "$MOCK_ENUMERATION_PADDING" '' | tr ' ' x)
-        payload='{"tests":["GitXTests/SelectedTests/testChosen"],"padding":"'"$padding"'"}'
+    if [[ "$format" == json ]]; then
+        payload='{"tests":["GitXTests/SelectedTests/testChosen"]}'
+        if [[ -n "${MOCK_ENUMERATION_PADDING:-}" ]]; then
+            padding=$(printf '%*s' "$MOCK_ENUMERATION_PADDING" '' | tr ' ' x)
+            payload='{"tests":["GitXTests/SelectedTests/testChosen"],"padding":"'"$padding"'"}'
+        fi
+    else
+        payload=$'GitXTests\n    SelectedTests\n        testChosen'
     fi
     if [[ "$output" == "-" ]]; then
         printf '%s\n' "$payload"
@@ -2412,6 +2452,94 @@ fi
             process.send_signal(signal.SIGINT)
             process.communicate(timeout=10)
 
+    def test_run_app_rejects_invalid_requests_before_stopping_an_active_session(self) -> None:
+        script = self.install_script("run_app.sh")
+        home, record, environment = self.arm_runtime_scratch("arm", "arm-app")
+        executable = self.root / "GitXFixture"
+        executable.symlink_to("/bin/sleep")
+        process = subprocess.Popen([executable, "60"])
+        self.addCleanup(self._terminate_process, process)
+        started = subprocess.run(["ps", "-p", str(process.pid), "-o", "lstart="],
+                                 check=True, capture_output=True, text=True).stdout.strip()
+        app_record = record.parent / "app.pid"
+        app_record.write_text(f"{process.pid}\t{started}\n")
+        for arguments, message in ((["--fixture", "../escape"], "Invalid fixture name"),
+                                   (["--repo", str(self.root / "missing")], "Not a git repository")):
+            with self.subTest(arguments=arguments):
+                result = subprocess.run([script, "--no-build", *arguments], env=environment,
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(message, result.stderr)
+                self.assertIsNone(process.poll(), result.stdout + result.stderr)
+                self.assertTrue(app_record.is_file())
+                self.assertTrue(record.is_file())
+                self.assertTrue(home.is_dir())
+
+    def test_run_app_stop_checks_the_group_when_a_partial_session_omits_a_child(self) -> None:
+        script = self.install_script("run_app.sh")
+        temporary_root = self.root / "runtime-tmp"
+        temporary_root.mkdir()
+        environment = self.environment | {"TMPDIR": str(temporary_root)}
+        launcher_code = (
+            "import json, subprocess, sys\n"
+            "scratch = [sys.executable, sys.argv[1], 'runtime-scratch']\n"
+            "home = subprocess.check_output(scratch + ['create'], text=True).strip()\n"
+            "for operation in ('arm', 'arm-app'): subprocess.run(scratch + [operation], check=True)\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read(1)'], "
+            "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "print(json.dumps([home, child.pid]))\n"
+        )
+        with subprocess.Popen(
+            [sys.executable, "-c", launcher_code, str(self.scripts / "workflow_session.py")],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=environment, start_new_session=True,
+        ) as launcher:
+            self.assertEqual(launcher.wait(timeout=10), 0)
+            home_name, child = json.load(launcher.stdout)
+            home = pathlib.Path(home_name)
+            record = self.root / "build/Logs/run-app/runtime-scratch.json"
+            self.assertEqual(os.getpgid(child), launcher.pid)
+            (record.parent / "session.txt").write_text(f"app_pid={launcher.pid}\n")
+            (record.parent / "logstream.pid").write_text("")
+            refused = subprocess.run([script, "--stop"], capture_output=True, text=True,
+                                     env=environment, timeout=10)
+            self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+            self.assertIn(f"process group {launcher.pid}", refused.stderr)
+            self.assertIn(f"pid(s): {child}", refused.stderr)
+            self.assertTrue(home.is_dir())
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if subprocess.run(["/usr/bin/pgrep", "-g", str(launcher.pid)], capture_output=True).returncode == 1:
+                break
+            time.sleep(0.02)
+        stopped = subprocess.run([script, "--stop"], capture_output=True, text=True,
+                                 env=environment, timeout=10)
+        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        self.assertFalse(home.exists())
+        self.assertFalse(record.exists())
+
+    def test_run_app_stop_clears_active_records_even_when_history_cannot_be_saved(self) -> None:
+        script = self.install_script("run_app.sh")
+        home, record, environment = self.arm_runtime_scratch("arm", "arm-app")
+        exited = subprocess.Popen(["/usr/bin/true"])
+        exited.wait(timeout=5)
+        active_session = record.parent / "session.txt"
+        active_session.write_text(f"app_pid={exited.pid}\nlog_pid={exited.pid}\n")
+        historical_record = record.parent / "last-session.txt"
+        historical_record.mkdir()
+        kept = historical_record / "keep"
+        kept.write_text("existing log history")
+        for attempt in range(2):
+            with self.subTest(attempt=attempt):
+                stopped = subprocess.run([script, "--stop"], capture_output=True, text=True,
+                                         env=environment, timeout=10)
+                self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+                if attempt == 0:
+                    self.assertIn(str(historical_record), stopped.stderr)
+                self.assertFalse(active_session.exists())
+                self.assertFalse(home.exists())
+                self.assertFalse(record.exists())
+                self.assertEqual(kept.read_text(), "existing log history")
+
     def test_run_app_stop_without_a_session_is_a_noop(self) -> None:
         script = self.install_script("run_app.sh")
 
@@ -2582,15 +2710,9 @@ fi
     def test_run_app_stop_removes_owned_home_and_session_metadata(self) -> None:
         script = self.install_script("run_app.sh")
         process, session_directory = self.create_live_run_app_session()
-        temporary_root = self.root / "runtime-tmp"
-        temporary_root.mkdir()
-        isolated_home = pathlib.Path(subprocess.run(
-            [sys.executable, self.scripts / "workflow_session.py", "runtime-scratch", "create"],
-            check=True, capture_output=True, text=True, env=self.environment | {"TMPDIR": str(temporary_root)},
-        ).stdout.strip())
+        isolated_home, _, environment = self.arm_runtime_scratch()
         session = session_directory / "session.txt"
         session.write_text(session.read_text() + f"isolated_home={isolated_home}\n")
-        environment = self.environment | {"TMPDIR": str(temporary_root)}
 
         subprocess.run(
             [script, "--stop"],
@@ -2631,11 +2753,7 @@ fi
     def test_run_app_stop_retains_a_replacement_at_an_owned_scratch_path(self) -> None:
         script = self.install_script("run_app.sh")
         process, session_directory = self.create_live_run_app_session()
-        allocated = subprocess.run(
-            [sys.executable, self.scripts / "workflow_session.py", "runtime-scratch", "create"],
-            check=True, capture_output=True, text=True, env=self.environment | {"TMPDIR": str(self.root)},
-        )
-        home = pathlib.Path(allocated.stdout.strip())
+        home, _, environment = self.arm_runtime_scratch()
         home.rename(self.root / "original-home")
         home.mkdir()
         sentinel = home / "keep"
@@ -2644,7 +2762,7 @@ fi
         session.write_text(session.read_text() + f"isolated_home={home}\n")
 
         result = subprocess.run([script, "--stop"], check=True, capture_output=True, text=True,
-                                env=self.environment, timeout=10)
+                                env=environment, timeout=10)
 
         self.assertEqual(process.wait(timeout=2), -signal.SIGTERM)
         self.assertEqual(sentinel.read_text(), "replacement")
@@ -2656,7 +2774,7 @@ fi
         # An ownership conflict needs intervention, so later stops leave it.
         self.assertIs(archived["retryable"], False)
         self.assertEqual(archived["retainedError"]["type"], "NativeEvidenceError")
-        again = subprocess.run([script, "--stop"], capture_output=True, text=True, env=self.environment, timeout=10)
+        again = subprocess.run([script, "--stop"], capture_output=True, text=True, env=environment, timeout=10)
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
         self.assertEqual(json.loads(retained.read_text()), archived)
         self.assertEqual(sentinel.read_text(), "replacement")
@@ -3117,11 +3235,12 @@ fi
             plistlib.dump({"CFBundleIdentifier": "me.haroldmartin.HalfDark.Tests"}, handle)
         self.install_sleeping_executable(self.bin / "log")
         session_directory = self.root / "build" / "Logs" / "run-app"
+        # Make the record unusable after launch scratch exists and prior-session cleanup is over.
         mkdir = self.bin / "mkdir"
         mkdir.write_text(
             "#!/bin/bash\n"
             "/bin/mkdir \"$@\" || exit $?\n"
-            "if [[ \"${1:-}\" == '-p' && \"${2:-}\" == \"$GITX_TEST_SESSION_DIR\" ]]; then\n"
+            "if [[ \"${3:-}\" == */gitx-run-app-home.*/Library/Preferences ]]; then\n"
             "  /bin/mkdir \"$GITX_TEST_SESSION_DIR/session.txt\"\n"
             "fi\n"
         )
