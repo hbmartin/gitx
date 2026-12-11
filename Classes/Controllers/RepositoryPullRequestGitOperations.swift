@@ -623,13 +623,15 @@ nonisolated struct RepositoryForgeCloneDestination: Hashable, Sendable {
 
     /// Creates the approved folder through a handle to its parent, after checking that the handle is
     /// the reserved parent. A parent alias repointed after the last check then cannot place the folder
-    /// anywhere else. Returns whether GitX created the folder or an entry was already present.
+    /// anywhere else. The handle is opened for search only: creating a folder needs write and search
+    /// permission on the parent, never permission to list it. Returns whether GitX created the folder
+    /// or an entry was already present.
     fileprivate func createFinalFolder(
         in reserved: RepositoryForgeCloneWriteKey.Directory,
         afterOpeningParent: () -> Void
     ) throws(RepositoryForgeCloneError) -> Bool {
         let parent = url.deletingLastPathComponent().withUnsafeFileSystemRepresentation { path in
-            path.map { Darwin.open($0, O_RDONLY | O_DIRECTORY | O_CLOEXEC) } ?? -1
+            path.map { Darwin.open($0, O_SEARCH | O_CLOEXEC) } ?? -1
         }
         guard parent >= 0 else {
             let code = errno
@@ -645,13 +647,11 @@ nonisolated struct RepositoryForgeCloneDestination: Hashable, Sendable {
         }
         defer { Darwin.close(parent) }
         var metadata = stat()
-        guard fstat(parent, &metadata) == 0 else {
-            let code = errno
-            Self.logger.notice("Clone destination parent identity lookup failed errno=\(code, privacy: .public)")
-            throw .destinationUnavailable
-        }
-        guard RepositoryForgeCloneWriteKey.Directory(device: metadata.st_dev, inode: metadata.st_ino) == reserved else {
-            Self.logger.notice("Refused clone write because the approved folder's parent now resolves to another folder")
+        // A handle whose identity cannot be read cannot be confirmed as the reserved parent either.
+        guard fstat(parent, &metadata) == 0,
+              RepositoryForgeCloneWriteKey.Directory(device: metadata.st_dev, inode: metadata.st_ino) == reserved
+        else {
+            Self.logger.notice("Refused clone write because the approved folder's parent is no longer the reserved folder")
             throw .destinationNoLongerAvailable
         }
         afterOpeningParent()

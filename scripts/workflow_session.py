@@ -13,6 +13,7 @@ import contextlib
 import copy
 import ctypes
 import errno
+import io
 import datetime as dt
 import dataclasses
 import fcntl
@@ -1668,11 +1669,11 @@ class ConsoleRelay:
     they hold no shared resources, and process exit drains as a backstop.
     """
 
-    def __init__(self, spool_directory):
+    def __init__(self, spool_directory, console):
         descriptor, name = tempfile.mkstemp(prefix=".console-relay-", dir=spool_directory)
         os.unlink(name)
         self.spool = descriptor
-        self.console = sys.stdout.fileno()
+        self.console = console
         self.condition = threading.Condition()
         self.spooled = 0
         self.mirrored = 0
@@ -1685,11 +1686,15 @@ class ConsoleRelay:
             if self.console_error is not None:
                 return  # The reader is gone; there is nowhere left to deliver output.
             view = memoryview(data)
-            while view:
-                written = os.pwrite(self.spool, view, self.spooled)
-                self.spooled += written
-                view = view[written:]
-            self.condition.notify_all()
+            try:
+                while view:
+                    written = os.pwrite(self.spool, view, self.spooled)
+                    self.spooled += written
+                    view = view[written:]
+            finally:
+                # Mirror whatever was spooled, even when a later write failed,
+                # so drain never waits on bytes the worker was not woken for.
+                self.condition.notify_all()
 
     def mirror(self):
         while True:
@@ -1720,24 +1725,87 @@ class ConsoleRelay:
                 self.condition.wait(timeout=1)
 
 
-CONSOLE_RELAY = None
+CONSOLE_RELAYS = {}
 CONSOLE_RELAY_LOCK = threading.Lock()
 
 
-def console_relay(spool_directory):
-    """The process's one relay, so output from successive commands stays in order."""
-    global CONSOLE_RELAY
+def console_relay(spool_directory, console=1):
+    """The process's one relay for a console stream, so successive output stays in order."""
     with CONSOLE_RELAY_LOCK:
-        if CONSOLE_RELAY is None:
-            CONSOLE_RELAY = ConsoleRelay(spool_directory)
-            atexit.register(CONSOLE_RELAY.drain)
-        return CONSOLE_RELAY
+        relay = CONSOLE_RELAYS.get(console)
+        if relay is None:
+            relay = CONSOLE_RELAYS[console] = ConsoleRelay(spool_directory, console)
+            atexit.register(relay.drain)
+        return relay
 
 
 def drain_console_relay():
     """Deliver relayed output. Call only once shared resources are released: the reader sets the pace."""
-    if CONSOLE_RELAY is not None:
-        CONSOLE_RELAY.drain()
+    with CONSOLE_RELAY_LOCK:
+        relays = list(CONSOLE_RELAYS.values())
+    for relay in relays:
+        relay.drain()
+
+
+class RelayedText(io.TextIOBase):
+    """A text console that hands everything to a ConsoleRelay, so writing never blocks."""
+
+    def __init__(self, relay):
+        super().__init__()
+        self.relay = relay
+
+    @property
+    def encoding(self):
+        return "utf-8"
+
+    def writable(self):
+        return True
+
+    def write(self, text):
+        self.relay.write(text.encode("utf-8", "backslashreplace"))
+        return len(text)
+
+
+@contextlib.contextmanager
+def relayed_console(spool_directory):
+    """Relay this process's own stdout and stderr while it holds shared resources.
+
+    Enter it before acquiring leases: leaving it restores the streams and only
+    then drains, after every inner context has released what it held. A stream
+    a caller already redirected into its own file stays as it is.
+    """
+    spool = pathlib.Path(spool_directory)
+    spool.mkdir(parents=True, exist_ok=True)
+    with contextlib.ExitStack() as stack:
+        for name, descriptor, redirect in (("stdout", 1, contextlib.redirect_stdout), ("stderr", 2, contextlib.redirect_stderr)):
+            stream = getattr(sys, name)
+            if stream is not getattr(sys, "__" + name + "__"):
+                continue
+            with contextlib.suppress(OSError, ValueError):
+                stream.flush()  # Earlier output precedes everything relayed.
+            stack.enter_context(redirect(RelayedText(console_relay(spool, descriptor))))
+        try:
+            yield
+        finally:
+            stack.close()
+            drain_console_relay()
+
+
+def forward_console(descriptor, relay):
+    """Copy a child's console pipe into a relay until every writer has closed it."""
+    relaying = True
+    try:
+        while data := os.read(descriptor, 65536):
+            if relaying:
+                try:
+                    relay.write(data)
+                except OSError:
+                    # Keep reading so the child never blocks on its console.
+                    relaying = False
+    except OSError:
+        pass
+    finally:
+        os.close(descriptor)
 
 
 def test_output_started(data):
@@ -3800,7 +3868,11 @@ def supervise_command(command, timeout, startup_timeout, desktop, directory, env
             output_log = output_log or directory / 'command.log'
         capture = CapturedConsole(output_log) if output_log else None
         relay = None
-        if capture is None and sys.stdout is sys.__stdout__:
+        if capture is None and isinstance(sys.stdout, RelayedText):
+            # A workflow already relays its own console; share that relay so
+            # output stays in order.
+            relay = sys.stdout.relay
+        elif capture is None and sys.stdout is sys.__stdout__:
             # Only the process's own stdout can have a reader that stops
             # reading. An in-process caller that redirected stdout into its own
             # file (benchmark logs) keeps synchronous writes to that file.
@@ -3881,7 +3953,11 @@ def supervise_command(command, timeout, startup_timeout, desktop, directory, env
                         category = "output-capture-failed"
                         break
                 elif relay is not None:
-                    relay.write(data)
+                    try:
+                        relay.write(data)
+                    except OSError:
+                        category = "output-capture-failed"
+                        break
                 else:
                     sys.stdout.buffer.write(data)
                     sys.stdout.buffer.flush()
@@ -3912,10 +3988,17 @@ def supervise_command(command, timeout, startup_timeout, desktop, directory, env
             if capture:
                 with contextlib.suppress(OSError):
                     capture.write(message.encode())
-            else:
+            elif relay is not None:
                 # Keep relayed stdout byte for byte: it can be a test listing.
+                # The blocker is retained on disk, so its console copy is relayed
+                # too: stopping the command never waits on a reader, even when
+                # stderr shares the stdout pipe or the child filled it.
+                with contextlib.suppress(OSError):
+                    sys.stderr.flush()
+                    console_relay(directory, 2).write(message.encode())
+            else:
                 # A caller's own redirected log keeps the blocker beside the output.
-                print(message, end='', file=sys.stderr if relay is not None else sys.stdout, flush=True)
+                print(message, end='', flush=True)
             # Diagnostic collection can outlast a natural command failure. Sample
             # again before any owned process receives a termination signal.
             exited_before_stop = child.poll()

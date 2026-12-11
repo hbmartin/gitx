@@ -70,6 +70,28 @@ class SwiftLintProfileTests(unittest.TestCase):
                 self.assertEqual(list(self.root.glob("benchmark_*.txt")), [])
                 for path in self.output.glob("benchmark_*.txt"): path.unlink()
 
+    def test_leaves_relayed_output_to_drain_after_the_profile_lease(self):
+        events = []
+        entered = verification.session.Leases.return_value.__enter__.return_value
+
+        class Recorded:
+            def __enter__(self):
+                return entered
+
+            def __exit__(self, *_):
+                events.append("release")
+
+        def run(*_, **__):
+            self.write_reports()
+            return 0
+
+        with mock.patch.object(verification.session, "Leases", side_effect=lambda *_, **__: Recorded()), \
+                mock.patch.object(verification.session, "drain_console_relay", side_effect=lambda: events.append("drain")), \
+                mock.patch.object(verification.session, "supervise", side_effect=run):
+            self.assertEqual(verification.command_swiftlint_profile(self.arguments), 0)
+        self.assertIn("release", events)
+        self.assertNotIn("drain", events[:events.index("release")])
+
     def test_preserves_a_colliding_destination(self):
         self.output.mkdir(parents=True)
         destination = self.output / "benchmark_files_2026_10_11_01_02_03.txt"

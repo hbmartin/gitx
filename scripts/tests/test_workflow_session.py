@@ -1998,6 +1998,124 @@ os.read(int(sys.argv[1]), 1)
             self.assertEqual(manifest['outputCapture']['capturedBytes'], output.stat().st_size)
             self.assertEqual(json.loads(output.with_name(output.name + '.capture.json').read_text()), manifest['outputCapture'])
 
+    def wait_for_watchdog(self, process, manifest):
+        """Poll the supervisor's manifest while its console stays unread."""
+        try:
+            deadline = time.monotonic() + 10
+            status = {}
+            while time.monotonic() < deadline and status.get('status') != 'failed':
+                time.sleep(0.05)
+                with contextlib.suppress(OSError, ValueError):
+                    status = json.loads(manifest.read_text())
+            self.assertEqual(status.get('category'), 'command-timeout', 'The watchdog stalled behind the console')
+            return process.communicate(timeout=20)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+
+    def test_blocker_on_a_merged_unread_console_cannot_stall_the_watchdog(self):
+        with tempfile.TemporaryDirectory() as directory:
+            diagnostics = pathlib.Path(directory) / 'diagnostics'
+            payload = b'x' * (1024 * 1024)
+            command = f'import os, time; os.write(1, b"x" * {len(payload)}); time.sleep(30)'
+            # Relayed stdout fills the pipe that stderr shares, as with 2>&1.
+            with subprocess.Popen([sys.executable, str(ROOT / 'scripts/workflow_session.py'), 'run', '--timeout', '0.5',
+                                   '--diagnostics', str(diagnostics), '--', sys.executable, '-c', command],
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
+                output, _ = self.wait_for_watchdog(process, diagnostics / 'diagnostic-owner.json')
+            self.assertEqual(process.returncode, 124)
+            blocker = b'\nVerification blocker: command-timeout. Diagnostics: ' + str(diagnostics).encode() + b'\n'
+            self.assertEqual(output.count(blocker), 1, output[-400:])
+            self.assertEqual(output.replace(blocker, b'', 1), payload)
+
+    def test_blocker_on_a_flooded_unread_stderr_cannot_stall_the_watchdog(self):
+        with tempfile.TemporaryDirectory() as directory:
+            diagnostics = pathlib.Path(directory) / 'diagnostics'
+            flood = 'import os, time; os.write(2, b"y" * (1024 * 1024)); time.sleep(30)'
+            # Guarded commands keep the child's stderr on the console, so the
+            # child can fill an unread stderr pipe before the watchdog fires.
+            supervisor = (f'import sys; sys.path.insert(0, {str(ROOT / "scripts")!r}); import workflow_session as session; '
+                          f'raise SystemExit(session.supervise([sys.executable, "-c", {flood!r}], timeout=0.5, '
+                          f'directory=__import__("pathlib").Path({str(diagnostics)!r}), merge_stderr=False))')
+            with subprocess.Popen([sys.executable, '-c', supervisor], stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE) as process:
+                _, stderr = self.wait_for_watchdog(process, diagnostics / 'diagnostic-owner.json')
+            self.assertEqual(process.returncode, 124)
+            self.assertIn(b'Verification blocker: command-timeout', stderr)
+
+    def test_console_relay_still_drains_after_a_partial_spool_write_fails(self):
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        self.addCleanup(os.close, writer)
+        real_pwrite = os.pwrite
+        calls = []
+
+        def pwrite(descriptor, data, offset):
+            calls.append(offset)
+            if len(calls) == 1:
+                return real_pwrite(descriptor, bytes(data[:1000]), offset)
+            raise OSError(errno.ENOSPC, 'No space left on device')
+
+        with tempfile.TemporaryDirectory() as directory:
+            relay = session.ConsoleRelay(directory, writer)
+            with mock.patch.object(session.os, 'pwrite', pwrite):
+                with self.assertRaises(OSError):
+                    relay.write(b'a' * 5000)
+            drain = threading.Thread(target=relay.drain, daemon=True)
+            drain.start()
+            drain.join(timeout=5)
+            self.assertFalse(drain.is_alive(), 'drain waited for bytes the relay never wakes to mirror')
+        self.assertEqual(os.read(reader, 65536), b'a' * 1000)
+
+    def test_a_relay_that_cannot_spool_fails_the_command_as_output_capture(self):
+        class FullSpool:
+            def write(self, data):
+                raise OSError(errno.ENOSPC, 'No space left on device')
+
+        with tempfile.TemporaryDirectory() as directory:
+            diagnostics = pathlib.Path(directory) / 'diagnostics'
+            with mock.patch.object(session, 'console_relay', return_value=FullSpool()), \
+                    mock.patch.object(sys, 'stdout', sys.__stdout__):
+                status = session.supervise([sys.executable, '-c', 'import time; print("lost", flush=True); time.sleep(30)'],
+                                           timeout=20, directory=diagnostics)
+            self.assertEqual(status, 74)
+            self.assertEqual(json.loads((diagnostics / 'diagnostic-owner.json').read_text())['category'], 'output-capture-failed')
+
+    def test_relayed_console_keeps_a_workflow_moving_while_its_console_is_unread(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            marker = root / 'released'
+            script = root / 'workflow.py'
+            script.write_text('\n'.join([
+                'import pathlib, sys',
+                f'sys.path.insert(0, {str(ROOT / "scripts")!r})',
+                'import workflow_session as session',
+                f'with session.relayed_console({str(root / "spool")!r}):',
+                f'    print("x" * {1024 * 1024})',
+                '    status = session.supervise([sys.executable, "-c", "print(\'child\')"], timeout=20,',
+                f'                               directory=pathlib.Path({str(root / "diagnostics")!r}))',
+                f'    print("e" * {1024 * 1024}, file=sys.stderr)',
+                f'    pathlib.Path({str(marker)!r}).write_text(str(status))',
+                '',
+            ]))
+            # Neither stream is read until the workflow says it has moved on.
+            with subprocess.Popen([sys.executable, str(script)], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+                try:
+                    deadline = time.monotonic() + 15
+                    while time.monotonic() < deadline and not marker.exists():
+                        time.sleep(0.05)
+                    self.assertTrue(marker.exists(), 'The workflow blocked on its unread console')
+                    stdout, stderr = process.communicate(timeout=20)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.communicate()
+            self.assertEqual(process.returncode, 0, stderr[-400:])
+            self.assertEqual(marker.read_text(), '0')
+            self.assertEqual(stdout, b'x' * (1024 * 1024) + b'\nchild\n')
+            self.assertEqual(stderr, b'e' * (1024 * 1024) + b'\n')
+
     def test_blocked_stdout_cannot_disable_the_watchdog_or_receive_its_diagnostic(self):
         with tempfile.TemporaryDirectory() as directory:
             diagnostics = pathlib.Path(directory) / 'diagnostics'

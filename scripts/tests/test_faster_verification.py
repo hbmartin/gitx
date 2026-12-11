@@ -245,6 +245,40 @@ class VerificationSchedulingTests(unittest.TestCase):
                 self.assertEqual(payload["interruption"]["unrecordedChecks"][0]["name"], "static")
                 self.assertEqual(payload["interruption"]["unrecordedChecks"][0]["status"], "interrupted")
 
+    def test_parallel_children_forward_their_console_into_the_parent_relays(self):
+        current = {"head": "candidate"}
+        root = pathlib.Path("/tmp")
+        received = {"stdout": bytearray(), "stderr": bytearray()}
+
+        class Collect:
+            def __init__(self, name):
+                self.name = name
+
+            def write(self, data):
+                received[self.name].extend(data)
+
+        def launch(command, **options):
+            # The child writes through the pipes it was given, never the console.
+            os.write(options["stdout"], b"check output\n")
+            os.write(options["stderr"], b"check diagnostics\n")
+            child = mock.Mock()
+            child.poll.return_value = 0
+            child.wait.return_value = 0
+            return child
+
+        with mock.patch.object(sys, "stdout", session.RelayedText(Collect("stdout"))), \
+                mock.patch.object(sys, "stderr", session.RelayedText(Collect("stderr"))), \
+                mock.patch.object(workflow.subprocess, "Popen", side_effect=launch), \
+                mock.patch.object(workflow, "parallel_inputs", return_value=current), \
+                mock.patch.object(workflow, "prepare_check", return_value=(["true"], "child", None)), \
+                mock.patch.object(workflow, "record_check", return_value=(0, {})):
+            status, _ = workflow.execute_parallel(
+                root, root / "workflow.json", {"runId": "reader", "inputsBefore": current},
+                SimpleNamespace(timeout=2, resume=None), [("static", ["true"])], {"toolchain": "test"}, {}, {}, None)
+        self.assertEqual(status, 0)
+        self.assertEqual(bytes(received["stdout"]), b"check output\n")
+        self.assertEqual(bytes(received["stderr"]), b"check diagnostics\n")
+
     def test_interruption_records_a_buffered_success_without_publishing_proof(self):
         current = {"head": "candidate"}
         root = pathlib.Path("/tmp")
