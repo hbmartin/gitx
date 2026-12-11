@@ -2506,6 +2506,47 @@ os.read(int(sys.argv[1]), 1)
                 self.assertFalse(quarantine.exists())
                 self.assertFalse(record.exists())
 
+    def test_runtime_scratch_retries_a_transient_removal_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory).resolve()
+            with mock.patch.object(session, "ROOT", root), mock.patch.dict(os.environ, {"TMPDIR": str(root)}), \
+                    mock.patch.object(session, "read_local_verification_storage", return_value=None):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    session.runtime_scratch("create")
+                home = pathlib.Path(output.getvalue().strip())
+                (home / "kept-until-retry").write_text("fixture")
+                session.runtime_scratch("arm")
+                real_unlink = os.unlink
+                injected = []
+
+                def fail_once(name, *args, **kwargs):
+                    if not injected and name == "kept-until-retry":
+                        injected.append(name)
+                        raise OSError(errno.EIO, "transient I/O failure")
+                    return real_unlink(name, *args, **kwargs)
+
+                with mock.patch.object(session.os, "unlink", side_effect=fail_once), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    session.runtime_scratch("retire", verified=True)
+                record = root / "build/Logs/run-app/runtime-scratch.json"
+                self.assertEqual(injected, ["kept-until-retry"])
+                self.assertFalse(record.exists(), "Retained scratch must not block the next launch")
+                archived, = record.parent.glob("retained-*.json")
+                retained = json.loads(archived.read_text())
+                self.assertIs(retained["retryable"], True)
+                self.assertEqual(retained["retainedError"], {"type": "OSError", "errno": errno.EIO})
+                leftover = pathlib.Path(retained["retainedPath"])
+                self.assertEqual((leftover / "kept-until-retry").read_text(), "fixture")
+
+                message = io.StringIO()
+                with contextlib.redirect_stderr(message):
+                    session.runtime_scratch("retry-retained")
+                self.assertFalse(leftover.exists())
+                self.assertFalse(archived.exists())
+                self.assertEqual(sorted(entry.name for entry in root.iterdir()), ["build"])
+                self.assertIn("Retired retained runtime scratch", message.getvalue())
+
     def test_scratch_reports_retained_path_when_allocation_identity_is_unavailable(self):
         with tempfile.TemporaryDirectory() as directory:
             parent = pathlib.Path(directory).resolve()

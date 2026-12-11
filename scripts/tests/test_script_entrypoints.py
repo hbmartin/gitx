@@ -2552,7 +2552,34 @@ fi
         self.assertFalse(session.exists())
         self.assertIn("Left GitX verification scratch", result.stderr)
         retained, = session_directory.glob("retained-*.json")
-        self.assertEqual(json.loads(retained.read_text())["retainedPath"], str(home))
+        archived = json.loads(retained.read_text())
+        self.assertEqual(archived["retainedPath"], str(home))
+        # An ownership conflict needs intervention, so later stops leave it.
+        self.assertIs(archived["retryable"], False)
+        self.assertEqual(archived["retainedError"]["type"], "NativeEvidenceError")
+        again = subprocess.run([script, "--stop"], capture_output=True, text=True, env=self.environment, timeout=10)
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertEqual(json.loads(retained.read_text()), archived)
+        self.assertEqual(sentinel.read_text(), "replacement")
+
+    def test_run_app_stop_retries_scratch_retained_after_a_transient_failure(self) -> None:
+        script = self.install_script("run_app.sh")
+        home, record, environment = self.arm_runtime_scratch()
+        (home / "kept-until-retry").write_text("fixture")
+        # What an earlier retirement archives after a retryable failure.
+        ownership = json.loads(record.read_text()) | {"phase": "stopped", "retainedPath": str(home),
+                                                       "retainedError": {"type": "OSError", "errno": 5},
+                                                       "retryable": True}
+        archived = record.with_name(f"retained-{home.name}.json")
+        archived.write_text(json.dumps(ownership))
+        record.unlink()
+
+        stopped = subprocess.run([script, "--stop"], capture_output=True, text=True, env=environment, timeout=10)
+
+        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        self.assertFalse(home.exists())
+        self.assertFalse(archived.exists())
+        self.assertIn("Retired retained runtime scratch", stopped.stderr)
 
     def test_run_app_documents_explicit_git_environment_mode(self) -> None:
         script = self.install_script("run_app.sh")

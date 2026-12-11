@@ -401,6 +401,10 @@ stop_session() {
 			fi
 		fi
 	fi
+	if (( failed == 0 )); then
+		# Scratch an earlier stop retained after a possibly transient failure.
+		runtime_scratch retry-retained || echo "Could not retry retained runtime scratch; the next stop tries again." >&2
+	fi
 	(( failed == 0 ))
 }
 

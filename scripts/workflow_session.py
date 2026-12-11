@@ -870,8 +870,11 @@ class OwnedScratchDirectory:
                 raise
             return cls(parent / name, cls.directory_identity(parent_info), cls.directory_identity(info))
 
-    def remove(self, retirement=None, *, save_retirement=None):
-        """Return the retained location, or None after removal or verified absence."""
+    def remove(self, retirement=None, *, save_retirement=None, on_failure=None):
+        """Return the retained location, or None after removal or verified absence.
+
+        on_failure receives the error that retained the location.
+        """
         location = self.path
         try:
             with contextlib.ExitStack() as handles:
@@ -943,8 +946,25 @@ class OwnedScratchDirectory:
                         os.rmdir(quarantine_name, dir_fd=parent)
         except (OSError, ValueError) as error:
             print(f"Left GitX verification scratch {location}: {error}", file=sys.stderr, flush=True)
+            if on_failure is not None:
+                on_failure(error)
             return location
         return None
+
+
+# Scratch that is no longer provably ours: a moved or replaced parent or entry,
+# a link, or contents on another volume. Retrying cannot resolve these.
+SCRATCH_CONFLICT_ERRNOS = frozenset({errno.EXDEV, errno.ELOOP, errno.ENOTDIR})
+
+
+def retained_scratch_failure(errors):
+    """Describe why scratch was retained, and whether removing it again may succeed."""
+    if not errors:
+        return {"type": None, "errno": None}, False
+    error = errors[-1]
+    code = getattr(error, "errno", None)
+    conflict = isinstance(error, (ValueError, NativeEvidenceError)) or code in SCRATCH_CONFLICT_ERRNOS
+    return {"type": type(error).__name__, "errno": code}, not conflict
 
 
 def remove_scratch_contents(directory, device):
@@ -1010,6 +1030,9 @@ def runtime_scratch(operation, *, verified=False, log_stopped=False):
             raise
         print(scratch.path)
         return
+    if operation == "retry-retained":
+        retry_retained_runtime_scratch(record.parent)
+        return
     if not record.exists() and not record.is_symlink() and operation == "retire":
         return
     descriptor, _ = open_owned_regular(record, maximum=4096)
@@ -1038,6 +1061,35 @@ def runtime_scratch(operation, *, verified=False, log_stopped=False):
     if not (verified or phase in ("prepared", "stopped") or phase == "launching-log" and log_stopped):
         raise ValueError(f"Cannot verify that the runtime scratch at {ownership.get('path')} is no longer in use "
                          f"(launch phase {phase})")
+    scratch, retirement = runtime_scratch_owner(ownership, phase)
+    if phase != "stopped":
+        ownership = ownership | {"phase": "stopped"}
+        atomic_json(record, ownership)
+
+    def checkpoint(value):
+        nonlocal ownership
+        updated = ownership | {"retirement": value}
+        atomic_json(record, updated)
+        ownership = updated
+
+    errors = []
+    retained = scratch.remove(retirement, save_retirement=checkpoint, on_failure=errors.append)
+    if retained:
+        # Archive, rather than keep, the active record: a launch must not wait
+        # on scratch that is no longer in use. A retryable failure is retried
+        # by the next stop, which every launch also runs first.
+        details, retryable = retained_scratch_failure(errors)
+        archived = record.with_name("retained-" + scratch.path.name + ".json")
+        atomic_json(archived, ownership | {"retainedPath": str(retained), "retainedError": details,
+                                           "retryable": retryable})
+        print(f"Archived the retained runtime scratch record at {archived}; "
+              + ("the next stop or launch retries its removal." if retryable else
+                 "its ownership changed, so remove it by hand after checking it."), file=sys.stderr, flush=True)
+    record.unlink()
+
+
+def runtime_scratch_owner(ownership, phase):
+    """Return the owned scratch a runtime record names, and its retirement checkpoint."""
     path = pathlib.Path(ownership.get("path", ""))
     parent_identity, identity = ownership.get("parentIdentity"), ownership.get("identity")
     if (not path.is_absolute() or not re.fullmatch(re.escape(RUNTIME_SCRATCH_PREFIX) + r"[a-f0-9]{32}", path.name)
@@ -1049,22 +1101,38 @@ def runtime_scratch(operation, *, verified=False, log_stopped=False):
                                   or not re.fullmatch(r"\.retire-scratch\.[a-f0-9]{32}", retirement["name"])
                                   or not native_identity_shape(retirement.get("identity"))):
         raise ValueError("Invalid runtime scratch retirement location")
-    if phase != "stopped":
-        ownership = ownership | {"phase": "stopped"}
-        atomic_json(record, ownership)
+    return OwnedScratchDirectory(path, tuple(parent_identity), tuple(identity)), retirement
 
-    def checkpoint(value):
-        nonlocal ownership
-        updated = ownership | {"retirement": value}
-        atomic_json(record, updated)
-        ownership = updated
 
-    scratch = OwnedScratchDirectory(path, tuple(parent_identity), tuple(identity))
-    retained = scratch.remove(retirement, save_retirement=checkpoint)
-    if retained:
-        archived = record.with_name("retained-" + path.name + ".json")
-        atomic_json(archived, ownership | {"retainedPath": str(retained)})
-    record.unlink()
+def retry_retained_runtime_scratch(directory):
+    """Retry removing archived runtime scratch whose failure may have been transient. Never raises."""
+    for archived in sorted(directory.glob("retained-" + RUNTIME_SCRATCH_PREFIX + "*.json")):
+        try:
+            descriptor, _ = open_owned_regular(archived, maximum=8192)
+            with os.fdopen(descriptor) as stream:
+                ownership = json.load(stream)
+            if not isinstance(ownership, dict) or ownership.get("checkout") != str(ROOT):
+                raise ValueError("Invalid runtime scratch owner")
+            if ownership.get("retryable") is not True:
+                continue
+            scratch, retirement = runtime_scratch_owner(ownership, ownership.get("phase"))
+
+            def checkpoint(value, archived=archived):
+                nonlocal ownership
+                ownership = ownership | {"retirement": value}
+                atomic_json(archived, ownership)
+
+            errors = []
+            retained = scratch.remove(retirement, save_retirement=checkpoint, on_failure=errors.append)
+            if retained is None:
+                archived.unlink()
+                print(f"Retired retained runtime scratch {scratch.path}", file=sys.stderr, flush=True)
+            else:
+                details, retryable = retained_scratch_failure(errors)
+                atomic_json(archived, ownership | {"retainedPath": str(retained), "retainedError": details,
+                                                   "retryable": retryable})
+        except (OSError, ValueError) as error:
+            print(f"Cannot retry retained runtime scratch {archived}: {error}", file=sys.stderr, flush=True)
 
 
 @contextlib.contextmanager
@@ -4112,7 +4180,7 @@ def main():
     native_storage = sub.add_parser("native-storage")
     native_storage.add_argument("directory", choices=("fallback", "fixtures"))
     runtime = sub.add_parser("runtime-scratch")
-    runtime.add_argument("operation", choices=("create", "arm", "arm-app", "launch-group", "retire"))
+    runtime.add_argument("operation", choices=("create", "arm", "arm-app", "launch-group", "retire", "retry-retained"))
     runtime.add_argument("--verified", action="store_true")
     runtime.add_argument("--log-stopped", action="store_true")
     counters = sub.add_parser("coverage-mode")
