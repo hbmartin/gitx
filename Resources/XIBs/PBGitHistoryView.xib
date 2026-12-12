@@ -442,7 +442,7 @@
                                                             </tableCellView>
                                                         </prototypeCellViews>
                                                         <connections>
-                                                            <binding destination="39" name="value" keyPath="arrangedObjects.sha" id="history-signature-binding"/>
+                                                            <binding destination="39" name="value" keyPath="arrangedObjects.SHA" id="history-signature-binding"/>
                                                         </connections>
                                                     </tableColumn>
                                                     <tableColumn identifier="RelativeDateColumn" editable="NO" width="30" minWidth="10" maxWidth="1000" hidden="YES" id="409">
