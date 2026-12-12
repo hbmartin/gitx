@@ -32,7 +32,9 @@ final class HistoryCommitSignatures {
     }
 
     func setVisible(_ ids: [String]) {
-        visible = ids.filter(CommitSignatureReader.isObjectID)
+        let next = ids.filter(CommitSignatureReader.isObjectID)
+        guard visible != next else { return }
+        visible = next
         if selected == nil, visible.isEmpty {
             cancelWork()
         }

@@ -109,16 +109,17 @@ final class HistoryTableInteractionCoordinator: NSObject, NSTableViewDelegate, N
     }
 
     private func requestVisibleSignatures() {
-        guard let commitList, let commits = owner?.commitController.arrangedObjects as? [PBGitCommit],
-              commitList.tableColumn(withIdentifier: .init("SignatureColumn"))?.isHidden == false
+        guard let commitList,
+              commitList.tableColumn(withIdentifier: .init("SignatureColumn"))?.isHidden == false,
+              let commits = owner?.commitController.arrangedObjects as? NSArray
         else {
             signatures?.setVisible([])
             return
         }
         let rows = visibleSignatureRows(in: commitList, count: commits.count)
         signatures?.setVisible(rows.compactMap { row in
-            let commit = commits[row]
-            return commit is PBUncommittedChanges ? nil : commit.sha
+            guard let commit = commits[row] as? PBGitCommit, !(commit is PBUncommittedChanges) else { return nil }
+            return commit.sha
         })
         updateSignatureCells()
     }
