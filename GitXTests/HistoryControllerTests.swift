@@ -1357,6 +1357,14 @@ final class HistoryControllerTests: XCTestCase, @unchecked Sendable {
         super.tearDown()
     }
 
+    func testCommitSignatureColumnStartsHiddenAndAppearsInHistoryMenu() throws {
+        let list = historyController.commitList
+        let column = try XCTUnwrap(list.tableColumn(withIdentifier: .init("SignatureColumn")))
+        XCTAssertTrue(column.isHidden)
+        XCTAssertEqual(list.column(withIdentifier: column.identifier), list.column(withIdentifier: .init("DateColumn")) + 1)
+        XCTAssertNotNil(historyController.tableColumnMenu().item(withTitle: "Signature"))
+    }
+
     func testRealNibLifecycleModesFiltersAndValidation() throws {
         XCTAssertEqual(historyController.commitList.accessibilityIdentifier(), "CommitList")
         XCTAssertTrue(historyController.commitList.allowsMultipleSelection)

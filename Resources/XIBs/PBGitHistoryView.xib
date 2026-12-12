@@ -405,6 +405,46 @@
                                                             </binding>
                                                         </connections>
                                                     </tableColumn>
+                                                    <tableColumn identifier="SignatureColumn" editable="NO" width="122" minWidth="104" maxWidth="240" hidden="YES" id="history-signature-column">
+                                                        <tableHeaderCell key="headerCell" lineBreakMode="truncatingTail" borderStyle="border" alignment="left" title="Signature">
+                                                            <font key="font" metaFont="smallSystem"/>
+                                                            <color key="textColor" name="headerTextColor" catalog="System" colorSpace="catalog"/>
+                                                            <color key="backgroundColor" name="headerColor" catalog="System" colorSpace="catalog"/>
+                                                        </tableHeaderCell>
+                                                        <textFieldCell key="dataCell" lineBreakMode="truncatingTail" alignment="left" id="history-signature-data">
+                                                            <font key="font" metaFont="cellTitle"/>
+                                                            <color key="textColor" name="controlTextColor" catalog="System" colorSpace="catalog"/>
+                                                            <color key="backgroundColor" name="controlBackgroundColor" catalog="System" colorSpace="catalog"/>
+                                                        </textFieldCell>
+                                                        <tableColumnResizingMask key="resizingMask" userResizable="YES"/>
+                                                        <prototypeCellViews>
+                                                            <tableCellView id="history-signature-cell" customClass="PBHistorySignatureCellView">
+                                                                <rect key="frame" x="670" y="1" width="122" height="20"/>
+                                                                <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
+                                                                <subviews>
+                                                                    <textField verticalHuggingPriority="750" horizontalCompressionResistancePriority="250" translatesAutoresizingMaskIntoConstraints="NO" id="history-signature-field">
+                                                                        <rect key="frame" x="2" y="2" width="118" height="17"/>
+                                                                        <textFieldCell key="cell" lineBreakMode="truncatingTail" id="history-signature-text">
+                                                                            <font key="font" metaFont="system"/>
+                                                                            <color key="textColor" name="controlTextColor" catalog="System" colorSpace="catalog"/>
+                                                                            <color key="backgroundColor" name="controlColor" catalog="System" colorSpace="catalog"/>
+                                                                        </textFieldCell>
+                                                                    </textField>
+                                                                </subviews>
+                                                                <constraints>
+                                                                    <constraint firstItem="history-signature-field" firstAttribute="leading" secondItem="history-signature-cell" secondAttribute="leading" constant="2" id="history-signature-leading"/>
+                                                                    <constraint firstAttribute="trailing" secondItem="history-signature-field" secondAttribute="trailing" constant="2" id="history-signature-trailing"/>
+                                                                    <constraint firstItem="history-signature-field" firstAttribute="centerY" secondItem="history-signature-cell" secondAttribute="centerY" id="history-signature-center"/>
+                                                                </constraints>
+                                                                <connections>
+                                                                    <outlet property="textField" destination="history-signature-field" id="history-signature-outlet"/>
+                                                                </connections>
+                                                            </tableCellView>
+                                                        </prototypeCellViews>
+                                                        <connections>
+                                                            <binding destination="39" name="value" keyPath="arrangedObjects.sha" id="history-signature-binding"/>
+                                                        </connections>
+                                                    </tableColumn>
                                                     <tableColumn identifier="RelativeDateColumn" editable="NO" width="30" minWidth="10" maxWidth="1000" hidden="YES" id="409">
                                                         <tableHeaderCell key="headerCell" lineBreakMode="truncatingTail" borderStyle="border" alignment="left" title="Relative Date">
                                                             <font key="font" metaFont="smallSystem"/>

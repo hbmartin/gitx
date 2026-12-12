@@ -21,6 +21,37 @@ final class HistorySearchWorkflowUITests: XCTestCase, @unchecked Sendable {
         super.tearDown()
     }
 
+    func testSignatureDetailsAndOptionalHistoryColumnAgree() throws {
+        let repository = try makeRepository()
+        let id = try workspace.git(["rev-parse", "HEAD"], in: repository).trimmingCharacters(in: .newlines)
+        let app = try launch(repository)
+        let table = app.tables["CommitList"]
+        let commit = table.descendants(matching: .any).matching(identifier: "Fix parser").firstMatch
+        XCTAssertTrue(commit.waitForExistence(timeout: 20))
+        commit.click()
+
+        let details = app.staticTexts["GitX.History.SignatureDetails"]
+        let status = table.staticTexts["GitX.History.Signature.\(id)"]
+        let dateHeader = table.descendants(matching: .any).matching(identifier: "Date").firstMatch
+        XCTAssertTrue(dateHeader.waitForExistence(timeout: 5))
+        XCTAssertFalse(status.exists)
+        let detailsReady = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "exists == true AND label CONTAINS %@", "Unsigned"),
+            object: details
+        )
+        XCTAssertEqual(XCTWaiter.wait(for: [detailsReady], timeout: 10), .completed)
+        screenshot("History-Signature-Details-Column-Hidden")
+
+        dateHeader.rightClick()
+        let menuItem = app.menuItems["Signature"]
+        XCTAssertTrue(menuItem.waitForExistence(timeout: 5))
+        menuItem.click()
+        let columnReady = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == true AND label == %@", "Unsigned"), object: status)
+        XCTAssertEqual(XCTWaiter.wait(for: [columnReady], timeout: 10), .completed)
+        XCTAssertTrue(details.label.contains(status.label))
+        screenshot("History-Signature-Details-And-Column")
+    }
+
     func testChoosingAModeSavingTheSearchAndRunningItAgainFromTheMenu() throws {
         let app = try launch(makeRepository())
         let mode = app.popUpButtons["GitX.History.SearchMode"]

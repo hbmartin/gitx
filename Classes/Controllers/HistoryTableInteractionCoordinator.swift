@@ -28,6 +28,10 @@ final class HistoryTableInteractionCoordinator: NSObject, NSTableViewDelegate, N
     private weak var commitList: PBCommitList?
     private let stateCoordinator: HistoryStateCoordinator
     private var forgeOverlayCoordinator: HistoryForgeOverlayCoordinator?
+    private weak var signatures: HistoryCommitSignatures?
+    private var signatureColumnObservation: NSKeyValueObservation?
+    private var signatureRowsObservation: NSKeyValueObservation?
+    private var signatureBoundsObservation: NSObjectProtocol?
     private let logger = Logger(subsystem: "com.gitx.gitx", category: "HistoryBranchDrag")
 
     @objc var hasWorkingState = false
@@ -39,6 +43,7 @@ final class HistoryTableInteractionCoordinator: NSObject, NSTableViewDelegate, N
         self.stateCoordinator = stateCoordinator
         super.init()
         bindForgeSession(owner.windowController?.repositoryForgeOverlaySession)
+        bindSignatures(owner.windowController?.historyCommitSignatures)
     }
 
     func bindForgeSession(_ session: RepositoryForgeOverlaySession?) {
@@ -57,6 +62,77 @@ final class HistoryTableInteractionCoordinator: NSObject, NSTableViewDelegate, N
                     settings?.historyRepositoryFactsInspectorVisible = isExpanded
                 }
             )
+        }
+    }
+
+    private func bindSignatures(_ session: HistoryCommitSignatures?) {
+        guard let session, let owner, let commitList,
+              let column = commitList.tableColumn(withIdentifier: .init("SignatureColumn"))
+        else { return }
+        signatures = session
+        session.tableChanged = { [weak self] in self?.updateSignatureCells() }
+        signatureColumnObservation = column.observe(\.isHidden, options: [.new]) { [weak self] _, _ in
+            // swift6-safety-justification: AppKit publishes table column visibility on the main thread.
+            MainActor.assumeIsolated { self?.requestVisibleSignatures() }
+        }
+        signatureRowsObservation = owner.commitController.observe(\.arrangedObjects, options: [.initial, .new]) { [weak self] _, _ in
+            // swift6-safety-justification: AppKit publishes arranged row changes on the main thread.
+            MainActor.assumeIsolated { self?.requestVisibleSignatures() }
+        }
+        if let clipView = commitList.enclosingScrollView?.contentView {
+            clipView.postsBoundsChangedNotifications = true
+            signatureBoundsObservation = NotificationCenter.default.addObserver(
+                forName: NSView.boundsDidChangeNotification,
+                object: clipView,
+                queue: .main
+            ) { [weak self] _ in
+                // swift6-safety-justification: This notification observer schedules delivery on the main queue.
+                MainActor.assumeIsolated { self?.requestVisibleSignatures() }
+            }
+        }
+    }
+
+    isolated deinit {
+        if let signatureBoundsObservation {
+            NotificationCenter.default.removeObserver(signatureBoundsObservation)
+        }
+    }
+
+    func signatureResult(for id: String) -> CommitSignatureResult? {
+        signatures?.result(for: id)
+    }
+
+    private func visibleSignatureRows(in table: PBCommitList, count: Int) -> Range<Int> {
+        let range = table.rows(in: table.visibleRect)
+        guard range.location != NSNotFound, range.location >= 0, range.location < count else { return 0 ..< 0 }
+        return range.location ..< min(NSMaxRange(range), count)
+    }
+
+    private func requestVisibleSignatures() {
+        guard let commitList,
+              commitList.tableColumn(withIdentifier: .init("SignatureColumn"))?.isHidden == false,
+              let commits = owner?.commitController.arrangedObjects as? NSArray
+        else {
+            signatures?.setVisible([])
+            return
+        }
+        let rows = visibleSignatureRows(in: commitList, count: commits.count)
+        signatures?.setVisible(rows.compactMap { row in
+            guard let commit = commits[row] as? PBGitCommit, !(commit is PBUncommittedChanges) else { return nil }
+            return commit.sha
+        })
+        updateSignatureCells()
+    }
+
+    private func updateSignatureCells() {
+        guard let commitList,
+              let column = commitList.tableColumn(withIdentifier: .init("SignatureColumn")), !column.isHidden
+        else { return }
+        let index = commitList.column(withIdentifier: column.identifier)
+        guard index >= 0 else { return }
+        for row in visibleSignatureRows(in: commitList, count: commitList.numberOfRows) {
+            let cell = commitList.view(atColumn: index, row: row, makeIfNecessary: false) as? HistorySignatureCellView
+            cell?.refreshSignature()
         }
     }
 
