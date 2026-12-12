@@ -1,8 +1,129 @@
+import AppKit
 @testable import GitX
 import XCTest
 
 @MainActor
 final class CommitSignatureReaderTests: XCTestCase {
+    func testCommitSignatureColumnStartsHiddenAndAppearsInHistoryMenu() throws {
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("SignatureHistory-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try GitXTestGitFixture.run(["init", "-qb", "main"], in: directory)
+        try GitXTestGitFixture.run(["commit", "--allow-empty", "-qm", "Unsigned fixture"], in: directory)
+        let repository = try XCTUnwrap(GitXTestGitRepository(url: directory))
+        defer { repository.revisionList?.cleanup() }
+        repository.readCurrentBranch()
+        let historyController = try XCTUnwrap(PBGitHistoryController(repository: repository, superController: nil))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 840, height: 560),
+                              styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer {
+            historyController.closeView()
+            window.close()
+        }
+        let detailSetting = "PBHistorySelectedDetailIndex"
+        let previousDetail = UserDefaults.standard.object(forKey: detailSetting)
+        defer { UserDefaults.standard.set(previousDetail, forKey: detailSetting) }
+        window.contentViewController = historyController
+        let list = historyController.commitList
+        let column = try XCTUnwrap(list.tableColumn(withIdentifier: .init("SignatureColumn")))
+        let initiallyHidden = column.isHidden
+        defer { column.isHidden = initiallyHidden }
+        XCTAssertTrue(initiallyHidden)
+        XCTAssertNotNil(historyController.tableColumnMenu().item(withTitle: "Signature"))
+
+        XCTAssertTrue(waitForCondition { list.numberOfRows > 0 })
+        let commits = try XCTUnwrap(historyController.commitController.arrangedObjects as? [PBGitCommit])
+        let commit = try XCTUnwrap(commits.first { !($0 is PBUncommittedChanges) })
+        historyController.setDetailedView(NSMenuItem())
+        historyController.selectCommit(commit.oid)
+
+        func signatureDetails(in view: NSView) -> NSTextField? {
+            if view.accessibilityIdentifier() == "GitX.History.SignatureDetails" {
+                return view as? NSTextField
+            }
+            return view.subviews.lazy.compactMap(signatureDetails).first
+        }
+        XCTAssertTrue(waitForCondition { signatureDetails(in: historyController.view)?.stringValue.contains("Unsigned") == true })
+
+        column.isHidden = false
+        let arranged = try XCTUnwrap(historyController.commitController.arrangedObjects as? [PBGitCommit])
+        let row = try XCTUnwrap(arranged.firstIndex { $0.sha == commit.sha })
+        let columnIndex = list.column(withIdentifier: column.identifier)
+        list.scrollRowToVisible(row)
+        list.scrollColumnToVisible(columnIndex)
+        list.layoutSubtreeIfNeeded()
+        XCTAssertTrue(waitForCondition {
+            let cell = list.view(atColumn: columnIndex, row: row, makeIfNecessary: true) as? NSTableCellView
+            return cell?.textField?.stringValue == "Unsigned"
+        })
+        try attachScreenshot(of: window, named: "History-Signature-Column-And-Details")
+    }
+
+    func testUnsignedCommitWithOlderGitInvocation() throws {
+        let directory = try makeFixtureDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try GitXTestGitFixture.run(["init", "-q"], in: directory)
+        try GitXTestGitFixture.run(["commit", "--allow-empty", "-qm", "Unsigned"], in: directory)
+        let id = try objectID(["rev-parse", "HEAD"], in: directory)
+
+        let git = try makeOlderGitFixture(in: directory)
+        let reader = makeReader(git: git, in: directory)
+        XCTAssertEqual(reader.read([id], cancelled: { false })[id]?.status, .unsigned)
+    }
+
+    func testMissingPromisedObjectKeepsOtherResultsAndBlocksTransport() throws {
+        let directory = try makeFixtureDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let remote = directory.appendingPathComponent("remote")
+        try GitXTestGitFixture.run(["init", "-q", remote.path], in: directory)
+        try GitXTestGitFixture.run(["config", "uploadpack.allowFilter", "true"], in: remote)
+        try GitXTestGitFixture.run(["commit", "--allow-empty", "-qm", "Promised parent"], in: remote)
+        let missing = try objectID(["rev-parse", "HEAD"], in: remote)
+        try GitXTestGitFixture.run(["branch", "advertised", missing], in: remote)
+        try GitXTestGitFixture.run(["commit", "--allow-empty", "-qm", "Promisor child"], in: remote)
+        let child = try objectID(["rev-parse", "HEAD"], in: remote)
+
+        func makePartialRepository(_ name: String) throws -> URL {
+            let local = directory.appendingPathComponent(name)
+            try GitXTestGitFixture.run(["init", "-q", local.path], in: directory)
+            try GitXTestGitFixture.run(["commit", "--allow-empty", "-qm", "Local commit"], in: local)
+            try GitXTestGitFixture.run(["config", "remote.origin.url", remote.path], in: local)
+            try GitXTestGitFixture.run(["config", "remote.origin.promisor", "true"], in: local)
+            try GitXTestGitFixture.run(["config", "protocol.file.allow", "always"], in: local)
+            let pack = local.appendingPathComponent(".git/objects/pack/pack")
+            // Packing the child without revision traversal leaves its parent promised but absent.
+            let suffix = try objectID(["pack-objects", pack.path], in: remote, input: Data((child + "\n").utf8))
+            XCTAssertTrue(FileManager.default.createFile(atPath: "\(pack.path)-\(suffix).promisor", contents: Data()))
+            return local
+        }
+
+        func localObjects(in repository: URL) throws -> [Substring] {
+            try objectID(["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"], in: repository)
+                .split(separator: "\n")
+        }
+
+        let control = try makePartialRepository("control")
+        XCTAssertFalse(try localObjects(in: control).contains(Substring(missing)))
+        XCTAssertEqual(try objectID(["cat-file", "-t", missing], in: control), "commit")
+        XCTAssertTrue(try localObjects(in: control).contains(Substring(missing)))
+
+        let local = try makePartialRepository("local")
+        let present = try objectID(["rev-parse", "HEAD"], in: local)
+        try GitXTestGitFixture.run(["commit", "--allow-empty", "-qm", "Another local commit"], in: local)
+        let another = try objectID(["rev-parse", "HEAD"], in: local)
+        let git = try makeOlderGitFixture(in: directory, abortingContentBatch: true)
+        var environment = GitXTestGitEnvironment.isolated()
+        environment["GIT_ALLOW_PROTOCOL"] = "file"
+        XCTAssertFalse(try localObjects(in: local).contains(Substring(missing)))
+        let results = makeReader(git: git, in: local, environment: environment)
+            .read([missing, present, another], cancelled: { false })
+        XCTAssertEqual(results[missing]?.status, .unavailable)
+        XCTAssertEqual(results[present]?.status, .unsigned)
+        XCTAssertEqual(results[another]?.status, .unsigned)
+        XCTAssertFalse(try localObjects(in: local).contains(Substring(missing)))
+    }
+
     func testStructuredStatusesAndTrustAreIndependentOfLocalizedGitOutput() throws {
         let id = String(repeating: "b", count: 40)
         let config = try XCTUnwrap(CommitSignatureConfiguration(gitOutput: Data(
@@ -116,6 +237,14 @@ final class CommitSignatureReaderTests: XCTestCase {
         XCTAssertEqual(trusted[tampered]?.status, .invalid)
         XCTAssertEqual(trusted[missing]?.status, .unavailable)
 
+        let legacyGit = try makeOlderGitFixture(in: directory)
+        var legacyEnvironment = environment
+        legacyEnvironment["GIT_CONFIG_GLOBAL"] = systemConfig.path
+        let legacy = makeReader(git: legacyGit, in: directory, environment: legacyEnvironment)
+        let legacyResults = legacy.read([signed, tampered], cancelled: { false })
+        XCTAssertEqual(legacyResults[signed], trusted[signed])
+        XCTAssertEqual(legacyResults[tampered]?.status, .invalid)
+
         let repoOnly = reader(global: "/dev/null").read([signed], cancelled: { false })
         XCTAssertEqual(repoOnly[signed]?.status, .unavailable)
         XCTAssertEqual(repoOnly[signed]?.missingSSHTrust, true)
@@ -124,5 +253,61 @@ final class CommitSignatureReaderTests: XCTestCase {
         let untrusted = reader(global: systemConfig.path).read([signed], cancelled: { false })
         XCTAssertEqual(untrusted[signed]?.status, .untrusted)
         XCTAssertTrue(reader(global: systemConfig.path).read([signed], cancelled: { true }).isEmpty)
+    }
+
+    private func makeFixtureDirectory() throws -> URL {
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("SignatureRead-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
+    }
+
+    private func makeOlderGitFixture(in directory: URL, abortingContentBatch: Bool = false) throws -> URL {
+        let git = directory.appendingPathComponent("legacy-git")
+        let abort = abortingContentBatch ? """
+            if [ "$argument" = "--batch" ]; then
+                IFS= read -r first || exit 1
+                if IFS= read -r second; then exit 1; fi
+                printf '%s\\n' "$first" | /usr/bin/git "$@"
+                exit $?
+            fi
+        """ : ""
+        let script = """
+        #!/bin/sh
+        unset GIT_NO_LAZY_FETCH
+        for argument do
+            if [ "$argument" = "--no-lazy-fetch" ]; then
+                exit 129
+            fi
+        \(abort)
+        done
+        exec /usr/bin/git "$@"
+        """
+        try script.write(to: git, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: git.path)
+        return git
+    }
+
+    private func makeReader(
+        git: URL, in repository: URL, environment: [String: String] = GitXTestGitEnvironment.isolated()
+    ) -> CommitSignatureReader {
+        CommitSignatureReader(context: PBTaskExecutionContext(
+            launchPath: git.path, arguments: [], environment: environment, workingDirectory: repository.path
+        ))
+    }
+
+    private func objectID(_ arguments: [String], in repository: URL, input: Data? = nil) throws -> String {
+        try GitXTestGitFixture.run(arguments, in: repository, standardInput: input)
+            .standardOutput.trimmingCharacters(in: .newlines)
+    }
+
+    private func waitForCondition(_ condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(5)
+        repeat {
+            if condition() {
+                return true
+            }
+            _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        } while Date() < deadline
+        return condition()
     }
 }

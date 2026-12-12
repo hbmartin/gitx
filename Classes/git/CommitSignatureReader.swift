@@ -165,9 +165,9 @@ nonisolated struct CommitSignatureReader: Sendable {
         let requested = Array(ids.prefix(Self.batchLimit)).filter(Self.isObjectID)
         guard !requested.isEmpty, !cancelled() else { return [:] }
         var results = Dictionary(requested.map { ($0, CommitSignatureResult(status: .unavailable)) }, uniquingKeysWith: { first, _ in first })
-        let sizes = sizedCommits(requested)
-        guard !sizes.isEmpty, !cancelled(),
-              let contents = git(["cat-file", "--batch"], input: objectInput(sizes.keys.sorted()))
+        let sizes = sizedCommits(requested, cancelled: cancelled)
+        guard !sizes.isEmpty,
+              let contents = catFiles("--batch", ids: sizes.keys.sorted(), cancelled: cancelled)
         else { return results }
         let objects = Self.objects(contents, sizes: sizes)
         var signed: [(String, CommitSignatureFormat)] = []
@@ -193,7 +193,7 @@ nonisolated struct CommitSignatureReader: Sendable {
 
     private func readConfiguration() -> CommitSignatureConfiguration? {
         let names = #"^gpg\.(program|(openpgp|ssh|x509)\.program|mintrustlevel|ssh\.(allowedsignersfile|revocationfile))$"#
-        guard let data = git(["config", "--show-scope", "--null", "--get-regexp", names], allowsNoMatches: true) else { return nil }
+        guard let data = git(["config", "--show-scope", "--null", "--get-regexp", names], allowsNoMatches: true).data else { return nil }
         return CommitSignatureConfiguration(gitOutput: data)
     }
 
@@ -205,7 +205,7 @@ nonisolated struct CommitSignatureReader: Sendable {
               let bytes = git(options + [
                   "log", "--no-walk=unsorted", "--no-patch", "--no-show-signature", "--no-notes", "--no-decorate",
                   "--no-color", "--no-follow", "--no-use-mailmap", "-z", "--format=%H%x00%G?%x00%GS%x00%GF%x00%GK%x00%GT", id, "--",
-              ]),
+              ]).data,
               let result = Self.parseVerification(bytes, id: id, configuration: configuration)
         else { return CommitSignatureResult(status: .unavailable) }
         return result
@@ -270,9 +270,9 @@ nonisolated struct CommitSignatureReader: Sendable {
         Data((ids.joined(separator: "\n") + "\n").utf8)
     }
 
-    private func sizedCommits(_ ids: [String]) -> [String: Int] {
+    private func sizedCommits(_ ids: [String], cancelled: @Sendable () -> Bool) -> [String: Int] {
         let requested = Set(ids)
-        guard let data = git(["cat-file", "--batch-check"], input: objectInput(ids)) else { return [:] }
+        guard let data = catFiles("--batch-check", ids: ids, cancelled: cancelled) else { return [:] }
         var sizes: [String: Int] = [:]
         for line in String(decoding: data, as: UTF8.self).split(separator: "\n") {
             let fields = line.split(separator: " ")
@@ -289,6 +289,10 @@ nonisolated struct CommitSignatureReader: Sendable {
         var offset = data.startIndex
         while offset < data.endIndex, let newline = data[offset...].firstIndex(of: 10) {
             let fields = String(decoding: data[offset ..< newline], as: UTF8.self).split(separator: " ")
+            if fields.count == 2, fields[1] == "missing", sizes[String(fields[0])] != nil {
+                offset = newline + 1
+                continue
+            }
             guard fields.count == 3, fields[1] == "commit", let size = Int(fields[2]), sizes[String(fields[0])] == size,
                   let end = data.index(newline + 1, offsetBy: size, limitedBy: data.endIndex),
                   end < data.endIndex, data[end] == 10
@@ -299,14 +303,47 @@ nonisolated struct CommitSignatureReader: Sendable {
         return objects
     }
 
-    private func git(_ arguments: [String], input: Data? = nil, allowsNoMatches: Bool = false) -> Data? {
+    private func catFiles(_ option: String, ids: [String], cancelled: @Sendable () -> Bool) -> Data? {
+        guard !cancelled() else { return nil }
+        let arguments = ["cat-file", option]
+        let batch = git(arguments, input: objectInput(ids))
+        guard case .exitedUnsuccessfully = batch, ids.count > 1 else { return batch.data }
+
+        // Older Git can abort the whole batch when a promised object is absent.
+        // Retry each ID once to retain records for objects already on disk.
+        var recovered = Data()
+        for id in ids {
+            guard !cancelled() else { return nil }
+            switch git(arguments, input: objectInput([id])) {
+            case let .output(data): recovered.append(data)
+            case .exitedUnsuccessfully: continue
+            case .unavailable: return nil
+            }
+        }
+        return recovered
+    }
+
+    private enum GitResult {
+        case output(Data)
+        case exitedUnsuccessfully
+        case unavailable
+
+        var data: Data? {
+            guard case let .output(data) = self else { return nil }
+            return data
+        }
+    }
+
+    private func git(_ arguments: [String], input: Data? = nil, allowsNoMatches: Bool = false) -> GitResult {
         let task = PBTask(
             launchPath: context.launchPath,
-            arguments: context.arguments + ["--no-lazy-fetch", "--no-replace-objects"] + arguments,
+            arguments: context.arguments + ["--no-replace-objects"] + arguments,
             inDirectory: context.workingDirectory
         )
         task.additionalEnvironment = context.environment.merging(
-            ["GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C"],
+            // Git before 2.45 ignores GIT_NO_LAZY_FETCH. Deny every transport
+            // even if the caller or repository normally permits one.
+            ["GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "", "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C"],
             uniquingKeysWith: { _, value in value }
         )
         task.separatesStandardError = true
@@ -314,16 +351,20 @@ nonisolated struct CommitSignatureReader: Sendable {
         task.timeout = 5
         do {
             try task.launch()
-            return task.standardOutputTruncated ? nil : task.standardOutputData
+            return task.standardOutputTruncated ? .unavailable : .output(task.standardOutputData)
         } catch let error as NSError {
-            if allowsNoMatches, error.domain == PBTaskErrorDomain,
-               (error.userInfo[PBTaskTerminationStatusKey] as? Int) == 1,
-               task.standardOutputData.isEmpty, task.standardErrorData.isEmpty
-            {
-                return Data()
+            if error.domain == PBTaskErrorDomain, error.code == Int(PBTaskErrorCode.nonZeroExitCodeError.rawValue) {
+                if allowsNoMatches, (error.userInfo[PBTaskTerminationStatusKey] as? Int) == 1,
+                   task.standardOutputData.isEmpty, task.standardErrorData.isEmpty
+                {
+                    return .output(Data())
+                }
+                if !task.standardOutputTruncated {
+                    return .exitedUnsuccessfully
+                }
             }
             Self.logger.debug("Commit signature Git read failed code=\(error.code)")
-            return nil
+            return .unavailable
         }
     }
 }
