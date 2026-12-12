@@ -280,6 +280,52 @@ class VerificationSchedulingTests(unittest.TestCase):
         self.assertEqual(bytes(received["stdout"]), b"check output\n")
         self.assertEqual(bytes(received["stderr"]), b"check diagnostics\n")
 
+    def test_failed_parallel_launch_closes_its_pipes_and_never_leaves_a_child(self):
+        real_pipe = os.pipe
+        real_start = threading.Thread.start
+        for failure_point in ("second pipe", "first thread", "second thread", "spawn"):
+            with self.subTest(failure_point=failure_point):
+                descriptors = []
+                started = []
+
+                def pipe():
+                    if failure_point == "second pipe" and descriptors:
+                        raise OSError(errno.EMFILE, "fixture pipe failure")
+                    pair = real_pipe()
+                    descriptors.extend(pair)
+                    return pair
+
+                def start(thread):
+                    if failure_point == ("second thread" if started else "first thread"):
+                        raise RuntimeError("fixture thread failure")
+                    real_start(thread)
+                    started.append(thread)
+
+                try:
+                    with mock.patch.object(sys, "stdout", session.RelayedText(mock.Mock())), \
+                            mock.patch.object(sys, "stderr", session.RelayedText(mock.Mock())), \
+                            mock.patch.object(workflow.os, "pipe", side_effect=pipe), \
+                            mock.patch.object(workflow.threading.Thread, "start", start), \
+                            mock.patch.object(workflow.subprocess, "Popen", side_effect=OSError(errno.EIO, "fixture spawn failure")) as spawn:
+                        with self.assertRaisesRegex((RuntimeError, OSError), "fixture"):
+                            workflow.launch_check(["check"], {}, ROOT)
+
+                    self.assertEqual(spawn.call_count, int(failure_point == "spawn"))
+                    self.assertTrue(all(not thread.is_alive() for thread in started))
+                    for descriptor in descriptors:
+                        with self.assertRaises(OSError) as caught:
+                            os.fstat(descriptor)
+                        self.assertEqual(caught.exception.errno, errno.EBADF)
+                finally:
+                    for descriptor in reversed(descriptors):
+                        try:
+                            os.close(descriptor)
+                        except OSError as error:
+                            if error.errno != errno.EBADF:
+                                raise
+                    for thread in started:
+                        thread.join(timeout=5)
+
     def test_parallel_check_fails_when_its_parent_cannot_spool_complete_output(self):
         for child_status in (0, 7):
             with self.subTest(child_status=child_status), tempfile.TemporaryDirectory() as directory:
