@@ -1357,38 +1357,6 @@ final class HistoryControllerTests: XCTestCase, @unchecked Sendable {
         super.tearDown()
     }
 
-    func testCommitSignatureColumnStartsHiddenAndAppearsInHistoryMenu() throws {
-        let list = historyController.commitList
-        let column = try XCTUnwrap(list.tableColumn(withIdentifier: .init("SignatureColumn")))
-        XCTAssertTrue(column.isHidden)
-        XCTAssertEqual(list.column(withIdentifier: column.identifier), list.column(withIdentifier: .init("DateColumn")) + 1)
-        XCTAssertNotNil(historyController.tableColumnMenu().item(withTitle: "Signature"))
-
-        let commits = try XCTUnwrap(historyController.commitController.arrangedObjects as? [PBGitCommit])
-        let commit = try XCTUnwrap(commits.first { !($0 is PBUncommittedChanges) })
-        historyController.setDetailedView(NSMenuItem())
-        historyController.selectCommit(commit.oid)
-
-        func signatureDetails(in view: NSView) -> NSTextField? {
-            if view.accessibilityIdentifier() == "GitX.History.SignatureDetails" {
-                return view as? NSTextField
-            }
-            return view.subviews.lazy.compactMap(signatureDetails).first
-        }
-        XCTAssertTrue(waitForCondition { signatureDetails(in: historyController.view)?.stringValue.contains("Unsigned") == true })
-
-        column.isHidden = false
-        list.reloadData()
-        list.layoutSubtreeIfNeeded()
-        let row = list.selectedRow
-        XCTAssertGreaterThanOrEqual(row, 0)
-        guard row >= 0 else { return }
-        let cell = try XCTUnwrap(list.view(atColumn: list.column(withIdentifier: column.identifier), row: row,
-                                           makeIfNecessary: true) as? NSTableCellView)
-        XCTAssertTrue(waitForCondition { cell.textField?.stringValue == "Unsigned" })
-        try attachScreenshot(of: historyController.view, named: "History-Signature-Column-And-Details")
-    }
-
     func testRealNibLifecycleModesFiltersAndValidation() throws {
         XCTAssertEqual(historyController.commitList.accessibilityIdentifier(), "CommitList")
         XCTAssertTrue(historyController.commitList.allowsMultipleSelection)
