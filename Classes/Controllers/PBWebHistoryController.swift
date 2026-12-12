@@ -128,6 +128,10 @@ open class PBWebHistoryController: PBWebController, PBNativeContentViewDelegate 
     @objc private dynamic var displayedCommits: [PBGitCommit] = []
     @objc private dynamic var renderQueue: DispatchQueue?
     private var webCommitsObservation: NSKeyValueObservation?
+    private var signatureObservations: [NSKeyValueObservation] = []
+    private weak var signatureSession: HistoryCommitSignatures?
+    private var signatureLabel: NSTextField?
+    private var signatureSHA: String?
     private nonisolated let renderState = WebHistoryRenderState()
 
     /// These computed properties retain the private KVC surface used by the
@@ -201,10 +205,21 @@ open class PBWebHistoryController: PBWebController, PBNativeContentViewDelegate 
             controls.centerXAnchor.constraint(equalTo: accessory.centerXAnchor),
             controls.centerYAnchor.constraint(equalTo: accessory.centerYAnchor),
         ])
-        nativeView.setAccessory(accessory)
+        let signatureLabel = NSTextField(wrappingLabelWithString: "")
+        signatureLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        signatureLabel.setAccessibilityIdentifier("GitX.History.SignatureDetails")
+        signatureLabel.isHidden = true
+        self.signatureLabel = signatureLabel
+        let accessoryStack = NSStackView(views: [signatureLabel, accessory])
+        accessoryStack.orientation = .vertical
+        accessoryStack.alignment = .width
+        accessoryStack.spacing = 4
+        accessoryStack.edgeInsets = NSEdgeInsets(top: 0, left: 8, bottom: 0, right: 8)
+        nativeView.setAccessory(accessoryStack)
         presentationControl.isHidden = true
 
         if let historyController {
+            bindSignatureDetails(historyController)
             webCommitsObservation = historyController.observe(\.webCommits, options: []) { [weak self] controller, _ in
                 Self.performCommitObservationOnMain { [weak self, weak controller] in
                     guard let self, let controller else { return }
@@ -213,6 +228,56 @@ open class PBWebHistoryController: PBWebController, PBNativeContentViewDelegate 
             }
         }
         Self.logger.debug("Installed history diff controls and commit observation")
+    }
+
+    private func bindSignatureDetails(_ history: PBGitHistoryController) {
+        guard let session = history.windowController?.historyCommitSignatures else { return }
+        signatureSession = session
+        session.detailsChanged = { [weak self] in self?.showSignatureDetails() }
+        signatureObservations = [
+            history.observe(\.selectedCommitDetailsIndex, options: [.new]) { [weak self] _, _ in
+                Self.performCommitObservationOnMain { [weak self] in self?.updateSignatureSelection() }
+            },
+            history.observe(\.selectedCommits, options: [.initial, .new]) { [weak self] _, _ in
+                Self.performCommitObservationOnMain { [weak self] in self?.updateSignatureSelection() }
+            },
+        ]
+    }
+
+    private func updateSignatureSelection() {
+        if let historyController, historyController.selectedCommitDetailsIndex == HistoryDetailMode.details.rawValue,
+           historyController.singleCommitSelected, let commit = historyController.selectedCommits.first
+        {
+            signatureSHA = commit.sha
+        } else {
+            signatureSHA = nil
+        }
+        signatureSession?.select(signatureSHA)
+        showSignatureDetails()
+    }
+
+    private func showSignatureDetails() {
+        guard let signatureLabel else { return }
+        guard let signatureSHA else {
+            signatureLabel.isHidden = true
+            return
+        }
+        let result = signatureSession?.result(for: signatureSHA)
+        let status = result?.status.title ?? String(localized: "Checking…")
+        let summary = String(localized: "Signature — \(status)")
+        var lines = [summary]
+        if let signer = result?.signer {
+            lines.append(signer)
+        }
+        if let key = result?.key {
+            lines.append(key)
+        }
+        if let result, result.status == .untrusted || result.status == .unavailable {
+            lines.append(result.details)
+        }
+        signatureLabel.stringValue = lines.joined(separator: "\n")
+        signatureLabel.setAccessibilityLabel(signatureLabel.stringValue)
+        signatureLabel.isHidden = false
     }
 
     private nonisolated static func performCommitObservationOnMain(
@@ -492,6 +557,9 @@ open class PBWebHistoryController: PBWebController, PBNativeContentViewDelegate 
         // swift6-safety-justification: PBWebController closeView is an AppKit lifecycle entry point called on the main thread.
         MainActor.assumeIsolated {
             _ = beginContentGeneration()
+            signatureObservations.removeAll()
+            signatureSession?.select(nil)
+            signatureSession?.detailsChanged = nil
         }
         super.closeView()
     }

@@ -286,6 +286,11 @@ open class PBGitWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         private var milestone2UITestHarness: Milestone2UITestHarness?
         private var milestone3UITestHarness: Milestone3UITestHarness?
     #endif
+    final lazy var historyCommitSignatures = HistoryCommitSignatures(context: { [weak self] in
+        guard let repository = self?.repository else { return nil }
+        return try? repository.task(withArguments: []).executionContext()
+    })
+
     private var repositoryStatusBarController: RepositoryStatusBarController?
     private(set) final var repositoryForgeOverlaySession: RepositoryForgeOverlaySession? {
         didSet {
@@ -1083,6 +1088,7 @@ open class PBGitWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     }
 
     private final func closeRepositoryPanes() {
+        historyCommitSignatures.close()
         contentStatusObservation = nil
         contentController?.viewIfLoaded?.removeFromSuperview()
         contentController = nil
@@ -1150,6 +1156,7 @@ open class PBGitWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     isolated deinit {
         globalOwnerNotifications.forEach(ownerNotifications.removeObserver)
         ownership.revoke(closing: true)
+        historyCommitSignatures.close()
         lifetime?.invalidate()
         if let revoke = pullRequestOwnerRevocation {
             revoke()
@@ -2146,6 +2153,7 @@ open class PBGitWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     }
 
     @IBAction dynamic func refresh(_ sender: Any?) {
+        historyCommitSignatures.refresh()
         refreshLocalRepositoryContent()
         repositoryForgeOverlaySession?.requestManualRefresh()
     }
