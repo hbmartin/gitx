@@ -850,12 +850,12 @@ def command_swiftlint_profile(arguments: argparse.Namespace) -> int:
                     collected.add(match[1])
                 except (OSError, ValueError) as error:
                     failures.append(str(error))
-        for error in failures:
-            print(error, file=sys.stderr)
-        if status == 0 and (failures or collected != {"files", "rules"}):
-            print("SwiftLint profiling did not produce both benchmark reports.", file=sys.stderr)
-            return 2
-        return status
+    for error in failures:
+        print(error, file=sys.stderr)
+    if status == 0 and (failures or collected != {"files", "rules"}):
+        print("SwiftLint profiling did not produce both benchmark reports.", file=sys.stderr)
+        return 2
+    return status
 
 
 def parser() -> argparse.ArgumentParser:

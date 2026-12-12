@@ -104,6 +104,20 @@ class SwiftLintProfileTests(unittest.TestCase):
         self.assertEqual(destination.read_text(), "existing destination")
         self.assertEqual((self.root / destination.name).read_text(), "files")
 
+    def test_missing_reports_are_reported_after_releasing_the_profile_lease(self):
+        lease = verification.session.Leases.return_value
+        stderr = mock.Mock()
+
+        def write(message):
+            self.assertTrue(lease.__exit__.called, message)
+            return len(message)
+
+        stderr.write.side_effect = write
+        with mock.patch.object(verification.sys, "stderr", stderr), \
+                mock.patch.object(verification.session, "supervise", return_value=0):
+            self.assertEqual(verification.command_swiftlint_profile(self.arguments), 2)
+        stderr.write.assert_any_call("SwiftLint profiling did not produce both benchmark reports.")
+
 
 class VersionTests(unittest.TestCase):
     def test_minimum_version_accepts_patch_and_newer_major_versions(self) -> None:

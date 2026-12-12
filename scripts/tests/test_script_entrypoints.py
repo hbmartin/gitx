@@ -2388,6 +2388,52 @@ fi
         self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
         self.assertFalse(session.exists())
 
+    def test_run_app_stop_requires_log_proof_when_its_session_pid_is_cut_short(self) -> None:
+        script = self.install_script("run_app.sh")
+        home, record, environment = self.arm_runtime_scratch("arm", "arm-app")
+        exited = subprocess.Popen(["/usr/bin/true"])
+        exited.wait(timeout=5)
+        session = record.parent / "session.txt"
+        session.write_text(f"app_pid={exited.pid}\nlog_pid={exited.pid}")
+        (record.parent / "logstream.pid").write_text("")
+
+        refused = subprocess.run([script, "--stop"], capture_output=True, text=True, timeout=10,
+                                 env=environment | {"GITX_TEST_COMPETING_LOG_PIDS": "4343"})
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn("4343", refused.stderr)
+        self.assertTrue(home.is_dir())
+        self.assertTrue(record.is_file())
+        self.assertTrue(session.is_file())
+
+        stopped = subprocess.run([script, "--stop"], capture_output=True, text=True, timeout=10, env=environment)
+        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        self.assertFalse(home.exists())
+        self.assertFalse(record.exists())
+        self.assertFalse(session.exists())
+
+    def test_run_app_stop_accepts_a_verified_companion_log_beside_an_unrelated_log(self) -> None:
+        script = self.install_script("run_app.sh")
+        home, record, environment = self.arm_runtime_scratch("arm", "arm-app")
+        exited = subprocess.Popen(["/usr/bin/true"])
+        exited.wait(timeout=5)
+        session = record.parent / "session.txt"
+        session.write_text(f"app_pid={exited.pid}\n")
+        executable = self.bin / "log"
+        executable.symlink_to("/bin/sleep")
+        logger = subprocess.Popen([executable, "60"])
+        self.addCleanup(self._terminate_process, logger)
+        started = subprocess.run(["ps", "-p", str(logger.pid), "-o", "lstart="], check=True,
+                                 capture_output=True, text=True).stdout.strip()
+        (record.parent / "logstream.pid").write_text(f"{logger.pid}\t{started}\n")
+
+        stopped = subprocess.run([script, "--stop"], capture_output=True, text=True, timeout=10,
+                                 env=environment | {"GITX_TEST_COMPETING_LOG_PIDS": "4343"})
+        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        self.assertEqual(logger.wait(timeout=5), -signal.SIGTERM)
+        self.assertFalse(home.exists())
+        self.assertFalse(record.exists())
+        self.assertFalse(session.exists())
+
     def test_run_app_never_publishes_a_partial_process_record(self) -> None:
         script = self.install_script("run_app.sh")
         self.install_mock_peekaboo()

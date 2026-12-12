@@ -220,11 +220,19 @@ process_is_absent() {
 # A legacy session may end after either PID. Read each field independently
 # so one recorded process never stands in for the other.
 session_recorded_pid() {
+	local key=$1= line pid='' count=0
 	[[ -f "$session_file" && ! -L "$session_file" ]] || return 0
-	awk -v key="$1=" '
-		index($0, key) == 1 { count++; pid = substr($0, length(key) + 1) }
-		END { if (count == 1 && pid ~ /^[1-9][0-9]*$/) print pid }
-	' "$session_file"
+	# read succeeds only for a newline-terminated line. A numeric prefix
+	# from an interrupted write cannot prove the recorded process is gone.
+	while IFS= read -r line; do
+		if [[ "$line" == "$key"* ]]; then
+			count=$((count + 1))
+			pid=${line#"$key"}
+		fi
+	done <"$session_file"
+	if (( count == 1 )) && [[ "$line" != "$key"* && "$pid" =~ ^[1-9][0-9]*$ ]]; then
+		printf '%s\n' "$pid"
+	fi
 }
 
 recorded_process_is_absent() {

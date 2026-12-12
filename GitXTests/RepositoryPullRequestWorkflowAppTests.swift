@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import ForgeKit
 import GitHubForgeAdapter
 @testable import class GitX.AccessibilityAnnouncer
@@ -1092,6 +1093,39 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
     }
 
     func testCloneExecutorReportsAParentItCannotSearchAsUnavailable() async throws {
+        try await assertCloneRefusesUnsearchableParent(at: .beforeCreatingDestination, with: .destinationUnavailable)
+    }
+
+    func testCloneExecutorRefusesWhenParentLosesSearchPermissionAfterOpening() async throws {
+        try await assertCloneRefusesUnsearchableParent(at: .afterOpeningReservedParent, with: .destinationCreationFailed)
+    }
+
+    func testCloneExecutorReportsUnreadableParentMetadataAsUnavailable() async throws {
+        let fixture = try PullRequestAppFixture()
+        let request = try ForgeCloneRequest(accountID: fixture.accountID, repository: fixture.repository, relationship: .owned, transport: .https)
+        let files = FileManager.default
+        let parent = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitX Clone Unreadable Parent \(UUID())", isDirectory: true)
+        try files.createDirectory(at: parent, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: parent) }
+        let choice = try GitX.RepositoryForgeCloneChoice(request: request, destinationDirectory: parent.appendingPathComponent("New", isDirectory: true))
+        let plan = try await GitX.RepositoryForgeCloneDestinationProbe.live.recheck(choice.approvingDestinationCreation())
+        let runner = RecordingPullRequestGitRunner(head: fixture.headCommit.value)
+        let executor = GitX.RepositoryForgeCloneExecutor(runner: runner, readParentMetadata: { _, _ in
+            errno = EIO
+            return -1
+        })
+
+        XCTAssertThrowsError(try executor.clone(plan)) {
+            XCTAssertEqual($0 as? GitX.RepositoryForgeCloneError, .destinationUnavailable)
+        }
+        XCTAssertTrue(try files.contentsOfDirectory(atPath: parent.path).isEmpty)
+        XCTAssertTrue(runner.commands.isEmpty)
+    }
+
+    private func assertCloneRefusesUnsearchableParent(
+        at expectedCheckpoint: GitX.RepositoryForgeCloneExecutor.Checkpoint,
+        with expectedError: GitX.RepositoryForgeCloneError
+    ) async throws {
         let fixture = try PullRequestAppFixture()
         let request = try ForgeCloneRequest(accountID: fixture.accountID, repository: fixture.repository, relationship: .owned, transport: .https)
         let files = FileManager.default
@@ -1106,7 +1140,7 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
         let plan = try await GitX.RepositoryForgeCloneDestinationProbe.live.recheck(choice.approvingDestinationCreation())
         let runner = RecordingPullRequestGitRunner(head: fixture.headCommit.value)
         let executor = GitX.RepositoryForgeCloneExecutor(runner: runner) { checkpoint in
-            guard checkpoint == .beforeCreatingDestination else { return }
+            guard checkpoint == expectedCheckpoint else { return }
             // Its identity is still readable, but nothing inside it can be reached.
             do {
                 try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: parent.path)
@@ -1116,7 +1150,7 @@ final class RepositoryPullRequestWorkflowAppTests: XCTestCase {
         }
 
         XCTAssertThrowsError(try executor.clone(plan)) {
-            XCTAssertEqual($0 as? GitX.RepositoryForgeCloneError, .destinationUnavailable)
+            XCTAssertEqual($0 as? GitX.RepositoryForgeCloneError, expectedError)
         }
         try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path)
         XCTAssertTrue(try files.contentsOfDirectory(atPath: parent.path).isEmpty)

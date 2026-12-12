@@ -2064,6 +2064,7 @@ os.read(int(sys.argv[1]), 1)
             # Guarded commands keep the child's stderr on the console, so the
             # child can fill an unread stderr pipe before the watchdog fires.
             supervisor = (f'import sys; sys.path.insert(0, {str(ROOT / "scripts")!r}); import workflow_session as session; '
+                          'sys.stderr.write("buffered preamble"); '
                           f'raise SystemExit(session.supervise([sys.executable, "-c", {flood!r}], timeout=0.5, '
                           f'directory=__import__("pathlib").Path({str(diagnostics)!r}), merge_stderr=False))')
             with subprocess.Popen([sys.executable, '-c', supervisor], stdout=subprocess.PIPE,
@@ -2071,6 +2072,25 @@ os.read(int(sys.argv[1]), 1)
                 _, stderr = self.wait_for_watchdog(process, diagnostics / 'diagnostic-owner.json')
             self.assertEqual(process.returncode, 124)
             self.assertIn(b'Verification blocker: command-timeout', stderr)
+            self.assertIn(b'buffered preamble', stderr)
+
+    def test_timeout_respects_redirected_stderr_after_settling_the_child(self):
+        with tempfile.TemporaryDirectory() as directory:
+            diagnostics = pathlib.Path(directory)
+
+            class RedirectedStderr(io.StringIO):
+                def write(stream, text):
+                    receipt = json.loads((diagnostics / 'diagnostic-owner.json').read_text())
+                    self.assertEqual(receipt['status'], 'failed')
+                    return super().write(text)
+
+            with contextlib.redirect_stderr(RedirectedStderr()) as stderr, \
+                    mock.patch.object(sys, 'stdout', sys.__stdout__):
+                status = session.supervise([sys.executable, '-c', 'import time; time.sleep(30)'],
+                                           timeout=0.5, directory=diagnostics)
+
+            self.assertEqual(status, 124)
+            self.assertIn('Verification blocker: command-timeout', stderr.getvalue())
 
     def test_console_relay_still_drains_after_a_partial_spool_write_fails(self):
         reader, writer = os.pipe()

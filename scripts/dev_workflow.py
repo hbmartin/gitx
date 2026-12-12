@@ -581,24 +581,30 @@ def launch_check(command, env, root):
     relays = [stream.relay for stream in (sys.stdout, sys.stderr) if isinstance(stream, session.RelayedText)]
     if len(relays) != 2:
         return subprocess.Popen(command, env=env, cwd=root, start_new_session=True), ()
-    pipes = [os.pipe(), os.pipe()]
-    try:
-        process = subprocess.Popen(command, env=env, cwd=root, start_new_session=True,
-                                   stdout=pipes[0][1], stderr=pipes[1][1])
-    except BaseException:
-        for reader, _ in pipes:
-            os.close(reader)
-        raise
-    finally:
-        for _, writer in pipes:
-            os.close(writer)
     forwarders = []
-    for stream, (reader, _), relay in zip(("stdout", "stderr"), pipes, relays):
-        failure = {}
-        thread = threading.Thread(target=session.forward_console, args=(reader, relay, failure),
-                                  daemon=True, name="check-console")
-        thread.start()
-        forwarders.append((stream, thread, failure))
+    writers = []
+    try:
+        with contextlib.ExitStack() as parent_pipes:
+            for stream, relay in zip(("stdout", "stderr"), relays):
+                reader, writer = os.pipe()
+                parent_pipes.callback(os.close, writer)
+                writers.append(writer)
+                failure = {}
+                try:
+                    thread = threading.Thread(target=session.forward_console, args=(reader, relay, failure),
+                                              daemon=True, name="check-console")
+                    thread.start()
+                except BaseException:
+                    os.close(reader)
+                    raise
+                # The running forwarder now owns the read end.
+                forwarders.append((stream, thread, failure))
+            process = subprocess.Popen(command, env=env, cwd=root, start_new_session=True,
+                                       stdout=writers[0], stderr=writers[1])
+    except BaseException:
+        # The parent writers are closed, so any started reader can reach EOF.
+        finish_forwarding(forwarders)
+        raise
     return process, forwarders
 
 

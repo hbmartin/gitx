@@ -3944,6 +3944,7 @@ def supervise_command(command, timeout, startup_timeout, desktop, directory, env
     buffered = b""
     category = None
     status = None
+    blocker_message = None
     try:
         if desktop and platform.system() == "Darwin" and not interruption[0]:
             keeper = subprocess.Popen(["/usr/bin/caffeinate", "-di", "-w", str(child.pid)],
@@ -4016,21 +4017,10 @@ def supervise_command(command, timeout, startup_timeout, desktop, directory, env
             descendants = descendant_processes(child.pid)
             with contextlib.suppress(OSError, subprocess.SubprocessError):
                 diagnostics(directory, child.pid, category, detached + descendants)
-            message = f"\nVerification blocker: {category}. Diagnostics: {directory}\n"
+            blocker_message = f"\nVerification blocker: {category}. Diagnostics: {directory}\n"
             if capture:
                 with contextlib.suppress(OSError):
-                    capture.write(message.encode())
-            elif relay is not None:
-                # Keep relayed stdout byte for byte: it can be a test listing.
-                # The blocker is retained on disk, so its console copy is relayed
-                # too: stopping the command never waits on a reader, even when
-                # stderr shares the stdout pipe or the child filled it.
-                with contextlib.suppress(OSError):
-                    sys.stderr.flush()
-                    console_relay(directory, 2).write(message.encode())
-            else:
-                # A caller's own redirected log keeps the blocker beside the output.
-                print(message, end='', flush=True)
+                    capture.write(blocker_message.encode())
             # Diagnostic collection can outlast a natural command failure. Sample
             # again before any owned process receives a termination signal.
             exited_before_stop = child.poll()
@@ -4142,6 +4132,20 @@ def supervise_command(command, timeout, startup_timeout, desktop, directory, env
             if keeper:
                 keeper.terminate()
                 keeper.wait()
+    if blocker_message is not None and capture is None:
+        # The owned process and its receipt have settled. Never flush the
+        # process stderr here: a pending fragment may share a full pipe.
+        with contextlib.suppress(OSError, ValueError):
+            if isinstance(sys.stderr, RelayedText):
+                sys.stderr.write(blocker_message)
+            elif sys.stderr is not sys.__stderr__:
+                print(blocker_message, end='', file=sys.stderr, flush=True)
+            elif relay is not None:
+                # Stdout may be a machine-readable listing.
+                console_relay(directory, 2).write(blocker_message.encode())
+            else:
+                # A caller's redirected stdout log keeps its blocker beside the output.
+                print(blocker_message, end='', flush=True)
     return status
 
 
