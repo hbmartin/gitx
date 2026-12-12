@@ -34,7 +34,13 @@ final class HistorySearchWorkflowUITests: XCTestCase, @unchecked Sendable {
         let status = table.staticTexts["GitX.History.Signature.\(id)"]
         let dateHeader = table.descendants(matching: .any).matching(identifier: "Date").firstMatch
         XCTAssertTrue(dateHeader.waitForExistence(timeout: 5))
-        XCTAssertFalse(status.exists)
+        // AppKit saves column visibility in the app's standard defaults, outside
+        // this test's preferences suite. An interrupted run can leave it showing.
+        if status.exists {
+            NSLog("[HistorySearchWorkflowUITests] hiding a Signature column left visible by an earlier run")
+            toggleSignatureColumn(from: dateHeader, in: app)
+            XCTAssertTrue(status.waitForNonExistence(timeout: 5))
+        }
         let detailsReady = XCTNSPredicateExpectation(
             predicate: NSPredicate(format: "exists == true AND label CONTAINS %@", "Unsigned"),
             object: details
@@ -42,10 +48,13 @@ final class HistorySearchWorkflowUITests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(XCTWaiter.wait(for: [detailsReady], timeout: 10), .completed)
         screenshot("History-Signature-Details-Column-Hidden")
 
-        dateHeader.rightClick()
-        let menuItem = app.menuItems["Signature"]
-        XCTAssertTrue(menuItem.waitForExistence(timeout: 5))
-        menuItem.click()
+        toggleSignatureColumn(from: dateHeader, in: app)
+        addTeardownBlock { @MainActor in
+            // Hide the column again before tearDown quits GitX, even after a failure.
+            guard status.exists else { return }
+            self.toggleSignatureColumn(from: dateHeader, in: app)
+            XCTAssertTrue(status.waitForNonExistence(timeout: 5))
+        }
         let columnReady = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == true AND label == %@", "Unsigned"), object: status)
         XCTAssertEqual(XCTWaiter.wait(for: [columnReady], timeout: 10), .completed)
         XCTAssertTrue(details.label.contains(status.label))
@@ -106,6 +115,13 @@ final class HistorySearchWorkflowUITests: XCTestCase, @unchecked Sendable {
 
         app.sheets.buttons["GitX.SavedSearches.Done"].click()
         XCTAssertTrue(app.sheets.firstMatch.waitForNonExistence(timeout: 5))
+    }
+
+    private func toggleSignatureColumn(from header: XCUIElement, in app: XCUIApplication) {
+        header.rightClick()
+        let menuItem = app.menuItems["Signature"]
+        XCTAssertTrue(menuItem.waitForExistence(timeout: 5))
+        menuItem.click()
     }
 
     // MARK: Fixture

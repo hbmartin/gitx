@@ -160,12 +160,15 @@ final class HistorySignatureColumn {
         coordinator.signaturePresentation.session.refresh()
     }
 
+    private static let logger = Logger(subsystem: "com.gitx.gitx", category: "HistoryCommitSignatures")
     private weak var owner: PBGitHistoryController?
     private weak var commitList: PBCommitList?
     let session: HistoryCommitSignatures
     private var signatureColumnObservation: NSKeyValueObservation?
     private var signatureRowsObservation: NSKeyValueObservation?
-    private var signatureBoundsObservation: NSObjectProtocol?
+    private var signatureViewportObservations: [NSObjectProtocol] = []
+    private var visibleRequestPending = false
+    private var isClosed = false
 
     init(owner: PBGitHistoryController, commitList: PBCommitList) {
         self.owner = owner
@@ -184,22 +187,48 @@ final class HistorySignatureColumn {
         session.tableChanged = { [weak self] in self?.updateSignatureCells() }
         signatureColumnObservation = column.observe(\.isHidden, options: [.new]) { [weak self] _, _ in
             // swift6-safety-justification: AppKit publishes table column visibility on the main thread.
-            MainActor.assumeIsolated { self?.requestVisibleSignatures() }
+            MainActor.assumeIsolated { self?.scheduleVisibleSignatures() }
         }
         signatureRowsObservation = owner.commitController.observe(\.arrangedObjects, options: [.initial, .new]) { [weak self] _, _ in
             // swift6-safety-justification: AppKit publishes arranged row changes on the main thread.
-            MainActor.assumeIsolated { self?.requestVisibleSignatures() }
+            MainActor.assumeIsolated { self?.scheduleVisibleSignatures() }
         }
-        if let clipView = commitList.enclosingScrollView?.contentView {
-            clipView.postsBoundsChangedNotifications = true
-            signatureBoundsObservation = NotificationCenter.default.addObserver(
-                forName: NSView.boundsDidChangeNotification,
-                object: clipView,
-                queue: .main
-            ) { [weak self] _ in
+        guard let clipView = commitList.enclosingScrollView?.contentView else { return }
+        // Scrolling moves the clip view's bounds. Resizing the window or dragging
+        // the History divider changes its frame and reveals rows without scrolling.
+        clipView.postsBoundsChangedNotifications = true
+        clipView.postsFrameChangedNotifications = true
+        signatureViewportObservations = [NSView.boundsDidChangeNotification, NSView.frameDidChangeNotification].map { name in
+            NotificationCenter.default.addObserver(forName: name, object: clipView, queue: .main) { [weak self] _ in
                 // swift6-safety-justification: This notification observer schedules delivery on the main queue.
-                MainActor.assumeIsolated { self?.requestVisibleSignatures() }
+                MainActor.assumeIsolated { self?.viewportChanged() }
             }
+        }
+    }
+
+    private var signatureColumn: NSTableColumn? {
+        commitList?.tableColumn(withIdentifier: .init("SignatureColumn"))
+    }
+
+    /// A hidden column has no demand, so scrolling and resizing it do no work.
+    private func viewportChanged() {
+        guard signatureColumn?.isHidden == false else { return }
+        scheduleVisibleSignatures()
+    }
+
+    /// Coalesces every demand change in one main-loop turn into a single request.
+    /// The request runs after the table has reloaded and laid out its rows.
+    private func scheduleVisibleSignatures() {
+        guard !isClosed, !visibleRequestPending else { return }
+        visibleRequestPending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            visibleRequestPending = false
+            guard !isClosed else {
+                Self.logger.debug("Dropped a visible signature request after History closed")
+                return
+            }
+            requestVisibleSignatures()
         }
     }
 
@@ -208,12 +237,13 @@ final class HistorySignatureColumn {
     }
 
     func closeSignaturePresentation() {
+        isClosed = true
         signatureColumnObservation = nil
         signatureRowsObservation = nil
-        if let signatureBoundsObservation {
-            NotificationCenter.default.removeObserver(signatureBoundsObservation)
+        for observation in signatureViewportObservations {
+            NotificationCenter.default.removeObserver(observation)
         }
-        signatureBoundsObservation = nil
+        signatureViewportObservations = []
         session.close()
     }
 
@@ -228,14 +258,14 @@ final class HistorySignatureColumn {
     }
 
     private func requestVisibleSignatures() {
-        guard let commitList,
-              commitList.tableColumn(withIdentifier: .init("SignatureColumn"))?.isHidden == false,
+        guard let commitList, signatureColumn?.isHidden == false,
               let commits = owner?.commitController.arrangedObjects as? NSArray
         else {
             session.setVisible([])
             return
         }
         let rows = visibleSignatureRows(in: commitList, count: commits.count)
+        Self.logger.debug("Requesting signature status for visible rows \(rows.lowerBound)..<\(rows.upperBound)")
         session.setVisible(rows.compactMap { row in
             guard let commit = commits[row] as? PBGitCommit, !(commit is PBUncommittedChanges) else { return nil }
             return commit.sha
@@ -244,9 +274,7 @@ final class HistorySignatureColumn {
     }
 
     private func updateSignatureCells() {
-        guard let commitList,
-              let column = commitList.tableColumn(withIdentifier: .init("SignatureColumn")), !column.isHidden
-        else { return }
+        guard let commitList, let column = signatureColumn, !column.isHidden else { return }
         let index = commitList.column(withIdentifier: column.identifier)
         guard index >= 0 else { return }
         for row in visibleSignatureRows(in: commitList, count: commitList.numberOfRows) {
