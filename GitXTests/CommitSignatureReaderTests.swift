@@ -5,32 +5,11 @@ import XCTest
 @MainActor
 final class CommitSignatureReaderTests: XCTestCase {
     func testCommitSignatureColumnAndDetailsShowTheSameStatus() throws {
-        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("SignatureHistory-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        try GitXTestGitFixture.run(["init", "-qb", "main"], in: directory)
-        try GitXTestGitFixture.run(["commit", "--allow-empty", "-qm", "Unsigned fixture"], in: directory)
-        let repository = try XCTUnwrap(GitXTestGitRepository(url: directory))
-        defer { repository.revisionList?.cleanup() }
-        repository.readCurrentBranch()
-        let historyController = try XCTUnwrap(PBGitHistoryController(repository: repository, superController: nil))
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 840, height: 560),
-                              styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        defer {
-            historyController.closeView()
-            window.close()
-        }
-        let detailSetting = "PBHistorySelectedDetailIndex"
-        let previousDetail = UserDefaults.standard.object(forKey: detailSetting)
-        defer { UserDefaults.standard.set(previousDetail, forKey: detailSetting) }
-        window.contentViewController = historyController
-        let list = historyController.commitList
-        let column = try XCTUnwrap(list.tableColumn(withIdentifier: .init("SignatureColumn")))
-        let initiallyHidden = column.isHidden
-        defer { column.isHidden = initiallyHidden }
-        // This window can restore the user's column visibility from AppKit autosave.
-        column.isHidden = true
+        let history = try makeSignatureHistory(commitCount: 1)
+        let historyController = history.controller
+        let list = history.list
+        let column = history.column
+        let window = history.window
         XCTAssertNotNil(historyController.tableColumnMenu().item(withTitle: "Signature"))
 
         XCTAssertTrue(waitForCondition { list.numberOfRows > 0 })
@@ -59,6 +38,48 @@ final class CommitSignatureReaderTests: XCTestCase {
             return cell?.textField?.stringValue == "Unsigned"
         })
         try attachScreenshot(of: window, named: "History-Signature-Column-And-Details")
+    }
+
+    func testSignatureColumnLoadsRowsRevealedWithoutScrolling() throws {
+        let history = try makeSignatureHistory(commitCount: 40, height: 760)
+        let list = history.list
+        let split = try XCTUnwrap(historySplitView(containing: list))
+        XCTAssertTrue(waitForCondition { list.numberOfRows == 40 })
+        let commits = try XCTUnwrap(history.controller.commitController.arrangedObjects as? [PBGitCommit])
+        let columnIndex = list.column(withIdentifier: history.column.identifier)
+        func status(_ row: Int) -> String? {
+            let cell = list.view(atColumn: columnIndex, row: row, makeIfNecessary: true) as? NSTableCellView
+            return cell?.textField?.stringValue
+        }
+        func layOut() {
+            history.window.contentView?.layoutSubtreeIfNeeded()
+            list.layoutSubtreeIfNeeded()
+        }
+
+        split.setPosition(140, ofDividerAt: 0)
+        layOut()
+        history.column.isHidden = false
+        layOut()
+        let initial = list.rows(in: list.visibleRect)
+        XCTAssertGreaterThan(initial.length, 0)
+        XCTAssertTrue(waitForCondition { status(0) == "Unsigned" })
+
+        // Dragging the divider grows the clip view without moving its bounds origin.
+        split.setPosition(560, ofDividerAt: 0)
+        layOut()
+        let revealed = list.rows(in: list.visibleRect)
+        XCTAssertEqual(revealed.location, initial.location)
+        XCTAssertGreaterThan(NSMaxRange(revealed), NSMaxRange(initial) + 4)
+        let row = NSMaxRange(revealed) - 1
+        XCTAssertTrue(waitForCondition { status(row) == "Unsigned" }, "Row \(row) shows \(status(row) ?? "no cell")")
+        try attachScreenshot(of: history.window, named: "History-Signature-Column-Rows-Revealed-By-Divider")
+
+        // A request queued by the last resize must not start reads after History closes.
+        let presentation = try XCTUnwrap((list.delegate as? HistoryTableInteractionCoordinator)?.signaturePresentation)
+        split.setPosition(320, ofDividerAt: 0)
+        layOut()
+        presentation.closeSignaturePresentation()
+        XCTAssertFalse(waitForCondition(timeout: 1) { presentation.signatureResult(for: commits[0].sha) != nil })
     }
 
     func testUnsignedCommitWithOlderGitInvocation() throws {
@@ -256,6 +277,62 @@ final class CommitSignatureReaderTests: XCTestCase {
         XCTAssertTrue(reader(global: systemConfig.path).read([signed], cancelled: { true }).isEmpty)
     }
 
+    private struct SignatureHistory {
+        let controller: PBGitHistoryController
+        let window: NSWindow
+        let list: NSTableView
+        let column: NSTableColumn
+    }
+
+    /// Opens History in an isolated window with the Signature column hidden.
+    /// AppKit saves table columns, split positions and the detail tab to the
+    /// standard defaults, so teardown puts back what the user had.
+    private func makeSignatureHistory(commitCount: Int, height: CGFloat = 560) throws -> SignatureHistory {
+        let defaults = UserDefaults.standard
+        let savedKeys = ["PBHistorySelectedDetailIndex", "NSSplitView Subview Frames History", "NSTableView Columns v3 CommitView"]
+        let saved = savedKeys.map { ($0, defaults.object(forKey: $0) as? NSObject) }
+        addTeardownBlock { @MainActor in
+            for (key, value) in saved {
+                defaults.set(value, forKey: key)
+            }
+        }
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("SignatureHistory-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        try GitXTestGitFixture.run(["init", "-qb", "main"], in: directory)
+        for index in 1 ... commitCount {
+            try GitXTestGitFixture.run(["commit", "--allow-empty", "-qm", "Unsigned fixture \(index)"], in: directory)
+        }
+        let repository = try XCTUnwrap(GitXTestGitRepository(url: directory))
+        addTeardownBlock { @MainActor in repository.revisionList?.cleanup() }
+        repository.readCurrentBranch()
+        let controller = try XCTUnwrap(PBGitHistoryController(repository: repository, superController: nil))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 840, height: height),
+                              styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        addTeardownBlock { @MainActor in
+            controller.closeView()
+            window.close()
+        }
+        window.contentViewController = controller
+        let list = controller.commitList
+        let column = try XCTUnwrap(list.tableColumn(withIdentifier: .init("SignatureColumn")))
+        // The nib can restore the user's saved column visibility.
+        column.isHidden = true
+        return SignatureHistory(controller: controller, window: window, list: list, column: column)
+    }
+
+    private func historySplitView(containing view: NSView) -> NSSplitView? {
+        var ancestor = view.superview
+        while let current = ancestor {
+            if let split = current as? NSSplitView, split.autosaveName == "History" {
+                return split
+            }
+            ancestor = current.superview
+        }
+        return nil
+    }
+
     private func makeFixtureDirectory() throws -> URL {
         let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("SignatureRead-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -301,8 +378,8 @@ final class CommitSignatureReaderTests: XCTestCase {
             .standardOutput.trimmingCharacters(in: .newlines)
     }
 
-    private func waitForCondition(_ condition: () -> Bool) -> Bool {
-        let deadline = Date().addingTimeInterval(5)
+    private func waitForCondition(timeout: TimeInterval = 5, _ condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
         repeat {
             if condition() {
                 return true
