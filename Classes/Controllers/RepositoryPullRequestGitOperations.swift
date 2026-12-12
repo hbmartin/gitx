@@ -475,6 +475,8 @@ nonisolated struct RepositoryForgeClonePath: Sendable {
 }
 
 nonisolated struct RepositoryForgeCloneDestination: Hashable, Sendable {
+    typealias ParentMetadataReader = @Sendable (Int32, inout stat) -> Int32
+
     enum Availability: Sendable {
         case existingDirectory
         case missingFinalFolder
@@ -628,6 +630,7 @@ nonisolated struct RepositoryForgeCloneDestination: Hashable, Sendable {
     /// or an entry was already present.
     fileprivate func createFinalFolder(
         in reserved: RepositoryForgeCloneWriteKey.Directory,
+        readParentMetadata: ParentMetadataReader,
         afterOpeningParent: () -> Void
     ) throws(RepositoryForgeCloneError) -> Bool {
         let parent = url.deletingLastPathComponent().withUnsafeFileSystemRepresentation { path in
@@ -647,15 +650,20 @@ nonisolated struct RepositoryForgeCloneDestination: Hashable, Sendable {
         }
         defer { Darwin.close(parent) }
         var metadata = stat()
-        // A handle whose identity cannot be read cannot be confirmed as the reserved parent either.
-        guard fstat(parent, &metadata) == 0,
-              RepositoryForgeCloneWriteKey.Directory(device: metadata.st_dev, inode: metadata.st_ino) == reserved
-        else {
+        guard readParentMetadata(parent, &metadata) == 0 else {
+            let code = errno
+            Self.logger.notice("Clone destination parent identity lookup failed errno=\(code, privacy: .public)")
+            throw .destinationUnavailable
+        }
+        guard RepositoryForgeCloneWriteKey.Directory(device: metadata.st_dev, inode: metadata.st_ino) == reserved else {
             Self.logger.notice("Refused clone write because the approved folder's parent is no longer the reserved folder")
             throw .destinationNoLongerAvailable
         }
         afterOpeningParent()
-        guard url.lastPathComponent.withCString({ mkdirat(parent, $0, 0o777) }) == 0 else {
+        // Darwin can skip the first search check on an O_SEARCH descriptor.
+        // Resolve the leaf through "." to check current search permission in mkdirat.
+        let relativeLeaf = "./\(url.lastPathComponent)"
+        guard relativeLeaf.withCString({ mkdirat(parent, $0, 0o777) }) == 0 else {
             let code = errno
             if code == EEXIST {
                 Self.logger.info("Checking a clone destination entry that appeared after the recheck")
@@ -1225,10 +1233,24 @@ nonisolated struct RepositoryForgeCloneExecutor: Sendable {
 
     private static let logger = Logger(subsystem: "com.gitx.gitx", category: "ForgeClone")
     private let runner: any RepositoryPullRequestGitCommandRunning
+    private let readParentMetadata: RepositoryForgeCloneDestination.ParentMetadataReader
     private let checkpoint: @Sendable (Checkpoint) -> Void
 
     init(runner: any RepositoryPullRequestGitCommandRunning, checkpoint: @escaping @Sendable (Checkpoint) -> Void = { _ in }) {
+        self.init(
+            runner: runner,
+            readParentMetadata: { descriptor, metadata in Darwin.fstat(descriptor, &metadata) },
+            checkpoint: checkpoint
+        )
+    }
+
+    init(
+        runner: any RepositoryPullRequestGitCommandRunning,
+        readParentMetadata: @escaping RepositoryForgeCloneDestination.ParentMetadataReader,
+        checkpoint: @escaping @Sendable (Checkpoint) -> Void = { _ in }
+    ) {
         self.runner = runner
+        self.readParentMetadata = readParentMetadata
         self.checkpoint = checkpoint
     }
 
@@ -1262,7 +1284,7 @@ nonisolated struct RepositoryForgeCloneExecutor: Sendable {
     /// Creates the approved folder and checks it again before handing off to Git.
     private func createApprovedFolder(for plan: RepositoryForgeCloneExecutionPlan) throws(RepositoryForgeCloneError) {
         checkpoint(.beforeCreatingDestination)
-        let created = try plan.destination.createFinalFolder(in: plan.reservedDirectory) {
+        let created = try plan.destination.createFinalFolder(in: plan.reservedDirectory, readParentMetadata: readParentMetadata) {
             checkpoint(.afterOpeningReservedParent)
         }
         do throws(RepositoryForgeCloneError) {
