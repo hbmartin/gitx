@@ -4,7 +4,7 @@ import XCTest
 
 @MainActor
 final class CommitSignatureReaderTests: XCTestCase {
-    func testCommitSignatureColumnStartsHiddenAndAppearsInHistoryMenu() throws {
+    func testCommitSignatureColumnAndDetailsShowTheSameStatus() throws {
         let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("SignatureHistory-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -29,7 +29,8 @@ final class CommitSignatureReaderTests: XCTestCase {
         let column = try XCTUnwrap(list.tableColumn(withIdentifier: .init("SignatureColumn")))
         let initiallyHidden = column.isHidden
         defer { column.isHidden = initiallyHidden }
-        XCTAssertTrue(initiallyHidden)
+        // This window can restore the user's column visibility from AppKit autosave.
+        column.isHidden = true
         XCTAssertNotNil(historyController.tableColumnMenu().item(withTitle: "Signature"))
 
         XCTAssertTrue(waitForCondition { list.numberOfRows > 0 })
