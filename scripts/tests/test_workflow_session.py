@@ -1952,6 +1952,34 @@ os.read(int(sys.argv[1]), 1)
             self.assertEqual(result.stdout, payload + b'failure\n')
             self.assertEqual(json.loads((pathlib.Path(directory) / 'diagnostic-owner.json').read_text())['status'], 'failed')
 
+    def test_uncaptured_run_reports_stdout_delivery_failure_and_preserves_child_status(self):
+        for child_status, console_errno in ((0, errno.EPIPE), (0, errno.ENOSPC), (7, errno.EPIPE)):
+            with self.subTest(child_status=child_status, console_errno=console_errno), tempfile.TemporaryDirectory() as directory:
+                root = pathlib.Path(directory)
+                program = root / "run.py"
+                program.write_text(
+                    f"import sys; sys.path.insert(0, {str(ROOT / 'scripts')!r})\n"
+                    "import workflow_session as session\n"
+                    "write = session.os.write\n"
+                    "def fail_stdout(descriptor, data):\n"
+                    f"    if descriptor == 1: raise OSError({console_errno}, 'stdout failed')\n"
+                    "    return write(descriptor, data)\n"
+                    "session.os.write = fail_stdout\n"
+                    "raise SystemExit(session.main())\n"
+                )
+                diagnostics = root / "diagnostics"
+                result = subprocess.run(
+                    [sys.executable, str(program), "run", "--diagnostics", str(diagnostics),
+                     "--", sys.executable, "-c", f"print('result'); raise SystemExit({child_status})"],
+                    capture_output=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, child_status or 74, result.stderr)
+                failure = json.loads((diagnostics / "stdout-delivery.json").read_text())
+                self.assertEqual(failure["errno"], console_errno)
+                self.assertEqual(failure["commandExitCode"], child_status)
+                owner = json.loads((diagnostics / "diagnostic-owner.json").read_text())
+                self.assertEqual(owner["childExitCode"], child_status)
+
     def test_captured_output_keeps_every_byte_and_the_child_failure(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
@@ -2650,6 +2678,22 @@ os.read(int(sys.argv[1]), 1)
                 session.runtime_scratch("retire")
                 self.assertFalse(quarantine.exists())
                 self.assertFalse(record.exists())
+
+    def test_runtime_scratch_reports_legacy_archives_without_retrying_them(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory).resolve()
+            scratch = session.OwnedScratchDirectory.allocate(root, session.RUNTIME_SCRATCH_PREFIX)
+            archive = root / f"retained-{scratch.path.name}.json"
+            archive.write_text(json.dumps({"checkout": str(root), "phase": "stopped", "path": str(scratch.path),
+                                           "parentIdentity": scratch.parent_identity, "identity": scratch.identity,
+                                           "retainedPath": str(scratch.path)}))
+            expected = archive.read_bytes()
+            with mock.patch.object(session, "ROOT", root), contextlib.redirect_stderr(io.StringIO()) as error:
+                session.retry_retained_runtime_scratch(root)
+            self.assertIn("retry classification", error.getvalue())
+            self.assertIn(str(archive), error.getvalue())
+            self.assertEqual(archive.read_bytes(), expected)
+            self.assertTrue(scratch.path.is_dir())
 
     def test_runtime_scratch_retries_a_transient_removal_failure(self):
         with tempfile.TemporaryDirectory() as directory:

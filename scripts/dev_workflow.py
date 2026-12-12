@@ -293,9 +293,19 @@ def staged_debug_matches(step, child, receipt_path):
             and child.get("evidence", {}).get("stagedApp") == identities[0])
 
 
-def record_check(root, path, payload, name, command, current, toolchain, reason, child_id, step_started, status, *, after=None):
+def output_failure_fields(child_status, output_failure):
+    if output_failure is None:
+        return {}
+    return {"category": "output-capture-failed", "childExitCode": child_status, "outputFailure": output_failure}
+
+
+def record_check(root, path, payload, name, command, current, toolchain, reason, child_id, step_started, status, *,
+                 after=None, output_failure=None):
     if after is None:
         after = session.inputs(root)
+    child_status = status
+    if output_failure is not None:
+        status = status or 74
     outcome = status_for_exit(status)
     step = {"name": name, "command": command, "commandIdentity": session.command_identity(command), "status": outcome, "exitCode": status,
             "inputsBefore": current, "inputsAfter": after, "toolchain": toolchain, "finishedAt": records.now(),
@@ -350,6 +360,7 @@ def record_check(root, path, payload, name, command, current, toolchain, reason,
         if pathlib.Path(command[0]).name == "xcodebuild.sh" and not staged_debug_matches(step, child_receipt, child_path):
             step["evidenceStatus"] = "invalid"
             step.setdefault("evidenceProblems", []).append("Staged app does not match the Debug build receipt")
+    step.update(output_failure_fields(child_status, output_failure))
     if status == 75:
         step["category"] = "resource-busy"
     payload["steps"] = [s for s in payload["steps"] if s["name"] != name] + [step]
@@ -458,11 +469,11 @@ def execute_parallel(root, path, payload, args, commands, selection, env, prior_
                 if status is None:
                     continue
                 del running[name]
-                finish_forwarding(forwarders.pop(name, ()))
-                status = 128 - status if status < 0 else status
-                completed[name] = (prepared, status)
-                if status and not observed_failure and not sent_interrupt:
-                    observed_failure = (status, {"name": name})
+                output_failure = finish_forwarding(forwarders.pop(name, ()))
+                child_status = 128 - status if status < 0 else status
+                completed[name] = (prepared, child_status, output_failure)
+                if (child_status or output_failure) and not observed_failure and not sent_interrupt:
+                    observed_failure = (child_status or 74, {"name": name} | output_failure_fields(child_status, output_failure))
             terminate_interrupted_children()
 
             if completed:
@@ -477,8 +488,9 @@ def execute_parallel(root, path, payload, args, commands, selection, env, prior_
                         raise
                     after = None
                 if after is not None:
-                    for name, (prepared, status) in completed.items():
-                        status, step = record_check(root, path, payload, name, *prepared, status, after=after)
+                    for name, (prepared, child_status, output_failure) in completed.items():
+                        status, step = record_check(root, path, payload, name, *prepared, child_status, after=after,
+                                                    output_failure=output_failure)
                         if status and not stopped and (not cancelled or (observed_failure and name == observed_failure[1]["name"])):
                             stopped, last_failure = status, step
                     completed.clear()
@@ -487,15 +499,16 @@ def execute_parallel(root, path, payload, args, commands, selection, env, prior_
                 terminate_interrupted_children()
                 for name, (process, prepared) in running.items():
                     status = process.wait()
-                    finish_forwarding(forwarders.pop(name, ()))
-                    completed[name] = (prepared, 128 - status if status < 0 else status)
+                    output_failure = finish_forwarding(forwarders.pop(name, ()))
+                    completed[name] = (prepared, 128 - status if status < 0 else status, output_failure)
                 running.clear()
                 # Until there is a coherent input snapshot, exit codes are diagnostics
                 # and cannot make these steps eligible for reuse.
-                checks = [
-                    {"name": name, "runId": prepared[4], "exitCode": status, "status": status_for_exit(status)}
-                    for name, (prepared, status) in completed.items()
-                ]
+                checks = []
+                for name, (prepared, status, output_failure) in completed.items():
+                    effective = status or (74 if output_failure else 0)
+                    checks.append({"name": name, "runId": prepared[4], "exitCode": effective,
+                                   "status": status_for_exit(effective)} | output_failure_fields(status, output_failure))
                 selected = payload.get("selectedChecks", list(dict(commands)))
                 reused = set(payload.get("reusedChecks", ()))
                 payload["interruption"] = {
@@ -552,8 +565,8 @@ def execute_parallel(root, path, payload, args, commands, selection, env, prior_
                 process.terminate()
         for process, _ in running.values():
             process.wait()
-        for threads in forwarders.values():
-            finish_forwarding(threads)
+        for streams in forwarders.values():
+            finish_forwarding(streams)
         for signum, handler in originals.items():
             signal.signal(signum, handler)
 
@@ -579,18 +592,28 @@ def launch_check(command, env, root):
     finally:
         for _, writer in pipes:
             os.close(writer)
-    threads = tuple(threading.Thread(target=session.forward_console, args=(reader, relay), daemon=True,
-                                     name="check-console") for (reader, _), relay in zip(pipes, relays))
-    for thread in threads:
+    forwarders = []
+    for stream, (reader, _), relay in zip(("stdout", "stderr"), pipes, relays):
+        failure = {}
+        thread = threading.Thread(target=session.forward_console, args=(reader, relay, failure),
+                                  daemon=True, name="check-console")
         thread.start()
-    return process, threads
+        forwarders.append((stream, thread, failure))
+    return process, forwarders
 
 
-def finish_forwarding(threads):
-    """Let a finished check's last output reach the relay before its result is reported."""
-    for thread in threads:
+def finish_forwarding(forwarders):
+    """Settle both streams and report the first failure, including an incomplete drain."""
+    first_failure = None
+    for stream, thread, failure in forwarders:
         # A descendant that kept the pipe open must not hold the workflow.
         thread.join(timeout=5)
+        if first_failure is None:
+            if thread.is_alive():
+                first_failure = {"stream": stream, "operation": "drain", "errno": None}
+            elif failure:
+                first_failure = {"stream": stream} | failure
+    return first_failure
 
 
 def status_for_exit(status):
@@ -612,6 +635,8 @@ def finish_stopped(path, payload, status, step, attempt_started):
         payload.update(category=step["category"], problem=step.get("problem"))
     elif status == 75:
         payload["category"] = "resource-busy"
+    elif step and step.get("outputFailure"):
+        payload.update(output_failure_fields(step["childExitCode"], step["outputFailure"]))
     payload.update(status=outcome, finishedAt=records.now(), deliveryEligible=False,
                    exitCode=status, attemptDurationSeconds=round(time.monotonic() - attempt_started, 3))
     session.atomic_json(path, payload)
@@ -676,7 +701,7 @@ def verify(args):
             env = leases.environment() | {"GITX_SESSION_ID": run_id, "GITX_COMMAND_TIMEOUT": str(args.timeout),
                                           "GITX_RESOURCE_WAIT_SECONDS": str(getattr(args, "wait_for_resources", 0))}
             for key in ("category", "problem", "owner", "resource", "exitCode", "finishedAt", "evidenceProblems",
-                        "firstFailureAt", "interruption"):
+                        "firstFailureAt", "interruption", "outputFailure", "childExitCode"):
                 payload.pop(key, None)
             payload.update(status="running", deliveryEligible=False, profile=args.profile, producer=owner["producer"],
                            artifactProofVersion=session.ARTIFACT_PROOF_VERSION, resources=sorted(leases.held),

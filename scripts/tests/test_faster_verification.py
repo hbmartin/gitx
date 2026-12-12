@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import errno
 import json
 import os
 import pathlib
@@ -15,7 +16,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from support import fixture_git_environment
+from support import ROOT, fixture_git_environment
 import check_fixture_stability as fixtures
 import dev_workflow as workflow
 import workflow_evidence_reuse as reuse
@@ -278,6 +279,54 @@ class VerificationSchedulingTests(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertEqual(bytes(received["stdout"]), b"check output\n")
         self.assertEqual(bytes(received["stderr"]), b"check diagnostics\n")
+
+    def test_parallel_check_fails_when_its_parent_cannot_spool_complete_output(self):
+        for child_status in (0, 7):
+            with self.subTest(child_status=child_status), tempfile.TemporaryDirectory() as directory:
+                root = pathlib.Path(directory)
+                receipt = root / "workflow.json"
+                marker = root / "child-finished"
+                scripts = root / "scripts"
+                scripts.mkdir()
+                (scripts / "workflow_session.py").symlink_to(ROOT / "scripts/workflow_session.py")
+                current = {"head": "candidate"}
+                payload = {"runId": "relay-failure", "inputsBefore": current, "executedChecks": [], "steps": []}
+                real_pwrite = os.pwrite
+
+                class Discard:
+                    def write(self, data):
+                        pass
+
+                def pwrite(descriptor, data, offset):
+                    if offset == 0:
+                        return real_pwrite(descriptor, data[:1], offset)
+                    raise OSError(errno.ENOSPC, "fixture spool failure")
+
+                command = [sys.executable, "-c",
+                           f"import os, pathlib; os.write(1,b'x'*1048576); "
+                           f"pathlib.Path({str(marker)!r}).touch(); raise SystemExit({child_status})"]
+                # Leave no unread sink behind the relay. Only the injected spool error
+                # can truncate output, and the child must finish despite that error.
+                with open(os.devnull, "wb") as sink:
+                    relay = session.ConsoleRelay(root, sink.fileno())
+                    with mock.patch.object(sys, "stdout", session.RelayedText(relay)), \
+                            mock.patch.object(sys, "stderr", session.RelayedText(Discard())), \
+                            mock.patch.object(session.os, "pwrite", side_effect=pwrite), \
+                            mock.patch.object(session, "verification_artifact_root", return_value=root), \
+                            mock.patch.object(workflow, "parallel_inputs", return_value=current), \
+                            mock.patch.object(workflow, "prepare_check", return_value=(command, "child", None)):
+                        status, _ = workflow.execute_parallel(
+                            root, receipt, payload, SimpleNamespace(timeout=2, resume=None),
+                            [("static", ["true"])], {"toolchain": "test"}, {}, {}, None,
+                        )
+                    relay.drain()
+                self.assertTrue(marker.is_file(), "The forwarder stopped reading after a spool error")
+                self.assertEqual(status, child_status or 74)
+                step, = json.loads(receipt.read_text())["steps"]
+                self.assertEqual(step["status"], "failed")
+                self.assertEqual(step["childExitCode"], child_status)
+                self.assertEqual(step["category"], "output-capture-failed")
+                self.assertEqual(step["outputFailure"], {"stream": "stdout", "operation": "spool", "errno": errno.ENOSPC})
 
     def test_interruption_records_a_buffered_success_without_publishing_proof(self):
         current = {"head": "candidate"}
