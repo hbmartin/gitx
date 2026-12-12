@@ -532,6 +532,9 @@
 		E22C70D89EA53F3B4D54992F /* LFSPointerInspector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 53921BC79137F61E3A2903DA /* LFSPointerInspector.swift */; };
 		E685F5129E634CFCA57FF291 /* RepositoryTerminationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B091A2D38E0540DB916EBB76 /* RepositoryTerminationTests.swift */; };
 		E66001916A6A43AA8453EC67 /* NativeTerminationIntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2E16460105E444C89FF67782 /* NativeTerminationIntegrationTests.swift */; };
+		AE7790000000000000000001 /* HistoryCommitSignatures.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE7790000000000000000002 /* HistoryCommitSignatures.swift */; };
+		AE7790000000000000000003 /* CommitSignatureReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE7790000000000000000004 /* CommitSignatureReader.swift */; };
+		AE7790000000000000000005 /* CommitSignatureReaderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE7790000000000000000006 /* CommitSignatureReaderTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -1322,6 +1325,9 @@
 		53921BC79137F61E3A2903DA /* LFSPointerInspector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LFSPointerInspector.swift; sourceTree = "<group>"; };
 		B091A2D38E0540DB916EBB76 /* RepositoryTerminationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RepositoryTerminationTests.swift; sourceTree = "<group>"; };
 		2E16460105E444C89FF67782 /* NativeTerminationIntegrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeTerminationIntegrationTests.swift; sourceTree = "<group>"; };
+		AE7790000000000000000002 /* HistoryCommitSignatures.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HistoryCommitSignatures.swift; sourceTree = "<group>"; };
+		AE7790000000000000000004 /* CommitSignatureReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommitSignatureReader.swift; sourceTree = "<group>"; };
+		AE7790000000000000000006 /* CommitSignatureReaderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommitSignatureReaderTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -1673,6 +1679,7 @@
 				C0DEC6000000000000000022 /* HistoryExternalPreviews.swift */,
 				C0DEC8000000000000000011 /* CommitMessageEditCoordinator.swift */,
 				C0DEB0000000000000000013 /* HistoryTableInteractionCoordinator.swift */,
+				AE7790000000000000000002 /* HistoryCommitSignatures.swift */,
 				C0D5D0000000000000000011 /* HistoryForgeOverlayPresentation.swift */,
 				C0DEB0000000000000000014 /* PBGitHistoryController+UI.m */,
 				4A5D763414A9A9CC00DF6C68 /* PBGitSidebarController.h */,
@@ -1794,6 +1801,7 @@
 				C0DEE0000000000000000016 /* IndexCommitService.swift */,
 				2A465309A7A4FEE502B0456E /* IndexReferenceTransaction.swift */,
 				4D5531F2F7F77637CAC34293 /* CommitHeadExpectation.swift */,
+				AE7790000000000000000004 /* CommitSignatureReader.swift */,
 				0E37680371F1BA2A2DB20E11 /* IndexMutationCoordinator.swift */,
 				C01400000000000000000012 /* IndexCommitCoordinator.swift */,
 				C0DEE0000000000000000018 /* IndexRefreshCoordinator.swift */,
@@ -2048,6 +2056,7 @@
 				FB3B555D89634B23ACA1C3D3 /* HistoryIndexWriterObservation.swift */,
 				AB1020010000000000000002 /* SidebarLifecycleTestSupport.swift */,
 				C0DEA0000000000000000002 /* HistoryControllerTests.swift */,
+				AE7790000000000000000006 /* CommitSignatureReaderTests.swift */,
 				C0DE5EA0000000000000F003 /* SavedHistorySearchStoreTests.swift */,
 				C0DE5EA0000000000000F006 /* SavedHistorySearchSheetTests.swift */,
 				C0DEC0000000000000000002 /* WindowControllerTests.m */,
@@ -2616,6 +2625,7 @@
 				C0DEE0000000000000000006 /* IndexCommitService.swift in Sources */,
 				7CA0BD2D5EF9880C1B9B7CDC /* IndexReferenceTransaction.swift in Sources */,
 				2B26B9E50B179E62E23AA0CD /* CommitHeadExpectation.swift in Sources */,
+				AE7790000000000000000003 /* CommitSignatureReader.swift in Sources */,
 				DC57A0CECB698C04E264BFCD /* IndexMutationCoordinator.swift in Sources */,
 				C0DEE0000000000000000008 /* IndexRefreshCoordinator.swift in Sources */,
 				C0DEAF000000000000000001 /* NativeContentModels.swift in Sources */,
@@ -2648,6 +2658,7 @@
 				C0DEB0000000000000000001 /* HistoryStateCoordinator.swift in Sources */,
 				C0DEB0000000000000000002 /* HistoryMenuBuilder.swift in Sources */,
 				C0DEB0000000000000000003 /* HistoryTableInteractionCoordinator.swift in Sources */,
+				AE7790000000000000000001 /* HistoryCommitSignatures.swift in Sources */,
 				C0DEB0000000000000000004 /* PBGitHistoryController+UI.m in Sources */,
 				C0DED0000000000000000001 /* RepositoryActionContextResolver.swift in Sources */,
 				C0DED0000000000000000002 /* RepositoryFocusRefreshCoordinator.swift in Sources */,
@@ -2886,6 +2897,7 @@
                 AAB112000000000000000001 /* InspectorActionGeometryTests.swift in Sources */,
                 AAB112000000000000000002 /* InspectorActionViewport.swift in Sources */,
 				C0DEA0000000000000000001 /* HistoryControllerTests.swift in Sources */,
+				AE7790000000000000000005 /* CommitSignatureReaderTests.swift in Sources */,
 				C0DE5EA0000000000000B003 /* SavedHistorySearchStoreTests.swift in Sources */,
 				C0DE5EA0000000000000B006 /* SavedHistorySearchSheetTests.swift in Sources */,
 				C0DEC0000000000000000001 /* WindowControllerTests.m in Sources */,

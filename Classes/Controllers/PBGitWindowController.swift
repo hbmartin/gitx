@@ -2146,6 +2146,7 @@ open class PBGitWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     }
 
     @IBAction dynamic func refresh(_ sender: Any?) {
+        HistorySignatureColumn.refresh(in: _historyViewController)
         refreshLocalRepositoryContent()
         repositoryForgeOverlaySession?.requestManualRefresh()
     }

@@ -28,6 +28,7 @@ final class HistoryTableInteractionCoordinator: NSObject, NSTableViewDelegate, N
     private weak var commitList: PBCommitList?
     private let stateCoordinator: HistoryStateCoordinator
     private var forgeOverlayCoordinator: HistoryForgeOverlayCoordinator?
+    let signaturePresentation: HistorySignatureColumn
     private let logger = Logger(subsystem: "com.gitx.gitx", category: "HistoryBranchDrag")
 
     @objc var hasWorkingState = false
@@ -37,6 +38,7 @@ final class HistoryTableInteractionCoordinator: NSObject, NSTableViewDelegate, N
         self.owner = owner
         self.commitList = commitList
         self.stateCoordinator = stateCoordinator
+        signaturePresentation = HistorySignatureColumn(owner: owner, commitList: commitList)
         super.init()
         bindForgeSession(owner.windowController?.repositoryForgeOverlaySession)
     }

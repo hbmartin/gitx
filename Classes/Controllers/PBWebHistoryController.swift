@@ -128,6 +128,7 @@ open class PBWebHistoryController: PBWebController, PBNativeContentViewDelegate 
     @objc private dynamic var displayedCommits: [PBGitCommit] = []
     @objc private dynamic var renderQueue: DispatchQueue?
     private var webCommitsObservation: NSKeyValueObservation?
+    private let signatureDetails = HistorySignatureDetails()
     private nonisolated let renderState = WebHistoryRenderState()
 
     /// These computed properties retain the private KVC surface used by the
@@ -201,7 +202,7 @@ open class PBWebHistoryController: PBWebController, PBNativeContentViewDelegate 
             controls.centerXAnchor.constraint(equalTo: accessory.centerXAnchor),
             controls.centerYAnchor.constraint(equalTo: accessory.centerYAnchor),
         ])
-        nativeView.setAccessory(accessory)
+        nativeView.setAccessory(signatureDetails.accessory(containing: accessory))
         presentationControl.isHidden = true
 
         if let historyController {
@@ -229,6 +230,7 @@ open class PBWebHistoryController: PBWebController, PBNativeContentViewDelegate 
     override open nonisolated func didLoad() {
         // swift6-safety-justification: PBWebController dispatches didLoad to the main queue after installing its native view.
         MainActor.assumeIsolated {
+            signatureDetails.bind(to: historyController)
             changeContent(to: historyController?.webCommits ?? [])
         }
     }
@@ -492,6 +494,7 @@ open class PBWebHistoryController: PBWebController, PBNativeContentViewDelegate 
         // swift6-safety-justification: PBWebController closeView is an AppKit lifecycle entry point called on the main thread.
         MainActor.assumeIsolated {
             _ = beginContentGeneration()
+            signatureDetails.close()
         }
         super.closeView()
     }
