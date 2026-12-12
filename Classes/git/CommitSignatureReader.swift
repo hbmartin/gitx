@@ -310,7 +310,7 @@ nonisolated struct CommitSignatureReader: Sendable {
         guard case .exitedUnsuccessfully = batch, ids.count > 1 else { return batch.data }
 
         // Older Git can abort the whole batch when a promised object is absent.
-        // Retry each ID once to retain records for objects already on disk.
+        // Retry each object once to retain records already on disk.
         var recovered = Data()
         for id in ids {
             guard !cancelled() else { return nil }
