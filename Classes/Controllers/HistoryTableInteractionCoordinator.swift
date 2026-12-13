@@ -38,22 +38,27 @@ final class HistoryTableInteractionCoordinator: NSObject, NSTableViewDelegate, N
         self.owner = owner
         self.commitList = commitList
         self.stateCoordinator = stateCoordinator
-        Self.configureColumnPersistence(of: commitList, environment: ProcessInfo.processInfo.environment)
+        Self.configureColumnPersistence(of: commitList, defaults: ApplicationComposition.shared.applicationPreferences.userDefaults)
         signaturePresentation = HistorySignatureColumn(owner: owner, commitList: commitList)
         super.init()
         bindForgeSession(owner.windowController?.repositoryForgeOverlaySession)
     }
 
-    /// AppKit saves the commit list's columns to the standard defaults under the
-    /// nib's autosave name, and has already restored them when History is set up.
-    /// A UI-test launch saves no column changes and puts the Signature column back
-    /// to its nib default, hidden, so the test starts from a known layout.
-    static func configureColumnPersistence(of commitList: NSTableView, environment: [String: String]) {
-        guard !ApplicationComposition.savesAppKitViewState(environment: environment) else { return }
-        commitList.autosaveTableColumns = false
-        commitList.tableColumn(withIdentifier: .init("SignatureColumn"))?.isHidden = true
-        Logger(subsystem: "com.gitx.gitx", category: "HistoryTable")
-            .debug("History table columns are not saved during a UI-test launch")
+    /// The nib starts without an autosave name. Assign the existing name only
+    /// when GitX uses the same defaults domain that AppKit reads and writes.
+    static func configureColumnPersistence(
+        of commitList: NSTableView,
+        defaults: UserDefaults,
+        autosaveName: NSTableView.AutosaveName = "CommitView"
+    ) {
+        let logger = Logger(subsystem: "com.gitx.gitx", category: "HistoryTable")
+        guard defaults === UserDefaults.standard else {
+            logger.debug("Using the History nib’s column layout for an isolated preferences suite")
+            return
+        }
+        commitList.autosaveName = autosaveName
+        commitList.autosaveTableColumns = true
+        logger.debug("Enabled History column autosave as \(autosaveName)")
     }
 
     /// History closes the signature presentation it owns when its view closes,

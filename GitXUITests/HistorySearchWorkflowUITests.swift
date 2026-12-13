@@ -34,10 +34,11 @@ final class HistorySearchWorkflowUITests: XCTestCase, @unchecked Sendable {
         let status = table.staticTexts["GitX.History.Signature.\(id)"]
         let dateHeader = table.descendants(matching: .any).matching(identifier: "Date").firstMatch
         let signatureHeader = table.descendants(matching: .any).matching(identifier: "Signature").firstMatch
-        XCTAssertTrue(dateHeader.waitForExistence(timeout: 5))
-        // A UI-test launch saves no History columns and starts with Signature
-        // hidden, whatever layout the user saved. Stop before touching the column
-        // if it is showing, so a failed run changes nothing.
+        guard dateHeader.waitForExistence(timeout: 5) else {
+            XCTFail("The default History layout did not show the Date column")
+            return
+        }
+        // With isolated preferences, History starts from the nib’s column layout.
         guard !signatureHeader.exists else {
             XCTFail("The Signature column started visible")
             return
