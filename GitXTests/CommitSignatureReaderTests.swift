@@ -40,6 +40,34 @@ final class CommitSignatureReaderTests: XCTestCase {
         try attachScreenshot(of: window, named: "History-Signature-Column-And-Details")
     }
 
+    func testSignatureColumnIsHiddenByDefault() throws {
+        let history = try makeSignatureHistory(commitCount: 1)
+        XCTAssertTrue(history.column.isHidden, "The History nib shows the Signature column by default")
+        XCTAssertTrue(history.list.autosaveTableColumns, "History stopped saving its columns outside UI tests")
+    }
+
+    func testUITestLaunchStartsFromHiddenSignatureColumnAndSavesNoColumns() throws {
+        let suite = ["GITX_UITEST_PREFERENCES_SUITE": "gitx.uitest.\(UUID().uuidString)"]
+        XCTAssertTrue(GitX.ApplicationComposition.savesAppKitViewState(environment: [:]))
+        XCTAssertFalse(GitX.ApplicationComposition.savesAppKitViewState(environment: suite))
+
+        let history = try makeSignatureHistory(commitCount: 1)
+        let defaults = UserDefaults.standard
+        // An ordinary launch saves a column change right away.
+        GitX.HistoryTableInteractionCoordinator.configureColumnPersistence(of: history.list, environment: [:])
+        XCTAssertTrue(history.list.autosaveTableColumns)
+        history.column.isHidden = false
+        XCTAssertNotNil(defaults.object(forKey: Self.commitViewColumnsKey))
+
+        // A UI-test launch hides the column a saved layout showed, and saves nothing.
+        defaults.removeObject(forKey: Self.commitViewColumnsKey)
+        GitX.HistoryTableInteractionCoordinator.configureColumnPersistence(of: history.list, environment: suite)
+        XCTAssertFalse(history.list.autosaveTableColumns)
+        XCTAssertTrue(history.column.isHidden)
+        history.column.isHidden = false
+        XCTAssertNil(defaults.object(forKey: Self.commitViewColumnsKey))
+    }
+
     func testSignatureColumnLoadsRowsRevealedWithoutScrolling() throws {
         let history = try makeSignatureHistory(commitCount: 40, height: 760)
         let list = history.list
@@ -277,25 +305,44 @@ final class CommitSignatureReaderTests: XCTestCase {
         XCTAssertTrue(reader(global: systemConfig.path).read([signed], cancelled: { true }).isEmpty)
     }
 
-    private struct SignatureHistory {
+    @MainActor
+    private final class SignatureHistory {
         let controller: PBGitHistoryController
         let window: NSWindow
         let list: NSTableView
         let column: NSTableColumn
+        private(set) var isClosed = false
+
+        init(controller: PBGitHistoryController, window: NSWindow, list: NSTableView, column: NSTableColumn) {
+            self.controller = controller
+            self.window = window
+            self.list = list
+            self.column = column
+        }
+
+        /// Closes History the way its window does. Teardown then skips its own close.
+        func close() {
+            isClosed = true
+            controller.closeView()
+        }
     }
 
-    /// Opens History in an isolated window with the Signature column hidden.
+    private static let commitViewColumnsKey = "NSTableView Columns v3 CommitView"
+
+    /// Opens History in an isolated window from the nib's own column layout.
     /// AppKit saves table columns, split positions and the detail tab to the
     /// standard defaults, so teardown puts back what the user had.
     private func makeSignatureHistory(commitCount: Int, height: CGFloat = 560) throws -> SignatureHistory {
         let defaults = UserDefaults.standard
-        let savedKeys = ["PBHistorySelectedDetailIndex", "NSSplitView Subview Frames History", "NSTableView Columns v3 CommitView"]
+        let savedKeys = ["PBHistorySelectedDetailIndex", "NSSplitView Subview Frames History", Self.commitViewColumnsKey]
         let saved = savedKeys.map { ($0, defaults.object(forKey: $0) as? NSObject) }
         addTeardownBlock { @MainActor in
             for (key, value) in saved {
                 defaults.set(value, forKey: key)
             }
         }
+        // Without the user's saved layout, AppKit keeps the nib's columns.
+        defaults.removeObject(forKey: Self.commitViewColumnsKey)
         let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("SignatureHistory-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
@@ -310,16 +357,17 @@ final class CommitSignatureReaderTests: XCTestCase {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 840, height: height),
                               styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        addTeardownBlock { @MainActor in
-            controller.closeView()
-            window.close()
-        }
         window.contentViewController = controller
         let list = controller.commitList
         let column = try XCTUnwrap(list.tableColumn(withIdentifier: .init("SignatureColumn")))
-        // The nib can restore the user's saved column visibility.
-        column.isHidden = true
-        return SignatureHistory(controller: controller, window: window, list: list, column: column)
+        let history = SignatureHistory(controller: controller, window: window, list: list, column: column)
+        addTeardownBlock { @MainActor in
+            if !history.isClosed {
+                history.close()
+            }
+            window.close()
+        }
+        return history
     }
 
     private func historySplitView(containing view: NSView) -> NSSplitView? {

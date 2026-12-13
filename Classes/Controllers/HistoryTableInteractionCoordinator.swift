@@ -38,9 +38,22 @@ final class HistoryTableInteractionCoordinator: NSObject, NSTableViewDelegate, N
         self.owner = owner
         self.commitList = commitList
         self.stateCoordinator = stateCoordinator
+        Self.configureColumnPersistence(of: commitList, environment: ProcessInfo.processInfo.environment)
         signaturePresentation = HistorySignatureColumn(owner: owner, commitList: commitList)
         super.init()
         bindForgeSession(owner.windowController?.repositoryForgeOverlaySession)
+    }
+
+    /// AppKit saves the commit list's columns to the standard defaults under the
+    /// nib's autosave name, and has already restored them when History is set up.
+    /// A UI-test launch saves no column changes and puts the Signature column back
+    /// to its nib default, hidden, so the test starts from a known layout.
+    static func configureColumnPersistence(of commitList: NSTableView, environment: [String: String]) {
+        guard !ApplicationComposition.savesAppKitViewState(environment: environment) else { return }
+        commitList.autosaveTableColumns = false
+        commitList.tableColumn(withIdentifier: .init("SignatureColumn"))?.isHidden = true
+        Logger(subsystem: "com.gitx.gitx", category: "HistoryTable")
+            .debug("History table columns are not saved during a UI-test launch")
     }
 
     func bindForgeSession(_ session: RepositoryForgeOverlaySession?) {
