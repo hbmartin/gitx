@@ -91,6 +91,26 @@ final class CommitSignatureReaderTests: XCTestCase {
         XCTAssertEqual(restored.column.width, expectedWidth, accuracy: 0.5)
     }
 
+    func testOrdinaryHistoryRestoresSavedDividerPosition() {
+        let autosaveName = "GitXTests-History-Divider-\(UUID().uuidString)"
+        let framesKey = "NSSplitView Subview Frames \(autosaveName)"
+        let split = NSSplitView(frame: NSRect(x: 0, y: 0, width: 500, height: 401))
+        split.isVertical = false
+        split.addSubview(NSView(frame: NSRect(x: 0, y: 0, width: 500, height: 200)))
+        split.addSubview(NSView(frame: NSRect(x: 0, y: 201, width: 500, height: 200)))
+        defer {
+            split.autosaveName = nil
+            UserDefaults.standard.removeObject(forKey: framesKey)
+        }
+
+        split.autosaveName = autosaveName
+        UserDefaults.standard.set(["0, 0, 500, 130, NO", "0, 131, 500, 270, NO"], forKey: framesKey)
+        split.pb_restoreAutosavedPositions()
+
+        XCTAssertEqual(split.subviews[0].frame.height, 130, accuracy: 0.5)
+        XCTAssertEqual(split.subviews[1].frame.height, 270, accuracy: 0.5)
+    }
+
     func testHidingSignatureColumnCancelsReadsImmediately() throws {
         let started = expectation(description: "History started its first signature batch")
         let anotherBatch = expectation(description: "History started another signature batch")
