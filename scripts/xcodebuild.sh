@@ -50,6 +50,10 @@ Every invocation emits a receipt under artifacts/verification/<run-id> while
 reusing caches under ~/Library/Caches/GitX/Verification by default. GITX_DERIVED_DATA,
 GITX_SWIFTPM_BUILD_ROOT and GITX_SOURCE_PACKAGE_CACHE override resolved paths.
 GITX_VERIFICATION_CACHE_ROOT relocates the partitioned cache hierarchy.
+Local builds and test hosts are signed ad hoc. Set GITX_LOCAL_SIGNING_IDENTITY
+to a code-signing identity in the keychain (for example "Apple Development") and
+GITX_LOCAL_SIGNING_TEAM to its team ID to sign them with it instead, so macOS
+privacy decisions survive rebuilds.
 For a mounted local volume, set "volume" to its absolute path in
 artifacts/verification.local.json. The profile resolves relative storage
 overrides against the checkout and keeps build output on that volume. Relative raw
@@ -273,6 +277,21 @@ products="$run_dir/Products"
 analyzer_derived_data=
 receipt="$run_dir/receipt.json"
 
+# Local builds and test hosts are signed ad hoc, so every rebuild gets a new
+# code hash. macOS ties privacy decisions to that hash and asks again, and a
+# test host that reads files on a removable volume blocks in dyld until the
+# prompt is answered. A keychain identity named in GITX_LOCAL_SIGNING_IDENTITY
+# (for example "Apple Development") keeps the decision across rebuilds. Swift
+# package targets have no team of their own, so GITX_LOCAL_SIGNING_TEAM names
+# the identity's team for every target. CI leaves both unset; archives and raw
+# invocations keep their own signing.
+local_signing_identity=${GITX_LOCAL_SIGNING_IDENTITY:-}
+local_signing_team=${GITX_LOCAL_SIGNING_TEAM:-}
+local_signing_settings=(CODE_SIGN_IDENTITY=-)
+if [[ -n "$local_signing_identity" ]]; then
+	local_signing_settings=(CODE_SIGN_IDENTITY="$local_signing_identity" CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM="$local_signing_team")
+fi
+
 signing_allowed=YES
 signing_required=YES
 signing_identity=
@@ -281,18 +300,22 @@ case "$command" in
 		signing_allowed=NO
 		signing_required=NO
 		;;
-	build)
-		signing_identity=-
+	build|build-tests)
+		signing_identity=${local_signing_identity:--}
 		;;
 	test)
 		case "${command_arguments[0]:-}" in
 			core|forgekit) signing_mode=not-applicable ;;
-			*) signing_identity=- ;;
+			*) signing_identity=${local_signing_identity:--} ;;
 		esac
 		;;
 	archive|raw)
 		;;
 esac
+if [[ -n "$local_signing_identity" && "$signing_identity" == "$local_signing_identity" && ! "$local_signing_team" =~ ^[A-Z0-9]{10}$ ]]; then
+	echo "GITX_LOCAL_SIGNING_IDENTITY also needs GITX_LOCAL_SIGNING_TEAM, the identity's 10-character team ID (OU in its certificate's subject)." >&2
+	exit 2
+fi
 if [[ -z "${signing_mode:-}" ]]; then
 	for argument in ${command_arguments[@]+"${command_arguments[@]}"}; do
 		case "$argument" in
@@ -305,10 +328,13 @@ if [[ -z "${signing_mode:-}" ]]; then
 		signing_mode=disabled
 	elif [[ "$signing_identity" == "-" ]]; then
 		signing_mode=ad-hoc
+	elif [[ -n "$local_signing_identity" && "$signing_identity" == "$local_signing_identity" ]]; then
+		signing_mode=local-identity
 	else
 		signing_mode=project
 	fi
 fi
+[[ "$signing_mode" != local-identity ]] || echo "Signing local products with GITX_LOCAL_SIGNING_IDENTITY." >&2
 
 preset=$command
 raw_enumeration=0
@@ -692,12 +718,12 @@ xcode_test() {
 		esac
 		run_step compile:host-preflight "$logs/$plan-host-build.log" "" \
 			"$xcodebuild" "${common[@]}" "${native_storage_arguments[@]}" build-for-testing -testPlan GitXHostPreflight \
-			CODE_SIGN_IDENTITY=- ENABLE_TESTABILITY=YES ENABLE_HARDENED_RUNTIME=NO ${probe_arguments[@]+"${probe_arguments[@]}"} || return $?
+			"${local_signing_settings[@]}" ENABLE_TESTABILITY=YES ENABLE_HARDENED_RUNTIME=NO ${probe_arguments[@]+"${probe_arguments[@]}"} || return $?
 	fi
 	# Compile before starting host deadlines, preserving suite instrumentation.
 	run_step "compile:$test_preset" "$logs/$plan-build.log" "" \
 		"$xcodebuild" "${common[@]}" "${native_storage_arguments[@]}" build-for-testing -testPlan "$plan" \
-		CODE_SIGN_IDENTITY=- ENABLE_TESTABILITY=YES ENABLE_HARDENED_RUNTIME=NO "$@" || return $?
+		"${local_signing_settings[@]}" ENABLE_TESTABILITY=YES ENABLE_HARDENED_RUNTIME=NO "$@" || return $?
 	run_step signatures "$logs/$plan-signatures.log" "" python3 "$root/scripts/workflow_session.py" signatures "$derived_data" || return $?
 	local snapshot="$results/$plan-inputs.json"
 	python3 "$root/scripts/workflow_session.py" snapshot "$snapshot" --products "$derived_data" || return $?
@@ -705,12 +731,12 @@ xcode_test() {
 		run_native_step 120 "" net.phere.GitXTests host host-preflight "$logs/$plan-host.log" "$results/$plan-host.xcresult" \
 			"$xcodebuild" "${common[@]}" "${native_storage_arguments[@]}" test-without-building -testPlan GitXHostPreflight \
 			-only-testing:GitXTests/GitXHostStartTests/testHostStarts \
-			-resultBundlePath "$results/$plan-host.xcresult" CODE_SIGN_IDENTITY=- ENABLE_TESTABILITY=YES ENABLE_HARDENED_RUNTIME=NO \
+			-resultBundlePath "$results/$plan-host.xcresult" "${local_signing_settings[@]}" ENABLE_TESTABILITY=YES ENABLE_HARDENED_RUNTIME=NO \
 			${probe_arguments[@]+"${probe_arguments[@]}"} || return $?
 	fi
 	run_native_step "${GITX_COMMAND_TIMEOUT:-7200}" 120 "$native_test_bundle" "$plan" "test:$test_preset" "$logs/$plan.log" "$result" \
 		"$xcodebuild" "${common[@]}" "${native_storage_arguments[@]}" test-without-building -testPlan "$plan" -resultBundlePath "$result" \
-		CODE_SIGN_IDENTITY=- ENABLE_TESTABILITY=YES ENABLE_HARDENED_RUNTIME=NO "$@"
+		"${local_signing_settings[@]}" ENABLE_TESTABILITY=YES ENABLE_HARDENED_RUNTIME=NO "$@"
 	local test_status=$?
 	run_step evidence "$logs/$plan-evidence.log" "" python3 "$root/scripts/workflow_session.py" validate "$snapshot"
 	local evidence_status=$?
@@ -765,12 +791,12 @@ case "$command" in
 		reject_managed_paths ${command_arguments[@]+"${command_arguments[@]}"} || exit $?
 		configure_native_test_storage || exit $?
 		run_step build-tests "$logs/build-tests.log" "" "$xcodebuild" "${common[@]}" "${native_storage_arguments[@]}" build-for-testing \
-			-testPlan GitX CODE_SIGN_IDENTITY=- ENABLE_TESTABILITY=YES ENABLE_HARDENED_RUNTIME=NO \
+			-testPlan GitX "${local_signing_settings[@]}" ENABLE_TESTABILITY=YES ENABLE_HARDENED_RUNTIME=NO \
 			${command_arguments[@]+"${command_arguments[@]}"} || exit $?
 		;;
 	build)
 		reject_managed_paths ${command_arguments[@]+"${command_arguments[@]}"} || exit $?
-		run_step build "$logs/build.log" "" "$xcodebuild" "${common[@]}" build CODE_SIGN_IDENTITY=- ${command_arguments[@]+"${command_arguments[@]}"} || exit $?
+		run_step build "$logs/build.log" "" "$xcodebuild" "${common[@]}" build "${local_signing_settings[@]}" ${command_arguments[@]+"${command_arguments[@]}"} || exit $?
 		if (( stage_app )); then
 			stage_built_app ${command_arguments[@]+"${command_arguments[@]}"} || exit $?
 			staged_product=1
