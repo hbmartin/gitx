@@ -42,31 +42,53 @@ final class CommitSignatureReaderTests: XCTestCase {
     }
 
     func testSignatureColumnIsHiddenByDefault() throws {
+        let defaults = UserDefaults.standard
+        let saved = defaults.object(forKey: Self.commitViewColumnsKey) as? NSObject
         let history = try makeSignatureHistory(commitCount: 1)
         XCTAssertTrue(history.column.isHidden, "The History nib shows the Signature column by default")
-        XCTAssertTrue(history.list.autosaveTableColumns, "History stopped saving its columns outside UI tests")
+        XCTAssertEqual(history.list.tableColumn(withIdentifier: .init("DateColumn"))?.isHidden, false)
+        XCTAssertNil(history.list.autosaveName, "History attached the shared autosave name in an isolated fixture")
+        XCTAssertFalse(history.list.autosaveTableColumns)
+        guard history.list.autosaveName == nil else { return }
+
+        history.column.isHidden = false
+        XCTAssertEqual(defaults.object(forKey: Self.commitViewColumnsKey) as? NSObject, saved)
     }
 
-    func testUITestLaunchStartsFromHiddenSignatureColumnAndSavesNoColumns() throws {
-        let suite = ["GITX_UITEST_PREFERENCES_SUITE": "gitx.uitest.\(UUID().uuidString)"]
-        XCTAssertTrue(GitX.ApplicationComposition.savesAppKitViewState(environment: [:]))
-        XCTAssertFalse(GitX.ApplicationComposition.savesAppKitViewState(environment: suite))
+    func testOrdinaryHistoryRestoresSavedColumnLayout() throws {
+        let autosaveName = "GitXTests-History-\(UUID().uuidString)"
+        let columnsKey = "NSTableView Columns v3 \(autosaveName)"
+        let sortKey = "NSTableView Sort Ordering v2 \(autosaveName)"
+        let defaults = UserDefaults.standard
+        addTeardownBlock { @MainActor in
+            defaults.removeObject(forKey: columnsKey)
+            defaults.removeObject(forKey: sortKey)
+        }
 
         let history = try makeSignatureHistory(commitCount: 1)
-        let defaults = UserDefaults.standard
-        // An ordinary launch saves a column change right away.
-        GitX.HistoryTableInteractionCoordinator.configureColumnPersistence(of: history.list, environment: [:])
+        GitX.HistoryTableInteractionCoordinator.configureColumnPersistence(
+            of: history.list, defaults: defaults, autosaveName: autosaveName
+        )
+        XCTAssertEqual(history.list.autosaveName, autosaveName)
         XCTAssertTrue(history.list.autosaveTableColumns)
         history.column.isHidden = false
-        XCTAssertNotNil(defaults.object(forKey: Self.commitViewColumnsKey))
+        history.column.width = 150
+        let date = try XCTUnwrap(history.list.tableColumn(withIdentifier: .init("DateColumn")))
+        date.isHidden = true
+        history.list.moveColumn(history.list.column(withIdentifier: history.column.identifier), toColumn: 1)
+        let expectedWidth = history.column.width
+        XCTAssertNotNil(defaults.object(forKey: columnsKey))
 
-        // A UI-test launch hides the column a saved layout showed, and saves nothing.
-        defaults.removeObject(forKey: Self.commitViewColumnsKey)
-        GitX.HistoryTableInteractionCoordinator.configureColumnPersistence(of: history.list, environment: suite)
-        XCTAssertFalse(history.list.autosaveTableColumns)
-        XCTAssertTrue(history.column.isHidden)
-        history.column.isHidden = false
-        XCTAssertNil(defaults.object(forKey: Self.commitViewColumnsKey))
+        let restored = try makeSignatureHistory(commitCount: 1)
+        XCTAssertTrue(restored.column.isHidden)
+        XCTAssertEqual(restored.list.tableColumn(withIdentifier: date.identifier)?.isHidden, false)
+        GitX.HistoryTableInteractionCoordinator.configureColumnPersistence(
+            of: restored.list, defaults: defaults, autosaveName: autosaveName
+        )
+        XCTAssertFalse(restored.column.isHidden)
+        XCTAssertEqual(restored.list.tableColumn(withIdentifier: date.identifier)?.isHidden, true)
+        XCTAssertEqual(restored.list.column(withIdentifier: restored.column.identifier), 1)
+        XCTAssertEqual(restored.column.width, expectedWidth, accuracy: 0.5)
     }
 
     func testHidingSignatureColumnCancelsReadsImmediately() throws {
@@ -90,6 +112,30 @@ final class CommitSignatureReaderTests: XCTestCase {
         // The cancelled batch's result is dropped, so no batch follows it.
         reads.releaseHeldRead()
         wait(for: [anotherBatch], timeout: 1)
+    }
+
+    func testHidingSignatureColumnKeepsSelectedDetailsRead() throws {
+        let started = expectation(description: "History started the selected commit’s signature read")
+        let reads = SignatureReadSpy(holdsFirstRead: true) { _ in started.fulfill() }
+        addTeardownBlock { reads.releaseHeldRead() }
+        let history = try makeSignatureHistory(commitCount: 1, read: reads.read)
+        history.controller.setTreeView(NSMenuItem())
+        XCTAssertTrue(waitForCondition { history.list.numberOfRows == 1 })
+        let commits = try XCTUnwrap(history.controller.commitController.arrangedObjects as? [PBGitCommit])
+        let commit = try XCTUnwrap(commits.first { !($0 is PBUncommittedChanges) })
+
+        history.controller.selectCommit(commit.oid)
+        history.controller.setDetailedView(NSMenuItem())
+        wait(for: [started], timeout: 5)
+        history.column.isHidden = false
+        drainMainQueue()
+        history.column.isHidden = true
+        XCTAssertFalse(reads.heldReadCancelled, "Details still needs the selected commit’s signature")
+
+        reads.releaseHeldRead()
+        XCTAssertTrue(waitForCondition {
+            history.presentation?.signatureResult(for: commit.sha)?.status == .unavailable
+        })
     }
 
     func testClosedSessionAdmitsNoReads() {
@@ -461,23 +507,26 @@ final class CommitSignatureReaderTests: XCTestCase {
 
     private static let commitViewColumnsKey = "NSTableView Columns v3 CommitView"
 
-    /// Opens History in an isolated window from the nib's own column layout.
-    /// AppKit saves table columns, split positions and the detail tab to the
-    /// standard defaults, so teardown puts back what the user had. A given `read`
-    /// replaces History's signature reader before any status is requested.
+    /// Opens History with a temporary preferences suite. A given `read` replaces
+    /// History's signature reader before any status is requested.
     private func makeSignatureHistory(
         commitCount: Int, height: CGFloat = 560, read: HistoryCommitSignatures.Read? = nil
     ) throws -> SignatureHistory {
-        let defaults = UserDefaults.standard
-        let savedKeys = ["PBHistorySelectedDetailIndex", "NSSplitView Subview Frames History", Self.commitViewColumnsKey]
-        let saved = savedKeys.map { ($0, defaults.object(forKey: $0) as? NSObject) }
+        let suite = "gitx.uitest.\(UUID().uuidString)"
+        let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let original = GitX.ApplicationComposition.shared
+        GitX.ApplicationComposition.setSharedComposition(GitX.ApplicationComposition(
+            userDefaults: preferences, automaticallyStartsForgeServices: false
+        ))
         addTeardownBlock { @MainActor in
-            for (key, value) in saved {
-                defaults.set(value, forKey: key)
-            }
+            GitX.ApplicationComposition.setSharedComposition(original)
+            preferences.removePersistentDomain(forName: suite)
         }
-        // Without the user's saved layout, AppKit keeps the nib's columns.
-        defaults.removeObject(forKey: Self.commitViewColumnsKey)
+
+        let splitKey = "NSSplitView Subview Frames History"
+        let savedSplit = UserDefaults.standard.object(forKey: splitKey) as? NSObject
+        addTeardownBlock { @MainActor in UserDefaults.standard.set(savedSplit, forKey: splitKey) }
+
         let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("SignatureHistory-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: directory) }

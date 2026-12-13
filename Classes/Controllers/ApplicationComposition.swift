@@ -137,13 +137,6 @@ final nonisolated class ApplicationComposition: NSObject {
         return defaults
     }
 
-    /// AppKit saves view state such as table columns to the standard defaults,
-    /// outside a UI test's preferences suite. A UI-test launch saves none of it,
-    /// so it neither changes the user's layout nor inherits an earlier run's.
-    static func savesAppKitViewState(environment: [String: String]) -> Bool {
-        environment["GITX_UITEST_PREFERENCES_SUITE"] == nil
-    }
-
     @objc let applicationPreferences: ApplicationPreferences
     let forgeServices: ForgeApplicationServiceLoader
     let forgeExternalLinkPreferences: ForgeTrustedExternalOriginStore
