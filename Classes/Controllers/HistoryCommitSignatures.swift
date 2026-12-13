@@ -7,7 +7,9 @@ final class HistoryCommitSignatures {
     private static let logger = Logger(subsystem: "com.gitx.gitx", category: "HistoryCommitSignatures")
     typealias Read = @Sendable (PBTaskExecutionContext, [String], @Sendable () -> Bool) -> [String: CommitSignatureResult]
     private let context: @MainActor () -> PBTaskExecutionContext?
-    private let read: Read
+    /// Reads statuses off the main thread. Each load uses the reader set when it
+    /// starts, so tests replace it before History asks for any status.
+    var read: Read
     private let queue = DispatchQueue(label: "com.gitx.commit-signatures", qos: .userInitiated)
     private var results: [String: CommitSignatureResult] = [:]
     private var visible: [String] = []
@@ -15,6 +17,7 @@ final class HistoryCommitSignatures {
     private var active: DispatchWorkItem?
     private var cancellation: OSAllocatedUnfairLock<Bool>?
     private var generation: UInt = 0
+    private var isClosed = false
 
     var tableChanged: (@MainActor () -> Void)?
     var detailsChanged: (@MainActor () -> Void)?
@@ -61,7 +64,9 @@ final class HistoryCommitSignatures {
         load()
     }
 
+    /// Ends the session for good: it reads nothing more, whoever asks.
     func close() {
+        isClosed = true
         selected = nil
         visible = []
         tableChanged = nil
@@ -90,6 +95,10 @@ final class HistoryCommitSignatures {
         }
         let ids = Array(requested.prefix(CommitSignatureReader.batchLimit))
         guard !ids.isEmpty else { return }
+        guard !isClosed else {
+            Self.logger.debug("Refused signature reads for \(ids.count) commits after History closed")
+            return
+        }
         guard let context = context() else {
             for id in requested {
                 results[id] = CommitSignatureResult(status: .unavailable)
@@ -187,7 +196,7 @@ final class HistorySignatureColumn {
         session.tableChanged = { [weak self] in self?.updateSignatureCells() }
         signatureColumnObservation = column.observe(\.isHidden, options: [.new]) { [weak self] _, _ in
             // swift6-safety-justification: AppKit publishes table column visibility on the main thread.
-            MainActor.assumeIsolated { self?.scheduleVisibleSignatures() }
+            MainActor.assumeIsolated { self?.signatureColumnVisibilityChanged() }
         }
         signatureRowsObservation = owner.commitController.observe(\.arrangedObjects, options: [.initial, .new]) { [weak self] _, _ in
             // swift6-safety-justification: AppKit publishes arranged row changes on the main thread.
@@ -208,6 +217,19 @@ final class HistorySignatureColumn {
 
     private var signatureColumn: NSTableColumn? {
         commitList?.tableColumn(withIdentifier: .init("SignatureColumn"))
+    }
+
+    /// Showing the column waits a turn, so the table lays out its rows first.
+    /// Hiding it drops the table's demand at once: a batch result already queued
+    /// then can't start another batch for rows nobody sees.
+    private func signatureColumnVisibilityChanged() {
+        guard !isClosed else { return }
+        guard signatureColumn?.isHidden == true else {
+            scheduleVisibleSignatures()
+            return
+        }
+        Self.logger.debug("Signature column hidden; cancelling reads for visible rows")
+        session.setVisible([])
     }
 
     /// A hidden column has no demand, so scrolling and resizing it do no work.
@@ -286,11 +308,13 @@ final class HistorySignatureColumn {
 
 @MainActor
 final class HistorySignatureDetails {
+    private static let logger = Logger(subsystem: "com.gitx.gitx", category: "HistoryCommitSignatures")
     private weak var historyController: PBGitHistoryController?
     private weak var signatureTable: HistorySignatureColumn?
     private var signatureObservations: [NSKeyValueObservation] = []
     private var signatureLabel: NSTextField?
     private var signatureSHA: String?
+    private var isClosed = false
 
     func accessory(containing accessory: NSView) -> NSView {
         let signatureLabel = NSTextField(wrappingLabelWithString: "")
@@ -306,13 +330,20 @@ final class HistorySignatureDetails {
         return accessoryStack
     }
 
+    /// History closes the signature presentation it owns. Details only lets go
+    /// of it, and stays closed: History can close before Details binds, because
+    /// the web view loads Details a turn after History sets up.
     func close() {
+        isClosed = true
         signatureObservations.removeAll()
-        signatureTable?.closeSignaturePresentation()
         signatureTable = nil
     }
 
     func bind(to history: PBGitHistoryController?) {
+        guard !isClosed else {
+            Self.logger.debug("Signature details did not bind because History already closed")
+            return
+        }
         guard signatureTable == nil, let history,
               let coordinator = history.commitList.delegate as? HistoryTableInteractionCoordinator
         else { return }

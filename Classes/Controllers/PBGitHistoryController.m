@@ -668,6 +668,7 @@
 
 	[self closeExternalPreviews];
 	[searchController closeSearch];
+	[tableInteractionCoordinator closeSignaturePresentation];
 	[webHistoryController closeView];
 	[fileView closeView];
 	[stagingViewController closeView];
