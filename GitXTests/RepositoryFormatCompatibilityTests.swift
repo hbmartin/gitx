@@ -1,3 +1,5 @@
+import AppKit
+@testable import GitX
 import XCTest
 
 /// Characterizes how GitX opens and creates repositories through the bundled
@@ -20,6 +22,84 @@ final class RepositoryFormatCompatibilityTests: XCTestCase {
         }
         XCTAssertEqual(try fixture.administrativeSnapshot(), before)
         XCTAssertEqual(try fixture.git(["rev-parse", "--show-object-format"]), "sha256")
+    }
+
+    func testSHA256OpenFailureExplainsTheFormatInTheAlertItPresents() throws {
+        let fixture = try RepositoryFormatFixture(objectFormat: "sha256", refFormat: "files")
+        defer { fixture.remove() }
+        let explanation = "“\(fixture.url.lastPathComponent)” uses SHA-256 object IDs, which Half Dark doesn’t support yet. "
+            + "You can still work with it using Git in Terminal."
+
+        var thrown: Error?
+        XCTAssertThrowsError(try PBGitRepository(url: fixture.url)) { thrown = $0 }
+        let error = try XCTUnwrap(thrown) as NSError
+        XCTAssertEqual(error.domain, PBGitXErrorDomain)
+        XCTAssertEqual(error.localizedDescription, "Repository initialization failed")
+        XCTAssertEqual(
+            error.localizedFailureReason,
+            "\(fixture.url.path) uses SHA-256 object IDs, which Half Dark doesn’t support yet."
+        )
+        XCTAssertEqual(error.localizedRecoverySuggestion, explanation)
+
+        // NSApp.presentError shows the description and the recovery suggestion.
+        let alert = NSAlert(error: error)
+        XCTAssertEqual(alert.messageText, "Repository initialization failed")
+        XCTAssertEqual(alert.informativeText, explanation)
+        alert.layout()
+        try attachScreenshot(of: alert.window, named: "SHA-256 repository open failure")
+    }
+
+    func testOpeningAFolderWithoutARepositoryKeepsTheGenericFailure() throws {
+        let folder = try RepositoryFormatFixture.temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try XCTSkipIf(PBRepositoryFinder.gitDir(for: folder) != nil, "The test scratch folder is inside a repository")
+
+        XCTAssertThrowsError(try PBGitRepository(url: folder)) { error in
+            let error = error as NSError
+            XCTAssertEqual(error.domain, PBGitXErrorDomain)
+            XCTAssertEqual(error.localizedDescription, "Repository initialization failed")
+            XCTAssertEqual(error.localizedFailureReason, "\(folder.path) does not appear to be a git repository.")
+            XCTAssertNil(error.localizedRecoverySuggestion)
+        }
+    }
+
+    func testOpenFailureKeepsTheGenericErrorForEveryOtherUnderlyingError() {
+        let url = URL(fileURLWithPath: "/tmp/not-a-repository", isDirectory: true)
+        let others: [NSError?] = [
+            nil,
+            NSError(domain: GTGitErrorDomain, code: Int(GIT_ENOTFOUND.rawValue)),
+            NSError(domain: GTGitErrorDomain, code: -1),
+            NSError(domain: NSCocoaErrorDomain, code: Int(GIT_ENOTSUPPORTED.rawValue)),
+        ]
+        for underlying in others {
+            let error = GitX.RepositoryOpenFailure.error(for: url, underlyingError: underlying)
+            XCTAssertEqual(error.domain, PBGitXErrorDomain)
+            XCTAssertEqual(error.code, 0)
+            XCTAssertEqual(error.localizedDescription, "Repository initialization failed")
+            XCTAssertEqual(error.localizedFailureReason, "/tmp/not-a-repository does not appear to be a git repository.")
+            XCTAssertNil(error.localizedRecoverySuggestion)
+            XCTAssertEqual(error.userInfo[NSUnderlyingErrorKey] as? NSError, underlying)
+        }
+    }
+
+    func testOpenFailureExplainsSHA256AndKeepsTheUnderlyingError() {
+        let url = URL(fileURLWithPath: "/tmp/sha256-repository", isDirectory: true)
+        let underlying = NSError(domain: GTGitErrorDomain, code: Int(GIT_ENOTSUPPORTED.rawValue))
+
+        let error = GitX.RepositoryOpenFailure.error(for: url, underlyingError: underlying)
+
+        XCTAssertEqual(error.domain, PBGitXErrorDomain)
+        XCTAssertEqual(error.localizedDescription, "Repository initialization failed")
+        XCTAssertEqual(
+            error.localizedFailureReason,
+            "/tmp/sha256-repository uses SHA-256 object IDs, which Half Dark doesn’t support yet."
+        )
+        XCTAssertEqual(
+            error.localizedRecoverySuggestion,
+            "“sha256-repository” uses SHA-256 object IDs, which Half Dark doesn’t support yet. "
+                + "You can still work with it using Git in Terminal."
+        )
+        XCTAssertEqual(error.userInfo[NSUnderlyingErrorKey] as? NSError, underlying)
     }
 
     func testRepositoryFinderResolvesASHA256RepositoryThatObjectiveGitRefuses() throws {
