@@ -16,7 +16,7 @@
 #import "PBGitGraphLine.h"
 
 #import <vector>
-#import <git2/oid.h>
+#import <ObjectiveGit/git2/oid.h>
 #include <algorithm>
 #import <ObjectiveGit/GTOID.h>
 

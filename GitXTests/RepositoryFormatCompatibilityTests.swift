@@ -5,7 +5,7 @@ import XCTest
 /// SHA-256 object IDs, and the `files` or `reftable` reference backends.
 @MainActor
 final class RepositoryFormatCompatibilityTests: XCTestCase {
-    func testSHA256RepositoryIsRefusedWithoutChangingIt() throws {
+    func testSHA256RepositoryIsRefusedAsUnsupportedWithoutChangingIt() throws {
         let fixture = try RepositoryFormatFixture(objectFormat: "sha256", refFormat: "files")
         defer { fixture.remove() }
         let before = try fixture.administrativeSnapshot()
@@ -13,36 +13,57 @@ final class RepositoryFormatCompatibilityTests: XCTestCase {
         XCTAssertThrowsError(try PBGitRepository(url: fixture.url)) { error in
             let underlying = (error as NSError).userInfo[NSUnderlyingErrorKey] as? NSError
             XCTAssertEqual(underlying?.domain, GTGitErrorDomain)
+            XCTAssertEqual(underlying?.code, Int(GIT_ENOTSUPPORTED.rawValue))
         }
-        XCTAssertNil(try? GTRepository(url: fixture.url))
+        XCTAssertThrowsError(try GTRepository(url: fixture.url)) { error in
+            XCTAssertEqual((error as NSError).code, Int(GIT_ENOTSUPPORTED.rawValue))
+        }
         XCTAssertEqual(try fixture.administrativeSnapshot(), before)
         XCTAssertEqual(try fixture.git(["rev-parse", "--show-object-format"]), "sha256")
     }
 
-    func testRepositoryFinderDoesNotResolveASHA256Repository() throws {
+    func testRepositoryFinderResolvesASHA256RepositoryThatObjectiveGitRefuses() throws {
         let fixture = try RepositoryFormatFixture(objectFormat: "sha256", refFormat: "files")
         defer { fixture.remove() }
+        let checkout = fixture.url.standardizedFileURL.resolvingSymlinksInPath()
 
-        XCTAssertNil(PBRepositoryFinder.workDir(for: fixture.url))
-        XCTAssertNil(PBRepositoryFinder.fileURL(for: fixture.url))
+        XCTAssertEqual(PBRepositoryFinder.workDir(for: fixture.url)?.standardizedFileURL.resolvingSymlinksInPath(), checkout)
+        XCTAssertEqual(PBRepositoryFinder.fileURL(for: fixture.url)?.standardizedFileURL.resolvingSymlinksInPath(), checkout)
         XCTAssertEqual(
             PBRepositoryFinder.gitDir(for: fixture.url)?.standardizedFileURL,
             fixture.url.appendingPathComponent(".git", isDirectory: true).standardizedFileURL
         )
     }
 
-    func testReftableRepositoryIsRefusedWithoutChangingIt() throws {
+    func testReftableRepositoryOpensWithItsReferencesWithoutChangingThem() throws {
         let fixture = try RepositoryFormatFixture(objectFormat: "sha1", refFormat: "reftable")
         defer { fixture.remove() }
         let before = try fixture.administrativeSnapshot()
 
-        XCTAssertThrowsError(try PBGitRepository(url: fixture.url)) { error in
-            let underlying = (error as NSError).userInfo[NSUnderlyingErrorKey] as? NSError
-            XCTAssertEqual(underlying?.domain, GTGitErrorDomain)
-        }
-        XCTAssertNil(PBRepositoryFinder.workDir(for: fixture.url))
+        let repository = try GitXTestGitRepository(url: fixture.url)
+
+        try assertReferencesMatchGit(repository, fixture)
+        XCTAssertEqual(PBRepositoryFinder.workDir(for: fixture.url)?.standardizedFileURL.resolvingSymlinksInPath(),
+                       fixture.url.standardizedFileURL.resolvingSymlinksInPath())
         XCTAssertEqual(try fixture.administrativeSnapshot(), before)
         XCTAssertEqual(try fixture.git(["rev-parse", "--show-ref-format"]), "reftable")
+    }
+
+    func testReftableBranchesFromGitAndTagsFromLibgit2AreVisibleToBoth() throws {
+        let fixture = try RepositoryFormatFixture(objectFormat: "sha1", refFormat: "reftable")
+        defer { fixture.remove() }
+        let repository = try GitXTestGitRepository(url: fixture.url)
+        let head = try XCTUnwrap(repository.headRef()?.ref())
+
+        try repository.createBranch("created", at: head)
+        try repository.createTag("annotated", message: "Annotated through ObjectiveGit", at: head)
+        repository.reloadRefs()
+
+        XCTAssertEqual(try fixture.git(["rev-parse", "refs/heads/created"]), try fixture.git(["rev-parse", "HEAD"]))
+        XCTAssertEqual(try fixture.git(["cat-file", "-t", "refs/tags/annotated"]), "tag")
+        XCTAssertEqual(try fixture.git(["rev-parse", "refs/tags/annotated^{commit}"]), try fixture.git(["rev-parse", "HEAD"]))
+        XCTAssertEqual(try fixture.git(["fsck", "--no-progress", "--no-dangling"]), "")
+        try assertReferencesMatchGit(repository, fixture)
     }
 
     func testFilesBackedSHA1RepositoryOpensWithItsReferences() throws {
@@ -51,9 +72,19 @@ final class RepositoryFormatCompatibilityTests: XCTestCase {
 
         let repository = try PBGitRepository(url: fixture.url)
 
-        XCTAssertEqual(repository.headRef()?.ref()?.branchName, "main")
-        XCTAssertEqual(Set(repository.branches.compactMap { $0.ref()?.ref }.filter { $0.hasPrefix("refs/") }), try fixture.gitReferenceNames())
-        XCTAssertEqual(repository.headOID()?.sha, try fixture.git(["rev-parse", "HEAD"]))
+        try assertReferencesMatchGit(repository, fixture)
+    }
+
+    private func assertReferencesMatchGit(
+        _ repository: PBGitRepository, _ fixture: RepositoryFormatFixture,
+        file: StaticString = #filePath, line: UInt = #line
+    ) throws {
+        XCTAssertEqual(repository.headRef()?.ref()?.branchName, "main", file: file, line: line)
+        XCTAssertEqual(
+            Set(repository.branches.compactMap { $0.ref()?.ref }.filter { $0.hasPrefix("refs/") }),
+            try fixture.gitReferenceNames(), file: file, line: line
+        )
+        XCTAssertEqual(repository.headOID()?.sha, try fixture.git(["rev-parse", "HEAD"]), file: file, line: line)
     }
 
     func testInitializingANewDirectoryCreatesANonBareRepositoryInsideDotGit() throws {

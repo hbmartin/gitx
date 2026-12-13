@@ -79,7 +79,7 @@ class BuildBenchmarkTests(unittest.TestCase):
             (root / "scripts/verification-config.json").write_text('{"defaultDeveloperDirectory":"/Xcode"}')
             libraries = root / "External/objective-git/External"
             libraries.mkdir(parents=True)
-            for name in ("libgit2.a", "libssh2.a", "libcrypto.a", ".libgit2-build.stamp"):
+            for name in ("libgit2.a", "libssh2.a", "libcrypto.a", "libgit2.a.stamp"):
                 (libraries / name).write_text("owned dependency")
             lease = mock.MagicMock()
             lease.__enter__.side_effect = self.module.session.ResourceBusy("benchmark", {"runId": "other"})
@@ -131,7 +131,7 @@ class BuildBenchmarkTests(unittest.TestCase):
             (root / "Classes/new.swift").write_text("new\n")
             libraries = root / "External/objective-git/External"
             libraries.mkdir(parents=True)
-            for name in ("libgit2.a", "libssh2.a", "libcrypto.a", ".libgit2-build.stamp"):
+            for name in ("libgit2.a", "libssh2.a", "libcrypto.a", "libgit2.a.stamp"):
                 (libraries / name).write_text("dependency\n")
             destination = pathlib.Path(directory) / "snapshot"
             self.module.snapshot_checkout(root, destination)
@@ -150,7 +150,7 @@ class BuildBenchmarkTests(unittest.TestCase):
                 (root / "scripts/verification-config.json").write_text('{"defaultDeveloperDirectory":"/Xcode"}')
                 libraries = root / "External/objective-git/External"
                 libraries.mkdir(parents=True)
-                for name in ("libgit2.a", "libssh2.a", "libcrypto.a", ".libgit2-build.stamp"):
+                for name in ("libgit2.a", "libssh2.a", "libcrypto.a", "libgit2.a.stamp"):
                     (libraries / name).write_text("dependency")
                 lease = mock.MagicMock()
                 lease.__enter__.return_value.environment.return_value = {
@@ -226,7 +226,7 @@ class BuildBenchmarkTests(unittest.TestCase):
                 link.symlink_to("../../../sentinel")
             libraries = root / "External/objective-git/External"
             libraries.mkdir(parents=True)
-            for name in ("libgit2.a", "libssh2.a", "libcrypto.a", ".libgit2-build.stamp"):
+            for name in ("libgit2.a", "libssh2.a", "libcrypto.a", "libgit2.a.stamp"):
                 (libraries / name).write_text("dependency")
             self.module.snapshot_checkout(root, destination)
             self.assertTrue((destination / "Resources/link.swift").is_symlink(), "Snapshot must preserve link metadata")
@@ -258,7 +258,7 @@ class BuildBenchmarkTests(unittest.TestCase):
             (root / "scripts/verification-config.json").write_text('{"defaultDeveloperDirectory":"/Xcode"}')
             libraries = root / "External/objective-git/External"
             libraries.mkdir(parents=True)
-            for name in ("libgit2.a", "libssh2.a", "libcrypto.a", ".libgit2-build.stamp"):
+            for name in ("libgit2.a", "libssh2.a", "libcrypto.a", "libgit2.a.stamp"):
                 (libraries / name).write_text("dependency")
             def snapshot(_, destination):
                 (destination / "Classes/git").mkdir(parents=True)

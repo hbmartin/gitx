@@ -279,8 +279,8 @@
 	if (children != nil)
 		return children;
 
-	GTOID *oid = [GTOID oidWithSHA:[[self refSpec] substringToIndex:GIT_OID_HEXSZ]];
-	NSString *path = [[self refSpec] substringFromIndex:GIT_OID_HEXSZ + 1];
+	GTOID *oid = [GTOID oidWithSHA:[[self refSpec] substringToIndex:GIT_OID_SHA1_HEXSIZE]];
+	NSString *path = [[self refSpec] substringFromIndex:GIT_OID_SHA1_HEXSIZE + 1];
 
 	NSError *error;
 	GTObject *object = [repository.gtRepo lookUpObjectByOID:oid error:&error];
