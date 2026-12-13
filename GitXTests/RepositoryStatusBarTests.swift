@@ -259,6 +259,33 @@ final class RepositoryStatusBarTests: XCTestCase {
         XCTAssertEqual(Set(RepositoryGitOperation.allCases.map(\.displayText)).count, 6)
     }
 
+    func testGitOperationDetectorAsksForCherryPickAndRevertRefsOnlyInReftableRepositories() {
+        let root = URL(fileURLWithPath: "/repository/.git")
+        let cases: [(files: Set<String>, refs: Set<String>, expected: RepositoryGitOperation?, queries: [String])] = [
+            ([], ["CHERRY_PICK_HEAD"], nil, []),
+            (["reftable"], ["CHERRY_PICK_HEAD"], .cherryPick, ["CHERRY_PICK_HEAD"]),
+            (["reftable"], ["REVERT_HEAD"], .revert, ["CHERRY_PICK_HEAD", "REVERT_HEAD"]),
+            (["reftable", "MERGE_HEAD"], ["CHERRY_PICK_HEAD"], .merge, []),
+            (["reftable", "rebase-merge"], ["REVERT_HEAD"], .rebase, []),
+            (["reftable", "CHERRY_PICK_HEAD"], [], .cherryPick, []),
+            (["reftable", "BISECT_LOG"], [], .bisect, ["CHERRY_PICK_HEAD", "REVERT_HEAD"]),
+            (["reftable"], [], nil, ["CHERRY_PICK_HEAD", "REVERT_HEAD"]),
+        ]
+        for (files, refs, expected, expectedQueries) in cases {
+            var queries: [String] = []
+            let detected = RepositoryGitOperationDetector.detect(
+                gitDirectory: root,
+                fileExists: { files.contains(String($0.dropFirst(root.path.count + 1))) },
+                refExists: { name in
+                    queries.append(name)
+                    return refs.contains(name)
+                }
+            )
+            XCTAssertEqual(detected, expected, "files=\(files) refs=\(refs)")
+            XCTAssertEqual(queries, expectedQueries, "files=\(files) refs=\(refs)")
+        }
+    }
+
     func testLocalPresenterPreservesBranchAndOperationWhileFormattingLowerPriorityCounts() {
         let snapshot = RepositoryLocalStatusSnapshot(
             head: .branch(name: "main", unborn: false),
@@ -769,6 +796,36 @@ final class RepositoryStatusBarTests: XCTestCase {
         failingLoader.refresh()
         wait(for: [failed], timeout: 10)
         failingLoader.cancel()
+    }
+
+    func testLocalStatusLoaderReportsACherryPickThatReftableKeepsOnlyAsARef() throws {
+        let fixture: ReflogGitFixture
+        do {
+            fixture = try ReflogGitFixture(refFormat: "reftable")
+        } catch {
+            throw XCTSkip("The test Git cannot create reftable repositories: \(error)")
+        }
+        defer { fixture.remove() }
+        try fixture.git(["switch", "--quiet", "-c", "side"])
+        try fixture.write("tracked.txt", "side\n")
+        try fixture.git(["commit", "--quiet", "-am", "side"])
+        try fixture.git(["switch", "--quiet", "main"])
+        try fixture.write("tracked.txt", "main\n")
+        try fixture.git(["commit", "--quiet", "-am", "main"])
+        XCTAssertThrowsError(try fixture.git(["cherry-pick", "side"]))
+        try fixture.write("tracked.txt", "resolved\n")
+        try fixture.git(["add", "tracked.txt"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.url.appendingPathComponent(".git/CHERRY_PICK_HEAD").path))
+        XCTAssertFalse(try fixture.git(["rev-parse", "--verify", "CHERRY_PICK_HEAD"]).isEmpty)
+        let repository = try XCTUnwrap(PBGitRepository(url: fixture.url))
+
+        let loaded = expectation(description: "local status loaded")
+        let loader = RepositoryLocalStatusLoader(repository: repository, gitExecutablePath: "/usr/bin/git") { snapshot in
+            XCTAssertEqual(snapshot.operation, .cherryPick)
+            loaded.fulfill()
+        }
+        loader.refresh()
+        wait(for: [loaded], timeout: 10)
     }
 
     func testLocalStatusQueryDoesNotRefreshIndexBytes() throws {

@@ -73,9 +73,7 @@ NSString *const PBHookNameErrorKey = @"PBHookNameErrorKey";
 	_gtRepo = [GTRepository repositoryWithURL:repoURL error:&gtError];
 	if (!_gtRepo) {
 		if (error) {
-			*error = [NSError pb_errorWithDescription:NSLocalizedString(@"Repository initialization failed", @"")
-										failureReason:[NSString stringWithFormat:NSLocalizedString(@"%@ does not appear to be a git repository.", @""), repositoryURL.path]
-									  underlyingError:gtError];
+			*error = [PBRepositoryOpenFailure errorForRepositoryURL:repositoryURL underlyingError:gtError];
 		}
 		return nil;
 	}

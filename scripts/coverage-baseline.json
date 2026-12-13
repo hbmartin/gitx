@@ -231,6 +231,7 @@
     "Classes/git/RepositoryLFSStatus.swift": 0.9925,
     "Classes/git/RepositoryLocalMutationRegistry.swift": 0.9951,
     "Classes/git/RepositoryMutationService.swift": 0.9959,
+    "Classes/git/RepositoryOpenFailure.swift": 1.0,
     "Classes/git/RepositoryReferenceStore.swift": 0.9629,
     "Classes/git/RepositoryReflogService.swift": 0.9846,
     "Classes/git/RepositoryRefreshCoordinator.swift": 0.995,

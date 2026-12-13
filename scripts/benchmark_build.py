@@ -145,7 +145,7 @@ def snapshot_checkout(root, destination):
             relative = pathlib.Path(os.fsdecode(name))
             copy_input(root / relative, destination / relative)
     external = pathlib.Path("External/objective-git/External")
-    for name in ("libgit2.a", "libssh2.a", "libcrypto.a", ".libgit2-build.stamp"):
+    for name in ("libgit2.a", "libssh2.a", "libcrypto.a", "libgit2.a.stamp"):
         copy_input(root / external / name, destination / external / name)
 
 
@@ -200,7 +200,7 @@ def compare_cache(root, output, runs):
         report.update(environment=environment_fingerprint() | {"selectedXcode": toolchain, "developerDir": developer},
                       cacheContext=policy["context"])
         libraries = root / "External/objective-git/External"
-        missing = [name for name in ("libgit2.a", "libssh2.a", "libcrypto.a", ".libgit2-build.stamp")
+        missing = [name for name in ("libgit2.a", "libssh2.a", "libcrypto.a", "libgit2.a.stamp")
                    if not (libraries / name).is_file()]
         if missing:
             raise ValueError("Missing generated dependency products: " + ", ".join(missing) +

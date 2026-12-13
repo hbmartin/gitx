@@ -68,16 +68,17 @@ print("repository-released-on-main")
                     self.assertEqual(completed.stdout.strip(), 'repository-released-on-main')
 
     def settings(self):
-        return [{"target": name, "buildSettings": {"ENABLE_TESTABILITY": "YES",
-                "HEADER_SEARCH_PATHS": "External/objective-git/External/libgit2/include"}}
+        return [{"target": name, "buildSettings": {"ENABLE_TESTABILITY": "YES", "HEADER_SEARCH_PATHS": "Classes"}}
                 for name in ("GitX", "GitXTests", "GitXUITests")]
 
-    def test_missing_import_and_visibility_fail_before_execution(self):
+    def test_source_libgit2_headers_and_missing_visibility_fail_before_execution(self):
         settings = self.settings()
         contracts.validate_settings(settings, ROOT)
-        settings[1]["buildSettings"]["HEADER_SEARCH_PATHS"] = "Classes"
-        with self.assertRaisesRegex(ValueError, "import-path"):
-            contracts.validate_settings(settings, ROOT)
+        for index in (0, 1):
+            settings = self.settings()
+            settings[index]["buildSettings"]["HEADER_SEARCH_PATHS"] = "Classes External/objective-git/External/libgit2/include"
+            with self.assertRaisesRegex(ValueError, "import-path"):
+                contracts.validate_settings(settings, ROOT)
         settings = self.settings()
         settings[0]["buildSettings"]["ENABLE_TESTABILITY"] = "NO"
         with self.assertRaisesRegex(ValueError, "testability"):

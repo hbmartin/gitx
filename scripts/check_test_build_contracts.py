@@ -47,9 +47,13 @@ def validate_settings(settings, root):
         values = target["buildSettings"]
         found[name] = values
         if name in {"GitX", "GitXTests"}:
+            # ObjectiveGit.framework carries the libgit2 headers it was built
+            # with; a second, source-tree copy on the search path can disagree
+            # with them after a pin change. Import <ObjectiveGit/git2/...>.
             headers = values.get("HEADER_SEARCH_PATHS", "")
-            if "External/objective-git/External/libgit2/include" not in headers:
-                raise ValueError(f"import-path: {name} lost inherited libgit2 headers; restore $(inherited)")
+            if "External/objective-git/External/libgit2/include" in headers:
+                raise ValueError(f"import-path: {name} searches ObjectiveGit's source libgit2 headers; "
+                                 "import them through <ObjectiveGit/git2/...> instead")
         if name in {"GitX", "GitXTests", "GitXCore", "ForgeKit", "GitHubForgeAdapter"} and values.get("ENABLE_TESTABILITY") != "YES":
             raise ValueError(f"testability: {name} is unavailable to compiled test consumers")
     if not {"GitX", "GitXTests", "GitXUITests"}.issubset(found):
