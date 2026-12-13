@@ -124,6 +124,20 @@ final class CommitSignatureReaderTests: XCTestCase {
         XCTAssertEqual(split.subviews[1].frame.height, 270, accuracy: 0.5)
     }
 
+    func testHistoryRejectsDragFromAnEmptyCommitList() throws {
+        let history = try makeSignatureHistory(commitCount: 1)
+        let coordinator = try XCTUnwrap(history.list.delegate as? HistoryTableInteractionCoordinator)
+        let emptyCommitList = GitX.PBCommitList(frame: .zero)
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+
+        XCTAssertTrue(pasteboard.setString("existing contents", forType: .string))
+        let changeCount = pasteboard.changeCount
+        XCTAssertFalse(coordinator.tableView(emptyCommitList, writeRowsWith: IndexSet(integer: 0), to: pasteboard))
+        XCTAssertEqual(pasteboard.string(forType: .string), "existing contents")
+        XCTAssertEqual(pasteboard.changeCount, changeCount)
+    }
+
     func testHidingSignatureColumnCancelsReadsImmediately() throws {
         let started = expectation(description: "History started its first signature batch")
         let anotherBatch = expectation(description: "History started another signature batch")

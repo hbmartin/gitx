@@ -1,6 +1,5 @@
 import AppKit
 import os
-import OSLog
 
 @MainActor
 final class HistoryCommitSignatures {
