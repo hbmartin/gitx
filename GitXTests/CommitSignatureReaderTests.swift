@@ -41,18 +41,29 @@ final class CommitSignatureReaderTests: XCTestCase {
         try attachScreenshot(of: window, named: "History-Signature-Column-And-Details")
     }
 
-    func testSignatureColumnIsHiddenByDefault() throws {
+    func testIsolatedHistoryUsesNibLayoutWithoutSavingViewState() throws {
         let defaults = UserDefaults.standard
-        let saved = defaults.object(forKey: Self.commitViewColumnsKey) as? NSObject
+        let savedColumns = defaults.object(forKey: Self.commitViewColumnsKey) as? NSObject
+        let savedDivider = defaults.object(forKey: Self.historyDividerKey) as? NSObject
         let history = try makeSignatureHistory(commitCount: 1)
+        let split = try XCTUnwrap(historySplitView(containing: history.list))
         XCTAssertTrue(history.column.isHidden, "The History nib shows the Signature column by default")
         XCTAssertEqual(history.list.tableColumn(withIdentifier: .init("DateColumn"))?.isHidden, false)
-        XCTAssertNil(history.list.autosaveName, "History attached the shared autosave name in an isolated fixture")
+        XCTAssertNil(history.list.autosaveName)
         XCTAssertFalse(history.list.autosaveTableColumns)
-        guard history.list.autosaveName == nil else { return }
+        XCTAssertNil(split.autosaveName)
+        guard history.list.autosaveName == nil, !history.list.autosaveTableColumns, split.autosaveName == nil else { return }
 
         history.column.isHidden = false
-        XCTAssertEqual(defaults.object(forKey: Self.commitViewColumnsKey) as? NSObject, saved)
+        let initialHeight = split.subviews[0].frame.height
+        split.setPosition(initialHeight + 30, ofDividerAt: 0)
+        XCTAssertNotEqual(split.subviews[0].frame.height, initialHeight)
+        history.close()
+        history.window.close()
+        drainMainQueue()
+
+        XCTAssertEqual(defaults.object(forKey: Self.commitViewColumnsKey) as? NSObject, savedColumns)
+        XCTAssertEqual(defaults.object(forKey: Self.historyDividerKey) as? NSObject, savedDivider)
     }
 
     func testOrdinaryHistoryRestoresSavedColumnLayout() throws {
@@ -91,11 +102,33 @@ final class CommitSignatureReaderTests: XCTestCase {
         XCTAssertEqual(restored.column.width, expectedWidth, accuracy: 0.5)
     }
 
+    func testOrdinaryHistoryRestoresSavedDividerPosition() {
+        let autosaveName = "GitXTests-History-Divider-\(UUID().uuidString)"
+        let framesKey = "NSSplitView Subview Frames \(autosaveName)"
+        let split = NSSplitView(frame: NSRect(x: 0, y: 0, width: 500, height: 401))
+        split.isVertical = false
+        split.addSubview(NSView(frame: NSRect(x: 0, y: 0, width: 500, height: 200)))
+        split.addSubview(NSView(frame: NSRect(x: 0, y: 201, width: 500, height: 200)))
+        defer {
+            split.autosaveName = nil
+            UserDefaults.standard.removeObject(forKey: framesKey)
+        }
+
+        UserDefaults.standard.set(["0, 0, 500, 130, NO", "0, 131, 500, 270, NO"], forKey: framesKey)
+        HistoryTableInteractionCoordinator.configureSplitViewPersistence(
+            of: split, defaults: .standard, autosaveName: autosaveName
+        )
+
+        XCTAssertEqual(split.autosaveName, autosaveName)
+        XCTAssertEqual(split.subviews[0].frame.height, 130, accuracy: 0.5)
+        XCTAssertEqual(split.subviews[1].frame.height, 270, accuracy: 0.5)
+    }
+
     func testHidingSignatureColumnCancelsReadsImmediately() throws {
         let started = expectation(description: "History started its first signature batch")
         let anotherBatch = expectation(description: "History started another signature batch")
         anotherBatch.isInverted = true
-        let reads = SignatureReadSpy(holdsFirstRead: true) { call in
+        let reads = SignatureReadSpy(holdRead: 1) { call in
             (call == 1 ? started : anotherBatch).fulfill()
         }
         addTeardownBlock { reads.releaseHeldRead() }
@@ -107,7 +140,7 @@ final class CommitSignatureReaderTests: XCTestCase {
         history.column.isHidden = false
         wait(for: [started], timeout: 5)
         history.column.isHidden = true
-        XCTAssertTrue(reads.heldReadCancelled, "Hiding the Signature column left its reads running")
+        XCTAssertEqual(reads.heldReadCancellation, true, "Hiding the Signature column left its reads running")
 
         // The cancelled batch's result is dropped, so no batch follows it.
         reads.releaseHeldRead()
@@ -116,7 +149,7 @@ final class CommitSignatureReaderTests: XCTestCase {
 
     func testHidingSignatureColumnKeepsSelectedDetailsRead() throws {
         let started = expectation(description: "History started the selected commit’s signature read")
-        let reads = SignatureReadSpy(holdsFirstRead: true) { _ in started.fulfill() }
+        let reads = SignatureReadSpy(holdRead: 1) { _ in started.fulfill() }
         addTeardownBlock { reads.releaseHeldRead() }
         let history = try makeSignatureHistory(commitCount: 1, read: reads.read)
         history.controller.setTreeView(NSMenuItem())
@@ -130,12 +163,36 @@ final class CommitSignatureReaderTests: XCTestCase {
         history.column.isHidden = false
         drainMainQueue()
         history.column.isHidden = true
-        XCTAssertFalse(reads.heldReadCancelled, "Details still needs the selected commit’s signature")
+        XCTAssertEqual(reads.heldReadCancellation, false, "Details still needs the selected commit’s signature")
 
         reads.releaseHeldRead()
         XCTAssertTrue(waitForCondition {
             history.presentation?.signatureResult(for: commit.sha)?.status == .unavailable
         })
+    }
+
+    func testHidingSignatureColumnCancelsTableReadWithCachedDetails() {
+        let detailsID = String(repeating: "a", count: 40)
+        let tableID = String(repeating: "b", count: 40)
+        let tableStarted = expectation(description: "History started a read for the uncached table row")
+        let reads = SignatureReadSpy(holdRead: 2) { call in
+            if call == 2 {
+                tableStarted.fulfill()
+            }
+        }
+        defer { reads.releaseHeldRead() }
+        let context = PBTaskExecutionContext(launchPath: "/usr/bin/true", arguments: [], environment: [:], workingDirectory: nil)
+        let session = HistoryCommitSignatures(context: { context }, read: reads.read)
+
+        session.select(detailsID)
+        XCTAssertTrue(waitForCondition { session.result(for: detailsID) != nil })
+        session.setVisible([detailsID, tableID])
+        wait(for: [tableStarted], timeout: 5)
+
+        session.setVisible([])
+        XCTAssertEqual(reads.heldReadCancellation, true, "The active batch serves only the hidden table")
+        XCTAssertNil(session.result(for: tableID))
+        XCTAssertNotNil(session.result(for: detailsID))
     }
 
     func testClosedSessionAdmitsNoReads() {
@@ -157,11 +214,9 @@ final class CommitSignatureReaderTests: XCTestCase {
     }
 
     func testClosingHistoryBeforeDetailsLoadsAdmitsNoReads() throws {
-        let lateRead = expectation(description: "History read a signature after it closed")
-        lateRead.isInverted = true
-        let reads = SignatureReadSpy { _ in lateRead.fulfill() }
-        let history = try makeSignatureHistory(commitCount: 1, read: reads.read)
+        let history = try makeSignatureHistory(commitCount: 1)
         let session = try XCTUnwrap(history.presentation).session
+        let admissions = history.repository.signatureContextRequests
         // Details binds a turn after History loads, and asks for the selected commit's status.
         history.controller.setDetailedView(NSMenuItem())
         XCTAssertNil(session.detailsChanged, "Details bound in the turn History loaded")
@@ -172,24 +227,15 @@ final class CommitSignatureReaderTests: XCTestCase {
         let id = String(repeating: "d", count: 40)
         session.select(id)
         session.setVisible([id])
-        wait(for: [lateRead], timeout: 1)
+        XCTAssertEqual(history.repository.signatureContextRequests, admissions)
         XCTAssertNil(session.result(for: id))
     }
 
     func testSignatureColumnLoadsRowsRevealedWithoutScrolling() throws {
-        let lateRead = expectation(description: "History read signatures after it closed")
-        lateRead.isInverted = true
-        let closed = OSAllocatedUnfairLock(initialState: false)
-        let reads = SignatureReadSpy(forwardsToGit: true) { _ in
-            if closed.withLock({ $0 }) {
-                lateRead.fulfill()
-            }
-        }
-        let history = try makeSignatureHistory(commitCount: 40, height: 760, read: reads.read)
+        let history = try makeSignatureHistory(commitCount: 40, height: 760)
         let list = history.list
         let split = try XCTUnwrap(historySplitView(containing: list))
         XCTAssertTrue(waitForCondition { list.numberOfRows == 40 })
-        let commits = try XCTUnwrap(history.controller.commitController.arrangedObjects as? [PBGitCommit])
         let columnIndex = list.column(withIdentifier: history.column.identifier)
         func status(_ row: Int) -> String? {
             let cell = list.view(atColumn: columnIndex, row: row, makeIfNecessary: true) as? NSTableCellView
@@ -217,17 +263,50 @@ final class CommitSignatureReaderTests: XCTestCase {
         let row = NSMaxRange(revealed) - 1
         XCTAssertTrue(waitForCondition { status(row) == "Unsigned" }, "Row \(row) shows \(status(row) ?? "no cell")")
         try attachScreenshot(of: history.window, named: "History-Signature-Column-Rows-Revealed-By-Divider")
+    }
 
-        // Scrolling to the end queues a request for rows with no status yet.
-        // History closes before that request runs, and starts no read for them.
-        let last = try XCTUnwrap(commits.last)
-        list.scrollRowToVisible(list.numberOfRows - 1)
-        layOut()
-        XCTAssertNil(history.presentation?.signatureResult(for: last.sha), "The last row already had its status")
-        closed.withLock { $0 = true }
-        history.close()
+    func testClosingHistoryDropsQueuedSignatureReadsForNewlyVisibleRows() throws {
+        func queueScrollToUncachedTail(in history: SignatureHistory) throws -> String {
+            let list = history.list
+            let session = try XCTUnwrap(history.presentation).session
+            history.controller.setTreeView(NSMenuItem())
+            XCTAssertTrue(waitForCondition { list.numberOfRows == 40 })
+
+            let commits = try XCTUnwrap(history.controller.commitController.arrangedObjects as? [PBGitCommit])
+            let first = try XCTUnwrap(commits.first)
+            let last = try XCTUnwrap(commits.last)
+            let lastRow = commits.count - 1
+            history.column.isHidden = false
+            history.window.contentView?.layoutSubtreeIfNeeded()
+            XCTAssertTrue(waitForCondition { session.result(for: first.sha) != nil })
+            XCTAssertFalse(NSLocationInRange(lastRow, list.rows(in: list.visibleRect)))
+            XCTAssertNil(session.result(for: last.sha))
+
+            list.scrollRowToVisible(lastRow)
+            history.window.contentView?.layoutSubtreeIfNeeded()
+            list.layoutSubtreeIfNeeded()
+            XCTAssertTrue(NSLocationInRange(lastRow, list.rows(in: list.visibleRect)))
+            return last.sha
+        }
+
+        let openHistory = try makeSignatureHistory(commitCount: 40)
+        let tail = try queueScrollToUncachedTail(in: openHistory)
+        let openAdmissions = openHistory.repository.signatureContextRequests
+        XCTAssertTrue(waitForCondition { openHistory.presentation?.signatureResult(for: tail) != nil })
+        XCTAssertGreaterThan(openHistory.repository.signatureContextRequests, openAdmissions)
+        openHistory.close()
+
+        let closingHistory = try makeSignatureHistory(commitCount: 40)
+        let closingTail = try queueScrollToUncachedTail(in: closingHistory)
+        let session = try XCTUnwrap(closingHistory.presentation).session
+        let beforeClose = closingHistory.repository.signatureContextRequests
+        closingHistory.close()
         drainMainQueue()
-        wait(for: [lateRead], timeout: 1)
+        XCTAssertEqual(closingHistory.repository.signatureContextRequests, beforeClose, "The queued viewport request started a read")
+
+        // The session still rejects demand when the window has already detached its table.
+        session.setVisible([closingTail])
+        XCTAssertEqual(closingHistory.repository.signatureContextRequests, beforeClose, "The closed session admitted a later read")
     }
 
     func testUnsignedCommitWithOlderGitInvocation() throws {
@@ -425,15 +504,37 @@ final class CommitSignatureReaderTests: XCTestCase {
         XCTAssertTrue(reader(global: systemConfig.path).read([signed], cancelled: { true }).isEmpty)
     }
 
+    private final nonisolated class SignatureRepository: PBGitRepository {
+        private let emptyArgumentTasks = OSAllocatedUnfairLock(initialState: 0)
+
+        var signatureContextRequests: Int {
+            emptyArgumentTasks.withLock { $0 }
+        }
+
+        override func task(withArguments arguments: [Any]?) -> PBTask {
+            // History gets a task template without a Git subcommand when admitting a signature read.
+            if arguments?.isEmpty == true {
+                emptyArgumentTasks.withLock { $0 += 1 }
+            }
+            let task = super.task(withArguments: arguments)
+            GitXTestGitFixture.prepare(task)
+            return task
+        }
+    }
+
     @MainActor
     private final class SignatureHistory {
+        let repository: SignatureRepository
         let controller: PBGitHistoryController
         let window: NSWindow
         let list: NSTableView
         let column: NSTableColumn
         private(set) var isClosed = false
 
-        init(controller: PBGitHistoryController, window: NSWindow, list: NSTableView, column: NSTableColumn) {
+        init(
+            repository: SignatureRepository, controller: PBGitHistoryController, window: NSWindow, list: NSTableView, column: NSTableColumn
+        ) {
+            self.repository = repository
             self.controller = controller
             self.window = window
             self.list = list
@@ -452,8 +553,7 @@ final class CommitSignatureReaderTests: XCTestCase {
         }
     }
 
-    /// Stands in for History's signature reader. It reports each read it starts,
-    /// and can forward reads to Git or hold its first read until released.
+    /// Stands in for History's signature reader and can hold a read until released.
     private final class SignatureReadSpy: Sendable {
         private let calls = OSAllocatedUnfairLock(initialState: 0)
         // The held read answers each question about its cancellation until released.
@@ -461,21 +561,19 @@ final class CommitSignatureReaderTests: XCTestCase {
         private let heldReadWasCancelled = OSAllocatedUnfairLock(initialState: false)
         private let heldReadAsked = DispatchSemaphore(value: 0)
         private let heldReadAnswered = DispatchSemaphore(value: 0)
-        private let holdsFirstRead: Bool
-        private let forwardsToGit: Bool
+        private let holdRead: Int?
         private let started: @Sendable (Int) -> Void
 
-        init(holdsFirstRead: Bool = false, forwardsToGit: Bool = false, started: @escaping @Sendable (Int) -> Void = { _ in }) {
-            self.holdsFirstRead = holdsFirstRead
-            self.forwardsToGit = forwardsToGit
+        init(holdRead: Int? = nil, started: @escaping @Sendable (Int) -> Void = { _ in }) {
+            self.holdRead = holdRead
             self.started = started
         }
 
         /// Whether History has cancelled the read the spy is holding. The held read
         /// answers on its own thread while the caller waits, so no main-queue work runs.
-        var heldReadCancelled: Bool {
+        var heldReadCancellation: Bool? {
             heldReadAsked.signal()
-            guard heldReadAnswered.wait(timeout: .now() + 5) == .success else { return false }
+            guard heldReadAnswered.wait(timeout: .now() + 5) == .success else { return nil }
             return heldReadWasCancelled.withLock { $0 }
         }
 
@@ -485,20 +583,17 @@ final class CommitSignatureReaderTests: XCTestCase {
         }
 
         var read: HistoryCommitSignatures.Read {
-            { [self] context, ids, cancelled in
+            { [self] _, ids, cancelled in
                 let call = calls.withLock { count in
                     count += 1
                     return count
                 }
-                let holds = holdsFirstRead && call == 1
+                let holds = holdRead == call
                 started(call)
                 while holds, heldReadAsked.wait(timeout: .now() + 10) == .success, !heldReadReleased.withLock({ $0 }) {
                     let wasCancelled = cancelled()
                     heldReadWasCancelled.withLock { $0 = wasCancelled }
                     heldReadAnswered.signal()
-                }
-                if forwardsToGit, !holds {
-                    return CommitSignatureReader(context: context).read(ids, cancelled: cancelled)
                 }
                 return Dictionary(uniqueKeysWithValues: ids.map { ($0, CommitSignatureResult(status: .unavailable)) })
             }
@@ -506,6 +601,7 @@ final class CommitSignatureReaderTests: XCTestCase {
     }
 
     private static let commitViewColumnsKey = "NSTableView Columns v3 CommitView"
+    private static let historyDividerKey = "NSSplitView Subview Frames History"
 
     /// Opens History with a temporary preferences suite. A given `read` replaces
     /// History's signature reader before any status is requested.
@@ -523,10 +619,6 @@ final class CommitSignatureReaderTests: XCTestCase {
             preferences.removePersistentDomain(forName: suite)
         }
 
-        let splitKey = "NSSplitView Subview Frames History"
-        let savedSplit = UserDefaults.standard.object(forKey: splitKey) as? NSObject
-        addTeardownBlock { @MainActor in UserDefaults.standard.set(savedSplit, forKey: splitKey) }
-
         let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("SignatureHistory-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
@@ -534,7 +626,7 @@ final class CommitSignatureReaderTests: XCTestCase {
         for index in 1 ... commitCount {
             try GitXTestGitFixture.run(["commit", "--allow-empty", "-qm", "Unsigned fixture \(index)"], in: directory)
         }
-        let repository = try XCTUnwrap(GitXTestGitRepository(url: directory))
+        let repository = try XCTUnwrap(SignatureRepository(url: directory))
         addTeardownBlock { @MainActor in repository.revisionList?.cleanup() }
         repository.readCurrentBranch()
         let controller = try XCTUnwrap(PBGitHistoryController(repository: repository, superController: nil))
@@ -544,7 +636,7 @@ final class CommitSignatureReaderTests: XCTestCase {
         window.contentViewController = controller
         let list = controller.commitList
         let column = try XCTUnwrap(list.tableColumn(withIdentifier: .init("SignatureColumn")))
-        let history = SignatureHistory(controller: controller, window: window, list: list, column: column)
+        let history = SignatureHistory(repository: repository, controller: controller, window: window, list: list, column: column)
         addTeardownBlock { @MainActor in
             if !history.isClosed {
                 history.close()
@@ -561,7 +653,7 @@ final class CommitSignatureReaderTests: XCTestCase {
     private func historySplitView(containing view: NSView) -> NSSplitView? {
         var ancestor = view.superview
         while let current = ancestor {
-            if let split = current as? NSSplitView, split.autosaveName == "History" {
+            if let split = current as? NSSplitView {
                 return split
             }
             ancestor = current.superview

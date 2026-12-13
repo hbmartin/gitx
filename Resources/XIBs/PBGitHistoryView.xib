@@ -103,7 +103,7 @@
             <rect key="frame" x="0.0" y="0.0" width="955" height="434"/>
             <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
             <subviews>
-                <splitView focusRingType="none" autosaveName="History" translatesAutoresizingMaskIntoConstraints="NO" id="2" userLabel="History Content View">
+                <splitView focusRingType="none" translatesAutoresizingMaskIntoConstraints="NO" id="2" userLabel="History Content View">
                     <rect key="frame" x="0.0" y="0.0" width="955" height="404"/>
                     <subviews>
                         <customView fixedFrame="YES" id="309" userLabel="Commits Split View">
