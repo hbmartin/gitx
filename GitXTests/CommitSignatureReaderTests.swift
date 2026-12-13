@@ -92,8 +92,54 @@ final class CommitSignatureReaderTests: XCTestCase {
         wait(for: [anotherBatch], timeout: 1)
     }
 
+    func testClosedSessionAdmitsNoReads() {
+        let id = String(repeating: "c", count: 40)
+        var admitted = 0
+        let context = PBTaskExecutionContext(launchPath: "/usr/bin/true", arguments: [], environment: [:], workingDirectory: nil)
+        let session = HistoryCommitSignatures(context: {
+            admitted += 1
+            return context
+        }, read: SignatureReadSpy().read)
+
+        session.close()
+        session.select(id)
+        session.setVisible([id])
+        session.refresh()
+        // The session asks for a Git context in the same turn it admits a read.
+        XCTAssertEqual(admitted, 0, "A closed session admitted a signature read")
+        XCTAssertNil(session.result(for: id))
+    }
+
+    func testClosingHistoryBeforeDetailsLoadsAdmitsNoReads() throws {
+        let lateRead = expectation(description: "History read a signature after it closed")
+        lateRead.isInverted = true
+        let reads = SignatureReadSpy { _ in lateRead.fulfill() }
+        let history = try makeSignatureHistory(commitCount: 1, read: reads.read)
+        let session = try XCTUnwrap(history.presentation).session
+        // Details binds a turn after History loads, and asks for the selected commit's status.
+        history.controller.setDetailedView(NSMenuItem())
+        XCTAssertNil(session.detailsChanged, "Details bound in the turn History loaded")
+
+        history.close()
+        drainMainQueue()
+        XCTAssertNil(session.detailsChanged, "Signature details bound to History after it closed")
+        let id = String(repeating: "d", count: 40)
+        session.select(id)
+        session.setVisible([id])
+        wait(for: [lateRead], timeout: 1)
+        XCTAssertNil(session.result(for: id))
+    }
+
     func testSignatureColumnLoadsRowsRevealedWithoutScrolling() throws {
-        let history = try makeSignatureHistory(commitCount: 40, height: 760)
+        let lateRead = expectation(description: "History read signatures after it closed")
+        lateRead.isInverted = true
+        let closed = OSAllocatedUnfairLock(initialState: false)
+        let reads = SignatureReadSpy(forwardsToGit: true) { _ in
+            if closed.withLock({ $0 }) {
+                lateRead.fulfill()
+            }
+        }
+        let history = try makeSignatureHistory(commitCount: 40, height: 760, read: reads.read)
         let list = history.list
         let split = try XCTUnwrap(historySplitView(containing: list))
         XCTAssertTrue(waitForCondition { list.numberOfRows == 40 })
@@ -126,12 +172,16 @@ final class CommitSignatureReaderTests: XCTestCase {
         XCTAssertTrue(waitForCondition { status(row) == "Unsigned" }, "Row \(row) shows \(status(row) ?? "no cell")")
         try attachScreenshot(of: history.window, named: "History-Signature-Column-Rows-Revealed-By-Divider")
 
-        // A request queued by the last resize must not start reads after History closes.
-        let presentation = try XCTUnwrap((list.delegate as? HistoryTableInteractionCoordinator)?.signaturePresentation)
-        split.setPosition(320, ofDividerAt: 0)
+        // Scrolling to the end queues a request for rows with no status yet.
+        // History closes before that request runs, and starts no read for them.
+        let last = try XCTUnwrap(commits.last)
+        list.scrollRowToVisible(list.numberOfRows - 1)
         layOut()
-        presentation.closeSignaturePresentation()
-        XCTAssertFalse(waitForCondition(timeout: 1) { presentation.signatureResult(for: commits[0].sha) != nil })
+        XCTAssertNil(history.presentation?.signatureResult(for: last.sha), "The last row already had its status")
+        closed.withLock { $0 = true }
+        history.close()
+        drainMainQueue()
+        wait(for: [lateRead], timeout: 1)
     }
 
     func testUnsignedCommitWithOlderGitInvocation() throws {
@@ -513,6 +563,13 @@ final class CommitSignatureReaderTests: XCTestCase {
     private func objectID(_ arguments: [String], in repository: URL, input: Data? = nil) throws -> String {
         try GitXTestGitFixture.run(arguments, in: repository, standardInput: input)
             .standardOutput.trimmingCharacters(in: .newlines)
+    }
+
+    /// Runs every block already queued on the main queue, in order.
+    private func drainMainQueue() {
+        let drained = expectation(description: "The main queue ran the blocks queued before this one")
+        DispatchQueue.main.async { drained.fulfill() }
+        wait(for: [drained], timeout: 5)
     }
 
     private func waitForCondition(timeout: TimeInterval = 5, _ condition: () -> Bool) -> Bool {

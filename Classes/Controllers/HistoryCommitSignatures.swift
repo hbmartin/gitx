@@ -17,6 +17,7 @@ final class HistoryCommitSignatures {
     private var active: DispatchWorkItem?
     private var cancellation: OSAllocatedUnfairLock<Bool>?
     private var generation: UInt = 0
+    private var isClosed = false
 
     var tableChanged: (@MainActor () -> Void)?
     var detailsChanged: (@MainActor () -> Void)?
@@ -63,7 +64,9 @@ final class HistoryCommitSignatures {
         load()
     }
 
+    /// Ends the session for good: it reads nothing more, whoever asks.
     func close() {
+        isClosed = true
         selected = nil
         visible = []
         tableChanged = nil
@@ -92,6 +95,10 @@ final class HistoryCommitSignatures {
         }
         let ids = Array(requested.prefix(CommitSignatureReader.batchLimit))
         guard !ids.isEmpty else { return }
+        guard !isClosed else {
+            Self.logger.debug("Refused signature reads for \(ids.count) commits after History closed")
+            return
+        }
         guard let context = context() else {
             for id in requested {
                 results[id] = CommitSignatureResult(status: .unavailable)
@@ -301,11 +308,13 @@ final class HistorySignatureColumn {
 
 @MainActor
 final class HistorySignatureDetails {
+    private static let logger = Logger(subsystem: "com.gitx.gitx", category: "HistoryCommitSignatures")
     private weak var historyController: PBGitHistoryController?
     private weak var signatureTable: HistorySignatureColumn?
     private var signatureObservations: [NSKeyValueObservation] = []
     private var signatureLabel: NSTextField?
     private var signatureSHA: String?
+    private var isClosed = false
 
     func accessory(containing accessory: NSView) -> NSView {
         let signatureLabel = NSTextField(wrappingLabelWithString: "")
@@ -321,13 +330,20 @@ final class HistorySignatureDetails {
         return accessoryStack
     }
 
+    /// History closes the signature presentation it owns. Details only lets go
+    /// of it, and stays closed: History can close before Details binds, because
+    /// the web view loads Details a turn after History sets up.
     func close() {
+        isClosed = true
         signatureObservations.removeAll()
-        signatureTable?.closeSignaturePresentation()
         signatureTable = nil
     }
 
     func bind(to history: PBGitHistoryController?) {
+        guard !isClosed else {
+            Self.logger.debug("Signature details did not bind because History already closed")
+            return
+        }
         guard signatureTable == nil, let history,
               let coordinator = history.commitList.delegate as? HistoryTableInteractionCoordinator
         else { return }

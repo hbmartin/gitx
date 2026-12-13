@@ -56,6 +56,14 @@ final class HistoryTableInteractionCoordinator: NSObject, NSTableViewDelegate, N
             .debug("History table columns are not saved during a UI-test launch")
     }
 
+    /// History closes the signature presentation it owns when its view closes,
+    /// whether or not Details has bound to it yet.
+    @objc func closeSignaturePresentation() {
+        Logger(subsystem: "com.gitx.gitx", category: "HistoryCommitSignatures")
+            .debug("History closed its signature presentation")
+        signaturePresentation.closeSignaturePresentation()
+    }
+
     func bindForgeSession(_ session: RepositoryForgeOverlaySession?) {
         if let forgeOverlayCoordinator {
             forgeOverlayCoordinator.bind(to: session)
