@@ -70,6 +70,7 @@ final nonisolated class RepositoryReflogService: @unchecked Sendable {
     private var mutationDepth = 0
     private var cancelled = false
     private var activeTask: PBTask?
+    private var referenceFormat: String?
 
     init(repository: PBGitRepository, context: PBTaskExecutionContext? = nil,
          contentRead: @escaping @Sendable (String, Int) -> Void = { _, _ in
@@ -143,6 +144,61 @@ final nonisolated class RepositoryReflogService: @unchecked Sendable {
         return value.trimmingCharacters(in: .newlines)
     }
 
+    /// Runs a query whose exit status 1 means "no", such as `reflog exists`
+    /// or `rev-parse --verify --quiet`; any other failure still throws.
+    private func succeeds(_ arguments: [String]) throws -> Bool {
+        do {
+            _ = try data(arguments)
+            return true
+        } catch let error as NSError where error.domain == PBTaskErrorDomain
+            && error.code == Int(PBTaskErrorCode.nonZeroExitCodeError.rawValue)
+            && (error.userInfo[PBTaskTerminationStatusKey] as? NSNumber)?.intValue == 1
+        {
+            return false
+        }
+    }
+
+    /// Reftable keeps reflogs and root refs such as ORIG_HEAD, CHERRY_PICK_HEAD
+    /// and REVERT_HEAD in its table stack instead of `logs/` and loose files.
+    /// A Git too old to know `--show-ref-format` echoes the option back, which
+    /// reads as the files backend; such a Git cannot use reftable anyway.
+    private func usesReftable() throws -> Bool {
+        lock.lock()
+        let cached = referenceFormat
+        lock.unlock()
+        if let cached {
+            return cached == "reftable"
+        }
+        let format = try text(["rev-parse", "--show-ref-format"])
+        lock.lock()
+        referenceFormat = format
+        lock.unlock()
+        Self.logger.debug("Reflog reference backend format=\(format, privacy: .public)")
+        return format == "reftable"
+    }
+
+    /// The table stack whose `tables.list` changes with every reference update.
+    /// Linked worktrees keep HEAD and other per-worktree refs in their own stack.
+    private func reftableStackPath(perWorktree: Bool) throws -> String {
+        let directory = try text(perWorktree ? ["rev-parse", "--absolute-git-dir"]
+            : ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        return (directory as NSString).appendingPathComponent("reftable/tables.list")
+    }
+
+    /// The file whose identity proves a reference's reflog did not change while
+    /// it was read, or nil when the reference keeps no reflog. For reftable this
+    /// is the whole stack, so any reference update in it counts as a change.
+    private func reflogEvidencePath(for reference: String) throws -> String? {
+        guard try usesReftable() else {
+            return try text(["rev-parse", "--path-format=absolute", "--git-path", "logs/" + reference])
+        }
+        guard try succeeds(["reflog", "exists", reference]) else {
+            Self.logger.debug("Reftable reflog absent reference=\(reference == "HEAD" ? "HEAD" : "branch", privacy: .public)")
+            return nil
+        }
+        return try reftableStackPath(perWorktree: reference == "HEAD")
+    }
+
     func referenceChoices() throws -> [RepositoryReflogReference] {
         try data(["for-each-ref", "--format=%(refname)", "refs/heads/"])
             .split(separator: 10).map { RepositoryReflogReference(rawName: Data($0)) }
@@ -160,12 +216,12 @@ final nonisolated class RepositoryReflogService: @unchecked Sendable {
         guard offset >= 0, validReference else {
             throw RepositoryReflogError.unavailable("Choose a current local branch or this checkout’s HEAD reflog.")
         }
-        let logPath = try text(["rev-parse", "--path-format=absolute", "--git-path", "logs/" + reference])
-        let before = try fingerprintIfPresent(logPath)
+        let logPath = try reflogEvidencePath(for: reference)
+        let before = try logPath.flatMap { try fingerprintIfPresent($0) }
         if offset > 0, before != expectedFingerprint {
             throw RepositoryReflogError.changed
         }
-        guard before != nil else { return RepositoryReflogPage(entries: [], hasMore: false, fingerprint: nil) }
+        guard let logPath, before != nil else { return RepositoryReflogPage(entries: [], hasMore: false, fingerprint: nil) }
         let bytes = try data(["reflog", "show", "--no-show-signature", "--date=iso-strict",
                               "--format=%H%x00%gD%x00%gs%x00%gn%x00%ge%x00%s%x00", "--max-count=201",
                               "--skip=\(offset)", reference, "--"])
@@ -263,7 +319,10 @@ final nonisolated class RepositoryReflogService: @unchecked Sendable {
         let bare = try text(["rev-parse", "--is-bare-repository"]) == "true"
         let gitDirectory = try text(["rev-parse", "--absolute-git-dir"])
         let operationPaths = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer", "BISECT_LOG"]
-        let inProgress = operationPaths.contains { FileManager.default.fileExists(atPath: gitDirectory + "/" + $0) }
+        var inProgress = operationPaths.contains { FileManager.default.fileExists(atPath: gitDirectory + "/" + $0) }
+        if !inProgress, try usesReftable() {
+            inProgress = try ["CHERRY_PICK_HEAD", "REVERT_HEAD"].contains { try succeeds(["rev-parse", "--verify", "--quiet", $0]) }
+        }
         let head = try text(["rev-parse", "--verify", "HEAD"])
         if let reason = ReflogRecoveryPolicy.blocker(isBare: bare, operationInProgress: inProgress, hasHead: ReflogParser.isObjectID(head), targetAvailable: true, previewComplete: true) {
             throw RepositoryReflogError.unavailable(reason)
@@ -454,7 +513,13 @@ final nonisolated class RepositoryReflogService: @unchecked Sendable {
     }
 
     private func originalHeadEvidence() throws -> String? {
-        let path = try text(["rev-parse", "--path-format=absolute", "--git-path", "ORIG_HEAD"])
+        let path: String
+        if try usesReftable() {
+            guard try succeeds(["rev-parse", "--verify", "--quiet", "ORIG_HEAD"]) else { return nil }
+            path = try reftableStackPath(perWorktree: true)
+        } else {
+            path = try text(["rev-parse", "--path-format=absolute", "--git-path", "ORIG_HEAD"])
+        }
         guard let before = try fingerprintIfPresent(path, evidenceName: "ORIG_HEAD evidence") else { return nil }
         let original = try text(["rev-parse", "--verify", "ORIG_HEAD^{commit}"])
         guard ReflogParser.isObjectID(original) else { throw ReflogReadError.invalidRecord }
@@ -463,8 +528,7 @@ final nonisolated class RepositoryReflogService: @unchecked Sendable {
     }
 
     private func headPredecessorEvidence() throws -> String? {
-        let path = try text(["rev-parse", "--path-format=absolute", "--git-path", "logs/HEAD"])
-        guard let before = try fingerprintIfPresent(path) else { return nil }
+        guard let path = try reflogEvidencePath(for: "HEAD"), let before = try fingerprintIfPresent(path) else { return nil }
         // Git can recover the old value from a single retained reflog record.
         // A present but unreadable or invalid log must not masquerade as absent.
         let predecessor = try text(["rev-parse", "--verify", "HEAD@{1}^{commit}"])

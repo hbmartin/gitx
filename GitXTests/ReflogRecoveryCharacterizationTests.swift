@@ -143,10 +143,17 @@ final nonisolated class ReflogResetExecutionGate: Sendable {
 final class ReflogGitFixture {
     let url: URL
 
-    init() throws {
+    /// `refFormat` selects Git's reference backend, such as "reftable"; nil
+    /// keeps the test Git's default (the files backend).
+    init(refFormat: String? = nil) throws {
         url = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXReflog-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        try git(["init", "--quiet", "--initial-branch=main"])
+        do {
+            try git(["init", "--quiet", "--initial-branch=main"] + (refFormat.map { ["--ref-format=\($0)"] } ?? []))
+        } catch {
+            remove()
+            throw error
+        }
         try git(["config", "user.name", "Reflog Tests"])
         try git(["config", "user.email", "reflog@example.invalid"])
         try write("tracked.txt", "initial\n")

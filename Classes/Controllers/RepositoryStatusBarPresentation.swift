@@ -219,9 +219,20 @@ enum RepositoryPorcelainStatusParser {
 }
 
 enum RepositoryGitOperationDetector {
-    static func detect(gitDirectory: URL, fileExists: (String) -> Bool) -> RepositoryGitOperation? {
+    /// `refExists` resolves a root ref such as CHERRY_PICK_HEAD. It is asked only
+    /// in reftable repositories, which keep those refs in their table stack;
+    /// MERGE_HEAD and the rebase, sequencer and bisect state stay files there.
+    static func detect(
+        gitDirectory: URL,
+        fileExists: (String) -> Bool,
+        refExists: (String) -> Bool = { _ in false }
+    ) -> RepositoryGitOperation? {
         func exists(_ component: String) -> Bool {
             fileExists(gitDirectory.appendingPathComponent(component).path)
+        }
+        let reftable = exists("reftable")
+        func rootRefExists(_ name: String) -> Bool {
+            exists(name) || (reftable && refExists(name))
         }
         if exists("rebase-merge") {
             return .rebase
@@ -232,10 +243,10 @@ enum RepositoryGitOperationDetector {
         if exists("MERGE_HEAD") {
             return .merge
         }
-        if exists("CHERRY_PICK_HEAD") {
+        if rootRefExists("CHERRY_PICK_HEAD") {
             return .cherryPick
         }
-        if exists("REVERT_HEAD") {
+        if rootRefExists("REVERT_HEAD") {
             return .revert
         }
         if exists("BISECT_LOG") {
