@@ -91,7 +91,8 @@ class ScriptEntrypointTests(unittest.TestCase):
         self.environment["GITX_DEVELOPER_DIR"] = str(self.developer_directory)
         # Each fixture owns its storage and resource admission.
         for key in ("GITX_RESOURCE_LEASES", "GITX_SESSION_ID", "GITX_GUARDED_ENTRY",
-                    "GITX_RESOURCE_WAIT_SECONDS", "GITX_VERIFICATION_CACHE_ROOT"):
+                    "GITX_RESOURCE_WAIT_SECONDS", "GITX_VERIFICATION_CACHE_ROOT", "GITX_LOCAL_SIGNING_IDENTITY",
+                    "GITX_LOCAL_SIGNING_TEAM"):
             self.environment.pop(key, None)
         self.environment["GITX_DERIVED_DATA"] = str(self.root / "build/DerivedData")
         self.environment["GITX_SWIFTPM_BUILD_ROOT"] = str(self.root / "build/SwiftPM")
@@ -1910,6 +1911,7 @@ fi
         for run_id, command, expected in (
             ("smoke-signing", "smoke", "disabled"),
             ("build-signing", "build", "ad-hoc"),
+            ("build-tests-signing", "build-tests", "ad-hoc"),
             ("archive-signing", "archive", "project"),
         ):
             subprocess.run(
@@ -1920,6 +1922,63 @@ fi
                 env=self.environment,
             )
             self.assertEqual(self.receipt(run_id)["invocation"]["signingMode"], expected)
+
+    def test_local_signing_identity_signs_managed_local_builds_and_test_hosts(self) -> None:
+        script = self.install_script("xcodebuild.sh")
+        captured = self.install_mock_xcodebuild(self.root / "Products")
+        environment = self.environment | {"GITX_LOCAL_SIGNING_IDENTITY": "Apple Development",
+                                          "GITX_LOCAL_SIGNING_TEAM": "ABCDE12345"}
+
+        for run_id, command in (
+            ("identity-build", ["build"]),
+            ("identity-build-tests", ["build-tests"]),
+            ("identity-correctness", ["test", "correctness", "-only-testing:GitXTests/GitXInteropContractTests"]),
+        ):
+            result = subprocess.run([script, "--run-id", run_id, *command], check=True,
+                                    capture_output=True, text=True, env=environment)
+            self.assertIn("Signing local products with GITX_LOCAL_SIGNING_IDENTITY.", result.stderr)
+            self.assertEqual(self.receipt(run_id)["invocation"]["signingMode"], "local-identity")
+
+        signed = [value.splitlines() for value in captured.read_text().split("__INVOCATION__")
+                  if any(f"\n{action}\n" in value for action in ("build", "build-for-testing", "test-without-building"))]
+        self.assertGreaterEqual(len(signed), 5)
+        for arguments in signed:
+            self.assertIn("CODE_SIGN_IDENTITY=Apple Development", arguments)
+            self.assertIn("CODE_SIGN_STYLE=Manual", arguments)
+            self.assertIn("DEVELOPMENT_TEAM=ABCDE12345", arguments)
+            self.assertNotIn("CODE_SIGN_IDENTITY=-", arguments)
+        self.assertTrue(all("ENABLE_HARDENED_RUNTIME=NO" in arguments for arguments in signed if "build" not in arguments))
+
+    def test_local_signing_identity_needs_a_team_before_anything_runs(self) -> None:
+        script = self.install_script("xcodebuild.sh")
+        captured = self.install_mock_xcodebuild(self.root / "Products")
+
+        for run_id, team in (("identity-without-team", None), ("identity-malformed-team", "not a team")):
+            environment = self.environment | {"GITX_LOCAL_SIGNING_IDENTITY": "Apple Development"}
+            if team is not None:
+                environment["GITX_LOCAL_SIGNING_TEAM"] = team
+            result = subprocess.run([script, "--run-id", run_id, "build"], check=False,
+                                    capture_output=True, text=True, env=environment)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("GITX_LOCAL_SIGNING_IDENTITY also needs GITX_LOCAL_SIGNING_TEAM", result.stderr)
+            self.assertFalse((self.root / "artifacts" / "verification" / run_id).exists())
+        self.assertNotIn("\nbuild\n", captured.read_text() if captured.exists() else "")
+
+    def test_local_signing_identity_leaves_archives_analysis_and_raw_signing_alone(self) -> None:
+        script = self.install_script("xcodebuild.sh")
+        captured = self.install_mock_xcodebuild(self.root / "Products")
+        environment = self.environment | {"GITX_LOCAL_SIGNING_IDENTITY": "Apple Development"}
+
+        for run_id, command, expected in (
+            ("identity-archive", ["archive"], "project"),
+            ("identity-smoke", ["smoke"], "disabled"),
+            ("identity-raw", ["raw", "--", "build", "CODE_SIGN_IDENTITY=-"], "ad-hoc"),
+        ):
+            subprocess.run([script, "--raw", "--run-id", run_id, *command], check=True,
+                           capture_output=True, text=True, env=environment)
+            self.assertEqual(self.receipt(run_id)["invocation"]["signingMode"], expected)
+        self.assertNotIn("Apple Development", captured.read_text())
+        self.assertNotIn("CODE_SIGN_STYLE=Manual", captured.read_text())
 
     def test_xcodebuild_wrapper_never_copies_secrets_into_the_receipt_preset(self) -> None:
         script = self.install_script("xcodebuild.sh")
