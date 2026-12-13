@@ -128,7 +128,7 @@ final class CommitSignatureReaderTests: XCTestCase {
         let started = expectation(description: "History started its first signature batch")
         let anotherBatch = expectation(description: "History started another signature batch")
         anotherBatch.isInverted = true
-        let reads = SignatureReadSpy(holdsFirstRead: true) { call in
+        let reads = SignatureReadSpy(holdRead: 1) { call in
             (call == 1 ? started : anotherBatch).fulfill()
         }
         addTeardownBlock { reads.releaseHeldRead() }
@@ -140,7 +140,7 @@ final class CommitSignatureReaderTests: XCTestCase {
         history.column.isHidden = false
         wait(for: [started], timeout: 5)
         history.column.isHidden = true
-        XCTAssertTrue(reads.heldReadCancelled, "Hiding the Signature column left its reads running")
+        XCTAssertEqual(reads.heldReadCancellation, true, "Hiding the Signature column left its reads running")
 
         // The cancelled batch's result is dropped, so no batch follows it.
         reads.releaseHeldRead()
@@ -149,7 +149,7 @@ final class CommitSignatureReaderTests: XCTestCase {
 
     func testHidingSignatureColumnKeepsSelectedDetailsRead() throws {
         let started = expectation(description: "History started the selected commit’s signature read")
-        let reads = SignatureReadSpy(holdsFirstRead: true) { _ in started.fulfill() }
+        let reads = SignatureReadSpy(holdRead: 1) { _ in started.fulfill() }
         addTeardownBlock { reads.releaseHeldRead() }
         let history = try makeSignatureHistory(commitCount: 1, read: reads.read)
         history.controller.setTreeView(NSMenuItem())
@@ -163,12 +163,36 @@ final class CommitSignatureReaderTests: XCTestCase {
         history.column.isHidden = false
         drainMainQueue()
         history.column.isHidden = true
-        XCTAssertFalse(reads.heldReadCancelled, "Details still needs the selected commit’s signature")
+        XCTAssertEqual(reads.heldReadCancellation, false, "Details still needs the selected commit’s signature")
 
         reads.releaseHeldRead()
         XCTAssertTrue(waitForCondition {
             history.presentation?.signatureResult(for: commit.sha)?.status == .unavailable
         })
+    }
+
+    func testHidingSignatureColumnCancelsTableReadWithCachedDetails() {
+        let detailsID = String(repeating: "a", count: 40)
+        let tableID = String(repeating: "b", count: 40)
+        let tableStarted = expectation(description: "History started a read for the uncached table row")
+        let reads = SignatureReadSpy(holdRead: 2) { call in
+            if call == 2 {
+                tableStarted.fulfill()
+            }
+        }
+        defer { reads.releaseHeldRead() }
+        let context = PBTaskExecutionContext(launchPath: "/usr/bin/true", arguments: [], environment: [:], workingDirectory: nil)
+        let session = HistoryCommitSignatures(context: { context }, read: reads.read)
+
+        session.select(detailsID)
+        XCTAssertTrue(waitForCondition { session.result(for: detailsID) != nil })
+        session.setVisible([detailsID, tableID])
+        wait(for: [tableStarted], timeout: 5)
+
+        session.setVisible([])
+        XCTAssertEqual(reads.heldReadCancellation, true, "The active batch serves only the hidden table")
+        XCTAssertNil(session.result(for: tableID))
+        XCTAssertNotNil(session.result(for: detailsID))
     }
 
     func testClosedSessionAdmitsNoReads() {
@@ -494,21 +518,21 @@ final class CommitSignatureReaderTests: XCTestCase {
         private let heldReadWasCancelled = OSAllocatedUnfairLock(initialState: false)
         private let heldReadAsked = DispatchSemaphore(value: 0)
         private let heldReadAnswered = DispatchSemaphore(value: 0)
-        private let holdsFirstRead: Bool
+        private let holdRead: Int?
         private let forwardsToGit: Bool
         private let started: @Sendable (Int) -> Void
 
-        init(holdsFirstRead: Bool = false, forwardsToGit: Bool = false, started: @escaping @Sendable (Int) -> Void = { _ in }) {
-            self.holdsFirstRead = holdsFirstRead
+        init(holdRead: Int? = nil, forwardsToGit: Bool = false, started: @escaping @Sendable (Int) -> Void = { _ in }) {
+            self.holdRead = holdRead
             self.forwardsToGit = forwardsToGit
             self.started = started
         }
 
         /// Whether History has cancelled the read the spy is holding. The held read
         /// answers on its own thread while the caller waits, so no main-queue work runs.
-        var heldReadCancelled: Bool {
+        var heldReadCancellation: Bool? {
             heldReadAsked.signal()
-            guard heldReadAnswered.wait(timeout: .now() + 5) == .success else { return false }
+            guard heldReadAnswered.wait(timeout: .now() + 5) == .success else { return nil }
             return heldReadWasCancelled.withLock { $0 }
         }
 
@@ -523,7 +547,7 @@ final class CommitSignatureReaderTests: XCTestCase {
                     count += 1
                     return count
                 }
-                let holds = holdsFirstRead && call == 1
+                let holds = holdRead == call
                 started(call)
                 while holds, heldReadAsked.wait(timeout: .now() + 10) == .success, !heldReadReleased.withLock({ $0 }) {
                     let wasCancelled = cancelled()

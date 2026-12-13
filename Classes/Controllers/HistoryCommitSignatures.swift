@@ -38,8 +38,12 @@ final class HistoryCommitSignatures {
         let next = ids.filter(CommitSignatureReader.isObjectID)
         guard visible != next else { return }
         visible = next
-        if selected == nil, visible.isEmpty {
-            cancelWork()
+        if visible.isEmpty, active != nil {
+            let detailsNeedsResult = selected.map { results[$0] == nil } ?? false
+            if !detailsNeedsResult {
+                Self.logger.debug("Cancelling signature batch because the remaining Details demand is satisfied")
+                cancelWork()
+            }
         }
         load()
     }
@@ -228,7 +232,7 @@ final class HistorySignatureColumn {
             scheduleVisibleSignatures()
             return
         }
-        Self.logger.debug("Signature column hidden; cancelling reads for visible rows")
+        Self.logger.debug("Signature column hidden; removing demand for visible rows")
         session.setVisible([])
     }
 
