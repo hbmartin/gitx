@@ -1,5 +1,6 @@
 import AppKit
 @testable import GitX
+import os
 import XCTest
 
 @MainActor
@@ -66,6 +67,29 @@ final class CommitSignatureReaderTests: XCTestCase {
         XCTAssertTrue(history.column.isHidden)
         history.column.isHidden = false
         XCTAssertNil(defaults.object(forKey: Self.commitViewColumnsKey))
+    }
+
+    func testHidingSignatureColumnCancelsReadsImmediately() throws {
+        let started = expectation(description: "History started its first signature batch")
+        let anotherBatch = expectation(description: "History started another signature batch")
+        anotherBatch.isInverted = true
+        let reads = SignatureReadSpy(holdsFirstRead: true) { call in
+            (call == 1 ? started : anotherBatch).fulfill()
+        }
+        addTeardownBlock { reads.releaseHeldRead() }
+        let history = try makeSignatureHistory(commitCount: 40, height: 760, read: reads.read)
+        // On the Tree tab, Details asks for no status, so only the column's rows do.
+        history.controller.setTreeView(NSMenuItem())
+        XCTAssertTrue(waitForCondition { history.list.numberOfRows == 40 })
+
+        history.column.isHidden = false
+        wait(for: [started], timeout: 5)
+        history.column.isHidden = true
+        XCTAssertTrue(reads.heldReadCancelled, "Hiding the Signature column left its reads running")
+
+        // The cancelled batch's result is dropped, so no batch follows it.
+        reads.releaseHeldRead()
+        wait(for: [anotherBatch], timeout: 1)
     }
 
     func testSignatureColumnLoadsRowsRevealedWithoutScrolling() throws {
@@ -320,6 +344,11 @@ final class CommitSignatureReaderTests: XCTestCase {
             self.column = column
         }
 
+        /// History's signature presentation, which owns the session its reads go through.
+        var presentation: HistorySignatureColumn? {
+            (list.delegate as? HistoryTableInteractionCoordinator)?.signaturePresentation
+        }
+
         /// Closes History the way its window does. Teardown then skips its own close.
         func close() {
             isClosed = true
@@ -327,12 +356,68 @@ final class CommitSignatureReaderTests: XCTestCase {
         }
     }
 
+    /// Stands in for History's signature reader. It reports each read it starts,
+    /// and can forward reads to Git or hold its first read until released.
+    private final class SignatureReadSpy: Sendable {
+        private let calls = OSAllocatedUnfairLock(initialState: 0)
+        // The held read answers each question about its cancellation until released.
+        private let heldReadReleased = OSAllocatedUnfairLock(initialState: false)
+        private let heldReadWasCancelled = OSAllocatedUnfairLock(initialState: false)
+        private let heldReadAsked = DispatchSemaphore(value: 0)
+        private let heldReadAnswered = DispatchSemaphore(value: 0)
+        private let holdsFirstRead: Bool
+        private let forwardsToGit: Bool
+        private let started: @Sendable (Int) -> Void
+
+        init(holdsFirstRead: Bool = false, forwardsToGit: Bool = false, started: @escaping @Sendable (Int) -> Void = { _ in }) {
+            self.holdsFirstRead = holdsFirstRead
+            self.forwardsToGit = forwardsToGit
+            self.started = started
+        }
+
+        /// Whether History has cancelled the read the spy is holding. The held read
+        /// answers on its own thread while the caller waits, so no main-queue work runs.
+        var heldReadCancelled: Bool {
+            heldReadAsked.signal()
+            guard heldReadAnswered.wait(timeout: .now() + 5) == .success else { return false }
+            return heldReadWasCancelled.withLock { $0 }
+        }
+
+        func releaseHeldRead() {
+            heldReadReleased.withLock { $0 = true }
+            heldReadAsked.signal()
+        }
+
+        var read: HistoryCommitSignatures.Read {
+            { [self] context, ids, cancelled in
+                let call = calls.withLock { count in
+                    count += 1
+                    return count
+                }
+                let holds = holdsFirstRead && call == 1
+                started(call)
+                while holds, heldReadAsked.wait(timeout: .now() + 10) == .success, !heldReadReleased.withLock({ $0 }) {
+                    let wasCancelled = cancelled()
+                    heldReadWasCancelled.withLock { $0 = wasCancelled }
+                    heldReadAnswered.signal()
+                }
+                if forwardsToGit, !holds {
+                    return CommitSignatureReader(context: context).read(ids, cancelled: cancelled)
+                }
+                return Dictionary(uniqueKeysWithValues: ids.map { ($0, CommitSignatureResult(status: .unavailable)) })
+            }
+        }
+    }
+
     private static let commitViewColumnsKey = "NSTableView Columns v3 CommitView"
 
     /// Opens History in an isolated window from the nib's own column layout.
     /// AppKit saves table columns, split positions and the detail tab to the
-    /// standard defaults, so teardown puts back what the user had.
-    private func makeSignatureHistory(commitCount: Int, height: CGFloat = 560) throws -> SignatureHistory {
+    /// standard defaults, so teardown puts back what the user had. A given `read`
+    /// replaces History's signature reader before any status is requested.
+    private func makeSignatureHistory(
+        commitCount: Int, height: CGFloat = 560, read: HistoryCommitSignatures.Read? = nil
+    ) throws -> SignatureHistory {
         let defaults = UserDefaults.standard
         let savedKeys = ["PBHistorySelectedDetailIndex", "NSSplitView Subview Frames History", Self.commitViewColumnsKey]
         let saved = savedKeys.map { ($0, defaults.object(forKey: $0) as? NSObject) }
@@ -366,6 +451,10 @@ final class CommitSignatureReaderTests: XCTestCase {
                 history.close()
             }
             window.close()
+        }
+        if let read {
+            // History queues its first status requests for a later turn.
+            try XCTUnwrap(history.presentation).session.read = read
         }
         return history
     }
