@@ -20,7 +20,6 @@
 #import "PBGitRepositoryWatcher.h"
 #import "PBQLTextView.h"
 #import "GLFileView.h"
-#import "NSSplitView+GitX.h"
 #import "PBGitRevisionRow.h"
 #import "PBGitRevisionCell.h"
 #import "PBGitStash.h"
@@ -100,7 +99,7 @@
 {
 	[super loadView];
 
-	[historySplitView pb_restoreAutosavedPositions];
+	[PBHistoryTableInteractionCoordinator configureSplitViewPersistence:historySplitView];
 
 	PBGitRepository *repository = self.repository;
 	stateCoordinator = [PBHistoryStateCoordinator new];

@@ -61,6 +61,28 @@ final class HistoryTableInteractionCoordinator: NSObject, NSTableViewDelegate, N
         logger.debug("Enabled History column autosave as \(autosaveName)")
     }
 
+    @objc(configureSplitViewPersistence:)
+    static func configureSplitViewPersistence(_ splitView: NSSplitView) {
+        configureSplitViewPersistence(
+            of: splitView, defaults: ApplicationComposition.shared.applicationPreferences.userDefaults
+        )
+    }
+
+    static func configureSplitViewPersistence(
+        of splitView: NSSplitView,
+        defaults: UserDefaults,
+        autosaveName: NSSplitView.AutosaveName = "History"
+    ) {
+        let logger = Logger(subsystem: "com.gitx.gitx", category: "HistoryTable")
+        guard defaults === UserDefaults.standard else {
+            logger.debug("Using the History nib’s divider position for an isolated preferences suite")
+            return
+        }
+        splitView.autosaveName = autosaveName
+        splitView.pb_restoreAutosavedPositions()
+        logger.debug("Enabled and restored History divider autosave as \(autosaveName)")
+    }
+
     /// History closes the signature presentation it owns when its view closes,
     /// whether or not Details has bound to it yet.
     @objc func closeSignaturePresentation() {

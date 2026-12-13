@@ -41,18 +41,29 @@ final class CommitSignatureReaderTests: XCTestCase {
         try attachScreenshot(of: window, named: "History-Signature-Column-And-Details")
     }
 
-    func testSignatureColumnIsHiddenByDefault() throws {
+    func testIsolatedHistoryUsesNibLayoutWithoutSavingViewState() throws {
         let defaults = UserDefaults.standard
-        let saved = defaults.object(forKey: Self.commitViewColumnsKey) as? NSObject
+        let savedColumns = defaults.object(forKey: Self.commitViewColumnsKey) as? NSObject
+        let savedDivider = defaults.object(forKey: Self.historyDividerKey) as? NSObject
         let history = try makeSignatureHistory(commitCount: 1)
+        let split = try XCTUnwrap(historySplitView(containing: history.list))
         XCTAssertTrue(history.column.isHidden, "The History nib shows the Signature column by default")
         XCTAssertEqual(history.list.tableColumn(withIdentifier: .init("DateColumn"))?.isHidden, false)
-        XCTAssertNil(history.list.autosaveName, "History attached the shared autosave name in an isolated fixture")
+        XCTAssertNil(history.list.autosaveName)
         XCTAssertFalse(history.list.autosaveTableColumns)
-        guard history.list.autosaveName == nil else { return }
+        XCTAssertNil(split.autosaveName)
+        guard history.list.autosaveName == nil, !history.list.autosaveTableColumns, split.autosaveName == nil else { return }
 
         history.column.isHidden = false
-        XCTAssertEqual(defaults.object(forKey: Self.commitViewColumnsKey) as? NSObject, saved)
+        let initialHeight = split.subviews[0].frame.height
+        split.setPosition(initialHeight + 30, ofDividerAt: 0)
+        XCTAssertNotEqual(split.subviews[0].frame.height, initialHeight)
+        history.close()
+        history.window.close()
+        drainMainQueue()
+
+        XCTAssertEqual(defaults.object(forKey: Self.commitViewColumnsKey) as? NSObject, savedColumns)
+        XCTAssertEqual(defaults.object(forKey: Self.historyDividerKey) as? NSObject, savedDivider)
     }
 
     func testOrdinaryHistoryRestoresSavedColumnLayout() throws {
@@ -103,10 +114,12 @@ final class CommitSignatureReaderTests: XCTestCase {
             UserDefaults.standard.removeObject(forKey: framesKey)
         }
 
-        split.autosaveName = autosaveName
         UserDefaults.standard.set(["0, 0, 500, 130, NO", "0, 131, 500, 270, NO"], forKey: framesKey)
-        split.pb_restoreAutosavedPositions()
+        HistoryTableInteractionCoordinator.configureSplitViewPersistence(
+            of: split, defaults: .standard, autosaveName: autosaveName
+        )
 
+        XCTAssertEqual(split.autosaveName, autosaveName)
         XCTAssertEqual(split.subviews[0].frame.height, 130, accuracy: 0.5)
         XCTAssertEqual(split.subviews[1].frame.height, 270, accuracy: 0.5)
     }
@@ -526,6 +539,7 @@ final class CommitSignatureReaderTests: XCTestCase {
     }
 
     private static let commitViewColumnsKey = "NSTableView Columns v3 CommitView"
+    private static let historyDividerKey = "NSSplitView Subview Frames History"
 
     /// Opens History with a temporary preferences suite. A given `read` replaces
     /// History's signature reader before any status is requested.
@@ -542,10 +556,6 @@ final class CommitSignatureReaderTests: XCTestCase {
             GitX.ApplicationComposition.setSharedComposition(original)
             preferences.removePersistentDomain(forName: suite)
         }
-
-        let splitKey = "NSSplitView Subview Frames History"
-        let savedSplit = UserDefaults.standard.object(forKey: splitKey) as? NSObject
-        addTeardownBlock { @MainActor in UserDefaults.standard.set(savedSplit, forKey: splitKey) }
 
         let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("SignatureHistory-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -581,7 +591,7 @@ final class CommitSignatureReaderTests: XCTestCase {
     private func historySplitView(containing view: NSView) -> NSSplitView? {
         var ancestor = view.superview
         while let current = ancestor {
-            if let split = current as? NSSplitView, split.autosaveName == "History" {
+            if let split = current as? NSSplitView {
                 return split
             }
             ancestor = current.superview
