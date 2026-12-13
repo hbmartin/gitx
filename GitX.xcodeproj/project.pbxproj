@@ -512,6 +512,7 @@
 		D0F31FE952CA4482B2A2A86D /* RepositoryReflogService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50FDFF2B9FAB4454A6D91166 /* RepositoryReflogService.swift */; };
 		77AC4A0AC633A29778C1E547 /* RepositoryLFSDownloadOperation.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB3D2A18613CB720CCB36E23 /* RepositoryLFSDownloadOperation.swift */; };
 		2121ECC761624F0383A1B36D /* ReflogServiceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F810AB2DBCE74FB9AEEFCB78 /* ReflogServiceTests.swift */; };
+		862161E1BEF54A378D346E4E /* RepositoryFormatCompatibilityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6BF225FB214947CF868254A4 /* RepositoryFormatCompatibilityTests.swift */; };
 		4C584BD1CCD5441E9FC66115 /* ReflogBrowserController.swift in Sources */ = {isa = PBXBuildFile; fileRef = F70CA399F3A642658072C91E /* ReflogBrowserController.swift */; };
 		5D8C48E3584A4A8980BC33AA /* ReflogBrowserTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 83CE4A252DCB425DB373A9E2 /* ReflogBrowserTests.swift */; };
 		C38599D0B4BF490F8D4C1F0E /* ReflogWorkflowUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70DB5064CACD43EEA1C89BAF /* ReflogWorkflowUITests.swift */; };
@@ -1309,6 +1310,7 @@
 		50FDFF2B9FAB4454A6D91166 /* RepositoryReflogService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RepositoryReflogService.swift; sourceTree = "<group>"; };
 		BB3D2A18613CB720CCB36E23 /* RepositoryLFSDownloadOperation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RepositoryLFSDownloadOperation.swift; sourceTree = "<group>"; };
 		F810AB2DBCE74FB9AEEFCB78 /* ReflogServiceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReflogServiceTests.swift; sourceTree = "<group>"; };
+		6BF225FB214947CF868254A4 /* RepositoryFormatCompatibilityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RepositoryFormatCompatibilityTests.swift; sourceTree = "<group>"; };
 		F70CA399F3A642658072C91E /* ReflogBrowserController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReflogBrowserController.swift; sourceTree = "<group>"; };
 		83CE4A252DCB425DB373A9E2 /* ReflogBrowserTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReflogBrowserTests.swift; sourceTree = "<group>"; };
 		70DB5064CACD43EEA1C89BAF /* ReflogWorkflowUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReflogWorkflowUITests.swift; sourceTree = "<group>"; };
@@ -2004,6 +2006,7 @@
 			children = (
 				83CE4A252DCB425DB373A9E2 /* ReflogBrowserTests.swift */,
 				F810AB2DBCE74FB9AEEFCB78 /* ReflogServiceTests.swift */,
+				6BF225FB214947CF868254A4 /* RepositoryFormatCompatibilityTests.swift */,
 				D64F65A8B879413CA83C3729 /* ReflogRecoveryCharacterizationTests.swift */,
 				C0DE60000000000000000003 /* GitXTests-Bridging-Header.h */,
 				C0DE91000000000000000003 /* PBQLOutlineViewCompatibility.h */,
@@ -2853,6 +2856,7 @@
 			files = (
 				5D8C48E3584A4A8980BC33AA /* ReflogBrowserTests.swift in Sources */,
 				2121ECC761624F0383A1B36D /* ReflogServiceTests.swift in Sources */,
+				862161E1BEF54A378D346E4E /* RepositoryFormatCompatibilityTests.swift in Sources */,
 				F7F05374F3D84792A303E64E /* ReflogRecoveryCharacterizationTests.swift in Sources */,
 				C0DE88000000000000000032 /* WorktreePresentationTests.swift in Sources */,
 				FBFB6B67DFBB4AF8B4916F5F /* WorktreeAppKitTests.swift in Sources */,
