@@ -109,15 +109,19 @@ final class GitBinaryDiscoveryPresenter: NSObject {
               let parent = windows().first(where: { $0.isVisible && $0.canBecomeKey && $0.attachedSheet == nil && $0.sheetParent == nil }) else { return }
         let alert = NSAlert()
         let requested = pending.preference.isEmpty ? NSLocalizedString("Automatic Git discovery", comment: "") : pending.preference
-        if let reason = pending.reason {
+        // Discovery refuses a switch only while another Git is selected.
+        if let reason = pending.reason, let selection = pending.selection {
             alert.messageText = NSLocalizedString("The selected Git can’t be used", comment: "Configured Git cannot operate on an open repository")
             alert.informativeText = String(format: NSLocalizedString("“%@” can’t replace the current Git. %@\n\n%@", comment: "Git switch refused for an open repository"),
                                            requested, reason,
-                                           pending.selection.map { "Still using \($0.path). Close the repository first, or choose a newer Git." } ?? "")
+                                           String(format: NSLocalizedString("Still using %@. Close the repository first, or choose a newer Git.",
+                                                                            comment: "The Git kept after a refused switch"), selection.path))
         } else {
             alert.messageText = NSLocalizedString("Invalid git path", comment: "Configured Git executable is invalid")
             alert.informativeText = String(format: NSLocalizedString("The configured Git executable “%@” could not be validated. %@", comment: "Git discovery fallback"), requested,
-                                           pending.selection.map { "Using \($0.path) instead." } ?? "No usable Git executable was found.")
+                                           pending.selection.map {
+                                               String(format: NSLocalizedString("Using %@ instead.", comment: "The Git used in place of an invalid one"), $0.path)
+                                           } ?? NSLocalizedString("No usable Git executable was found.", comment: "Git discovery found nothing"))
         }
         alert.addButton(withTitle: NSLocalizedString("OK", comment: ""))
         let presentation = Presentation(warning: pending, alert: alert)

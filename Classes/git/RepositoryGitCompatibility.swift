@@ -27,6 +27,12 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
     // MARK: Probing
 
     static func probe(gitPath: String, gitDirectory: URL) -> String? {
+        // A repository deleted while open leaves nothing for any Git to
+        // operate on, so it must not hold back every switch.
+        guard FileManager.default.fileExists(atPath: gitDirectory.path) else {
+            logger.notice("Skipping the compatibility probe of a git directory that no longer exists")
+            return nil
+        }
         // Repository setup reads the format extensions, so any command that
         // needs a repository fails in one that this Git does not understand.
         let task = PBTask(launchPath: gitPath, arguments: ["rev-parse", "--git-dir"], inDirectory: gitDirectory.path)

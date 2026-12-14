@@ -602,13 +602,14 @@ final class RepositoryForgeCoordinator: NSObject {
     /// fixed marker, so the file revisions above never see a branch switch.
     private static func headRevision(for repository: PBGitRepository) -> String {
         guard let head = try? repository.gtRepo?.lookUpReference(withName: "HEAD") else {
-            headLogger.debug("Forge remote cache could not read HEAD")
+            headLogger.notice("Forge remote cache could not read HEAD")
             return "HEAD->unavailable"
         }
         if head.referenceType == .symbolic, let target = git_reference_symbolic_target(head.git_reference()) {
             return "HEAD->" + String(cString: target)
         }
-        return "HEAD->" + (head.targetOID?.sha ?? "unavailable")
+        guard let objectID = head.targetOID?.sha else { return "HEAD->unavailable" }
+        return "HEAD->" + objectID
     }
 
     private static func remoteConfigurationDependencies(for repository: PBGitRepository) -> [String] {

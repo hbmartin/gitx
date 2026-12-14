@@ -640,7 +640,7 @@ final class RepositoryLocalStatusLoader: NSObject {
         task.timeout = 10
         task.additionalEnvironment = ["GIT_OPTIONAL_LOCKS": "0"]
         self.task = task
-        logger.debug("Loading local repository status generation=\(requestedGeneration, privacy: .public)")
+        logger.info("Loading local repository status generation=\(requestedGeneration, privacy: .public)")
         task.perform(on: .main) { [weak self] data, error in
             // swift6-safety-justification: PBTask's `.main` completion queue guarantees synchronous MainActor execution.
             MainActor.assumeIsolated {
@@ -654,7 +654,7 @@ final class RepositoryLocalStatusLoader: NSObject {
                     self.update(.unavailable)
                     return
                 }
-                self.logger.debug(
+                self.logger.info(
                     "Loaded local repository status staged=\(snapshot.counts.staged, privacy: .public) unstaged=\(snapshot.counts.unstaged, privacy: .public) untracked=\(snapshot.counts.untracked, privacy: .public) conflicts=\(snapshot.counts.conflicts, privacy: .public)"
                 )
                 self.update(snapshot)

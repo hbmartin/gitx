@@ -208,6 +208,62 @@ final class ReftableReflogServiceTests: XCTestCase {
         XCTAssertFalse(page.hasMore)
     }
 
+    /// With no reflog of its own, `reflog show HEAD` lists the reflog of the
+    /// branch HEAD names. That is not a write between the existence check and
+    /// the read: HEAD keeps no reflog, so its page is empty.
+    func testHeadWithoutItsOwnReflogIsEmptyWhileItsBranchKeepsOne() throws {
+        let fixture = try makeFixture()
+        defer { fixture.remove() }
+        try fixture.git(["reflog", "drop", "HEAD"])
+        XCTAssertThrowsError(try fixture.git(["reflog", "exists", "HEAD"]))
+        XCTAssertFalse(try fixture.git(["reflog", "show", "--max-count=1", "--format=%H", "HEAD", "--"]).isEmpty)
+        let service = try RepositoryReflogService(repository: GitXTestGitRepository(url: fixture.url))
+
+        let page = try service.page()
+
+        XCTAssertEqual(page.entries, [])
+        XCTAssertNil(page.fingerprint)
+        XCTAssertFalse(page.hasMore)
+        XCTAssertFalse(try service.page(reference: "refs/heads/main").entries.isEmpty)
+    }
+
+    /// `reflog exists` said no, then the read found entries and the reflog
+    /// exists: it was written between the queries, so the page is refused
+    /// rather than reported as empty.
+    func testAReflogWrittenBetweenTheExistenceCheckAndTheReadIsAChange() throws {
+        let fixture = try makeFixture()
+        defer { fixture.remove() }
+        let repository = try GitXTestGitRepository(url: fixture.url)
+        let service = try RepositoryReflogService(repository: repository, context: firstExistenceCheckMissesContext(repository: repository, fixture: fixture))
+
+        XCTAssertThrowsError(try service.page()) { error in
+            guard case RepositoryReflogError.changed = error else { return XCTFail("Expected a changed-evidence refusal, got \(error)") }
+        }
+    }
+
+    /// Runs the real Git, except that the first `reflog exists` answers no,
+    /// as when the reflog is written just after Git checked for it.
+    private func firstExistenceCheckMissesContext(repository: PBGitRepository, fixture: ReflogGitFixture) throws -> GitX.PBTaskExecutionContext {
+        let original = try repository.task(withArguments: []).executionContext()
+        let wrapper = fixture.url.appendingPathComponent(".git/gitx-first-exists-misses")
+        let script = """
+        #!/bin/sh
+        for argument in "$@"; do
+            if [ "$argument" = "exists" ] && [ ! -e "$0.answered" ]; then
+                : > "$0.answered"
+                exit 1
+            fi
+        done
+        exec "$GITX_REAL_GIT" "$@"
+        """
+        try Data(script.utf8).write(to: wrapper)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: wrapper.path)
+        var environment = original.environment
+        environment["GITX_REAL_GIT"] = original.launchPath
+        return GitX.PBTaskExecutionContext(launchPath: wrapper.path, arguments: original.arguments,
+                                           environment: environment, workingDirectory: original.workingDirectory)
+    }
+
     /// Runs the real Git, except that a `reset` loses the ORIG_HEAD it wrote,
     /// as when Git moves HEAD but fails to record ORIG_HEAD. (Git 2.54 fails
     /// to write it anyway while a tag of that name exists.)
