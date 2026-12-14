@@ -1110,7 +1110,7 @@ final class GitDiscoveryPresentationTests: XCTestCase {
         XCTAssertTrue(text.hasPrefix("“/usr/local/bin/git” can’t replace the current Git. Git 2.39.5 can’t operate on the open repository “widgets”: "), text)
         XCTAssertTrue(text.contains("unknown repository extension found:"), text)
         XCTAssertTrue(text.contains("refstorage"), text)
-        XCTAssertTrue(text.hasSuffix("\n\nStill using /usr/bin/git. Close the repository first, or choose a newer Git."), text)
+        XCTAssertTrue(text.hasSuffix("\n\nStill using /usr/bin/git. Half Dark switches to it once the repository closes, or you can choose a newer Git."), text)
         alert.layout()
         try attachScreenshot(of: alert.window, named: "Git switch refused for an open reftable repository")
     }

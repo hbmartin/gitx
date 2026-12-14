@@ -192,6 +192,132 @@ final class RepositoryGitCompatibilityTests: XCTestCase {
         XCTAssertFalse(RepositoryGitCompatibility.trackedGitDirectories.contains(standardized(fixture.url.appendingPathComponent(".git"))))
     }
 
+    /// A switch checks the repositories open when it looks, then publishes
+    /// only if none opened since. One that opens in between is checked too.
+    func testARepositoryThatOpensWhileASwitchIsCheckedIsCheckedBeforeTheSwitch() throws {
+        let fixture = try RepositoryFormatFixture(objectFormat: "sha1", refFormat: "reftable")
+        defer { fixture.remove() }
+        let repository = try PBGitRepository(url: fixture.url)
+        defer { RepositoryGitCompatibility.repositoryDidClose(repository) {} }
+        let probe = Self.olderGitRefuses(fixture.url)
+        let real = RepositoryGitCompatibility.switchCompatibility(probe: probe)
+        let paused = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        let checks = Mutex(0)
+        let compatibility = GitSwitchCompatibility(check: { selection in
+            let verdict = real.check(selection)
+            if checks.withLock({ $0 += 1; return $0 }) == 1 {
+                paused.signal()
+                _ = resume.wait(timeout: .now() + 10)
+            }
+            return verdict
+        }, commit: real.commit)
+        let preference = Mutex<String?>("/old")
+        let refused = expectation(description: "The switch is refused once the opened repository is checked")
+        let discovery = GitBinaryDiscovery(preference: { preference.withLock { $0 } }, environment: [:],
+                                           output: { path, _ in ["/old": "git version 2.54.0", "/older": "git version 2.39.5"][path] },
+                                           locations: [], compatibility: compatibility,
+                                           notify: { selection, rejected, reason in
+                                               guard rejected == "/older" else { return }
+                                               XCTAssertEqual(selection?.path, "/old")
+                                               XCTAssertNotNil(reason)
+                                               refused.fulfill()
+                                           })
+        XCTAssertTrue(discovery.accept("/old"))
+        preference.withLock { $0 = "/older" }
+        discovery.start()
+        XCTAssertEqual(paused.wait(timeout: .now() + 5), .success, "The switch looked at the open repositories")
+
+        XCTAssertNil(RepositoryGitCompatibility.openError(for: repository, url: fixture.url, selection: { discovery.currentSelection }, probe: probe))
+        resume.signal()
+        wait(for: [refused], timeout: 5)
+
+        XCTAssertEqual(discovery.path, "/old")
+        XCTAssertEqual(checks.withLock { $0 }, 2)
+    }
+
+    /// An open probes the selected Git, then registers only if that Git is
+    /// still selected. One that a switch replaced meanwhile is probed anew.
+    func testAnOpenWhoseGitIsReplacedWhileProbingProbesTheNewGit() throws {
+        let fixture = try RepositoryFormatFixture(objectFormat: "sha1", refFormat: "reftable")
+        defer { fixture.remove() }
+        let repository = try PBGitRepository(url: fixture.url)
+        defer { RepositoryGitCompatibility.repositoryDidClose(repository) {} }
+        let published = DispatchSemaphore(value: 0)
+        let real = RepositoryGitCompatibility.switchCompatibility(probe: { _, _ in nil })
+        let compatibility = GitSwitchCompatibility(check: real.check, commit: { generation, publish in
+            let committed = real.commit(generation, publish)
+            published.signal()
+            return committed
+        })
+        let preference = Mutex<String?>("/old")
+        let discovery = GitBinaryDiscovery(preference: { preference.withLock { $0 } }, environment: [:],
+                                           output: { path, _ in ["/old": "git version 2.54.0", "/older": "git version 2.39.5"][path] },
+                                           locations: [], compatibility: compatibility)
+        XCTAssertTrue(discovery.accept("/old"))
+        let olderGitRefuses = Self.olderGitRefuses(fixture.url)
+        let probed = Mutex<[String]>([])
+        // The switch to /older starts and publishes while the open probes /old.
+        let probe: RepositoryGitCompatibility.Probe = { path, gitDirectory in
+            if probed.withLock({ $0.append(path); return $0.count }) == 1 {
+                preference.withLock { $0 = "/older" }
+                discovery.start()
+                _ = published.wait(timeout: .now() + 5)
+            }
+            return olderGitRefuses(path, gitDirectory)
+        }
+
+        let error = RepositoryGitCompatibility.openError(for: repository, url: fixture.url, selection: { discovery.currentSelection }, probe: probe)
+
+        XCTAssertEqual(discovery.path, "/older")
+        XCTAssertEqual(probed.withLock { $0 }, ["/old", "/older"])
+        XCTAssertEqual(error?.localizedDescription, "Half Dark can’t use the selected Git with “\(fixture.url.lastPathComponent)”")
+        XCTAssertFalse(RepositoryGitCompatibility.trackedGitDirectories.contains(standardized(fixture.url.appendingPathComponent(".git"))))
+    }
+
+    func testAnOpenGivesUpWhileTheSelectedGitKeepsChanging() throws {
+        let fixture = try RepositoryFormatFixture(objectFormat: "sha1", refFormat: "reftable")
+        defer { fixture.remove() }
+        let repository = try PBGitRepository(url: fixture.url)
+        defer { RepositoryGitCompatibility.repositoryDidClose(repository) {} }
+        let reads = Mutex(0)
+
+        let error = try XCTUnwrap(RepositoryGitCompatibility.openError(for: repository, url: fixture.url, selection: {
+            let read = reads.withLock { $0 += 1; return $0 }
+            return GitBinarySelection(path: "/git\(read)", version: "2.54.0")
+        }, probe: { _, _ in nil }))
+
+        XCTAssertTrue(error.localizedFailureReason?.hasSuffix("The selected Git changed while the repository opened. Open it again.") == true,
+                      error.localizedFailureReason ?? "")
+        XCTAssertEqual(reads.withLock { $0 }, 2 * RepositoryGitCompatibility.openAttempts + 1)
+        XCTAssertFalse(RepositoryGitCompatibility.trackedGitDirectories.contains(standardized(fixture.url.appendingPathComponent(".git"))))
+    }
+
+    /// Closing a tracked repository retries a switch it may have held back.
+    func testClosingATrackedRepositoryRetriesARefusedSwitch() throws {
+        let fixture = try RepositoryFormatFixture(objectFormat: "sha1", refFormat: "reftable")
+        defer { fixture.remove() }
+        let repository = try PBGitRepository(url: fixture.url)
+        XCTAssertNil(RepositoryGitCompatibility.openError(for: repository, url: fixture.url, selection: capableGit, probe: { _, _ in nil }))
+        var retries = 0
+
+        RepositoryGitCompatibility.repositoryDidClose(repository) { retries += 1 }
+        XCTAssertEqual(retries, 1)
+        RepositoryGitCompatibility.repositoryDidClose(repository) { retries += 1 }
+        XCTAssertEqual(retries, 1, "Only a repository that was tracked can have held a switch back")
+    }
+
+    /// Refuses the Git at "/older" in the working tree at `url`, as a Git
+    /// older than 2.45 would refuse a reftable repository, and accepts
+    /// everything else.
+    private nonisolated static func olderGitRefuses(_ url: URL) -> RepositoryGitCompatibility.Probe {
+        let refusedDirectory = url.appendingPathComponent(".git").standardizedFileURL.resolvingSymlinksInPath().path
+        return { path, gitDirectory in
+            path == "/older" && gitDirectory.standardizedFileURL.resolvingSymlinksInPath().path == refusedDirectory
+                ? "fatal: unknown repository extension found:\n\trefstorage" : nil
+        }
+    }
+
     func testRecoveryOpensSettingsOnlyForItsFirstOption() {
         let opened = Mutex(0)
         let attempter = RepositoryGitCompatibilityRecoveryAttempter { opened.withLock { $0 += 1 } }

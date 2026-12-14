@@ -21,8 +21,18 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
 
     private static let logger = Logger(subsystem: "com.gitx.gitx", category: "RepositoryGitCompatibility")
     /// Open repositories that use format extensions, by git directory path,
-    /// counted in case two documents share one.
-    private static let openRepositories = Mutex<[String: Int]>([:])
+    /// counted in case two documents share one. `generation` counts
+    /// registrations, so a switch of Git can tell whether one happened after
+    /// it looked. Lock order: this registry, then Git discovery's state.
+    private struct Registry {
+        var open: [String: Int] = [:]
+        var generation: UInt64 = 0
+    }
+
+    private static let registry = Mutex(Registry())
+    /// How many times an open probes again because the selected Git changed
+    /// while it was probing, before it gives up.
+    static let openAttempts = 3
 
     // MARK: Probing
 
@@ -90,46 +100,75 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
     /// `repositoryDidClose(_:)`, so a later switch of Git can be checked too.
     @objc(openErrorForRepository:url:)
     static func openError(for repository: PBGitRepository, url: URL) -> NSError? {
-        openError(for: repository, url: url, selection: GitBinaryDiscovery.shared.currentSelection, probe: probe)
+        openError(for: repository, url: url, selection: { GitBinaryDiscovery.shared.currentSelection }, probe: probe)
     }
 
     static func openError(for repository: PBGitRepository, url: URL, selection: GitBinarySelection?, probe: Probe) -> NSError? {
+        openError(for: repository, url: url, selection: { selection }, probe: probe)
+    }
+
+    /// `currentSelection` reads the selected Git. The probe runs outside the
+    /// registry's lock; the repository is then registered only if the
+    /// selection is still the one probed, read with the lock held, so that a
+    /// switch either sees this repository or is seen by it.
+    static func openError(for repository: PBGitRepository, url: URL, selection currentSelection: () -> GitBinarySelection?,
+                          probe: Probe) -> NSError?
+    {
         guard let gitRepository = repository.gtRepo, let gitDirectory = repository.gitURL(),
               usesFormatExtensions(gitRepository)
         else { return nil }
-        // Opening already refuses a missing Git before it gets here.
-        guard let selection else { return nil }
-        if let problem = probe(selection.path, gitDirectory) {
-            logger.error(
-                "Selected Git cannot operate on the repository version=\(selection.version, privacy: .public) problem=\(problem, privacy: .public)"
-            )
-            return openError(url: url, selection: selection, problem: problem)
+        for attempt in 1 ... openAttempts {
+            // Opening already refuses a missing Git before it gets here.
+            guard let selection = currentSelection() else { return nil }
+            if let problem = probe(selection.path, gitDirectory) {
+                logger.error(
+                    "Selected Git cannot operate on the repository version=\(selection.version, privacy: .public) problem=\(problem, privacy: .public)"
+                )
+                return openError(url: url, selection: selection, problem: problem)
+            }
+            let count = registry.withLock { registry -> Int? in
+                guard currentSelection() == selection else { return nil }
+                registry.open[key(gitDirectory), default: 0] += 1
+                registry.generation &+= 1
+                return registry.open.count
+            }
+            if let count {
+                logger.info("Selected Git can operate on a repository that uses format extensions; tracking \(count, privacy: .public)")
+                return nil
+            }
+            logger.notice("The selected Git changed while it was probed; probing again attempt=\(attempt, privacy: .public)")
         }
-        let count = openRepositories.withLock { open in
-            open[key(gitDirectory), default: 0] += 1
-            return open.count
-        }
-        logger.info("Selected Git can operate on a repository that uses format extensions; tracking \(count, privacy: .public)")
-        return nil
+        guard let selection = currentSelection() else { return nil }
+        logger.error("The selected Git kept changing while the repository opened")
+        return openError(url: url, selection: selection, problem: NSLocalizedString(
+            "The selected Git changed while the repository opened. Open it again.",
+            comment: "Why a repository was not opened while the selected Git kept changing"
+        ))
     }
 
     @objc(repositoryDidClose:)
     static func repositoryDidClose(_ repository: PBGitRepository?) {
+        repositoryDidClose(repository) { GitBinaryDiscovery.shared.retryRefusedSwitch() }
+    }
+
+    /// `retry` runs when a tracked repository stops being tracked: it may
+    /// have been what held back a switch of Git.
+    static func repositoryDidClose(_ repository: PBGitRepository?, retry: () -> Void) {
         guard let gitDirectory = repository?.gitURL() else { return }
-        let removed = openRepositories.withLock { open -> Bool in
+        let removed = registry.withLock { registry -> Bool in
             let path = key(gitDirectory)
-            guard let count = open[path] else { return false }
-            open[path] = count > 1 ? count - 1 : nil
+            guard let count = registry.open[path] else { return false }
+            registry.open[path] = count > 1 ? count - 1 : nil
             return true
         }
-        if removed {
-            logger.info("Stopped tracking a closed repository that uses format extensions")
-        }
+        guard removed else { return }
+        logger.info("Stopped tracking a closed repository that uses format extensions; retrying a refused switch of Git if any")
+        retry()
     }
 
     /// The git directories of open repositories that use format extensions.
     static var trackedGitDirectories: [URL] {
-        openRepositories.withLock { $0.keys.sorted().map { URL(fileURLWithPath: $0, isDirectory: true) } }
+        registry.withLock { $0.open.keys.sorted().map { URL(fileURLWithPath: $0, isDirectory: true) } }
     }
 
     // MARK: Switching Git
@@ -151,6 +190,27 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
             )
         }
         return nil
+    }
+
+    /// What Git discovery checks before switching Git: `probe` for every
+    /// open repository that uses format extensions, then publication only if
+    /// no repository registered since, with the registry locked so none can.
+    static func switchCompatibility(probe: @escaping Probe) -> GitSwitchCompatibility {
+        GitSwitchCompatibility(
+            check: { selection in
+                let (generation, gitDirectories) = registry.withLock { registry in
+                    (registry.generation, registry.open.keys.sorted().map { URL(fileURLWithPath: $0, isDirectory: true) })
+                }
+                return (switchProblem(for: selection, gitDirectories: gitDirectories, probe: probe), generation)
+            },
+            commit: { generation, publish in
+                registry.withLock { registry in
+                    guard registry.generation == generation else { return false }
+                    publish()
+                    return true
+                }
+            }
+        )
     }
 
     /// The working tree's folder name, or the git directory's for a bare repository.
