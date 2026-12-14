@@ -698,6 +698,12 @@ final class PBRepositoryWorktreeService: NSObject {
         guard !started, !state.isClosed else { return }
         started = true
         NotificationCenter.default.addObserver(self, selector: #selector(preferencesChanged(_:)), name: UserDefaults.didChangeNotification, object: nil)
+        // The Git in use can change while Settings does not: a switch held
+        // back by an open repository goes through once it closes, and a
+        // refused Settings path falls back to the active Git.
+        for name in [Notification.Name.PBGitBinaryDidChange, .PBGitBinaryPreferenceRefused] {
+            NotificationCenter.default.addObserver(self, selector: #selector(preferencesChanged(_:)), name: name, object: nil)
+        }
         NotificationCenter.default.addObserver(self, selector: #selector(repositoryChanged(_:)), name: Notification.Name("PBGitRepositoryModifiedNotification"), object: repository)
         checkVersion()
     }
@@ -2012,9 +2018,16 @@ final class PBRepositoryWorktreeService: NSObject {
         }
     }
 
-    private nonisolated static func selectedExecutable() -> String {
+    /// The Git named in Settings, else the one discovery selected. A Settings
+    /// path that discovery refused because an open repository cannot use it
+    /// is skipped too: GitX keeps running the active Git, and so do worktrees.
+    nonisolated static func selectedExecutable() -> String {
         if let configured = UserDefaults.standard.string(forKey: "gitExecutable"), !configured.isEmpty {
-            return configured
+            guard let refused = GitBinaryDiscovery.shared.refusedPreference,
+                  refused == GitOutputFormatting.normalizedExecutableCandidate(configured)
+            else { return configured }
+            NSLog("[Worktree] Settings names a Git refused for an open repository; using the active Git")
+            return PBGitBinary.path() ?? ""
         }
         return PBGitBinary.path() ?? ""
     }

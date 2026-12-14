@@ -243,15 +243,28 @@ nonisolated enum GitXTestGitCapabilities {
         throw XCTSkip(message)
     }
 
-    /// Nil when `git init` accepts the options, or else Git's refusal. Only a
-    /// refusal shows that the capability is missing. A scratch directory that
-    /// cannot be made, or a Git that cannot launch, times out or is killed, is
-    /// a setup failure, and is thrown so that the test fails.
+    /// Nil when `git init` accepts the options, or else Git's refusal. Only
+    /// Git refusing the option or the format shows that the capability is
+    /// missing. Anything else is a setup failure, and is thrown so that the
+    /// test fails: a scratch directory that cannot be made or written, or a
+    /// Git that cannot launch, times out or is killed.
     private static func probe(_ options: [String]) throws -> String? {
         let directory = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("GitXCapability-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return try probe(options, in: directory)
+    }
+
+    /// Whether Git's diagnostic is its own refusal of the option or the
+    /// format, as opposed to a failure such as an unwritable directory.
+    static func isMissingCapability(_ diagnostic: String) -> Bool {
+        ["unknown option `ref-format", "unknown option `object-format", "unknown ref storage format", "unknown hash algorithm"]
+            .contains { diagnostic.contains($0) }
+    }
+
+    /// Runs `git init` with `options` in the existing `directory`.
+    static func probe(_ options: [String], in directory: URL) throws -> String? {
         do {
             try GitXTestGitFixture.run(["init", "--quiet"] + options, in: directory)
             return nil
@@ -261,8 +274,13 @@ nonisolated enum GitXTestGitCapabilities {
                 NSLog("[GitXTests] Test Git could not probe init %@: %@", options.joined(separator: " "), String(describing: error))
                 throw error
             }
-            NSLog("[GitXTests] Test Git refused init %@: %@", options.joined(separator: " "), String(describing: error))
-            return String(describing: error)
+            let diagnostic = String(describing: error)
+            guard isMissingCapability(diagnostic) else {
+                NSLog("[GitXTests] Test Git failed init %@ for a reason other than the format: %@", options.joined(separator: " "), diagnostic)
+                throw error
+            }
+            NSLog("[GitXTests] Test Git refused init %@: %@", options.joined(separator: " "), diagnostic)
+            return diagnostic
         }
     }
 }
@@ -332,5 +350,44 @@ final class RepositoryFormatFixture {
     @discardableResult
     static func git(_ arguments: [String], in directory: URL) throws -> String {
         try GitXTestGitFixture.run(arguments, in: directory).standardOutput.trimmingCharacters(in: .newlines)
+    }
+}
+
+final class GitXTestGitCapabilitiesTests: XCTestCase {
+    /// A Git that cannot write its repository has not shown that it lacks a
+    /// format, so the probe fails instead of letting the tests skip.
+    func testInitThatFailsForAnotherReasonIsASetupFailure() throws {
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXCapabilityUnwritable-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        for options in [["--ref-format=reftable"], ["--object-format=sha256"]] {
+            XCTAssertThrowsError(try GitXTestGitCapabilities.probe(options, in: directory), "\(options)") { error in
+                XCTAssertTrue(String(describing: error).contains("Permission denied"), String(describing: error))
+            }
+        }
+    }
+
+    func testOnlyGitsOwnRefusalsShowAMissingCapability() {
+        for refusal in [
+            "error: unknown option `ref-format=reftable'\nusage: git init [-q | --quiet]",
+            "error: unknown option `object-format=sha256'",
+            "fatal: unknown ref storage format 'reftable'",
+            "fatal: unknown hash algorithm 'sha256'",
+        ] {
+            XCTAssertTrue(GitXTestGitCapabilities.isMissingCapability(refusal), refusal)
+        }
+        for failure in [
+            "fatal: cannot mkdir .git: Permission denied",
+            "error: could not lock config file .git/config: Permission denied",
+            "fatal: unable to access '.git/': No space left on device",
+            "",
+        ] {
+            XCTAssertFalse(GitXTestGitCapabilities.isMissingCapability(failure), failure)
+        }
     }
 }

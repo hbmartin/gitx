@@ -2143,6 +2143,38 @@ final class WorktreeServiceTests: XCTestCase {
         }
     #endif
 
+    #if DEBUG
+        /// The Git in use can change while Settings does not: a switch an
+        /// open repository held back goes through once it closes, and a
+        /// Settings path refused for an open repository is skipped. Either
+        /// makes the service check its Git again.
+        func testSelectionChangesAndRefusalsMakeTheServiceCheckItsGitAgain() async throws {
+            let fixture = try WorktreeMutationFixture()
+            let defaults = UserDefaults.standard
+            let previous = defaults.object(forKey: "gitExecutable")
+            defaults.set("/usr/bin/git", forKey: "gitExecutable")
+            let installed = fixture.makeService()
+            let service = installed.service
+            let results = WorktreeObservationCounter()
+            addTeardownBlock { @MainActor in
+                service.cancel()
+                service.preferenceFingerprintResultObserver = nil
+                fixture.cleanup()
+                defaults.set(previous, forKey: "gitExecutable")
+                NotificationCenter.default.post(name: UserDefaults.didChangeNotification, object: defaults)
+            }
+            try await start(installed)
+            service.preferenceFingerprintResultObserver = { results.advance() }
+
+            // This file sees GitX through Objective-C, where the refusal's name is not declared.
+            let refused = Notification.Name("PBGitBinaryPreferenceRefusedNotification")
+            for (index, name) in [Notification.Name.PBGitBinaryDidChange, refused].enumerated() {
+                NotificationCenter.default.post(name: name, object: nil)
+                await fulfillment(of: [results.expectation(atLeast: index + 1)], timeout: 5)
+            }
+        }
+    #endif
+
     private enum PreferenceFingerprintScenario: Equatable { case unchangedBurst, replacedGeneration, closed }
 
     @MainActor

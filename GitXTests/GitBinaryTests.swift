@@ -468,10 +468,10 @@ final class GitBinaryTests: XCTestCase {
         let checked = Mutex<[String]>([])
         let discovery = GitBinaryDiscovery(preference: { probe.state.withLock { $0.preference } }, environment: [:],
                                            output: { probe.output($0, $1) }, locations: [],
-                                           compatibilityProblem: { selection in
+                                           compatibility: GitSwitchCompatibility(problem: { selection in
                                                checked.withLock { $0.append(selection.path) }
                                                return selection.path == "/older" ? reason : nil
-                                           },
+                                           }),
                                            notify: { selection, rejected, rejectionReason in
                                                guard rejected == "/older" else { return }
                                                XCTAssertEqual(selection?.path, "/old")
@@ -488,12 +488,52 @@ final class GitBinaryTests: XCTestCase {
         XCTAssertEqual(checked.withLock { $0 }, ["/older"])
     }
 
+    /// Closing the repository that held back a switch retries it: the
+    /// refused preference is validated again, and taken once nothing blocks
+    /// it. A retry with nothing refused validates nothing.
+    func testARefusedPreferenceIsTakenWhenRetriedOnceNothingBlocksIt() {
+        let probe = Probe(preference: "/old", outputs: ["/old": "git version 2.50.1", "/older": "git version 2.39.5"])
+        let blocked = Mutex(true)
+        let refused = expectation(description: "Refused while an open repository needs the active Git")
+        let switched = expectation(description: "Taken once nothing blocks it")
+        let discovery = GitBinaryDiscovery(preference: { probe.state.withLock { $0.preference } }, environment: [:],
+                                           output: { probe.output($0, $1) }, locations: [],
+                                           compatibility: GitSwitchCompatibility(problem: { selection in
+                                               selection.path == "/older" && blocked.withLock { $0 } ? "blocked" : nil
+                                           }),
+                                           notify: { selection, rejected, rejectionReason in
+                                               if rejected == "/older" {
+                                                   XCTAssertEqual(selection?.path, "/old")
+                                                   XCTAssertEqual(rejectionReason, "blocked")
+                                                   refused.fulfill()
+                                               } else if rejected == nil, selection?.path == "/older" {
+                                                   switched.fulfill()
+                                               }
+                                           })
+        XCTAssertTrue(discovery.accept("/old"))
+        discovery.retryRefusedSwitch()
+        XCTAssertNil(discovery.refusedPreference)
+        probe.state.withLock { $0.preference = "/older" }
+        discovery.start()
+        wait(for: [refused], timeout: 3)
+        XCTAssertEqual(discovery.refusedPreference, "/older")
+        XCTAssertEqual(discovery.path, "/old")
+
+        blocked.withLock { $0 = false }
+        discovery.retryRefusedSwitch()
+        wait(for: [switched], timeout: 3)
+
+        XCTAssertEqual(discovery.path, "/older")
+        XCTAssertNil(discovery.refusedPreference)
+        XCTAssertEqual(probe.state.withLock { $0.calls }, ["/old --version", "/older --version", "/older --version"])
+    }
+
     func testTheFirstGitIsNeverRefusedForCompatibility() {
         let probe = Probe(preference: "/only", outputs: ["/only": "git version 2.39.5"])
         let ready = expectation(description: "The only Git is selected")
         let discovery = GitBinaryDiscovery(preference: { probe.state.withLock { $0.preference } }, environment: [:],
                                            output: { probe.output($0, $1) }, locations: [],
-                                           compatibilityProblem: { _ in "No repository can be open before the first Git is chosen" })
+                                           compatibility: GitSwitchCompatibility(problem: { _ in "No repository can be open before the first Git is chosen" }))
         discovery.whenAvailable { path, error in
             XCTAssertEqual(path, "/only")
             XCTAssertNil(error)
