@@ -52,4 +52,33 @@ final class RemoteProgressSheetTests: XCTestCase {
         XCTAssertEqual((completion.error as NSError?)?.code, 7)
         XCTAssertFalse(sheet.window?.isVisible ?? false, "The progress window is hidden")
     }
+
+    func testTheBarShowsAPercentageOnlyWhenOneIsReported() throws {
+        let sheet = PBRemoteProgressSheet(title: "Cloning Repository", description: "Cloning repository at: x")
+        let contentView = try XCTUnwrap(sheet.window?.contentView)
+        let bar = try XCTUnwrap(Self.views(of: NSProgressIndicator.self, in: contentView).first)
+        XCTAssertTrue(bar.isIndeterminate)
+        XCTAssertTrue(texts(in: contentView).contains("Cloning repository at: x"))
+
+        sheet.updateProgress(fraction: 0.42, text: "Receiving objects:  42% (42/100)")
+        XCTAssertTrue(texts(in: contentView).contains("Receiving objects:  42% (42/100)"))
+        XCTAssertFalse(bar.isIndeterminate)
+        XCTAssertEqual(bar.doubleValue, 42, accuracy: 0.001)
+
+        sheet.updateProgress(fraction: 1.5, text: "Receiving objects: 100% (100/100), done.")
+        XCTAssertEqual(bar.doubleValue, bar.maxValue, accuracy: 0.001, "The bar never overfills")
+
+        sheet.updateProgress(fraction: -1, text: "Cloning into 'x'...")
+        XCTAssertTrue(texts(in: contentView).contains("Cloning into 'x'..."))
+        XCTAssertTrue(bar.isIndeterminate)
+        XCTAssertTrue(texts(in: contentView).contains("Cloning repository at: x"), "The description stays")
+    }
+
+    private func texts(in view: NSView) -> [String] {
+        Self.views(of: NSTextField.self, in: view).map(\.stringValue)
+    }
+
+    private static func views<View: NSView>(of type: View.Type, in view: NSView) -> [View] {
+        [view].compactMap { $0 as? View } + view.subviews.flatMap { views(of: type, in: $0) }
+    }
 }

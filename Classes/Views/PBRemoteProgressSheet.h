@@ -25,6 +25,11 @@ typedef NSError *_Nullable(NS_SWIFT_SENDABLE ^ PBProgressSheetExecutionHandler)(
 				 completionHandler:(void (^)(NSError *_Nullable))completionHandler
 	NS_SWIFT_NAME(begin(execution:completion:));
 
+/// Shows the latest progress line under the description. A fraction from 0 to
+/// 1 fills the bar; a negative fraction keeps it indeterminate. Main thread only.
+- (void)updateProgressWithFraction:(double)fraction text:(NSString *)text
+	NS_SWIFT_NAME(updateProgress(fraction:text:));
+
 @end
 
 NS_ASSUME_NONNULL_END

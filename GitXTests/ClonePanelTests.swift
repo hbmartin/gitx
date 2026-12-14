@@ -107,6 +107,152 @@ final class ClonePanelTests: XCTestCase {
         XCTAssertTrue(documents(under: destination).isEmpty)
     }
 
+    func testASourcePathWithSpacesClones() async throws {
+        let spaced = scratch.appendingPathComponent("source repo")
+        try FileManager.default.copyItem(at: source.url, to: spaced)
+        let destination = scratch.appendingPathComponent("clone")
+        let panel = try makePanel()
+        defer { panel.close() }
+        panel.showWindow(nil)
+        panel.repositoryURL.stringValue = spaced.path
+        panel.destinationPath.stringValue = destination.path
+
+        try await runClone { panel.clone(nil) }
+
+        XCTAssertNil(panel.window?.attachedSheet, Self.texts(in: panel.window?.attachedSheet?.contentView).joined(separator: "\n"))
+        let document = try await openedDocument(under: destination)
+        defer { close(document) }
+        XCTAssertEqual(try git(["rev-parse", "HEAD"], in: destination), try source.git(["rev-parse", "HEAD"]))
+    }
+
+    /// The selected Git here is a wrapper that reports progress, waits until
+    /// the test has seen it in the sheet, and then runs the real Git.
+    func testTheSheetShowsTheSelectedGitsProgress() async throws {
+        let original = try XCTUnwrap(PBGitBinary.path())
+        let wrapper = try makePausingGit(realGit: original)
+        XCTAssertTrue(PBGitBinary.accept(wrapper.path))
+        defer {
+            FileManager.default.createFile(atPath: wrapper.path + ".release", contents: nil)
+            XCTAssertTrue(PBGitBinary.accept(original) && PBGitBinary.path() == original)
+        }
+        let destination = scratch.appendingPathComponent("clone")
+        let panel = try makePanel()
+        defer { panel.close() }
+        panel.showWindow(nil)
+        panel.repositoryURL.stringValue = source.url.path
+        panel.destinationPath.stringValue = destination.path
+        let observation = SheetObservation()
+        let release = wrapper.path + ".release"
+        // The progress window runs app-modal; a common-mode timer still fires.
+        let timer = Timer(timeInterval: 0.05, repeats: true) { timer in
+            // swift6-safety-justification: timers on the main run loop fire on the main thread.
+            guard MainActor.assumeIsolated({ observation.record() }) else { return }
+            FileManager.default.createFile(atPath: release, contents: nil)
+            timer.invalidate()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+
+        try await runClone { panel.clone(nil) }
+        timer.invalidate()
+
+        XCTAssertEqual(observation.status, "Receiving objects:  50% (1/2)")
+        XCTAssertEqual(observation.barValue, 50)
+        let image = try XCTUnwrap(observation.image, "The progress window is captured mid-clone")
+        let imageView = NSImageView(frame: NSRect(origin: .zero, size: image.size))
+        imageView.image = image
+        try attachScreenshot(of: imageView, named: "Clone-Progress-Sheet")
+        let document = try await openedDocument(under: destination)
+        defer { close(document) }
+        XCTAssertEqual(try git(["rev-parse", "HEAD"], in: destination), try source.git(["rev-parse", "HEAD"]))
+    }
+
+    /// Half Dark can't open SHA-256 repositories, but Git can clone them; the
+    /// clone stays for Terminal and the open explains why it failed.
+    func testASha256RepositoryIsClonedAndItsFormatExplained() async throws {
+        try GitXTestGitCapabilities.require(objectFormat: "sha256", refFormat: "files")
+        let sha256 = scratch.appendingPathComponent("sha256-source")
+        try FileManager.default.createDirectory(at: sha256, withIntermediateDirectories: true)
+        _ = try git(["init", "--quiet", "--object-format=sha256", "--initial-branch=main"], in: sha256)
+        _ = try git(["-c", "user.name=Clone Tests", "-c", "user.email=clone@example.invalid", "commit", "--quiet", "--allow-empty", "-m", "initial"], in: sha256)
+        let destination = scratch.appendingPathComponent("clone")
+        let panel = try makePanel()
+        defer { panel.close() }
+        panel.showWindow(nil)
+        panel.repositoryURL.stringValue = sha256.path
+        panel.destinationPath.stringValue = destination.path
+
+        try await runClone { panel.clone(nil) }
+
+        let window = try XCTUnwrap(panel.window)
+        try await waitUntil("the open's error is presented") { window.attachedSheet != nil }
+        let alert = try XCTUnwrap(window.attachedSheet)
+        let text = Self.texts(in: alert.contentView).joined(separator: "\n")
+        window.endSheet(alert)
+        XCTAssertTrue(text.contains("Half Dark doesn’t support yet"), text)
+        XCTAssertEqual(try git(["rev-parse", "--show-object-format"], in: destination), "sha256")
+        XCTAssertTrue(documents(under: destination).isEmpty)
+    }
+
+    // MARK: - Progress helpers
+
+    @MainActor
+    private final class SheetObservation {
+        var status: String?
+        var barValue: Double?
+        var image: NSImage?
+        private var firstSeen: Date?
+
+        /// Records the progress window once it shows the wrapper's progress,
+        /// and releases the clone half a second later, so the window outlasts
+        /// the events of its own appearance. An offscreen capture does not
+        /// draw the bar's fill; the assertions read its value instead.
+        func record() -> Bool {
+            guard let sheet = NSApp.windows.first(where: { $0.windowController is PBRemoteProgressSheet && $0.isVisible }),
+                  let contentView = sheet.contentView,
+                  let bar = ClonePanelTests.progressIndicators(in: contentView).first,
+                  let status = ClonePanelTests.texts(in: contentView).first(where: { $0.hasPrefix("Receiving objects") })
+            else { return false }
+            self.status = status
+            barValue = bar.isIndeterminate ? nil : bar.doubleValue
+            let firstSeen = firstSeen ?? Date()
+            self.firstSeen = firstSeen
+            guard Date().timeIntervalSince(firstSeen) >= 0.5 else { return false }
+            if let representation = contentView.bitmapImageRepForCachingDisplay(in: contentView.bounds) {
+                contentView.cacheDisplay(in: contentView.bounds, to: representation)
+                let image = NSImage(size: contentView.bounds.size)
+                image.addRepresentation(representation)
+                self.image = image
+            }
+            return true
+        }
+    }
+
+    private static func progressIndicators(in view: NSView?) -> [NSProgressIndicator] {
+        guard let view else { return [] }
+        return ((view as? NSProgressIndicator).map { [$0] } ?? []) + view.subviews.flatMap { progressIndicators(in: $0) }
+    }
+
+    /// A Git that reports one progress line for a clone, waits for the test to
+    /// release it, then runs the real Git for everything.
+    private func makePausingGit(realGit: String) throws -> URL {
+        let directory = scratch.appendingPathComponent("pausing-git")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let wrapper = directory.appendingPathComponent("git")
+        let script = """
+        #!/bin/sh
+        if [ "$1" = clone ]; then
+          printf 'Receiving objects:  50%% (1/2)\\r' >&2
+          i=0
+          while [ ! -e "$0.release" ] && [ "$i" -lt 600 ]; do sleep 0.05; i=$((i + 1)); done
+        fi
+        exec '\(realGit)' "$@"
+
+        """
+        try script.write(to: wrapper, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: wrapper.path)
+        return wrapper
+    }
+
     // MARK: - Helpers
 
     private func makePanel() throws -> PBCloneRepositoryPanel {
