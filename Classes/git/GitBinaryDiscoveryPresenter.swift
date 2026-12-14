@@ -1,5 +1,11 @@
 import AppKit
 
+extension Notification.Name {
+    /// Posted when Git discovery keeps the active Git because an open
+    /// repository cannot use the one chosen in Settings.
+    static let PBGitBinaryPreferenceRefused = Notification.Name("PBGitBinaryPreferenceRefusedNotification")
+}
+
 nonisolated enum GitDiscoveryWarningPolicy {
     static func shouldPresentAutomatically(environment: [String: String]) -> Bool {
         environment["XCTestConfigurationFilePath"] == nil
@@ -89,6 +95,10 @@ final class GitBinaryDiscoveryPresenter: NSObject {
             dismissWarning()
         }
         publishSelection(newSelection)
+        if reason != nil {
+            NSLog("[GitDiscovery] Posting the refusal of a preference an open repository cannot use")
+            center.post(name: .PBGitBinaryPreferenceRefused, object: nil)
+        }
         presentIfPossible()
     }
 

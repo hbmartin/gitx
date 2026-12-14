@@ -318,6 +318,43 @@ final class RepositoryGitCompatibilityTests: XCTestCase {
         }
     }
 
+    /// While an open repository keeps the Git named in Settings from
+    /// replacing the active one, worktrees keep using the active Git too,
+    /// instead of probing the refused one and turning themselves off.
+    func testWorktreesKeepTheActiveGitWhileSettingsNamesARefusedOne() throws {
+        let fixture = try RepositoryFormatFixture(objectFormat: "sha1", refFormat: "reftable")
+        defer { fixture.remove() }
+        let olderGit = try makeOlderGit()
+        let ready = expectation(description: "The shared facade has a validated selection")
+        PBGitBinary.whenAvailable { _, error in XCTAssertNil(error); ready.fulfill() }
+        wait(for: [ready], timeout: 5)
+        let original = try XCTUnwrap(PBGitBinary.path())
+        let defaults = UserDefaults.standard
+        let previous = defaults.object(forKey: "gitExecutable")
+        let repository = try PBGitRepository(url: fixture.url)
+        XCTAssertNil(RepositoryGitCompatibility.openError(for: repository, url: fixture.url, selection: GitBinaryDiscovery.shared.currentSelection,
+                                                          probe: RepositoryGitCompatibility.probe))
+        defer {
+            // Settings first, so that closing does not retry the refused Git.
+            defaults.set(previous, forKey: "gitExecutable")
+            RepositoryGitCompatibility.repositoryDidClose(repository) {}
+            XCTAssertTrue(PBGitBinary.accept(original) && PBGitBinary.path() == original)
+            XCTAssertNil(GitBinaryDiscovery.shared.refusedPreference)
+            if GitBinaryTestIsolation.prepareToRemove(olderGit.deletingLastPathComponent()) {
+                try? FileManager.default.removeItem(at: olderGit.deletingLastPathComponent())
+            }
+        }
+        XCTAssertEqual(Notification.Name.PBGitBinaryPreferenceRefused.rawValue, "PBGitBinaryPreferenceRefusedNotification")
+        let refused = expectation(forNotification: .PBGitBinaryPreferenceRefused, object: nil)
+
+        defaults.set(olderGit.path, forKey: "gitExecutable")
+        wait(for: [refused], timeout: 10)
+
+        XCTAssertEqual(GitBinaryDiscovery.shared.refusedPreference, olderGit.path)
+        XCTAssertEqual(PBGitBinary.path(), original)
+        XCTAssertEqual(PBRepositoryWorktreeService.selectedExecutable(), original)
+    }
+
     func testRecoveryOpensSettingsOnlyForItsFirstOption() {
         let opened = Mutex(0)
         let attempter = RepositoryGitCompatibilityRecoveryAttempter { opened.withLock { $0 += 1 } }

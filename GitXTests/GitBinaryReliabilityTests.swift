@@ -1095,15 +1095,22 @@ final class GitDiscoveryPresentationTests: XCTestCase {
     func testARefusedSwitchExplainsWhichOpenRepositoryNeedsTheCurrentGit() throws {
         let parent = ParentWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 200), styleMask: [.titled], backing: .buffered, defer: false)
         var presentations: [NSAlert] = []
-        let presenter = GitBinaryDiscoveryPresenter(center: NotificationCenter(), windows: { [parent] }, presentSheet: { alert, _, _ in
+        let center = NotificationCenter()
+        let refusals = Mutex(0)
+        let observer = center.addObserver(forName: .PBGitBinaryPreferenceRefused, object: nil, queue: nil) { _ in refusals.withLock { $0 += 1 } }
+        defer { center.removeObserver(observer) }
+        let presenter = GitBinaryDiscoveryPresenter(center: center, windows: { [parent] }, presentSheet: { alert, _, _ in
             presentations.append(alert)
         })
         let reason = "Git 2.39.5 can’t operate on the open repository “widgets”: fatal: unknown repository extension found:\n\trefstorage"
 
         presenter.publish(selection: GitBinarySelection(path: "/usr/bin/git", version: "2.54.0"), rejected: "/usr/local/bin/git", reason: reason)
+        XCTAssertEqual(refusals.withLock { $0 }, 1, "Observers of the selected Git learn of the refusal")
+        presenter.publish(selection: GitBinarySelection(path: "/usr/bin/git", version: "2.54.0"), rejected: "/invalid")
+        XCTAssertEqual(refusals.withLock { $0 }, 1, "An invalid path is not a refusal")
+        presenter.publish(selection: GitBinarySelection(path: "/usr/bin/git", version: "2.54.0"), rejected: "/usr/local/bin/git", reason: reason)
 
-        let alert = try XCTUnwrap(presentations.first)
-        XCTAssertEqual(presentations.count, 1)
+        let alert = try XCTUnwrap(presentations.last)
         XCTAssertEqual(alert.messageText, "The selected Git can’t be used")
         // NSAlert drops the tab Git indents the extension name with.
         let text = alert.informativeText
