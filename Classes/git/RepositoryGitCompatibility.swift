@@ -27,18 +27,21 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
     // MARK: Probing
 
     static func probe(gitPath: String, gitDirectory: URL) -> String? {
-        // A repository deleted while open leaves nothing for any Git to
-        // operate on, so it must not hold back every switch.
-        guard FileManager.default.fileExists(atPath: gitDirectory.path) else {
-            logger.notice("Skipping the compatibility probe of a git directory that no longer exists")
-            return nil
-        }
+        probe(gitPath: gitPath, gitDirectory: gitDirectory, environment: [:])
+    }
+
+    /// `environment` adds to the inherited one, as a test would.
+    static func probe(gitPath: String, gitDirectory: URL, environment: [String: String]) -> String? {
         // Repository setup reads the format extensions, so any command that
         // needs a repository fails in one that this Git does not understand.
-        let task = PBTask(launchPath: gitPath, arguments: ["rev-parse", "--git-dir"], inDirectory: gitDirectory.path)
+        // Name the repository as GitX's own commands do
+        // (PBGitRepository_PBGitBinarySupport.m): left to find it, Git refuses
+        // a bare repository under safe.bareRepository=explicit and follows an
+        // inherited GIT_DIR.
+        let task = PBTask(launchPath: gitPath, arguments: ["--git-dir=" + gitDirectory.path, "rev-parse", "--git-dir"], inDirectory: gitDirectory.path)
         task.separatesStandardError = true
         task.timeout = 10
-        task.additionalEnvironment = ["GIT_OPTIONAL_LOCKS": "0"]
+        task.additionalEnvironment = environment.merging(["GIT_OPTIONAL_LOCKS": "0"]) { _, ours in ours }
         do {
             try task.launch()
             return nil
@@ -47,6 +50,24 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             return message.isEmpty ? error.localizedDescription : message
         }
+    }
+
+    /// The probe a switch of Git runs for each open repository. A repository
+    /// deleted while open leaves nothing for any Git to operate on, so it
+    /// stops holding back a switch. Only a confirmed absence counts: a
+    /// repository that is out of reach for now, as when a folder above it
+    /// loses its permissions, is probed and so still holds the switch back.
+    static func switchProbe(gitPath: String, gitDirectory: URL) -> String? {
+        var status = stat()
+        if stat(gitDirectory.path, &status) != 0 {
+            let code = errno
+            if code == ENOENT || code == ENOTDIR {
+                logger.notice("Skipping the compatibility probe of a git directory that no longer exists")
+                return nil
+            }
+            logger.notice("Probing a git directory that cannot be examined errno=\(code, privacy: .public)")
+        }
+        return probe(gitPath: gitPath, gitDirectory: gitDirectory)
     }
 
     /// Whether the repository's format version allows extensions.

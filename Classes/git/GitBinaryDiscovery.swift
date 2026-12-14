@@ -142,7 +142,7 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
                 RepositoryGitCompatibility.switchProblem(
                     for: selection,
                     gitDirectories: RepositoryGitCompatibility.trackedGitDirectories,
-                    probe: RepositoryGitCompatibility.probe
+                    probe: RepositoryGitCompatibility.switchProbe
                 )
             },
             notify: { selection, rejected, reason in

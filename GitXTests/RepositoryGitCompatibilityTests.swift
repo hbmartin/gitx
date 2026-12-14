@@ -85,15 +85,66 @@ final class RepositoryGitCompatibilityTests: XCTestCase {
         XCTAssertNil(RepositoryGitCompatibility.probe(gitPath: "/usr/bin/true", gitDirectory: directory))
     }
 
-    /// A repository deleted while it was open leaves nothing for any Git to
-    /// operate on, so it must not hold back every switch.
-    func testARepositoryRemovedWhileOpenDoesNotBlockASwitch() {
+    /// Opening a repository whose git directory is gone gets Git's own
+    /// error, like any other repository Git cannot use.
+    func testProbingAMissingGitDirectoryReportsAProblem() {
         let removed = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("GitXRemovedRepository-\(UUID().uuidString)/.git", isDirectory: true)
-        let failing = GitBinarySelection(path: "/usr/bin/false", version: "2.39.5")
 
-        XCTAssertNil(RepositoryGitCompatibility.probe(gitPath: failing.path, gitDirectory: removed))
-        XCTAssertNil(RepositoryGitCompatibility.switchProblem(for: failing, gitDirectories: [removed], probe: RepositoryGitCompatibility.probe))
+        XCTAssertNotNil(RepositoryGitCompatibility.probe(gitPath: "/usr/bin/git", gitDirectory: removed))
+    }
+
+    /// A repository deleted while it was open leaves nothing for any Git to
+    /// operate on, so it stops holding back a switch. One that is only out of
+    /// reach for now, as when a folder above it loses its permissions, still
+    /// holds the switch back: it may become reachable with the old Git gone.
+    func testOnlyADeletedRepositoryStopsBlockingASwitch() throws {
+        let fixture = try RepositoryFormatFixture(objectFormat: "sha1", refFormat: "reftable")
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fixture.url.path)
+            fixture.remove()
+        }
+        let olderGit = try makeOlderGit()
+        defer { try? FileManager.default.removeItem(at: olderGit.deletingLastPathComponent()) }
+        let older = GitBinarySelection(path: olderGit.path, version: "2.39.5")
+        let repository = try PBGitRepository(url: fixture.url)
+        defer { RepositoryGitCompatibility.repositoryDidClose(repository) }
+        XCTAssertNil(RepositoryGitCompatibility.openError(for: repository, url: fixture.url, selection: capableGit,
+                                                          probe: RepositoryGitCompatibility.probe))
+        let gitDirectory = standardized(fixture.url.appendingPathComponent(".git"))
+        XCTAssertTrue(RepositoryGitCompatibility.trackedGitDirectories.contains(gitDirectory))
+
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: fixture.url.path)
+        XCTAssertNotNil(RepositoryGitCompatibility.switchProblem(for: older, gitDirectories: [gitDirectory],
+                                                                 probe: RepositoryGitCompatibility.switchProbe),
+                        "An inaccessible repository still blocks the switch")
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fixture.url.path)
+        XCTAssertNotNil(RepositoryGitCompatibility.switchProblem(for: older, gitDirectories: [gitDirectory],
+                                                                 probe: RepositoryGitCompatibility.switchProbe))
+        fixture.remove()
+        XCTAssertNil(RepositoryGitCompatibility.switchProblem(for: older, gitDirectories: [gitDirectory],
+                                                              probe: RepositoryGitCompatibility.switchProbe),
+                     "A deleted repository no longer blocks the switch")
+    }
+
+    /// GitX names the repository with `--git-dir` in every command, so the
+    /// probe does too. Left to find it, Git refuses a bare repository under
+    /// `safe.bareRepository=explicit` and follows an inherited GIT_DIR.
+    func testProbeNamesTheRepositoryAsGitXCommandsDo() throws {
+        let fixture = try RepositoryFormatFixture(objectFormat: "sha1", refFormat: "reftable")
+        defer { fixture.remove() }
+        let bare = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXBareReftable-\(UUID().uuidString).git", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: bare) }
+        try fixture.git(["clone", "--quiet", "--bare", "--ref-format=reftable", fixture.url.path, bare.path])
+        let linked = fixture.url.appendingPathComponent("linked")
+        try fixture.git(["worktree", "add", "--quiet", "-b", "linked-topic", linked.path])
+        let explicitBareOnly = ["GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.bareRepository", "GIT_CONFIG_VALUE_0": "explicit"]
+
+        XCTAssertNil(RepositoryGitCompatibility.probe(gitPath: "/usr/bin/git", gitDirectory: bare, environment: explicitBareOnly))
+        XCTAssertNil(RepositoryGitCompatibility.probe(gitPath: "/usr/bin/git", gitDirectory: fixture.url.appendingPathComponent(".git"),
+                                                      environment: ["GIT_DIR": bare.appendingPathComponent("missing").path]))
+        XCTAssertNil(RepositoryGitCompatibility.probe(gitPath: "/usr/bin/git", gitDirectory: fixture.url.appendingPathComponent(".git/worktrees/linked")))
     }
 
     func testSwitchProblemNamesTheFirstOpenRepositoryTheGitCannotUse() {
