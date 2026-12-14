@@ -91,6 +91,9 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
         var candidates: [Candidate]
         var paths: [String] = []
         var rejected: String?
+        /// Why `rejected` was refused, when it was a valid Git that an open
+        /// repository cannot use.
+        var rejectionReason: String?
         var probeTimedOut = false
         var probeID: UUID?
         var probe: GitDiscoveryProbeRunner.Request?
@@ -109,6 +112,7 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
         let preference: String?
         let selection: GitBinarySelection?
         let rejected: String?
+        let rejectionReason: String?
         let waiters: [Waiter]
         let error: NSError?
         let timeoutError: NSError
@@ -134,7 +138,16 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
             environment: ProcessInfo.processInfo.environment,
             validationStarted: { GitBinaryDiscoveryPresenter.shared.invalidateWarning() },
             selectionDidChange: { GitBinaryDiscoveryPresenter.shared.publishSelection($0) },
-            notify: { selection, rejected in GitBinaryDiscoveryPresenter.shared.publish(selection: selection, rejected: rejected) }
+            compatibilityProblem: { selection in
+                RepositoryGitCompatibility.switchProblem(
+                    for: selection,
+                    gitDirectories: RepositoryGitCompatibility.trackedGitDirectories,
+                    probe: RepositoryGitCompatibility.probe
+                )
+            },
+            notify: { selection, rejected, reason in
+                GitBinaryDiscoveryPresenter.shared.publish(selection: selection, rejected: rejected, reason: reason)
+            }
         )
         NotificationCenter.default.addObserver(discovery, selector: #selector(defaultsChanged(_:)), name: UserDefaults.didChangeNotification, object: nil)
         return discovery
@@ -146,7 +159,9 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
     private let locations: [String]
     private let timing: GitDiscoveryTiming
     private let runner: GitDiscoveryProbeRunner
-    private let notify: @MainActor @Sendable (GitBinarySelection?, String?) -> Void
+    /// Publishes the selection, the rejected preference if any, and why it was rejected when known.
+    private let notify: @MainActor @Sendable (GitBinarySelection?, String?, String?) -> Void
+    private let compatibilityProblem: @Sendable (GitBinarySelection) -> String?
     private let validationStarted: @MainActor @Sendable () -> Void
     private let selectionDidChange: @MainActor @Sendable (GitBinarySelection?) -> Void
     private let log: @Sendable (String) -> Void
@@ -160,7 +175,8 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
          log: @escaping @Sendable (String) -> Void = { NSLog("%@", $0) },
          validationStarted: @escaping @MainActor @Sendable () -> Void = {},
          selectionDidChange: @escaping @MainActor @Sendable (GitBinarySelection?) -> Void = { _ in },
-         notify: @escaping @MainActor @Sendable (GitBinarySelection?, String?) -> Void = { _, _ in })
+         compatibilityProblem: @escaping @Sendable (GitBinarySelection) -> String? = { _ in nil },
+         notify: @escaping @MainActor @Sendable (GitBinarySelection?, String?, String?) -> Void = { _, _, _ in })
     {
         self.preference = preference
         self.environment = environment
@@ -170,6 +186,7 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
         self.probeBudget = probeBudget
         self.log = log
         self.notify = notify
+        self.compatibilityProblem = compatibilityProblem
         self.validationStarted = validationStarted
         self.selectionDidChange = selectionDidChange
         if let runner {
@@ -411,19 +428,34 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
                 }
             }
         case let .executable(path):
+            var incompatibility: String?
             if case .output = result, let selection = validatedSelection(path: path, output: output) {
-                finish(.success(selection), generation: generation)
-                return
+                incompatibility = switchProblem(for: selection)
+                if incompatibility == nil {
+                    finish(.success(selection), generation: generation)
+                    return
+                }
             }
             state.withLock { state in
                 if state.search?.generation == generation,
                    state.search?.preference.map(GitOutputFormatting.normalizedExecutableCandidate) == candidate.path
                 {
                     state.search?.rejected = candidate.path
+                    state.search?.rejectionReason = incompatibility
                 }
             }
         }
         advance(generation)
+    }
+
+    /// Why a valid `selection` cannot replace the active Git: an open
+    /// repository uses a format it cannot operate on. The first selection is
+    /// never refused, since no repository can be open without one.
+    private func switchProblem(for selection: GitBinarySelection) -> String? {
+        guard let active = currentSelection, active.path != selection.path,
+              let problem = compatibilityProblem(selection) else { return nil }
+        log("[GitDiscovery] \(selection.path) cannot operate on an open repository; keeping \(active.path)")
+        return problem
     }
 
     private func finish(_ outcome: GitBinaryDiscoveryOutcome, generation: UInt) {
@@ -458,7 +490,8 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
             state.search = nil
             let waiters = state.waiters
             state.waiters.removeAll()
-            return Publication(generation: generation, preference: requested, selection: state.selection, rejected: rejected, waiters: waiters,
+            return Publication(generation: generation, preference: requested, selection: state.selection, rejected: rejected,
+                               rejectionReason: rejected != nil && rejected == search.rejected ? search.rejectionReason : nil, waiters: waiters,
                                error: state.selection == nil ? unavailableError(outcome: final, paths: search.paths) : nil,
                                timeoutError: unavailableError(outcome: .timedOut, paths: search.paths), finishedAt: finishedAt, probe: search.probe,
                                shouldNotify: rejected != nil || final.isSuccess)
@@ -482,7 +515,7 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
             }
             // Presentation is independent of readiness delivery and must never run a modal loop.
             if publication.shouldNotify, state.withLock({ $0.generation == publication.generation }), preference() == publication.preference {
-                notify(publication.selection, publication.rejected)
+                notify(publication.selection, publication.rejected, publication.rejectionReason)
             }
         }
     }
@@ -539,7 +572,7 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
             state.outcome = .success(selection)
             let waiters = state.waiters
             state.waiters.removeAll()
-            return Publication(generation: state.generation, preference: requested, selection: selection, rejected: nil, waiters: waiters,
+            return Publication(generation: state.generation, preference: requested, selection: selection, rejected: nil, rejectionReason: nil, waiters: waiters,
                                error: nil, timeoutError: unavailableError(outcome: .timedOut, paths: [selection.path]), finishedAt: finishedAt, probe: probe, shouldNotify: true)
         }
         deliver(publication)

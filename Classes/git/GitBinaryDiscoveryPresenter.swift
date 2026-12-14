@@ -12,6 +12,8 @@ final class GitBinaryDiscoveryPresenter: NSObject {
     struct Warning: Equatable {
         let preference: String
         let selection: GitBinarySelection?
+        /// Why a valid Git was refused: an open repository cannot use it.
+        var reason: String?
     }
 
     private struct Presentation {
@@ -74,8 +76,8 @@ final class GitBinaryDiscoveryPresenter: NSObject {
         }
     }
 
-    func publish(selection newSelection: GitBinarySelection?, rejected: String?) {
-        let warning = rejected.map { Warning(preference: $0, selection: newSelection) }
+    func publish(selection newSelection: GitBinarySelection?, rejected: String?, reason: String? = nil) {
+        let warning = rejected.map { Warning(preference: $0, selection: newSelection, reason: reason) }
         let changed = pending != warning
         // Both notification publication and sheet dismissal can reenter presentation.
         pending = warning
@@ -106,10 +108,17 @@ final class GitBinaryDiscoveryPresenter: NSObject {
         guard automaticPresentationEnabled, presentation == nil, let pending, pending != acknowledged,
               let parent = windows().first(where: { $0.isVisible && $0.canBecomeKey && $0.attachedSheet == nil && $0.sheetParent == nil }) else { return }
         let alert = NSAlert()
-        alert.messageText = NSLocalizedString("Invalid git path", comment: "Configured Git executable is invalid")
         let requested = pending.preference.isEmpty ? NSLocalizedString("Automatic Git discovery", comment: "") : pending.preference
-        alert.informativeText = String(format: NSLocalizedString("The configured Git executable “%@” could not be validated. %@", comment: "Git discovery fallback"), requested,
-                                       pending.selection.map { "Using \($0.path) instead." } ?? "No usable Git executable was found.")
+        if let reason = pending.reason {
+            alert.messageText = NSLocalizedString("The selected Git can’t be used", comment: "Configured Git cannot operate on an open repository")
+            alert.informativeText = String(format: NSLocalizedString("“%@” can’t replace the current Git. %@\n\n%@", comment: "Git switch refused for an open repository"),
+                                           requested, reason,
+                                           pending.selection.map { "Still using \($0.path). Close the repository first, or choose a newer Git." } ?? "")
+        } else {
+            alert.messageText = NSLocalizedString("Invalid git path", comment: "Configured Git executable is invalid")
+            alert.informativeText = String(format: NSLocalizedString("The configured Git executable “%@” could not be validated. %@", comment: "Git discovery fallback"), requested,
+                                           pending.selection.map { "Using \($0.path) instead." } ?? "No usable Git executable was found.")
+        }
         alert.addButton(withTitle: NSLocalizedString("OK", comment: ""))
         let presentation = Presentation(warning: pending, alert: alert)
         self.presentation = presentation

@@ -439,7 +439,7 @@ final class GitBinaryTests: XCTestCase {
         let probe = Probe(preference: "/old", outputs: ["/old": "git version 2.50.1", "/new": "git version 2.51.0"])
         let completed = expectation(description: "New preference is validated")
         let discovery = GitBinaryDiscovery(preference: { probe.state.withLock { $0.preference } }, environment: [:],
-                                           output: { probe.output($0, $1) }, notify: { selection, _ in
+                                           output: { probe.output($0, $1) }, notify: { selection, _, _ in
                                                if selection?.path == "/new" {
                                                    completed.fulfill()
                                                }
@@ -459,6 +459,47 @@ final class GitBinaryTests: XCTestCase {
         }
         wait(for: [cached], timeout: 3)
         XCTAssertEqual(probe.state.withLock { $0.calls }, ["/old --version", "/new --version"])
+    }
+
+    func testANewPreferenceThatCannotOperateOnAnOpenRepositoryKeepsTheActiveGit() {
+        let probe = Probe(preference: "/old", outputs: ["/old": "git version 2.50.1", "/older": "git version 2.39.5"])
+        let reason = "Git 2.39.5 can’t operate on the open repository “widgets”: fatal: unknown repository extension found"
+        let refused = expectation(description: "The incompatible preference is refused with its reason")
+        let checked = Mutex<[String]>([])
+        let discovery = GitBinaryDiscovery(preference: { probe.state.withLock { $0.preference } }, environment: [:],
+                                           output: { probe.output($0, $1) }, locations: [],
+                                           compatibilityProblem: { selection in
+                                               checked.withLock { $0.append(selection.path) }
+                                               return selection.path == "/older" ? reason : nil
+                                           },
+                                           notify: { selection, rejected, rejectionReason in
+                                               guard rejected == "/older" else { return }
+                                               XCTAssertEqual(selection?.path, "/old")
+                                               XCTAssertEqual(rejectionReason, reason)
+                                               refused.fulfill()
+                                           })
+        XCTAssertTrue(discovery.accept("/old"))
+        probe.state.withLock { $0.preference = "/older" }
+        discovery.start()
+        wait(for: [refused], timeout: 3)
+
+        XCTAssertEqual(discovery.path, "/old")
+        XCTAssertEqual(discovery.version, "2.50.1")
+        XCTAssertEqual(checked.withLock { $0 }, ["/older"])
+    }
+
+    func testTheFirstGitIsNeverRefusedForCompatibility() {
+        let probe = Probe(preference: "/only", outputs: ["/only": "git version 2.39.5"])
+        let ready = expectation(description: "The only Git is selected")
+        let discovery = GitBinaryDiscovery(preference: { probe.state.withLock { $0.preference } }, environment: [:],
+                                           output: { probe.output($0, $1) }, locations: [],
+                                           compatibilityProblem: { _ in "No repository can be open before the first Git is chosen" })
+        discovery.whenAvailable { path, error in
+            XCTAssertEqual(path, "/only")
+            XCTAssertNil(error)
+            ready.fulfill()
+        }
+        wait(for: [ready], timeout: 3)
     }
 
     func testObjectiveCFacadeDeliversTheValidatedPathOnTheMainQueue() {
@@ -500,7 +541,7 @@ final class GitBinaryTests: XCTestCase {
         let probe = Probe(preference: "/old", outputs: ["/old": "git version 2.50.1", "/new": "git version 2.51.0"])
         let replaced = expectation(description: "Following validation publishes the new preference")
         let discovery = GitBinaryDiscovery(preference: { probe.state.withLock { $0.preference } }, environment: [:],
-                                           output: { probe.output($0, $1) }, locations: [], notify: { selection, _ in
+                                           output: { probe.output($0, $1) }, locations: [], notify: { selection, _, _ in
                                                if selection?.path == "/old" {
                                                    probe.state.withLock { $0.preference = "/new" }
                                                }
@@ -1946,7 +1987,7 @@ final class RepositoryDocumentScriptingCharacterizationTests: XCTestCase {
         let owner = PBHistoryWindowControllerTestBase(window: NSWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: false))
         let actual = try XCTUnwrap((owner as AnyObject) as? GitX.PBGitWindowController)
         defer { actual.close() }
-        let discovery = GitBinaryDiscovery(preference: { nil }, environment: [:], output: { _, _ in "git version 2.50.1" }, notify: { _, _ in })
+        let discovery = GitBinaryDiscovery(preference: { nil }, environment: [:], output: { _, _ in "git version 2.50.1" }, notify: { _, _, _ in })
         actual.gitDiscovery = discovery
         document.removeWindowController(window)
         document.addWindowController(owner)
@@ -2009,7 +2050,7 @@ final class RepositoryDocumentScriptingCharacterizationTests: XCTestCase {
         try GitXTestGitFixture.run(["commit", "--allow-empty", "-m", "other owner"], in: other)
         let replacement = try XCTUnwrap(PBGitRepository(url: other))
         defer { replacement.revisionList?.cleanup(); replacement.revisionList = nil }
-        let discovery = GitBinaryDiscovery(preference: { nil }, environment: [:], output: { _, _ in "git version 2.50.1" }, notify: { _, _ in })
+        let discovery = GitBinaryDiscovery(preference: { nil }, environment: [:], output: { _, _ in "git version 2.50.1" }, notify: { _, _, _ in })
         XCTAssertTrue(discovery.accept("/usr/bin/git"))
         let actual = RepositoryOverrideWindowProbe()
         actual.gitDiscovery = discovery
@@ -2023,7 +2064,7 @@ final class RepositoryDocumentScriptingCharacterizationTests: XCTestCase {
         waitForBranch("override-owner", in: actual)
         XCTAssertFalse(actual.historyViewController === previousHistory)
         XCTAssertTrue(actual.historyViewController?.repository === replacement)
-        actual.gitDiscovery = GitBinaryDiscovery(preference: { nil }, environment: [:], output: { _, _ in nil }, notify: { _, _ in })
+        actual.gitDiscovery = GitBinaryDiscovery(preference: { nil }, environment: [:], output: { _, _ in nil }, notify: { _, _, _ in })
         actual.gitBinaryDidChange(Notification(name: .PBGitBinaryDidChange))
         XCTAssertNil(actual.gitLoaderSelection)
         XCTAssertEqual(localBranch(in: actual.window?.contentView), "Repository")
@@ -3228,7 +3269,7 @@ final class RepositoryDocumentScriptingCharacterizationTests: XCTestCase {
         actual.repository = document.repository
         _ = actual.window
         defer { actual.close() }
-        let discovery = GitBinaryDiscovery(preference: { nil }, environment: [:], output: { _, _ in "git version 2.50.1" }, notify: { _, _ in })
+        let discovery = GitBinaryDiscovery(preference: { nil }, environment: [:], output: { _, _ in "git version 2.50.1" }, notify: { _, _, _ in })
         actual.gitDiscovery = discovery
         let menu = NSMenuItem()
         actual.pullDefaultRemote(menu)
@@ -3333,7 +3374,7 @@ final class RepositoryDocumentScriptingCharacterizationTests: XCTestCase {
         let identity = try ForgeRepositoryIdentity(forge: ForgeIdentity(kind: .github, origin: ForgeOrigin(host: "github.com")), owner: "fixture", name: "selection")
         settings.forgeRepositoryBinding = try ForgeRepositoryBinding(localRemoteName: "origin", primaryRepository: identity)
         let version = Mutex("git version 2.50.1")
-        let discovery = GitBinaryDiscovery(preference: { nil }, environment: [:], output: { _, _ in version.withLock { $0 } }, notify: { _, _ in })
+        let discovery = GitBinaryDiscovery(preference: { nil }, environment: [:], output: { _, _ in version.withLock { $0 } }, notify: { _, _, _ in })
         XCTAssertTrue(discovery.accept("/usr/bin/git"))
         actual.gitDiscovery = discovery
         actual.repository = repository
@@ -3404,7 +3445,7 @@ final class RepositoryDocumentScriptingCharacterizationTests: XCTestCase {
         actual.repository = document.repository
         _ = actual.window
         defer { actual.close() }
-        let discovery = GitX.GitBinaryDiscovery(preference: { nil }, environment: [:], output: { _, _ in "git version 2.50.1" }, notify: { _, _ in })
+        let discovery = GitX.GitBinaryDiscovery(preference: { nil }, environment: [:], output: { _, _ in "git version 2.50.1" }, notify: { _, _, _ in })
         actual.gitDiscovery = discovery
         let menu = NSMenuItem()
         menu.representedObject = 42
@@ -3951,7 +3992,7 @@ final class RepositoryDocumentScriptingCharacterizationTests: XCTestCase {
         let executable = controls.appendingPathComponent("git")
         try "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \(PBTerminalUtil.shellQuote(commands.path))\nexec /usr/bin/git \"$@\"\n".write(to: executable, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
-        let discovery = GitBinaryDiscovery(preference: { nil }, environment: [:], output: { _, _ in "git version 2.50.1" }, notify: { _, _ in })
+        let discovery = GitBinaryDiscovery(preference: { nil }, environment: [:], output: { _, _ in "git version 2.50.1" }, notify: { _, _, _ in })
         XCTAssertTrue(discovery.accept(executable.path))
         document.removeWindowController(window)
         // This contract controls ref/HEAD events. Startup index publications are
@@ -4318,7 +4359,7 @@ final class RepositoryDocumentScriptingCharacterizationTests: XCTestCase {
         let discovery = GitBinaryDiscovery(preference: { executable.path }, environment: [:], output: { _, _ in
             _ = release.wait(timeout: .now() + 10)
             return "git version 2.50.1"
-        }, notify: { _, _ in
+        }, notify: { _, _, _ in
             if !activationBeforeNotification {
                 notifications.post(name: .PBGitBinaryDidChange, object: nil)
             }
@@ -4392,7 +4433,7 @@ final class RepositoryDocumentScriptingCharacterizationTests: XCTestCase {
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
         }
         let discovery = GitBinaryDiscovery(preference: { nil }, environment: [:], output: { _, _ in "git version 2.50.1" },
-                                           notify: { _, _ in NotificationCenter.default.post(name: .PBGitBinaryDidChange, object: nil) })
+                                           notify: { _, _, _ in NotificationCenter.default.post(name: .PBGitBinaryDidChange, object: nil) })
         XCTAssertTrue(discovery.accept(first.path))
         document.removeWindowController(window)
         document.makeWindowControllers()
