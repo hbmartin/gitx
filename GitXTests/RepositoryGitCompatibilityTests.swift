@@ -113,6 +113,34 @@ final class RepositoryGitCompatibilityTests: XCTestCase {
         XCTAssertEqual(RepositoryGitCompatibility.displayName(for: bare), "mirror.git")
     }
 
+    /// Opening a document checks the Git selected in Settings the same way,
+    /// and refuses the repository with that explanation.
+    func testADocumentIsNotOpenedWithAGitThatCannotReadItsFormat() throws {
+        let fixture = try RepositoryFormatFixture(objectFormat: "sha1", refFormat: "reftable")
+        defer { fixture.remove() }
+        let olderGit = try makeOlderGit()
+        let ready = expectation(description: "The shared facade has a validated selection")
+        PBGitBinary.whenAvailable { _, error in XCTAssertNil(error); ready.fulfill() }
+        wait(for: [ready], timeout: 5)
+        let original = try XCTUnwrap(PBGitBinary.path())
+        defer {
+            XCTAssertTrue(PBGitBinary.accept(original) && PBGitBinary.path() == original)
+            if GitBinaryTestIsolation.prepareToRemove(olderGit.deletingLastPathComponent()) {
+                try? FileManager.default.removeItem(at: olderGit.deletingLastPathComponent())
+            }
+        }
+        XCTAssertTrue(PBGitBinary.accept(olderGit.path))
+
+        XCTAssertThrowsError(try PBGitRepositoryDocument(contentsOf: fixture.url, ofType: PBGitRepositoryDocumentType)) { error in
+            let error = error as NSError
+            XCTAssertEqual(error.domain, PBGitXErrorDomain)
+            XCTAssertEqual(error.localizedDescription, "Half Dark can’t use the selected Git with “\(fixture.url.lastPathComponent)”")
+            XCTAssertEqual(error.localizedRecoveryOptions, ["Open Settings…", "Cancel"])
+            XCTAssertTrue(error.recoveryAttempter is RepositoryGitCompatibilityRecoveryAttempter)
+        }
+        XCTAssertFalse(RepositoryGitCompatibility.trackedGitDirectories.contains(standardized(fixture.url.appendingPathComponent(".git"))))
+    }
+
     func testRecoveryOpensSettingsOnlyForItsFirstOption() {
         let opened = Mutex(0)
         let attempter = RepositoryGitCompatibilityRecoveryAttempter { opened.withLock { $0 += 1 } }
@@ -129,7 +157,15 @@ final class RepositoryGitCompatibilityTests: XCTestCase {
         let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXOlderGit-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let script = directory.appendingPathComponent("git")
-        try Data("#!/bin/sh\nprintf 'fatal: unknown repository extension found:\\n\\trefstorage\\n' >&2\nexit 128\n".utf8).write(to: script)
+        // Like Git 2.39: it reports its version, and refuses a reftable repository.
+        let body = """
+        #!/bin/sh
+        if [ "$1" = "--version" ]; then echo "git version 2.39.5"; exit 0; fi
+        printf 'fatal: unknown repository extension found:\\n\\trefstorage\\n' >&2
+        exit 128
+
+        """
+        try Data(body.utf8).write(to: script)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
         return script
     }
