@@ -89,6 +89,9 @@
 {
 	[self window]; // loads the window (if it wasn't already)
 
+	// Without a repository window the progress runs in its own titled window.
+	self.window.title = self.title ?: @"";
+
 	// resize window if the description is larger than the default text field
 	NSRect originalFrame = self.descriptionField.frame;
 	self.descriptionField.stringValue = self.progressDescription;

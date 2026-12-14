@@ -53,6 +53,12 @@ final class RemoteProgressSheetTests: XCTestCase {
         XCTAssertFalse(sheet.window?.isVisible ?? false, "The progress window is hidden")
     }
 
+    func testTheWindowIsTitledWithItsOperation() {
+        let sheet = PBRemoteProgressSheet(title: "Cloning Repository", description: "Cloning repository at: x")
+
+        XCTAssertEqual(sheet.window?.title, "Cloning Repository")
+    }
+
     func testTheBarShowsAPercentageOnlyWhenOneIsReported() throws {
         let sheet = PBRemoteProgressSheet(title: "Cloning Repository", description: "Cloning repository at: x")
         let contentView = try XCTUnwrap(sheet.window?.contentView)
