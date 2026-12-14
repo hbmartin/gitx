@@ -1,0 +1,316 @@
+import Foundation
+@testable import GitX
+import Synchronization
+import XCTest
+
+final class RepositoryCloneOperationTests: XCTestCase {
+    private var scratch: URL!
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        scratch = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXCloneOperation-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        if let scratch {
+            try? FileManager.default.removeItem(at: scratch)
+        }
+        try super.tearDownWithError()
+    }
+
+    // MARK: - Progress parsing
+
+    func testCarriageReturnsSeparateEachRewriteOfAProgressLine() {
+        var parser = GitCloneProgressParser()
+
+        let updates = parser.consume(Data("Receiving objects:  45% (45/100)\rReceiving objects:  46% (46/100)\r".utf8))
+
+        XCTAssertEqual(updates, [
+            GitCloneProgress(text: "Receiving objects:  45% (45/100)", fraction: 0.45),
+            GitCloneProgress(text: "Receiving objects:  46% (46/100)", fraction: 0.46),
+        ])
+    }
+
+    func testRemoteLinesLoseTheirPrefixAndLinesWithoutAPercentageHaveNoFraction() {
+        var parser = GitCloneProgressParser()
+
+        let updates = parser.consume(Data(
+            "Cloning into 'x'...\nremote: Enumerating objects: 3, done.\nremote: Counting objects: 100% (3/3), done.\n".utf8
+        ))
+
+        XCTAssertEqual(updates, [
+            GitCloneProgress(text: "Cloning into 'x'...", fraction: nil),
+            GitCloneProgress(text: "Enumerating objects: 3, done.", fraction: nil),
+            GitCloneProgress(text: "Counting objects: 100% (3/3), done.", fraction: 1),
+        ])
+    }
+
+    func testALineSplitAcrossChunksIsReadOnceWhole() {
+        var parser = GitCloneProgressParser()
+
+        XCTAssertEqual(parser.consume(Data("Resolving del".utf8)), [])
+        XCTAssertEqual(
+            parser.consume(Data("tas:  50% (1/2)\r".utf8)),
+            [GitCloneProgress(text: "Resolving deltas:  50% (1/2)", fraction: 0.5)]
+        )
+    }
+
+    func testFinishReadsALineGitDidNotEnd() {
+        var parser = GitCloneProgressParser()
+
+        XCTAssertEqual(parser.consume(Data("Updating files: 100% (2/2), done.".utf8)), [])
+        XCTAssertEqual(parser.finish(), [GitCloneProgress(text: "Updating files: 100% (2/2), done.", fraction: 1)])
+        XCTAssertEqual(parser.finish(), [])
+    }
+
+    func testErrorsAreKeptForTheFailureAndHintsAndWarningsAreNotShown() {
+        var parser = GitCloneProgressParser()
+
+        let updates = parser.consume(Data("""
+        fatal: destination path 'x' already exists and is not an empty directory.
+        remote: error: denied
+        hint: try again
+        warning: careful
+        remote: warning: careful too
+
+        """.utf8))
+
+        XCTAssertEqual(updates, [])
+        XCTAssertEqual(parser.diagnostics, [
+            "fatal: destination path 'x' already exists and is not an empty directory.",
+            "remote: error: denied",
+        ])
+    }
+
+    func testOnlyTheLastFewDiagnosticsAreKept() {
+        var parser = GitCloneProgressParser()
+
+        _ = parser.consume(Data((1 ... 7).map { "error: \($0)\n" }.joined().utf8))
+
+        XCTAssertEqual(parser.diagnostics, (3 ... 7).map { "error: \($0)" })
+    }
+
+    func testAPercentageCountsOnlyInGitsPhaseShape() {
+        XCTAssertNil(GitCloneProgressParser.progress(forLine: "Note: 50% of nothing")?.fraction)
+        XCTAssertNil(GitCloneProgressParser.progress(forLine: "Receiving objects: 101% (1/1)")?.fraction)
+        XCTAssertNil(GitCloneProgressParser.progress(forLine: "Receiving objects 45% (1/1)")?.fraction)
+        XCTAssertEqual(GitCloneProgressParser.progress(forLine: "Réception d'objets:  45% (45/100)")?.fraction, 0.45)
+        XCTAssertNil(GitCloneProgressParser.progress(forLine: "remote: "))
+    }
+
+    // MARK: - Request
+
+    func testTheSourceStaysBehindTheOptionSeparatorExactlyAsTyped() {
+        let request = RepositoryCloneRequest(source: "  -uploadpack=evil \n", destinationPath: "/tmp/a b/c", bare: false)
+
+        XCTAssertEqual(request.arguments, ["clone", "--progress", "--", "-uploadpack=evil", "/tmp/a b/c"])
+    }
+
+    func testAnScpStyleSourceReachesGitUnchangedForABareClone() {
+        let request = RepositoryCloneRequest(source: "git@example.com:owner/repo.git", destinationPath: "/tmp/repo.git", bare: true)
+
+        XCTAssertEqual(
+            request.arguments,
+            ["clone", "--progress", "--bare", "--", "git@example.com:owner/repo.git", "/tmp/repo.git"]
+        )
+    }
+
+    func testTheDestinationExpandsTheHomeFolderAndIsStandardized() {
+        let request = RepositoryCloneRequest(source: "x", destinationPath: "~/Projects/../Code/x", bare: false)
+
+        XCTAssertEqual(request.destination.path, NSHomeDirectory() + "/Code/x")
+    }
+
+    func testGitRunsInTheClosestFolderThatExists() {
+        let request = RepositoryCloneRequest(
+            source: "x",
+            destinationPath: scratch.appendingPathComponent("a/b/clone").path,
+            bare: false
+        )
+
+        XCTAssertEqual(request.workingDirectory.standardizedFileURL.path, scratch.standardizedFileURL.path)
+    }
+
+    // MARK: - Operation
+
+    func testTheCloneTaskUsesTheSelectedGitWithoutATimeout() throws {
+        let operation = RepositoryCloneOperation(
+            request: RepositoryCloneRequest(source: "x", destinationPath: scratch.appendingPathComponent("y").path, bare: false),
+            gitPath: { "/usr/bin/true" }
+        )
+
+        let task = try XCTUnwrap(operation.makeTask())
+
+        XCTAssertEqual(task.timeout, 0, "A clone may take as long as it needs; a timeout would kill it")
+        XCTAssertFalse(task.capturesStandardOutput)
+        XCTAssertEqual(task.additionalEnvironment?["GIT_TERMINAL_PROMPT"] as? String, "0")
+    }
+
+    func testWithoutASelectedGitTheCloneFailsBeforeRunning() {
+        let destination = scratch.appendingPathComponent("y")
+        let operation = RepositoryCloneOperation(
+            request: RepositoryCloneRequest(source: "x", destinationPath: destination.path, bare: false),
+            gitPath: { nil }
+        )
+
+        XCTAssertNil(operation.makeTask())
+        XCTAssertThrowsError(try operation.run(progress: { _ in })) { error in
+            XCTAssertEqual((error as NSError).localizedDescription, "Couldn’t clone x")
+            XCTAssertTrue((error as NSError).localizedRecoverySuggestion?.contains("Settings") == true)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+    }
+
+    func testTheSelectedGitRunsWithTheCloneArgumentsAndItsProgressIsDelivered() throws {
+        let git = try fakeGit("""
+        printf '%s\\n' "$@" > "$0.arguments"
+        printf "Cloning into 'y'...\\n" >&2
+        printf 'Receiving objects:  50%% (1/2)\\rReceiving objects: 100%% (2/2), done.\\n' >&2
+        exit 0
+        """)
+        let destination = scratch.appendingPathComponent("y")
+        let collected = Collected()
+        let queue = DispatchQueue(label: "clone-progress-test")
+        let operation = RepositoryCloneOperation(
+            request: RepositoryCloneRequest(source: "git@example.com:o/r.git", destinationPath: destination.path, bare: false),
+            gitPath: { git.path },
+            deliveryQueue: queue
+        )
+
+        try operation.run(progress: { collected.append($0) })
+        queue.sync {}
+
+        let arguments = try String(contentsOfFile: git.path + ".arguments", encoding: .utf8)
+        XCTAssertEqual(arguments, (["clone", "--progress", "--", "git@example.com:o/r.git", destination.path] + [""]).joined(separator: "\n"))
+        // Only the newest line of each chunk of output is shown.
+        XCTAssertEqual(collected.items.last, GitCloneProgress(text: "Receiving objects: 100% (2/2), done.", fraction: 1))
+    }
+
+    func testAFailedCloneExplainsWithGitsOwnMessage() throws {
+        let git = try fakeGit("""
+        printf "fatal: could not read Username for 'https://example.com': terminal prompts disabled\\n" >&2
+        exit 128
+        """)
+        let operation = RepositoryCloneOperation(
+            request: RepositoryCloneRequest(source: "https://example.com/r.git", destinationPath: scratch.appendingPathComponent("y").path, bare: false),
+            gitPath: { git.path }
+        )
+
+        XCTAssertThrowsError(try operation.run(progress: { _ in })) { error in
+            let error = error as NSError
+            XCTAssertEqual(error.localizedDescription, "Couldn’t clone https://example.com/r.git")
+            XCTAssertEqual(
+                error.localizedRecoverySuggestion,
+                "fatal: could not read Username for 'https://example.com': terminal prompts disabled"
+            )
+            XCTAssertEqual(error.localizedFailureReason, error.localizedRecoverySuggestion)
+            XCTAssertNotNil(error.userInfo[NSUnderlyingErrorKey])
+        }
+    }
+
+    // MARK: - Real Git
+
+    func testCloningOverTheFileTransportReportsGitsProgress() throws {
+        let source = try makeSource()
+        defer { source.remove() }
+        let destination = scratch.appendingPathComponent("clone")
+        let collected = Collected()
+        let queue = DispatchQueue(label: "clone-progress-test")
+        let operation = realOperation(source: "file://" + source.url.path, destination: destination, bare: false, queue: queue)
+
+        try operation.run(progress: { collected.append($0) })
+        queue.sync {}
+
+        XCTAssertEqual(try git(["rev-parse", "HEAD"], in: destination), try source.git(["rev-parse", "HEAD"]))
+        XCTAssertTrue(collected.items.contains { $0.fraction != nil }, "\(collected.items)")
+    }
+
+    func testABareCloneHasNoWorkingTree() throws {
+        let source = try makeSource()
+        defer { source.remove() }
+        let destination = scratch.appendingPathComponent("bare.git")
+
+        try realOperation(source: source.url.path, destination: destination, bare: true).run(progress: { _ in })
+
+        XCTAssertEqual(try git(["rev-parse", "--is-bare-repository"], in: destination), "true")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.appendingPathComponent("tracked.txt").path))
+    }
+
+    func testANonEmptyDestinationFailsWithGitsExplanationAndIsLeftAlone() throws {
+        let source = try makeSource()
+        defer { source.remove() }
+        let destination = scratch.appendingPathComponent("occupied")
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        try "keep\n".write(to: destination.appendingPathComponent("keep.txt"), atomically: true, encoding: .utf8)
+
+        XCTAssertThrowsError(try realOperation(source: source.url.path, destination: destination, bare: false).run(progress: { _ in })) { error in
+            XCTAssertTrue(
+                (error as NSError).localizedRecoverySuggestion?.contains("already exists and is not an empty directory") == true,
+                "\(error)"
+            )
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: destination.path), ["keep.txt"])
+    }
+
+    func testASourcePathWithSpacesClones() throws {
+        let source = try makeSource()
+        defer { source.remove() }
+        let spaced = scratch.appendingPathComponent("source repo")
+        try FileManager.default.copyItem(at: source.url, to: spaced)
+        let destination = scratch.appendingPathComponent("clone of spaced")
+
+        try realOperation(source: spaced.path, destination: destination, bare: false).run(progress: { _ in })
+
+        XCTAssertEqual(try git(["rev-parse", "HEAD"], in: destination), try source.git(["rev-parse", "HEAD"]))
+    }
+
+    // MARK: - Helpers
+
+    private final class Collected: Sendable {
+        private let storage = Mutex<[GitCloneProgress]>([])
+
+        var items: [GitCloneProgress] {
+            storage.withLock { $0 }
+        }
+
+        func append(_ progress: GitCloneProgress) {
+            storage.withLock { $0.append(progress) }
+        }
+    }
+
+    private func makeSource() throws -> ReflogGitFixture {
+        let source = try ReflogGitFixture()
+        for index in 1 ... 3 {
+            try source.write("file-\(index).txt", String(repeating: "line \(index)\n", count: 200))
+            try source.git(["add", "."])
+            try source.git(["commit", "--quiet", "-m", "commit \(index)"])
+        }
+        return source
+    }
+
+    private func realOperation(
+        source: String,
+        destination: URL,
+        bare: Bool,
+        queue: DispatchQueue = DispatchQueue(label: "clone-progress-test")
+    ) -> RepositoryCloneOperation {
+        // The same Git the fixtures use.
+        RepositoryCloneOperation(
+            request: RepositoryCloneRequest(source: source, destinationPath: destination.path, bare: bare),
+            gitPath: { "/usr/bin/git" },
+            deliveryQueue: queue
+        )
+    }
+
+    private func fakeGit(_ body: String) throws -> URL {
+        let url = scratch.appendingPathComponent("fake-git-\(UUID().uuidString)")
+        try ("#!/bin/sh\n" + body + "\n").write(to: url, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        return url
+    }
+
+    private func git(_ arguments: [String], in directory: URL) throws -> String {
+        try GitXTestGitFixture.run(arguments, in: directory).standardOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
