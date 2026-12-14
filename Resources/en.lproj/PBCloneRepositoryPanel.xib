@@ -131,6 +131,9 @@ Gw
                             <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
                             <font key="font" metaFont="system"/>
                         </buttonCell>
+                        <connections>
+                            <binding destination="-2" name="value" keyPath="isBare" id="Bar-eC-hk1"/>
+                        </connections>
                     </button>
                     <button verticalHuggingPriority="750" id="17">
                         <rect key="frame" x="392" y="62" width="76" height="17"/>

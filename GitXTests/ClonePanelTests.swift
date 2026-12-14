@@ -85,6 +85,32 @@ final class ClonePanelTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: destination.appendingPathComponent("tracked.txt").path))
     }
 
+    func testTickingCreateBareRepositoryMakesABareClone() async throws {
+        let destination = scratch.appendingPathComponent("ticked.git")
+        let panel = try makePanel()
+        defer { panel.close() }
+        panel.showWindow(nil)
+        let checkbox = try XCTUnwrap(
+            Self.buttons(in: panel.window?.contentView).first { $0.title == "Create bare repository" }
+        )
+        XCTAssertEqual(checkbox.state, .off)
+        XCTAssertFalse(panel.isBare)
+
+        checkbox.performClick(nil)
+        XCTAssertTrue(panel.isBare, "The checkbox sets the panel's bare option")
+        panel.isBare = false
+        XCTAssertEqual(checkbox.state, .off, "The checkbox follows the bare option")
+        checkbox.performClick(nil)
+
+        panel.repositoryURL.stringValue = source.url.path
+        panel.destinationPath.stringValue = destination.path
+        try await runClone { panel.clone(nil) }
+
+        let document = try await openedDocument(under: destination)
+        defer { close(document) }
+        XCTAssertEqual(try git(["rev-parse", "--is-bare-repository"], in: destination), "true")
+    }
+
     func testANonEmptyDestinationIsReportedAndLeftAlone() async throws {
         let destination = scratch.appendingPathComponent("occupied")
         try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
@@ -225,6 +251,11 @@ final class ClonePanelTests: XCTestCase {
             }
             return true
         }
+    }
+
+    private static func buttons(in view: NSView?) -> [NSButton] {
+        guard let view else { return [] }
+        return ((view as? NSButton).map { [$0] } ?? []) + view.subviews.flatMap { buttons(in: $0) }
     }
 
     private static func progressIndicators(in view: NSView?) -> [NSProgressIndicator] {
