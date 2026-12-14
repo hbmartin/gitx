@@ -165,7 +165,7 @@ final nonisolated class RepositoryReflogService: @unchecked Sendable {
     /// reftable) exits 2 for a missing ref and 1 when the lookup fails.
     private func rootRefExists(_ name: String) throws -> Bool {
         let exists = try succeeds(["show-ref", "--exists", name], absentStatus: 2)
-        Self.logger.debug("Reftable root ref lookup name=\(name, privacy: .public) exists=\(exists, privacy: .public)")
+        Self.logger.info("Reftable root ref lookup name=\(name, privacy: .public) exists=\(exists, privacy: .public)")
         return exists
     }
 
@@ -224,7 +224,7 @@ final nonisolated class RepositoryReflogService: @unchecked Sendable {
             throw CancellationError()
         } catch {
             if reference == "HEAD", headIsUnborn() {
-                Self.logger.debug("Reftable reflog absent for an unborn HEAD")
+                Self.logger.info("Reftable reflog absent for an unborn HEAD")
                 return
             }
             try checkCancellation()
@@ -237,7 +237,7 @@ final nonisolated class RepositoryReflogService: @unchecked Sendable {
             // Written between the two queries.
             throw RepositoryReflogError.changed
         }
-        Self.logger.debug("Reftable reflog absent; Git listed the reflog of the branch it names reference=\(reference == "HEAD" ? "HEAD" : "branch", privacy: .public)")
+        Self.logger.info("Reftable reflog absent; Git listed the reflog of the branch it names reference=\(reference == "HEAD" ? "HEAD" : "branch", privacy: .public)")
     }
 
     /// HEAD names a branch that has no commit yet: the symbolic ref reads,

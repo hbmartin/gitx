@@ -102,7 +102,7 @@ final class RepositoryFocusRefreshCoordinator: NSObject {
         // --quit`, for one, removes CHERRY_PICK_HEAD and changes nothing else.
         let operation = RepositoryGitOperationDetector.detect(repository: repository)?.rawValue ?? "none"
 
-        logger.debug("Capturing repository focus snapshot operation=\(operation, privacy: .public)")
+        logger.info("Capturing repository focus snapshot operation=\(operation, privacy: .public)")
         tasks = commands.enumerated().map { index, arguments in
             group.enter()
             let task = PBTask(
