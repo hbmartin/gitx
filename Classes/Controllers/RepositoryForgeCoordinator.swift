@@ -608,7 +608,8 @@ final class RepositoryForgeCoordinator: NSObject {
         if head.referenceType == .symbolic, let target = git_reference_symbolic_target(head.git_reference()) {
             return "HEAD->" + String(cString: target)
         }
-        return "HEAD->" + (head.targetOID?.sha ?? "unavailable")
+        guard let objectID = head.targetOID?.sha else { return "HEAD->unavailable" }
+        return "HEAD->" + objectID
     }
 
     private static func remoteConfigurationDependencies(for repository: PBGitRepository) -> [String] {

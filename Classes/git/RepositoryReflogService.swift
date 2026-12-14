@@ -220,14 +220,13 @@ final nonisolated class RepositoryReflogService: @unchecked Sendable {
         let retained: Data
         do {
             retained = try data(["reflog", "show", "--max-count=1", "--format=%H", reference, "--"])
-        } catch is CancellationError {
-            throw CancellationError()
         } catch {
+            // A cancelled read reports cancellation, not an unreadable reflog.
+            try checkCancellation()
             if reference == "HEAD", headIsUnborn() {
                 Self.logger.info("Reftable reflog absent for an unborn HEAD")
                 return
             }
-            try checkCancellation()
             let diagnostic = operationDiagnostic(error)
             Self.logger.error("Reftable reflog unreadable reference=\(reference == "HEAD" ? "HEAD" : "branch", privacy: .public) diagnostic=\(diagnostic, privacy: .private)")
             throw RepositoryReflogError.unavailable("Git could not read the reflog. Check the repository’s file permissions in Terminal, then refresh.\n\n\(diagnostic)")
@@ -575,7 +574,7 @@ final nonisolated class RepositoryReflogService: @unchecked Sendable {
         if reftable {
             // `show-ref --verify` reads the exact root ref, printing "<oid> ORIG_HEAD".
             let record = try text(["show-ref", "--verify", "ORIG_HEAD"])
-            let objectID = record.split(separator: " ", maxSplits: 1).first.map(String.init) ?? ""
+            let objectID = String(record.prefix { $0 != " " })
             guard ReflogParser.isObjectID(objectID) else { throw ReflogReadError.invalidRecord }
             original = try text(["rev-parse", "--verify", objectID + "^{commit}"])
         } else {
