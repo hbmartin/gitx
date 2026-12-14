@@ -212,39 +212,29 @@ final nonisolated class RepositoryReflogService: @unchecked Sendable {
     }
 
     /// `reflog exists` also answers no when Git cannot read the reflog, as
-    /// with an unreadable table, so read it. An absent reflog reads as empty;
-    /// an unreadable one fails, unless HEAD is merely unborn. A symbolic ref
-    /// with no reflog of its own, such as HEAD, reads as the reflog of the
-    /// branch it names, so output alone does not prove a concurrent write.
+    /// with an unreadable table or a damaged log block, so list the reflogs
+    /// Git has (Git 2.45, like reftable). Listing reads every log record, so
+    /// it fails wherever reading this reflog would; `reflog show` would print
+    /// nothing for a damaged block and succeed. The list names only
+    /// references with a reflog of their own: not an unborn HEAD, nor a HEAD
+    /// that only borrows the reflog of the branch it names.
     private func confirmReftableReflogAbsent(_ reference: String) throws {
-        let retained: Data
+        let listed: Data
         do {
-            retained = try data(["reflog", "show", "--max-count=1", "--format=%H", reference, "--"])
+            listed = try data(["reflog", "list"])
         } catch {
             // A cancelled read reports cancellation, not an unreadable reflog.
             try checkCancellation()
-            if reference == "HEAD", headIsUnborn() {
-                Self.logger.info("Reftable reflog absent for an unborn HEAD")
-                return
-            }
             let diagnostic = operationDiagnostic(error)
-            Self.logger.error("Reftable reflog unreadable reference=\(reference == "HEAD" ? "HEAD" : "branch", privacy: .public) diagnostic=\(diagnostic, privacy: .private)")
-            throw RepositoryReflogError.unavailable("Git could not read the reflog. Check the repository’s file permissions in Terminal, then refresh.\n\n\(diagnostic)")
+            Self.logger.error("Reftable reflogs unreadable reference=\(reference == "HEAD" ? "HEAD" : "branch", privacy: .public) diagnostic=\(diagnostic, privacy: .private)")
+            throw RepositoryReflogError.unavailable("Git could not read the reflog. Check the repository’s file permissions, or run “git reflog list” in Terminal to see what Git reports, then refresh.\n\n\(diagnostic)")
         }
-        guard !retained.isEmpty else { return }
-        guard try !succeeds(["reflog", "exists", reference]) else {
-            // Written between the two queries.
+        guard !listed.split(separator: 10).contains(where: { $0.elementsEqual(reference.utf8) }) else {
+            // Written since `reflog exists` looked.
+            Self.logger.notice("Reftable reflog appeared between queries reference=\(reference == "HEAD" ? "HEAD" : "branch", privacy: .public)")
             throw RepositoryReflogError.changed
         }
-        Self.logger.info("Reftable reflog absent; Git listed the reflog of the branch it names reference=\(reference == "HEAD" ? "HEAD" : "branch", privacy: .public)")
-    }
-
-    /// HEAD names a branch that has no commit yet: the symbolic ref reads,
-    /// and only its target is missing. A HEAD that cannot be read at all, as
-    /// with an unreadable table, is not unborn.
-    private func headIsUnborn() -> Bool {
-        guard (try? succeeds(["symbolic-ref", "--quiet", "HEAD"])) == true else { return false }
-        return (try? succeeds(["rev-parse", "--verify", "--quiet", "HEAD"])) == false
+        Self.logger.info("Reftable reflog absent; Git lists no reflog of its own reference=\(reference == "HEAD" ? "HEAD" : "branch", privacy: .public)")
     }
 
     func referenceChoices() throws -> [RepositoryReflogReference] {
