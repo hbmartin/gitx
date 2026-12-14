@@ -92,6 +92,20 @@
 		[self.windowController.window endSheet:self.window returnCode:returnCode];
 	} else {
 		[NSApp endSheet:self.window returnCode:returnCode];
+		// The modal loop acts on the end only once it handles another event, so
+		// a window ended from a dispatch block, such as a finished clone's
+		// progress, would stay up until the user moved the mouse. Wake it.
+		NSEvent *wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+										   location:NSZeroPoint
+									  modifierFlags:0
+										  timestamp:NSProcessInfo.processInfo.systemUptime
+									   windowNumber:0
+											context:nil
+											subtype:0
+											  data1:0
+											  data2:0];
+		[NSApp postEvent:wake atStart:NO];
+		NSLog(@"[ModalSheet] Ended app-modal %@ with response %ld", NSStringFromClass([self class]), (long)returnCode);
 	}
 }
 

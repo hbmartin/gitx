@@ -383,6 +383,7 @@
 		C0D5D0000000000000000003 /* HistoryForgeOverlayPresentationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0D5D0000000000000000012 /* HistoryForgeOverlayPresentationTests.swift */; };
 		C0D0C0A00000000000000008 /* ApplicationCompositionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0D0C0A00000000000000019 /* ApplicationCompositionTests.swift */; };
 		C0DE5C000000000000000001 /* XCTestCase+DiagnosticScreenshot.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0DE5C000000000000000011 /* XCTestCase+DiagnosticScreenshot.swift */; };
+		7B2CF86E54A0A63CA4856BB1 /* XCTestCase+AppModal.swift in Sources */ = {isa = PBXBuildFile; fileRef = 930CD32EC8EBEF24A1901EF4 /* XCTestCase+AppModal.swift */; };
 		F0B100000000000000000001 /* ForgeCredentialStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0B100000000000000000011 /* ForgeCredentialStoreTests.swift */; };
 		F0B100000000000000000002 /* ForgeCredentialStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0B100000000000000000012 /* ForgeCredentialStore.swift */; };
 		F0B100000000000000000003 /* ForgeAccountLifecycle.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0B100000000000000000013 /* ForgeAccountLifecycle.swift */; };
@@ -521,6 +522,7 @@
 		6214DE38AD614D8180BBE4EB /* RepositoryGitCompatibilityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 88360FAF620D46C397564709 /* RepositoryGitCompatibilityTests.swift */; };
 		2365E44A2960E16C2FE66539 /* RepositoryCloneOperationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CCD572004AFA9F65171D4EAA /* RepositoryCloneOperationTests.swift */; };
 		07747F93A49442F513853C38 /* ClonePanelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 031E24D36C698D6F4F39C714 /* ClonePanelTests.swift */; };
+		7B77CAB6F4C0CF7402C8B305 /* RemoteProgressSheetTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9F8CA079B342B85DEA18D397 /* RemoteProgressSheetTests.swift */; };
 		4C584BD1CCD5441E9FC66115 /* ReflogBrowserController.swift in Sources */ = {isa = PBXBuildFile; fileRef = F70CA399F3A642658072C91E /* ReflogBrowserController.swift */; };
 		5D8C48E3584A4A8980BC33AA /* ReflogBrowserTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 83CE4A252DCB425DB373A9E2 /* ReflogBrowserTests.swift */; };
 		C38599D0B4BF490F8D4C1F0E /* ReflogWorkflowUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70DB5064CACD43EEA1C89BAF /* ReflogWorkflowUITests.swift */; };
@@ -1200,6 +1202,7 @@
 		C0D5D0000000000000000012 /* HistoryForgeOverlayPresentationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HistoryForgeOverlayPresentationTests.swift; sourceTree = "<group>"; };
 		C0D0C0A00000000000000019 /* ApplicationCompositionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApplicationCompositionTests.swift; sourceTree = "<group>"; };
 		C0DE5C000000000000000011 /* XCTestCase+DiagnosticScreenshot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "XCTestCase+DiagnosticScreenshot.swift"; sourceTree = "<group>"; };
+		930CD32EC8EBEF24A1901EF4 /* XCTestCase+AppModal.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "XCTestCase+AppModal.swift"; sourceTree = "<group>"; };
 		F0B100000000000000000011 /* ForgeCredentialStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ForgeCredentialStoreTests.swift; sourceTree = "<group>"; };
 		F0B100000000000000000012 /* ForgeCredentialStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ForgeCredentialStore.swift; sourceTree = "<group>"; };
 		F0B100000000000000000013 /* ForgeAccountLifecycle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ForgeAccountLifecycle.swift; sourceTree = "<group>"; };
@@ -1327,6 +1330,7 @@
 		88360FAF620D46C397564709 /* RepositoryGitCompatibilityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RepositoryGitCompatibilityTests.swift; sourceTree = "<group>"; };
 		CCD572004AFA9F65171D4EAA /* RepositoryCloneOperationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RepositoryCloneOperationTests.swift; sourceTree = "<group>"; };
 		031E24D36C698D6F4F39C714 /* ClonePanelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClonePanelTests.swift; sourceTree = "<group>"; };
+		9F8CA079B342B85DEA18D397 /* RemoteProgressSheetTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteProgressSheetTests.swift; sourceTree = "<group>"; };
 		F70CA399F3A642658072C91E /* ReflogBrowserController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReflogBrowserController.swift; sourceTree = "<group>"; };
 		83CE4A252DCB425DB373A9E2 /* ReflogBrowserTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReflogBrowserTests.swift; sourceTree = "<group>"; };
 		70DB5064CACD43EEA1C89BAF /* ReflogWorkflowUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReflogWorkflowUITests.swift; sourceTree = "<group>"; };
@@ -2031,6 +2035,7 @@
 				88360FAF620D46C397564709 /* RepositoryGitCompatibilityTests.swift */,
 				CCD572004AFA9F65171D4EAA /* RepositoryCloneOperationTests.swift */,
 				031E24D36C698D6F4F39C714 /* ClonePanelTests.swift */,
+				9F8CA079B342B85DEA18D397 /* RemoteProgressSheetTests.swift */,
 				D64F65A8B879413CA83C3729 /* ReflogRecoveryCharacterizationTests.swift */,
 				C0DE60000000000000000003 /* GitXTests-Bridging-Header.h */,
 				C0DE91000000000000000003 /* PBQLOutlineViewCompatibility.h */,
@@ -2045,6 +2050,7 @@
 				C0DE60000000000000000002 /* GitXSwiftFeatureTests.swift */,
 				C0DE91000000000000000002 /* PBQLOutlineViewTests.swift */,
 				C0DE5C000000000000000011 /* XCTestCase+DiagnosticScreenshot.swift */,
+				930CD32EC8EBEF24A1901EF4 /* XCTestCase+AppModal.swift */,
 				C0DE48000000000000000011 /* WorktreeCharacterizationTests.swift */,
 				C0DE88000000000000000031 /* WorktreePresentationTests.swift */,
 				3DDF5AD278AE402E8D17B6FB /* WorktreeAppKitTests.swift */,
@@ -2889,6 +2895,7 @@
 				6214DE38AD614D8180BBE4EB /* RepositoryGitCompatibilityTests.swift in Sources */,
 				2365E44A2960E16C2FE66539 /* RepositoryCloneOperationTests.swift in Sources */,
 				07747F93A49442F513853C38 /* ClonePanelTests.swift in Sources */,
+				7B77CAB6F4C0CF7402C8B305 /* RemoteProgressSheetTests.swift in Sources */,
 				F7F05374F3D84792A303E64E /* ReflogRecoveryCharacterizationTests.swift in Sources */,
 				C0DE88000000000000000032 /* WorktreePresentationTests.swift in Sources */,
 				FBFB6B67DFBB4AF8B4916F5F /* WorktreeAppKitTests.swift in Sources */,
@@ -2979,6 +2986,7 @@
 				C0DE50000000000000000001 /* GitXPerformanceTests.swift in Sources */,
 				C0D0C0A00000000000000008 /* ApplicationCompositionTests.swift in Sources */,
 				C0DE5C000000000000000001 /* XCTestCase+DiagnosticScreenshot.swift in Sources */,
+				7B2CF86E54A0A63CA4856BB1 /* XCTestCase+AppModal.swift in Sources */,
 				F0B100000000000000000001 /* ForgeCredentialStoreTests.swift in Sources */,
 				F0B100000000000000000005 /* ForgeAccountLifecycleTests.swift in Sources */,
 				F0B100000000000000000006 /* ForgeApplicationCompositionTests.swift in Sources */,

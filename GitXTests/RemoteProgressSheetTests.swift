@@ -1,0 +1,55 @@
+import AppKit
+@testable import GitX
+import XCTest
+
+@MainActor
+private final class SheetCompletion {
+    var called = false
+    var error: Error?
+}
+
+/// The progress window that clones and remote operations show while they run.
+@MainActor
+final class RemoteProgressSheetTests: XCTestCase {
+    /// Without a repository window the progress window runs app-modal, and
+    /// its work ends the session from a dispatch to main. AppKit acts on that
+    /// only when the modal loop handles another event, so work that outlasts
+    /// the window's appearance must still close it as soon as it finishes.
+    func testAnAppModalProgressWindowClosesAsSoonAsItsWorkFinishes() async throws {
+        let sheet = PBRemoteProgressSheet(title: "Working", description: "Working on it")
+        let completion = SheetCompletion()
+
+        try await runAppModal("the progress window's work finishes") {
+            sheet.begin(execution: { @Sendable () -> Error? in
+                Thread.sleep(forTimeInterval: 1.5)
+                return nil
+            }, completion: { error in
+                completion.called = true
+                completion.error = error
+            })
+        }
+
+        XCTAssertTrue(completion.called, "The completion runs once the window closes")
+        XCTAssertNil(completion.error)
+        XCTAssertFalse(sheet.window?.isVisible ?? false, "The progress window is hidden")
+    }
+
+    func testAnAppModalProgressWindowPassesOnItsWorksError() async throws {
+        let sheet = PBRemoteProgressSheet(title: "Working", description: "Working on it")
+        let completion = SheetCompletion()
+
+        try await runAppModal("the progress window's work fails") {
+            sheet.begin(execution: { @Sendable () -> Error? in
+                Thread.sleep(forTimeInterval: 1.5)
+                return NSError(domain: "RemoteProgressSheetTests", code: 7)
+            }, completion: { error in
+                completion.called = true
+                completion.error = error
+            })
+        }
+
+        XCTAssertTrue(completion.called)
+        XCTAssertEqual((completion.error as NSError?)?.code, 7)
+        XCTAssertFalse(sheet.window?.isVisible ?? false, "The progress window is hidden")
+    }
+}

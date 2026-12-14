@@ -115,50 +115,14 @@ final class ClonePanelTests: XCTestCase {
         return panel
     }
 
-    @MainActor
-    private final class CloneRun {
-        var finished = false
-        var neededAnEvent = false
-    }
-
-    /// Starts `body` from a run-loop timer and waits until it returns. A window
-    /// still modal 10 s later gets one event, so the test can finish, and fails
-    /// it: the progress window must not wait for the user to move the mouse.
+    /// Runs a clone as a click would and checks that its progress window
+    /// closed with it.
     private func runClone(_ body: @escaping @MainActor () -> Void) async throws {
-        let run = CloneRun()
-        let start = Timer(timeInterval: 0, repeats: false) { _ in
-            // swift6-safety-justification: timers on the main run loop fire on the main thread.
-            MainActor.assumeIsolated {
-                body()
-                run.finished = true
-            }
-        }
-        let watchdog = Timer(timeInterval: 10, repeats: false) { _ in
-            // swift6-safety-justification: timers on the main run loop fire on the main thread.
-            MainActor.assumeIsolated {
-                guard !run.finished else { return }
-                run.neededAnEvent = true
-                Self.postWakeEvent()
-            }
-        }
-        RunLoop.main.add(start, forMode: .common)
-        RunLoop.main.add(watchdog, forMode: .common)
-        defer { watchdog.invalidate() }
-        try await waitUntil("the clone and its progress window finish", timeout: 60) { run.finished }
-        XCTAssertFalse(run.neededAnEvent, "The progress window stayed up until another event arrived")
+        try await runAppModal("the clone and its progress window finish", body)
         XCTAssertFalse(
             NSApp.windows.contains { $0.windowController is PBRemoteProgressSheet && $0.isVisible },
             "The progress window closes with the clone"
         )
-    }
-
-    private static func postWakeEvent() {
-        guard let event = NSEvent.otherEvent(
-            with: .applicationDefined, location: .zero, modifierFlags: [],
-            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: 0, context: nil,
-            subtype: 0, data1: 0, data2: 0
-        ) else { return }
-        NSApp.postEvent(event, atStart: false)
     }
 
     private func git(_ arguments: [String], in directory: URL) throws -> String {
