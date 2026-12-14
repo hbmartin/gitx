@@ -79,7 +79,7 @@ final class GitBinaryReliabilityTests: XCTestCase {
             state.withLock { state in state.calls.append(path); return state.outputs[path] }
         }
 
-        func discovery(notify: @escaping @MainActor @Sendable (GitBinarySelection?, String?) -> Void = { _, _ in }) -> GitBinaryDiscovery {
+        func discovery(notify: @escaping @MainActor @Sendable (GitBinarySelection?, String?, String?) -> Void = { _, _, _ in }) -> GitBinaryDiscovery {
             GitBinaryDiscovery(preference: { self.state.withLock { $0.preference } }, environment: [:],
                                output: { self.output($0, $1) }, locations: [], notify: notify)
         }
@@ -130,7 +130,7 @@ final class GitBinaryReliabilityTests: XCTestCase {
             wait(for: [entered], timeout: 3)
             let discovery = GitBinaryDiscovery(preference: { "/configured" }, environment: [:], locations: ["/healthy"], timing: clock.timing, runner: runner,
                                                notify: {
-                                                   _, rejected in if let rejected {
+                                                   _, rejected, _ in if let rejected {
                                                        warnings.withLock { $0.append(rejected) }
                                                    }
                                                })
@@ -233,7 +233,7 @@ final class GitBinaryReliabilityTests: XCTestCase {
     func testLineEndingOnlyPreferenceUsesAutomaticDiscoveryWithoutARejection() {
         let finished = expectation(description: "Automatic discovery exhausts without a literal newline preference")
         let warnings = Mutex(0)
-        let discovery = GitBinaryDiscovery(preference: { "\r\n" }, environment: [:], output: { _, _ in nil }, locations: [], notify: { _, _ in warnings.withLock { $0 += 1 } })
+        let discovery = GitBinaryDiscovery(preference: { "\r\n" }, environment: [:], output: { _, _ in nil }, locations: [], notify: { _, _, _ in warnings.withLock { $0 += 1 } })
         discovery.whenAvailable { path, error in XCTAssertNil(path); XCTAssertEqual(error?.code, 1); finished.fulfill() }
         wait(for: [finished], timeout: 3)
         XCTAssertEqual(warnings.withLock { $0 }, 0)
@@ -269,7 +269,7 @@ final class GitBinaryReliabilityTests: XCTestCase {
         wait(for: [entered], timeout: 3)
         let discovery = GitBinaryDiscovery(preference: { "/configured" }, environment: [:], locations: [], timing: clock.timing, runner: runner,
                                            notify: {
-                                               _, rejected in if let rejected {
+                                               _, rejected, _ in if let rejected {
                                                    warnings.withLock { $0.append(rejected) }
                                                }
                                            })
@@ -320,7 +320,7 @@ final class GitBinaryReliabilityTests: XCTestCase {
         }, admissionObserver: { value in request.withLock { $0 = value } })
         defer { request.withLock { $0 = nil } }
         let discovery = GitBinaryDiscovery(preference: { "/configured" }, environment: [:], locations: ["/fallback"], runner: runner,
-                                           notify: { _, _ in warnings.withLock { $0 += 1 } })
+                                           notify: { _, _, _ in warnings.withLock { $0 += 1 } })
         let unavailable = expectation(description: "Executed cancellation settles exactly once without fallback or rejection")
         unavailable.assertForOverFulfill = true
         discovery.whenAvailable { path, error in
@@ -359,7 +359,7 @@ final class GitBinaryReliabilityTests: XCTestCase {
         wait(for: [entered], timeout: 3)
         let discovery = GitBinaryDiscovery(preference: { "/configured" }, environment: [:], locations: ["/fallback"], timing: clock.timing, runner: runner,
                                            notify: {
-                                               _, rejected in if let rejected {
+                                               _, rejected, _ in if let rejected {
                                                    warnings.withLock { $0.append(rejected) }
                                                }
                                            })
@@ -393,7 +393,7 @@ final class GitBinaryReliabilityTests: XCTestCase {
             let warnings = Mutex<[String]>([])
             let discovery = GitBinaryDiscovery(preference: { preference }, environment: [:], output: { _, _ in nil }, locations: [],
                                                notify: {
-                                                   _, rejected in if let rejected {
+                                                   _, rejected, _ in if let rejected {
                                                        warnings.withLock { $0.append(rejected) }
                                                    }
                                                })
@@ -414,7 +414,7 @@ final class GitBinaryReliabilityTests: XCTestCase {
             let warning = expectation(description: "A failed automatic replacement preserves the usable selection")
             let discovery = GitBinaryDiscovery(preference: { preference.withLock { $0 } }, environment: [:], output: { path, _ in
                 path == "/configured" ? "git version 2.50.1" : nil
-            }, locations: [], notify: { selection, rejected in
+            }, locations: [], notify: { selection, rejected, _ in
                 if let rejected {
                     XCTAssertEqual(rejected, "")
                     XCTAssertEqual(selection?.path, "/configured")
@@ -454,7 +454,7 @@ final class GitBinaryReliabilityTests: XCTestCase {
                                                    }
                                                }
                                            }, notify: {
-                                               _, rejected in if let rejected {
+                                               _, rejected, _ in if let rejected {
                                                    warnings.withLock { $0.append(rejected) }
                                                }
                                            })
@@ -490,7 +490,7 @@ final class GitBinaryReliabilityTests: XCTestCase {
         }
         wait(for: [entered], timeout: 3)
         let discovery = GitBinaryDiscovery(preference: { "/configured" }, environment: [:], locations: ["/fallback"], timing: clock.timing, runner: runner,
-                                           notify: { _, _ in warnings.withLock { $0 += 1 } })
+                                           notify: { _, _, _ in warnings.withLock { $0 += 1 } })
         let expired = expectation(description: "An unexecuted preference expires without becoming invalid")
         discovery.whenAvailable { path, error in XCTAssertNil(path); XCTAssertEqual(error?.code, 3); expired.fulfill() }
         clock.advance(5)
@@ -577,7 +577,7 @@ final class GitBinaryReliabilityTests: XCTestCase {
             runner.run(path: "/queued\(index)", arguments: [], timeout: 100) { _ in drained.fulfill() }
         }
         let discovery = GitBinaryDiscovery(preference: { "/configured" }, environment: [:], locations: [], timing: clock.timing, runner: runner,
-                                           notify: { _, _ in warnings.withLock { $0 += 1 } })
+                                           notify: { _, _, _ in warnings.withLock { $0 += 1 } })
         let busy = expectation(description: "Cold discovery reports temporary unavailability")
         discovery.whenAvailable { path, error in XCTAssertNil(path); XCTAssertEqual(error?.code, 3); busy.fulfill() }
         wait(for: [busy], timeout: 3)
@@ -695,7 +695,7 @@ final class GitBinaryReliabilityTests: XCTestCase {
     func testFailedReplacementRetainsTheActiveSelectionWithoutSearchingForAnotherFallback() {
         let fixture = Fixture(preference: "/old", outputs: ["/old": "git version 2.50.1"])
         let rejected = expectation(description: "Rejected replacement is observable")
-        let discovery = fixture.discovery { selection, preference in
+        let discovery = fixture.discovery { selection, preference, _ in
             if preference == "/invalid" {
                 XCTAssertEqual(selection, GitBinarySelection(path: "/old", version: "2.50.1"))
                 rejected.fulfill()
@@ -723,7 +723,7 @@ final class GitBinaryReliabilityTests: XCTestCase {
                 fixture.state.withLock { $0.preference = "/replacement" }
             }
             return fixture.output(path, arguments)
-        }, locations: [], notify: { _, rejected in
+        }, locations: [], notify: { _, rejected, _ in
             if rejected == "/replacement" {
                 completed.fulfill()
             }
@@ -749,7 +749,7 @@ final class GitBinaryReliabilityTests: XCTestCase {
                 _ = release.wait(timeout: .now() + 10)
             }
             return "git version 2.50.1"
-        }, locations: [], timing: clock.timing, notify: { selection, _ in
+        }, locations: [], timing: clock.timing, notify: { selection, _, _ in
             if selection?.path == "/replacement" {
                 replaced.fulfill()
             }
@@ -775,7 +775,7 @@ final class GitBinaryReliabilityTests: XCTestCase {
             }
             return fixture.output(path, arguments)
         }, notify: {
-            selection, _ in if selection?.path == "/new" {
+            selection, _, _ in if selection?.path == "/new" {
                 replaced.fulfill()
             }
         })
@@ -1092,6 +1092,29 @@ final class GitDiscoveryPresentationTests: XCTestCase {
         XCTAssertEqual(presentations.count, 1, "A dismissed warning is deduplicated")
     }
 
+    func testARefusedSwitchExplainsWhichOpenRepositoryNeedsTheCurrentGit() throws {
+        let parent = ParentWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 200), styleMask: [.titled], backing: .buffered, defer: false)
+        var presentations: [NSAlert] = []
+        let presenter = GitBinaryDiscoveryPresenter(center: NotificationCenter(), windows: { [parent] }, presentSheet: { alert, _, _ in
+            presentations.append(alert)
+        })
+        let reason = "Git 2.39.5 can’t operate on the open repository “widgets”: fatal: unknown repository extension found:\n\trefstorage"
+
+        presenter.publish(selection: GitBinarySelection(path: "/usr/bin/git", version: "2.54.0"), rejected: "/usr/local/bin/git", reason: reason)
+
+        let alert = try XCTUnwrap(presentations.first)
+        XCTAssertEqual(presentations.count, 1)
+        XCTAssertEqual(alert.messageText, "The selected Git can’t be used")
+        // NSAlert drops the tab Git indents the extension name with.
+        let text = alert.informativeText
+        XCTAssertTrue(text.hasPrefix("“/usr/local/bin/git” can’t replace the current Git. Git 2.39.5 can’t operate on the open repository “widgets”: "), text)
+        XCTAssertTrue(text.contains("unknown repository extension found:"), text)
+        XCTAssertTrue(text.contains("refstorage"), text)
+        XCTAssertTrue(text.hasSuffix("\n\nStill using /usr/bin/git. Close the repository first, or choose a newer Git."), text)
+        alert.layout()
+        try attachScreenshot(of: alert.window, named: "Git switch refused for an open reftable repository")
+    }
+
     func testObsoleteQueuedWarningsAreDiscardedAndSelectionNotificationsAreDeduplicated() {
         let center = NotificationCenter()
         let parent = ParentWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: false)
@@ -1227,7 +1250,7 @@ final class GitDiscoveryPresentationTests: XCTestCase {
         completed.expectedFulfillmentCount = 2
         let discovery = GitBinaryDiscovery(preference: { "/invalid" }, environment: [:], output: { path, _ in
             path == "/known" ? "git version 2.50.1" : nil
-        }, locations: ["/known"], notify: { _, rejected in
+        }, locations: ["/known"], notify: { _, rejected, _ in
             XCTAssertEqual(rejected, "/invalid")
             order.withLock { $0.append("warning") }
             completed.fulfill()

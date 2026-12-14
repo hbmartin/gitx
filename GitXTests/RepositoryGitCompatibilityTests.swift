@@ -1,0 +1,149 @@
+import AppKit
+@testable import GitX
+import Synchronization
+import XCTest
+
+/// A repository can use a format extension, such as reftable's refStorage,
+/// that libgit2 opens and the Git selected in Settings cannot. GitX checks the
+/// selected Git when such a repository opens, and before switching Git while
+/// one is open.
+@MainActor
+final class RepositoryGitCompatibilityTests: XCTestCase {
+    private let capableGit = GitBinarySelection(path: "/usr/bin/git", version: "2.54.0")
+
+    func testRepositoryWithoutFormatExtensionsIsNeverProbed() throws {
+        let fixture = try RepositoryFormatFixture(objectFormat: "sha1", refFormat: "files")
+        defer { fixture.remove() }
+        XCTAssertEqual(try fixture.git(["config", "core.repositoryformatversion"]), "0")
+        let repository = try PBGitRepository(url: fixture.url)
+        let probes = ProbeLog(result: "must not run")
+
+        XCTAssertNil(RepositoryGitCompatibility.openError(for: repository, url: fixture.url, selection: capableGit, probe: probes.probe))
+
+        XCTAssertEqual(probes.calls, [])
+        XCTAssertFalse(RepositoryGitCompatibility.trackedGitDirectories.contains(standardized(fixture.url.appendingPathComponent(".git"))))
+    }
+
+    func testReftableRepositoryOpensWithACapableGitAndIsTrackedUntilClosed() throws {
+        let fixture = try RepositoryFormatFixture(objectFormat: "sha1", refFormat: "reftable")
+        defer { fixture.remove() }
+        let repository = try PBGitRepository(url: fixture.url)
+        let gitDirectory = standardized(fixture.url.appendingPathComponent(".git"))
+
+        XCTAssertNil(RepositoryGitCompatibility.openError(for: repository, url: fixture.url, selection: capableGit,
+                                                          probe: RepositoryGitCompatibility.probe))
+        XCTAssertTrue(RepositoryGitCompatibility.trackedGitDirectories.contains(gitDirectory))
+
+        RepositoryGitCompatibility.repositoryDidClose(repository)
+        XCTAssertFalse(RepositoryGitCompatibility.trackedGitDirectories.contains(gitDirectory))
+        RepositoryGitCompatibility.repositoryDidClose(repository)
+        RepositoryGitCompatibility.repositoryDidClose(nil)
+    }
+
+    func testAGitThatCannotReadTheFormatRefusesTheOpen() throws {
+        let fixture = try RepositoryFormatFixture(objectFormat: "sha1", refFormat: "reftable")
+        defer { fixture.remove() }
+        let olderGit = try makeOlderGit()
+        defer { try? FileManager.default.removeItem(at: olderGit.deletingLastPathComponent()) }
+        let selection = GitBinarySelection(path: olderGit.path, version: "2.39.5")
+        let repository = try PBGitRepository(url: fixture.url)
+        let name = fixture.url.lastPathComponent
+        let reported = "fatal: unknown repository extension found:\n\trefstorage"
+
+        let error = try XCTUnwrap(RepositoryGitCompatibility.openError(for: repository, url: fixture.url, selection: selection,
+                                                                       probe: RepositoryGitCompatibility.probe))
+
+        XCTAssertEqual(error.domain, PBGitXErrorDomain)
+        XCTAssertEqual(error.localizedDescription, "Half Dark can’t use the selected Git with “\(name)”")
+        XCTAssertEqual(error.localizedFailureReason, "Git 2.39.5 at \(olderGit.path) can’t operate on \(fixture.url.path): \(reported)")
+        XCTAssertEqual(
+            error.localizedRecoverySuggestion,
+            "“\(name)” uses a repository format that Git 2.39.5 (\(olderGit.path)) can’t operate on. "
+                + "Choose a newer Git in Settings, then open the repository again.\n\nGit reported: \(reported)"
+        )
+        XCTAssertEqual(error.localizedRecoveryOptions, ["Open Settings…", "Cancel"])
+        XCTAssertTrue(error.recoveryAttempter is RepositoryGitCompatibilityRecoveryAttempter)
+        XCTAssertFalse(RepositoryGitCompatibility.trackedGitDirectories.contains(standardized(fixture.url.appendingPathComponent(".git"))))
+
+        let alert = NSAlert(error: error)
+        XCTAssertEqual(alert.buttons.map(\.title), ["Open Settings…", "Cancel"])
+        alert.layout()
+        try attachScreenshot(of: alert.window, named: "Selected Git cannot operate on a reftable repository")
+    }
+
+    func testProbeReportsGitsOwnErrorOrAFallbackWhenItSaysNothing() throws {
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXSilentGit-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let silent = directory.appendingPathComponent("git")
+        try Data("#!/bin/sh\nexit 3\n".utf8).write(to: silent)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: silent.path)
+
+        let problem = try XCTUnwrap(RepositoryGitCompatibility.probe(gitPath: silent.path, gitDirectory: directory))
+
+        XCTAssertFalse(problem.isEmpty)
+        XCTAssertNil(RepositoryGitCompatibility.probe(gitPath: "/usr/bin/true", gitDirectory: directory))
+    }
+
+    func testSwitchProblemNamesTheFirstOpenRepositoryTheGitCannotUse() {
+        let readable = URL(fileURLWithPath: "/tmp/readable/.git", isDirectory: true)
+        let unreadable = URL(fileURLWithPath: "/tmp/widgets/.git", isDirectory: true)
+        let bare = URL(fileURLWithPath: "/tmp/mirror.git", isDirectory: true)
+        let probes = ProbeLog(result: nil, failing: [unreadable.path: "fatal: unknown repository extension found:\n\trefstorage"])
+        let selection = GitBinarySelection(path: "/usr/local/bin/git", version: "2.39.5")
+
+        XCTAssertEqual(
+            RepositoryGitCompatibility.switchProblem(for: selection, gitDirectories: [readable, unreadable, bare], probe: probes.probe),
+            "Git 2.39.5 can’t operate on the open repository “widgets”: fatal: unknown repository extension found:\n\trefstorage"
+        )
+        XCTAssertEqual(probes.calls, [readable.path, unreadable.path])
+        XCTAssertNil(RepositoryGitCompatibility.switchProblem(for: selection, gitDirectories: [readable, bare], probe: probes.probe))
+        XCTAssertNil(RepositoryGitCompatibility.switchProblem(for: selection, gitDirectories: [], probe: probes.probe))
+        XCTAssertEqual(RepositoryGitCompatibility.displayName(for: bare), "mirror.git")
+    }
+
+    func testRecoveryOpensSettingsOnlyForItsFirstOption() {
+        let opened = Mutex(0)
+        let attempter = RepositoryGitCompatibilityRecoveryAttempter { opened.withLock { $0 += 1 } }
+        let error = NSError(domain: PBGitXErrorDomain, code: 0)
+
+        XCTAssertFalse(attempter.attemptRecovery(fromError: error, optionIndex: 1))
+        XCTAssertEqual(opened.withLock { $0 }, 0)
+        XCTAssertFalse(attempter.attemptRecovery(fromError: error, optionIndex: RepositoryGitCompatibilityRecoveryAttempter.openSettingsOption))
+        XCTAssertEqual(opened.withLock { $0 }, 1)
+    }
+
+    /// A Git script that fails like a Git older than 2.45 run in a reftable repository.
+    private func makeOlderGit() throws -> URL {
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXOlderGit-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let script = directory.appendingPathComponent("git")
+        try Data("#!/bin/sh\nprintf 'fatal: unknown repository extension found:\\n\\trefstorage\\n' >&2\nexit 128\n".utf8).write(to: script)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+        return script
+    }
+
+    private func standardized(_ url: URL) -> URL {
+        URL(fileURLWithPath: url.standardizedFileURL.resolvingSymlinksInPath().path, isDirectory: true)
+    }
+}
+
+/// Records which git directories a probe was asked about.
+// swift6-safety-justification: Tests call the probe synchronously on the main thread only.
+private final nonisolated class ProbeLog: @unchecked Sendable {
+    private(set) var calls: [String] = []
+    private let result: String?
+    private let failing: [String: String]
+
+    init(result: String?, failing: [String: String] = [:]) {
+        self.result = result
+        self.failing = failing
+    }
+
+    var probe: RepositoryGitCompatibility.Probe {
+        { [self] _, gitDirectory in
+            calls.append(gitDirectory.path)
+            return failing[gitDirectory.path] ?? result
+        }
+    }
+}

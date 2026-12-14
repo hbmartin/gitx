@@ -631,14 +631,7 @@ final class RepositoryLocalStatusLoader: NSObject {
             update(.unavailable)
             return
         }
-        let gitRepository = repository.gtRepo
-        let operation = repository.gitURL().flatMap { gitDirectory in
-            RepositoryGitOperationDetector.detect(
-                gitDirectory: gitDirectory,
-                fileExists: { FileManager.default.fileExists(atPath: $0) },
-                refExists: { name in (try? gitRepository?.lookUpReference(withName: name)) != nil }
-            )
-        }
+        let operation = RepositoryGitOperationDetector.detect(repository: repository)
         let task = PBTask(
             launchPath: gitExecutablePath,
             arguments: ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal"],

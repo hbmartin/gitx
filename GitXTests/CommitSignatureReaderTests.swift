@@ -69,11 +69,15 @@ final class CommitSignatureReaderTests: XCTestCase {
     func testOrdinaryHistoryRestoresSavedColumnLayout() throws {
         let autosaveName = "GitXTests-History-\(UUID().uuidString)"
         let columnsKey = "NSTableView Columns v3 \(autosaveName)"
-        let sortKey = "NSTableView Sort Ordering v2 \(autosaveName)"
         let defaults = UserDefaults.standard
         addTeardownBlock { @MainActor in
-            defaults.removeObject(forKey: columnsKey)
-            defaults.removeObject(forKey: sortKey)
+            // NSTableView writes several keys per autosave name ("Columns v3",
+            // "Sort Ordering v2", "Supports v2", ...), into the app's real
+            // defaults domain: remove every one that names this test's table.
+            let written = defaults.dictionaryRepresentation().keys.filter { $0.hasSuffix(" " + autosaveName) }
+            written.forEach(defaults.removeObject(forKey:))
+            let leftovers = defaults.dictionaryRepresentation().keys.filter { $0.hasSuffix(" " + autosaveName) }
+            XCTAssertEqual(leftovers, [], "Table autosave must not leave keys in the app's standard defaults")
         }
 
         let history = try makeSignatureHistory(commitCount: 1)

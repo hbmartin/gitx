@@ -7,11 +7,8 @@ import XCTest
 /// or loose files. Each test mirrors a files-backend case in ReflogServiceTests.
 final class ReftableReflogServiceTests: XCTestCase {
     private func makeFixture() throws -> ReflogGitFixture {
-        do {
-            return try ReflogGitFixture(refFormat: "reftable")
-        } catch {
-            throw XCTSkip("The test Git cannot create reftable repositories: \(error)")
-        }
+        try GitXTestGitCapabilities.requireReftable()
+        return try ReflogGitFixture(refFormat: "reftable")
     }
 
     func testFixtureKeepsNoReflogOrRootRefFiles() throws {
@@ -123,6 +120,117 @@ final class ReftableReflogServiceTests: XCTestCase {
 
         XCTAssertEqual(try fixture.git(["rev-parse", "HEAD"]), target)
         XCTAssertEqual(try fixture.git(["rev-parse", backup]), previous)
+    }
+
+    func testBranchesAndTagsNamedLikeOperationMarkersDoNotBlockThePreview() throws {
+        let fixture = try makeFixture()
+        defer { fixture.remove() }
+        let target = try fixture.git(["rev-parse", "HEAD"])
+        try fixture.git(["commit", "--allow-empty", "-m", "second"])
+        try fixture.git(["branch", "CHERRY_PICK_HEAD", target])
+        try fixture.git(["tag", "REVERT_HEAD", target])
+        // rev-parse would resolve these ordinary refs by the marker names.
+        XCTAssertEqual(try fixture.git(["rev-parse", "--verify", "CHERRY_PICK_HEAD"]), target)
+        XCTAssertEqual(try fixture.git(["rev-parse", "--verify", "REVERT_HEAD"]), target)
+        let service = try RepositoryReflogService(repository: GitXTestGitRepository(url: fixture.url))
+
+        XCTAssertEqual(try service.preview(target: target, mode: .soft).target, target)
+    }
+
+    func testATagNamedOrigHeadIsNotResetEvidence() throws {
+        let fixture = try makeFixture()
+        defer { fixture.remove() }
+        let target = try fixture.git(["rev-parse", "HEAD"])
+        try fixture.git(["commit", "--allow-empty", "-m", "second"])
+        let previous = try fixture.git(["rev-parse", "HEAD"])
+        // The impersonator names the very commit a real ORIG_HEAD would.
+        try fixture.git(["tag", "ORIG_HEAD", previous])
+        // Without a HEAD reflog, and with reflogs off so that the reset
+        // writes none, ORIG_HEAD is the only evidence left. (`reflog expire`
+        // would keep an empty reflog, which the reset would then append to.)
+        try fixture.git(["config", "core.logAllRefUpdates", "false"])
+        try fixture.git(["reflog", "drop", "--all"])
+        let repository = try GitXTestGitRepository(url: fixture.url)
+        let service = try RepositoryReflogService(repository: repository, context: origHeadDroppingContext(repository: repository, fixture: fixture))
+
+        XCTAssertThrowsError(try service.reset(confirmed: service.preview(target: target, mode: .soft), discardConfirmed: false)) { error in
+            guard case let RepositoryReflogError.resetFailed(_, reason) = error else {
+                return XCTFail("Expected an unverified reset, got \(error)")
+            }
+            XCTAssertTrue(reason.contains("neither ORIG_HEAD nor the HEAD reflog provides a valid predecessor"), reason)
+        }
+        XCTAssertEqual(try fixture.git(["rev-parse", "HEAD"]), target)
+        XCTAssertEqual(try fixture.git(["rev-parse", "refs/tags/ORIG_HEAD"]), previous)
+    }
+
+    func testUnreadableLinkedWorktreeReflogIsAnErrorNotAnEmptyPage() throws {
+        let fixture = try makeFixture()
+        defer { fixture.remove() }
+        let linkedURL = fixture.url.appendingPathComponent("linked")
+        try fixture.git(["worktree", "add", "-b", "linked-topic", linkedURL.path])
+        try fixture.git(["-C", linkedURL.path, "commit", "--allow-empty", "-m", "linked-only"])
+        let linked = try RepositoryReflogService(repository: GitXTestGitRepository(url: linkedURL))
+        XCTAssertFalse(try linked.page().entries.isEmpty)
+        let stack = fixture.url.appendingPathComponent(".git/worktrees/linked/reftable")
+        let tables = try FileManager.default.contentsOfDirectory(atPath: stack.path).filter { $0.hasSuffix(".ref") }
+        XCTAssertFalse(tables.isEmpty)
+        for table in tables {
+            try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: stack.appendingPathComponent(table).path)
+        }
+        defer {
+            for table in tables {
+                try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: stack.appendingPathComponent(table).path)
+            }
+        }
+
+        XCTAssertThrowsError(try linked.page()) { error in
+            guard case let RepositoryReflogError.unavailable(reason) = error else {
+                return XCTFail("Expected an unreadable reflog, got \(error)")
+            }
+            XCTAssertTrue(reason.contains("could not read the reflog"), reason)
+        }
+    }
+
+    /// An unborn HEAD fails `reflog show` just as an unreadable table does,
+    /// but has nothing to read: its page is empty, not an error.
+    func testUnbornHeadHasAnEmptyPage() throws {
+        try GitXTestGitCapabilities.requireReftable()
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXUnbornReftable-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try GitXTestGitFixture.run(["init", "--quiet", "--initial-branch=main", "--ref-format=reftable"], in: directory)
+        let service = try RepositoryReflogService(repository: GitXTestGitRepository(url: directory))
+
+        let page = try service.page()
+
+        XCTAssertEqual(page.entries, [])
+        XCTAssertNil(page.fingerprint)
+        XCTAssertFalse(page.hasMore)
+    }
+
+    /// Runs the real Git, except that a `reset` loses the ORIG_HEAD it wrote,
+    /// as when Git moves HEAD but fails to record ORIG_HEAD. (Git 2.54 fails
+    /// to write it anyway while a tag of that name exists.)
+    private func origHeadDroppingContext(repository: PBGitRepository, fixture: ReflogGitFixture) throws -> GitX.PBTaskExecutionContext {
+        let original = try repository.task(withArguments: []).executionContext()
+        let wrapper = fixture.url.appendingPathComponent(".git/gitx-drop-orig-head")
+        let script = """
+        #!/bin/sh
+        for argument in "$@"; do
+            if [ "$argument" = "reset" ]; then
+                "$GITX_REAL_GIT" "$@" || exit $?
+                "$GITX_REAL_GIT" update-ref -d ORIG_HEAD 2>/dev/null
+                exit 0
+            fi
+        done
+        exec "$GITX_REAL_GIT" "$@"
+        """
+        try Data(script.utf8).write(to: wrapper)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: wrapper.path)
+        var environment = original.environment
+        environment["GITX_REAL_GIT"] = original.launchPath
+        return GitX.PBTaskExecutionContext(launchPath: wrapper.path, arguments: original.arguments,
+                                           environment: environment, workingDirectory: original.workingDirectory)
     }
 
     func testResolvedCherryPickAndRevertStillBlockThePreview() throws {

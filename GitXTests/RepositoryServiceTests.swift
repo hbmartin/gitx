@@ -1892,6 +1892,27 @@ final class RepositoryForgeCoordinatorTests: XCTestCase {
     }
 
     func testBranchConditionalGitConfigurationInvalidatesRemoteDescriptorCache() throws {
+        try assertBranchConditionalConfigurationInvalidatesRemoteDescriptorCache()
+    }
+
+    /// Reftable keeps HEAD in its table stack and leaves the HEAD file as a
+    /// fixed marker, so a branch switch changes none of the files the cache
+    /// watches.
+    func testBranchConditionalGitConfigurationInvalidatesRemoteDescriptorCacheInReftable() throws {
+        try GitXTestGitCapabilities.requireReftable()
+        repository = nil
+        try FileManager.default.removeItem(at: repositoryURL.appendingPathComponent(".git", isDirectory: true))
+        try runGit(["init", "--quiet", "--initial-branch=main", "--ref-format=reftable"])
+        try runGit(["config", "user.name", "GitX Tests"])
+        try runGit(["config", "user.email", "gitx-tests@example.invalid"])
+        try runGit(["add", "--all"])
+        try runGit(["commit", "--quiet", "-m", "initial"])
+        repository = try RepositoryTestGitRepository(url: repositoryURL)
+
+        try assertBranchConditionalConfigurationInvalidatesRemoteDescriptorCache()
+    }
+
+    private func assertBranchConditionalConfigurationInvalidatesRemoteDescriptorCache() throws {
         let gitDirectoryURL = repositoryURL.appendingPathComponent(".git", isDirectory: true)
         let mainConfigurationURL = gitDirectoryURL.appendingPathComponent("main-remotes.inc")
         let githubConfigurationURL = gitDirectoryURL.appendingPathComponent("github-remotes.inc")

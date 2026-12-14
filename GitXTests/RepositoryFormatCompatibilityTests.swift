@@ -202,24 +202,90 @@ final class RepositoryFormatCompatibilityTests: XCTestCase {
     }
 }
 
+/// Which repository formats the test Git can create, each probed once.
+///
+/// Only a missing capability may skip a test; every other fixture setup error
+/// fails it. The shared correctness plan sets
+/// `GITX_REQUIRE_REPOSITORY_FORMAT_TESTS=1`, which turns a missing capability
+/// into a failure as well, so those runs always execute the format cases.
+nonisolated enum GitXTestGitCapabilities {
+    static let requirementVariable = "GITX_REQUIRE_REPOSITORY_FORMAT_TESTS"
+
+    private static let reftableFailure = probe(["--ref-format=reftable"])
+    private static let sha256Failure = probe(["--object-format=sha256"])
+
+    static func requireReftable() throws {
+        try require("reftable", failure: reftableFailure)
+    }
+
+    /// Requires only the formats that are not Git's defaults (sha1, files).
+    static func require(objectFormat: String, refFormat: String) throws {
+        switch objectFormat {
+        case "sha1": break
+        case "sha256": try require("SHA-256", failure: sha256Failure)
+        default: try require(objectFormat, failure: probe(["--object-format=\(objectFormat)"]))
+        }
+        switch refFormat {
+        case "files": break
+        case "reftable": try requireReftable()
+        default: try require(refFormat, failure: probe(["--ref-format=\(refFormat)"]))
+        }
+    }
+
+    private static func require(_ capability: String, failure: String?) throws {
+        guard let failure else { return }
+        let message = "The test Git cannot create \(capability) repositories: \(failure)"
+        if ProcessInfo.processInfo.environment[requirementVariable] == "1" {
+            throw NSError(domain: "GitXTestGitCapabilities", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: message + " (\(requirementVariable)=1 requires these tests to run)",
+            ])
+        }
+        throw XCTSkip(message)
+    }
+
+    /// Nil when `git init` accepts the options, or else why it did not.
+    private static func probe(_ options: [String]) -> String? {
+        let directory = GitXTestGitEnvironment.temporaryDirectory
+            .appendingPathComponent("GitXCapability-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try GitXTestGitFixture.run(["init", "--quiet"] + options, in: directory)
+            return nil
+        } catch {
+            NSLog("[GitXTests] Test Git cannot run init %@: %@", options.joined(separator: " "), String(describing: error))
+            return String(describing: error)
+        }
+    }
+}
+
 /// A disposable repository in the requested object and reference formats,
 /// with one commit on `main`, a `topic` branch and a lightweight `v1` tag.
+/// Default formats are left to Git, so an older Git still runs those cases.
 final class RepositoryFormatFixture {
     let url: URL
 
     init(objectFormat: String, refFormat: String) throws {
+        try GitXTestGitCapabilities.require(objectFormat: objectFormat, refFormat: refFormat)
         url = try Self.temporaryRoot()
+        var initialize = ["init", "--quiet", "--initial-branch=main"]
+        if objectFormat != "sha1" {
+            initialize.append("--object-format=\(objectFormat)")
+        }
+        if refFormat != "files" {
+            initialize.append("--ref-format=\(refFormat)")
+        }
         do {
-            try git(["init", "--quiet", "--initial-branch=main", "--object-format=\(objectFormat)", "--ref-format=\(refFormat)"])
+            try git(initialize)
+            try Data("initial\n".utf8).write(to: url.appendingPathComponent("tracked.txt"))
+            try git(["add", "tracked.txt"])
+            try git(["commit", "--quiet", "-m", "initial"])
+            try git(["branch", "topic"])
+            try git(["tag", "v1"])
         } catch {
             remove()
-            throw XCTSkip("The test Git cannot create \(objectFormat)/\(refFormat) repositories: \(error)")
+            throw error
         }
-        try Data("initial\n".utf8).write(to: url.appendingPathComponent("tracked.txt"))
-        try git(["add", "tracked.txt"])
-        try git(["commit", "--quiet", "-m", "initial"])
-        try git(["branch", "topic"])
-        try git(["tag", "v1"])
     }
 
     static func temporaryRoot() throws -> URL {

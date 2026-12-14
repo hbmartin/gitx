@@ -144,18 +144,29 @@ final nonisolated class RepositoryReflogService: @unchecked Sendable {
         return value.trimmingCharacters(in: .newlines)
     }
 
-    /// Runs a query whose exit status 1 means "no", such as `reflog exists`
-    /// or `rev-parse --verify --quiet`; any other failure still throws.
-    private func succeeds(_ arguments: [String]) throws -> Bool {
+    /// Runs a query whose exit status `absentStatus` means "no", such as 1
+    /// for `reflog exists` or 2 for `show-ref --exists`; any other failure
+    /// still throws.
+    private func succeeds(_ arguments: [String], absentStatus: Int = 1) throws -> Bool {
         do {
             _ = try data(arguments)
             return true
         } catch let error as NSError where error.domain == PBTaskErrorDomain
             && error.code == Int(PBTaskErrorCode.nonZeroExitCodeError.rawValue)
-            && (error.userInfo[PBTaskTerminationStatusKey] as? NSNumber)?.intValue == 1
+            && (error.userInfo[PBTaskTerminationStatusKey] as? NSNumber)?.intValue == absentStatus
         {
             return false
         }
+    }
+
+    /// Whether a root ref such as ORIG_HEAD exists under exactly that name.
+    /// `rev-parse` would also accept a branch or tag of the same name.
+    /// `show-ref --exists` (Git 2.43, older than any Git that can use
+    /// reftable) exits 2 for a missing ref and 1 when the lookup fails.
+    private func rootRefExists(_ name: String) throws -> Bool {
+        let exists = try succeeds(["show-ref", "--exists", name], absentStatus: 2)
+        Self.logger.debug("Reftable root ref lookup name=\(name, privacy: .public) exists=\(exists, privacy: .public)")
+        return exists
     }
 
     /// Reftable keeps reflogs and root refs such as ORIG_HEAD, CHERRY_PICK_HEAD
@@ -193,10 +204,44 @@ final nonisolated class RepositoryReflogService: @unchecked Sendable {
             return try text(["rev-parse", "--path-format=absolute", "--git-path", "logs/" + reference])
         }
         guard try succeeds(["reflog", "exists", reference]) else {
+            try confirmReftableReflogAbsent(reference)
             Self.logger.debug("Reftable reflog absent reference=\(reference == "HEAD" ? "HEAD" : "branch", privacy: .public)")
             return nil
         }
         return try reftableStackPath(perWorktree: reference == "HEAD")
+    }
+
+    /// `reflog exists` also answers no when Git cannot read the reflog, as
+    /// with an unreadable table, so read it. An absent reflog reads as empty;
+    /// an unreadable one fails, unless HEAD is merely unborn.
+    private func confirmReftableReflogAbsent(_ reference: String) throws {
+        let retained: Data
+        do {
+            retained = try data(["reflog", "show", "--max-count=1", "--format=%H", reference, "--"])
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            if reference == "HEAD", headIsUnborn() {
+                Self.logger.debug("Reftable reflog absent for an unborn HEAD")
+                return
+            }
+            try checkCancellation()
+            let diagnostic = operationDiagnostic(error)
+            Self.logger.error("Reftable reflog unreadable reference=\(reference == "HEAD" ? "HEAD" : "branch", privacy: .public) diagnostic=\(diagnostic, privacy: .private)")
+            throw RepositoryReflogError.unavailable("Git could not read the reflog. Check the repository’s file permissions in Terminal, then refresh.\n\n\(diagnostic)")
+        }
+        guard retained.isEmpty else {
+            // Written between the two queries.
+            throw RepositoryReflogError.changed
+        }
+    }
+
+    /// HEAD names a branch that has no commit yet: the symbolic ref reads,
+    /// and only its target is missing. A HEAD that cannot be read at all, as
+    /// with an unreadable table, is not unborn.
+    private func headIsUnborn() -> Bool {
+        guard (try? succeeds(["symbolic-ref", "--quiet", "HEAD"])) == true else { return false }
+        return (try? succeeds(["rev-parse", "--verify", "--quiet", "HEAD"])) == false
     }
 
     func referenceChoices() throws -> [RepositoryReflogReference] {
@@ -321,7 +366,7 @@ final nonisolated class RepositoryReflogService: @unchecked Sendable {
         let operationPaths = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer", "BISECT_LOG"]
         var inProgress = operationPaths.contains { FileManager.default.fileExists(atPath: gitDirectory + "/" + $0) }
         if !inProgress, try usesReftable() {
-            inProgress = try ["CHERRY_PICK_HEAD", "REVERT_HEAD"].contains { try succeeds(["rev-parse", "--verify", "--quiet", $0]) }
+            inProgress = try ["CHERRY_PICK_HEAD", "REVERT_HEAD"].contains { try rootRefExists($0) }
         }
         let head = try text(["rev-parse", "--verify", "HEAD"])
         if let reason = ReflogRecoveryPolicy.blocker(isBare: bare, operationInProgress: inProgress, hasHead: ReflogParser.isObjectID(head), targetAvailable: true, previewComplete: true) {
@@ -514,14 +559,24 @@ final nonisolated class RepositoryReflogService: @unchecked Sendable {
 
     private func originalHeadEvidence() throws -> String? {
         let path: String
-        if try usesReftable() {
-            guard try succeeds(["rev-parse", "--verify", "--quiet", "ORIG_HEAD"]) else { return nil }
+        let reftable = try usesReftable()
+        if reftable {
+            guard try rootRefExists("ORIG_HEAD") else { return nil }
             path = try reftableStackPath(perWorktree: true)
         } else {
             path = try text(["rev-parse", "--path-format=absolute", "--git-path", "ORIG_HEAD"])
         }
         guard let before = try fingerprintIfPresent(path, evidenceName: "ORIG_HEAD evidence") else { return nil }
-        let original = try text(["rev-parse", "--verify", "ORIG_HEAD^{commit}"])
+        let original: String
+        if reftable {
+            // `show-ref --verify` reads the exact root ref, printing "<oid> ORIG_HEAD".
+            let record = try text(["show-ref", "--verify", "ORIG_HEAD"])
+            let objectID = record.split(separator: " ", maxSplits: 1).first.map(String.init) ?? ""
+            guard ReflogParser.isObjectID(objectID) else { throw ReflogReadError.invalidRecord }
+            original = try text(["rev-parse", "--verify", objectID + "^{commit}"])
+        } else {
+            original = try text(["rev-parse", "--verify", "ORIG_HEAD^{commit}"])
+        }
         guard ReflogParser.isObjectID(original) else { throw ReflogReadError.invalidRecord }
         guard try fingerprintIfPresent(path, evidenceName: "ORIG_HEAD evidence") == before else { throw RepositoryReflogError.changed }
         return original
