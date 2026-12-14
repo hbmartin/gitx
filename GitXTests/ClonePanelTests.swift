@@ -13,6 +13,7 @@ final class ClonePanelTests: XCTestCase {
     private static let recentDestinationKey = "PBRecentCloneDestination"
 
     private var savedRecentDestination: String?
+    private var savedRecentDocuments: [URL] = []
     private var scratch: URL!
     private var source: ReflogGitFixture!
 
@@ -22,6 +23,7 @@ final class ClonePanelTests: XCTestCase {
         let gitPath = try await PBGitBinary.whenAvailable()
         XCTAssertFalse(gitPath.isEmpty)
         savedRecentDestination = PBGitDefaults.recentCloneDestination()
+        savedRecentDocuments = NSDocumentController.shared.recentDocumentURLs
         scratch = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXClone-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
         source = try ReflogGitFixture()
@@ -35,8 +37,10 @@ final class ClonePanelTests: XCTestCase {
             try? FileManager.default.removeItem(at: scratch)
         }
         source?.remove()
-        // App-hosted tests share the real defaults domain, so put the user's value back.
+        // App-hosted tests share the real defaults domain and recent documents,
+        // so put the user's values back.
         PBApplicationComposition.shared().applicationPreferences.setObject(savedRecentDestination, forKey: Self.recentDestinationKey)
+        restoreRecentDocuments()
         try await super.tearDown()
     }
 
@@ -300,6 +304,18 @@ final class ClonePanelTests: XCTestCase {
             NSApp.windows.contains { $0.windowController is PBRemoteProgressSheet && $0.isVisible },
             "The progress window closes with the clone"
         )
+    }
+
+    /// Opening a clone adds it to the app's recent documents, which the test
+    /// host shares with the user's copy of the app.
+    private func restoreRecentDocuments() {
+        let controller = NSDocumentController.shared
+        guard controller.recentDocumentURLs != savedRecentDocuments else { return }
+        controller.clearRecentDocuments(nil)
+        for url in savedRecentDocuments.reversed() {
+            controller.noteNewRecentDocumentURL(url)
+        }
+        XCTAssertEqual(controller.recentDocumentURLs, savedRecentDocuments, "The user's recent documents are restored")
     }
 
     private func git(_ arguments: [String], in directory: URL) throws -> String {
