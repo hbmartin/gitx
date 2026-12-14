@@ -211,18 +211,18 @@ final class RepositoryFormatCompatibilityTests: XCTestCase {
 nonisolated enum GitXTestGitCapabilities {
     static let requirementVariable = "GITX_REQUIRE_REPOSITORY_FORMAT_TESTS"
 
-    private static let reftableFailure = probe(["--ref-format=reftable"])
-    private static let sha256Failure = probe(["--object-format=sha256"])
+    private static let reftableProbe = Result { try probe(["--ref-format=reftable"]) }
+    private static let sha256Probe = Result { try probe(["--object-format=sha256"]) }
 
     static func requireReftable() throws {
-        try require("reftable", failure: reftableFailure)
+        try require("reftable", failure: reftableProbe.get())
     }
 
     /// Requires only the formats that are not Git's defaults (sha1, files).
     static func require(objectFormat: String, refFormat: String) throws {
         switch objectFormat {
         case "sha1": break
-        case "sha256": try require("SHA-256", failure: sha256Failure)
+        case "sha256": try require("SHA-256", failure: sha256Probe.get())
         default: try require(objectFormat, failure: probe(["--object-format=\(objectFormat)"]))
         }
         switch refFormat {
@@ -243,17 +243,25 @@ nonisolated enum GitXTestGitCapabilities {
         throw XCTSkip(message)
     }
 
-    /// Nil when `git init` accepts the options, or else why it did not.
-    private static func probe(_ options: [String]) -> String? {
+    /// Nil when `git init` accepts the options, or else Git's refusal. Only a
+    /// refusal shows that the capability is missing. A scratch directory that
+    /// cannot be made, or a Git that cannot launch, times out or is killed, is
+    /// a setup failure, and is thrown so that the test fails.
+    private static func probe(_ options: [String]) throws -> String? {
         let directory = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("GitXCapability-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             try GitXTestGitFixture.run(["init", "--quiet"] + options, in: directory)
             return nil
         } catch {
-            NSLog("[GitXTests] Test Git cannot run init %@: %@", options.joined(separator: " "), String(describing: error))
+            let underlying = (error as NSError).userInfo[NSUnderlyingErrorKey] as? NSError
+            guard let underlying, underlying.domain == PBTaskErrorDomain, underlying.code == Int(PBTaskErrorCode.nonZeroExitCodeError.rawValue) else {
+                NSLog("[GitXTests] Test Git could not probe init %@: %@", options.joined(separator: " "), String(describing: error))
+                throw error
+            }
+            NSLog("[GitXTests] Test Git refused init %@: %@", options.joined(separator: " "), String(describing: error))
             return String(describing: error)
         }
     }
