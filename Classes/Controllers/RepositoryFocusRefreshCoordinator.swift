@@ -40,6 +40,9 @@ final class RepositoryFocusRefreshCoordinator: NSObject {
     private var generation = 0
     private var previousSnapshotComponents: [Data]?
     private var tasks: [PBTask] = []
+    /// Called on the main queue after each snapshot is compared, whether or
+    /// not it refreshed, so tests can wait for an observable outcome.
+    var snapshotEvaluated: (() -> Void)?
 
     @objc(initWithRepository:gitExecutablePath:refreshHandler:)
     init(
@@ -95,8 +98,11 @@ final class RepositoryFocusRefreshCoordinator: NSObject {
         let commands = snapshotCommands(isBareRepository: repository.isBare())
         let accumulator = RepositorySnapshotAccumulator(componentCount: commands.count)
         let group = DispatchGroup()
+        // None of the commands reads the operation markers: `cherry-pick
+        // --quit`, for one, removes CHERRY_PICK_HEAD and changes nothing else.
+        let operation = RepositoryGitOperationDetector.detect(repository: repository)?.rawValue ?? "none"
 
-        logger.debug("Capturing repository focus snapshot")
+        logger.debug("Capturing repository focus snapshot operation=\(operation, privacy: .public)")
         tasks = commands.enumerated().map { index, arguments in
             group.enter()
             let task = PBTask(
@@ -121,7 +127,8 @@ final class RepositoryFocusRefreshCoordinator: NSObject {
             }
             self.tasks.removeAll()
             let result = accumulator.result()
-            let changed = self.shouldRefresh(for: result.components)
+            let changed = self.shouldRefresh(for: result.components + [Data(operation.utf8)])
+            defer { self.snapshotEvaluated?() }
             guard result.failed || changed else {
                 self.logger.debug("Repository focus snapshot unchanged")
                 return

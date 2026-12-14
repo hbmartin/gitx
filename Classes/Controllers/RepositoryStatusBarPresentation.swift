@@ -256,6 +256,22 @@ enum RepositoryGitOperationDetector {
     }
 }
 
+extension RepositoryGitOperationDetector {
+    /// The operation in progress in `repository`. Reftable keeps
+    /// CHERRY_PICK_HEAD and REVERT_HEAD in its table stack, so those are
+    /// looked up in-process, by their exact names, through libgit2.
+    static func detect(repository: PBGitRepository) -> RepositoryGitOperation? {
+        let gitRepository = repository.gtRepo
+        return repository.gitURL().flatMap { gitDirectory in
+            detect(
+                gitDirectory: gitDirectory,
+                fileExists: { FileManager.default.fileExists(atPath: $0) },
+                refExists: { name in (try? gitRepository?.lookUpReference(withName: name)) != nil }
+            )
+        }
+    }
+}
+
 enum RepositoryLocalStatusPresenter {
     static func present(
         _ snapshot: RepositoryLocalStatusSnapshot,
