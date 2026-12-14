@@ -85,6 +85,17 @@ final class RepositoryGitCompatibilityTests: XCTestCase {
         XCTAssertNil(RepositoryGitCompatibility.probe(gitPath: "/usr/bin/true", gitDirectory: directory))
     }
 
+    /// A repository deleted while it was open leaves nothing for any Git to
+    /// operate on, so it must not hold back every switch.
+    func testARepositoryRemovedWhileOpenDoesNotBlockASwitch() {
+        let removed = GitXTestGitEnvironment.temporaryDirectory
+            .appendingPathComponent("GitXRemovedRepository-\(UUID().uuidString)/.git", isDirectory: true)
+        let failing = GitBinarySelection(path: "/usr/bin/false", version: "2.39.5")
+
+        XCTAssertNil(RepositoryGitCompatibility.probe(gitPath: failing.path, gitDirectory: removed))
+        XCTAssertNil(RepositoryGitCompatibility.switchProblem(for: failing, gitDirectories: [removed], probe: RepositoryGitCompatibility.probe))
+    }
+
     func testSwitchProblemNamesTheFirstOpenRepositoryTheGitCannotUse() {
         let readable = URL(fileURLWithPath: "/tmp/readable/.git", isDirectory: true)
         let unreadable = URL(fileURLWithPath: "/tmp/widgets/.git", isDirectory: true)
