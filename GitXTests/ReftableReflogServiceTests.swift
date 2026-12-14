@@ -163,6 +163,51 @@ final class ReftableReflogServiceTests: XCTestCase {
         XCTAssertEqual(try fixture.git(["rev-parse", "refs/tags/ORIG_HEAD"]), previous)
     }
 
+    func testUnreadableLinkedWorktreeReflogIsAnErrorNotAnEmptyPage() throws {
+        let fixture = try makeFixture()
+        defer { fixture.remove() }
+        let linkedURL = fixture.url.appendingPathComponent("linked")
+        try fixture.git(["worktree", "add", "-b", "linked-topic", linkedURL.path])
+        try fixture.git(["-C", linkedURL.path, "commit", "--allow-empty", "-m", "linked-only"])
+        let linked = try RepositoryReflogService(repository: GitXTestGitRepository(url: linkedURL))
+        XCTAssertFalse(try linked.page().entries.isEmpty)
+        let stack = fixture.url.appendingPathComponent(".git/worktrees/linked/reftable")
+        let tables = try FileManager.default.contentsOfDirectory(atPath: stack.path).filter { $0.hasSuffix(".ref") }
+        XCTAssertFalse(tables.isEmpty)
+        for table in tables {
+            try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: stack.appendingPathComponent(table).path)
+        }
+        defer {
+            for table in tables {
+                try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: stack.appendingPathComponent(table).path)
+            }
+        }
+
+        XCTAssertThrowsError(try linked.page()) { error in
+            guard case let RepositoryReflogError.unavailable(reason) = error else {
+                return XCTFail("Expected an unreadable reflog, got \(error)")
+            }
+            XCTAssertTrue(reason.contains("could not read the reflog"), reason)
+        }
+    }
+
+    /// An unborn HEAD fails `reflog show` just as an unreadable table does,
+    /// but has nothing to read: its page is empty, not an error.
+    func testUnbornHeadHasAnEmptyPage() throws {
+        try GitXTestGitCapabilities.requireReftable()
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXUnbornReftable-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try GitXTestGitFixture.run(["init", "--quiet", "--initial-branch=main", "--ref-format=reftable"], in: directory)
+        let service = try RepositoryReflogService(repository: GitXTestGitRepository(url: directory))
+
+        let page = try service.page()
+
+        XCTAssertEqual(page.entries, [])
+        XCTAssertNil(page.fingerprint)
+        XCTAssertFalse(page.hasMore)
+    }
+
     /// Runs the real Git, except that a `reset` loses the ORIG_HEAD it wrote,
     /// as when Git moves HEAD but fails to record ORIG_HEAD. (Git 2.54 fails
     /// to write it anyway while a tag of that name exists.)

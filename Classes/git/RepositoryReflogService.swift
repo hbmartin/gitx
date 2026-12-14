@@ -204,10 +204,44 @@ final nonisolated class RepositoryReflogService: @unchecked Sendable {
             return try text(["rev-parse", "--path-format=absolute", "--git-path", "logs/" + reference])
         }
         guard try succeeds(["reflog", "exists", reference]) else {
+            try confirmReftableReflogAbsent(reference)
             Self.logger.debug("Reftable reflog absent reference=\(reference == "HEAD" ? "HEAD" : "branch", privacy: .public)")
             return nil
         }
         return try reftableStackPath(perWorktree: reference == "HEAD")
+    }
+
+    /// `reflog exists` also answers no when Git cannot read the reflog, as
+    /// with an unreadable table, so read it. An absent reflog reads as empty;
+    /// an unreadable one fails, unless HEAD is merely unborn.
+    private func confirmReftableReflogAbsent(_ reference: String) throws {
+        let retained: Data
+        do {
+            retained = try data(["reflog", "show", "--max-count=1", "--format=%H", reference, "--"])
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            if reference == "HEAD", headIsUnborn() {
+                Self.logger.debug("Reftable reflog absent for an unborn HEAD")
+                return
+            }
+            try checkCancellation()
+            let diagnostic = operationDiagnostic(error)
+            Self.logger.error("Reftable reflog unreadable reference=\(reference == "HEAD" ? "HEAD" : "branch", privacy: .public) diagnostic=\(diagnostic, privacy: .private)")
+            throw RepositoryReflogError.unavailable("Git could not read the reflog. Check the repository’s file permissions in Terminal, then refresh.\n\n\(diagnostic)")
+        }
+        guard retained.isEmpty else {
+            // Written between the two queries.
+            throw RepositoryReflogError.changed
+        }
+    }
+
+    /// HEAD names a branch that has no commit yet: the symbolic ref reads,
+    /// and only its target is missing. A HEAD that cannot be read at all, as
+    /// with an unreadable table, is not unborn.
+    private func headIsUnborn() -> Bool {
+        guard (try? succeeds(["symbolic-ref", "--quiet", "HEAD"])) == true else { return false }
+        return (try? succeeds(["rev-parse", "--verify", "--quiet", "HEAD"])) == false
     }
 
     func referenceChoices() throws -> [RepositoryReflogReference] {
