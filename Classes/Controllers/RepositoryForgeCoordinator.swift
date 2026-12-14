@@ -588,10 +588,27 @@ final class RepositoryForgeCoordinator: NSObject {
             configurationURLs.append(commonDirectory.appendingPathComponent("HEAD", isDirectory: false))
         }
 
-        return Set(configurationURLs.map { $0.standardizedFileURL.resolvingSymlinksInPath().path })
+        let files = Set(configurationURLs.map { $0.standardizedFileURL.resolvingSymlinksInPath().path })
             .sorted()
             .map(configurationFileRevision)
-            .joined(separator: "|")
+        return (files + [headRevision(for: repository)]).joined(separator: "|")
+    }
+
+    private static let headLogger = Logger(subsystem: "com.gitx.gitx", category: "RepositoryForge")
+
+    /// The branch HEAD names, or the commit a detached HEAD holds, read
+    /// in-process. `includeIf.onbranch` makes remotes depend on it, and a
+    /// reftable repository keeps HEAD in its table stack: its HEAD file is a
+    /// fixed marker, so the file revisions above never see a branch switch.
+    private static func headRevision(for repository: PBGitRepository) -> String {
+        guard let head = try? repository.gtRepo?.lookUpReference(withName: "HEAD") else {
+            headLogger.debug("Forge remote cache could not read HEAD")
+            return "HEAD->unavailable"
+        }
+        if head.referenceType == .symbolic, let target = git_reference_symbolic_target(head.git_reference()) {
+            return "HEAD->" + String(cString: target)
+        }
+        return "HEAD->" + (head.targetOID?.sha ?? "unavailable")
     }
 
     private static func remoteConfigurationDependencies(for repository: PBGitRepository) -> [String] {
