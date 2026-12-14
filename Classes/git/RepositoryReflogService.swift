@@ -213,7 +213,9 @@ final nonisolated class RepositoryReflogService: @unchecked Sendable {
 
     /// `reflog exists` also answers no when Git cannot read the reflog, as
     /// with an unreadable table, so read it. An absent reflog reads as empty;
-    /// an unreadable one fails, unless HEAD is merely unborn.
+    /// an unreadable one fails, unless HEAD is merely unborn. A symbolic ref
+    /// with no reflog of its own, such as HEAD, reads as the reflog of the
+    /// branch it names, so output alone does not prove a concurrent write.
     private func confirmReftableReflogAbsent(_ reference: String) throws {
         let retained: Data
         do {
@@ -230,10 +232,12 @@ final nonisolated class RepositoryReflogService: @unchecked Sendable {
             Self.logger.error("Reftable reflog unreadable reference=\(reference == "HEAD" ? "HEAD" : "branch", privacy: .public) diagnostic=\(diagnostic, privacy: .private)")
             throw RepositoryReflogError.unavailable("Git could not read the reflog. Check the repository’s file permissions in Terminal, then refresh.\n\n\(diagnostic)")
         }
-        guard retained.isEmpty else {
+        guard !retained.isEmpty else { return }
+        guard try !succeeds(["reflog", "exists", reference]) else {
             // Written between the two queries.
             throw RepositoryReflogError.changed
         }
+        Self.logger.debug("Reftable reflog absent; Git listed the reflog of the branch it names reference=\(reference == "HEAD" ? "HEAD" : "branch", privacy: .public)")
     }
 
     /// HEAD names a branch that has no commit yet: the symbolic ref reads,

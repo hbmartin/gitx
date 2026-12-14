@@ -208,6 +208,25 @@ final class ReftableReflogServiceTests: XCTestCase {
         XCTAssertFalse(page.hasMore)
     }
 
+    /// With no reflog of its own, `reflog show HEAD` lists the reflog of the
+    /// branch HEAD names. That is not a write between the existence check and
+    /// the read: HEAD keeps no reflog, so its page is empty.
+    func testHeadWithoutItsOwnReflogIsEmptyWhileItsBranchKeepsOne() throws {
+        let fixture = try makeFixture()
+        defer { fixture.remove() }
+        try fixture.git(["reflog", "drop", "HEAD"])
+        XCTAssertThrowsError(try fixture.git(["reflog", "exists", "HEAD"]))
+        XCTAssertFalse(try fixture.git(["reflog", "show", "--max-count=1", "--format=%H", "HEAD", "--"]).isEmpty)
+        let service = try RepositoryReflogService(repository: GitXTestGitRepository(url: fixture.url))
+
+        let page = try service.page()
+
+        XCTAssertEqual(page.entries, [])
+        XCTAssertNil(page.fingerprint)
+        XCTAssertFalse(page.hasMore)
+        XCTAssertFalse(try service.page(reference: "refs/heads/main").entries.isEmpty)
+    }
+
     /// Runs the real Git, except that a `reset` loses the ORIG_HEAD it wrote,
     /// as when Git moves HEAD but fails to record ORIG_HEAD. (Git 2.54 fails
     /// to write it anyway while a tag of that name exists.)
