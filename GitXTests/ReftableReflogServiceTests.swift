@@ -6,9 +6,9 @@ import XCTest
 /// CHERRY_PICK_HEAD and REVERT_HEAD in their table stacks, not in `logs/`
 /// or loose files. Each test mirrors a files-backend case in ReflogServiceTests.
 final class ReftableReflogServiceTests: XCTestCase {
-    private func makeFixture() throws -> ReflogGitFixture {
+    private func makeFixture(logsReferenceUpdates: Bool = true) throws -> ReflogGitFixture {
         try GitXTestGitCapabilities.requireReftable()
-        return try ReflogGitFixture(refFormat: "reftable")
+        return try ReflogGitFixture(refFormat: "reftable", logsReferenceUpdates: logsReferenceUpdates)
     }
 
     func testFixtureKeepsNoReflogOrRootRefFiles() throws {
@@ -138,18 +138,17 @@ final class ReftableReflogServiceTests: XCTestCase {
     }
 
     func testATagNamedOrigHeadIsNotResetEvidence() throws {
-        let fixture = try makeFixture()
+        // Without a HEAD reflog, and with reflogs off so that the reset
+        // writes none, ORIG_HEAD is the only evidence left. (`reflog expire`
+        // would keep an empty reflog, which the reset would then append to.)
+        let fixture = try makeFixture(logsReferenceUpdates: false)
         defer { fixture.remove() }
         let target = try fixture.git(["rev-parse", "HEAD"])
         try fixture.git(["commit", "--allow-empty", "-m", "second"])
         let previous = try fixture.git(["rev-parse", "HEAD"])
+        XCTAssertThrowsError(try fixture.git(["reflog", "exists", "HEAD"]))
         // The impersonator names the very commit a real ORIG_HEAD would.
         try fixture.git(["tag", "ORIG_HEAD", previous])
-        // Without a HEAD reflog, and with reflogs off so that the reset
-        // writes none, ORIG_HEAD is the only evidence left. (`reflog expire`
-        // would keep an empty reflog, which the reset would then append to.)
-        try fixture.git(["config", "core.logAllRefUpdates", "false"])
-        try fixture.git(["reflog", "drop", "--all"])
         let repository = try GitXTestGitRepository(url: fixture.url)
         let service = try RepositoryReflogService(repository: repository, context: origHeadDroppingContext(repository: repository, fixture: fixture))
 
@@ -212,10 +211,14 @@ final class ReftableReflogServiceTests: XCTestCase {
     /// branch HEAD names. That is not a write between the existence check and
     /// the read: HEAD keeps no reflog, so its page is empty.
     func testHeadWithoutItsOwnReflogIsEmptyWhileItsBranchKeepsOne() throws {
-        let fixture = try makeFixture()
+        let fixture = try makeFixture(logsReferenceUpdates: false)
         defer { fixture.remove() }
-        try fixture.git(["reflog", "drop", "HEAD"])
+        // Only the branch gets a reflog: HEAD names another branch while it
+        // is written, and pointing HEAD at it writes none with reflogs off.
+        try fixture.git(["update-ref", "--create-reflog", "-m", "create", "refs/heads/logged", "HEAD"])
+        try fixture.git(["symbolic-ref", "HEAD", "refs/heads/logged"])
         XCTAssertThrowsError(try fixture.git(["reflog", "exists", "HEAD"]))
+        XCTAssertNoThrow(try fixture.git(["reflog", "exists", "refs/heads/logged"]))
         XCTAssertFalse(try fixture.git(["reflog", "show", "--max-count=1", "--format=%H", "HEAD", "--"]).isEmpty)
         let service = try RepositoryReflogService(repository: GitXTestGitRepository(url: fixture.url))
 
@@ -224,7 +227,7 @@ final class ReftableReflogServiceTests: XCTestCase {
         XCTAssertEqual(page.entries, [])
         XCTAssertNil(page.fingerprint)
         XCTAssertFalse(page.hasMore)
-        XCTAssertFalse(try service.page(reference: "refs/heads/main").entries.isEmpty)
+        XCTAssertFalse(try service.page(reference: "refs/heads/logged").entries.isEmpty)
     }
 
     /// `reflog exists` said no, then the read found entries and the reflog

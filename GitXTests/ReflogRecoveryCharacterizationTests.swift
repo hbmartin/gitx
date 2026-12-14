@@ -144,8 +144,10 @@ final class ReflogGitFixture {
     let url: URL
 
     /// `refFormat` selects Git's reference backend, such as "reftable"; nil
-    /// keeps the test Git's default (the files backend).
-    init(refFormat: String? = nil) throws {
+    /// keeps the test Git's default (the files backend). Without
+    /// `logsReferenceUpdates`, reflogs are off from the first commit, so no
+    /// reference has one; `reflog drop` would need Git 2.50.
+    init(refFormat: String? = nil, logsReferenceUpdates: Bool = true) throws {
         url = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXReflog-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         do {
@@ -156,6 +158,9 @@ final class ReflogGitFixture {
         }
         try git(["config", "user.name", "Reflog Tests"])
         try git(["config", "user.email", "reflog@example.invalid"])
+        if !logsReferenceUpdates {
+            try git(["config", "core.logAllRefUpdates", "false"])
+        }
         try write("tracked.txt", "initial\n")
         try git(["add", "tracked.txt"])
         try git(["commit", "--quiet", "-m", "initial"])
