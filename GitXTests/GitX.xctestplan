@@ -10,6 +10,12 @@
   ],
   "defaultOptions" : {
     "codeCoverage" : true,
+    "environmentVariableEntries" : [
+      {
+        "key" : "GITX_REQUIRE_REPOSITORY_FORMAT_TESTS",
+        "value" : "1"
+      }
+    ],
     "targetForVariableExpansion" : {
       "containerPath" : "container:GitX.xcodeproj",
       "identifier" : "8D1107260486CEB800E47090",

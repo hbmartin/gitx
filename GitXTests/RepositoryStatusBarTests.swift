@@ -799,12 +799,8 @@ final class RepositoryStatusBarTests: XCTestCase {
     }
 
     func testLocalStatusLoaderReportsACherryPickThatReftableKeepsOnlyAsARef() throws {
-        let fixture: ReflogGitFixture
-        do {
-            fixture = try ReflogGitFixture(refFormat: "reftable")
-        } catch {
-            throw XCTSkip("The test Git cannot create reftable repositories: \(error)")
-        }
+        try GitXTestGitCapabilities.requireReftable()
+        let fixture = try ReflogGitFixture(refFormat: "reftable")
         defer { fixture.remove() }
         try fixture.git(["switch", "--quiet", "-c", "side"])
         try fixture.write("tracked.txt", "side\n")

@@ -7,11 +7,8 @@ import XCTest
 /// or loose files. Each test mirrors a files-backend case in ReflogServiceTests.
 final class ReftableReflogServiceTests: XCTestCase {
     private func makeFixture() throws -> ReflogGitFixture {
-        do {
-            return try ReflogGitFixture(refFormat: "reftable")
-        } catch {
-            throw XCTSkip("The test Git cannot create reftable repositories: \(error)")
-        }
+        try GitXTestGitCapabilities.requireReftable()
+        return try ReflogGitFixture(refFormat: "reftable")
     }
 
     func testFixtureKeepsNoReflogOrRootRefFiles() throws {
