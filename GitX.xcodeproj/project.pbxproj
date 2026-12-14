@@ -497,6 +497,7 @@
 		4F3BDC0D4DDA469895258C70 /* RepositoryWorktreeService.swift in Sources */ = {isa = PBXBuildFile; fileRef = F51E192AB871481CA7B9BEDC /* RepositoryWorktreeService.swift */; };
 		66FB4AEA1AD547DA9AD0FA7F /* RepositoryWatchPaths.swift in Sources */ = {isa = PBXBuildFile; fileRef = C022FA47ADE04E199C4B8478 /* RepositoryWatchPaths.swift */; };
 		9039398B69594912B757FDAA /* RepositoryOpenFailure.swift in Sources */ = {isa = PBXBuildFile; fileRef = 62168ADB4EE54D0397BAAF60 /* RepositoryOpenFailure.swift */; };
+		A655301B9CA346BFB11E3CCA /* RepositoryGitCompatibility.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8555E61A2DD24FCCBEA8EC64 /* RepositoryGitCompatibility.swift */; };
 		FD274204D1E94E89A0BDFD51 /* PBGitWindowController+Worktrees.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B9FE902FF834C2EA1B707CA /* PBGitWindowController+Worktrees.swift */; };
 		78328EEFB737B131B75F473A /* PBGitWindowController+LFS.swift in Sources */ = {isa = PBXBuildFile; fileRef = 472BD1E7FFF862B5C993CAEE /* PBGitWindowController+LFS.swift */; };
 		F076BD7ECCD0E941FB1A826F /* RepositoryLFSSheets.swift in Sources */ = {isa = PBXBuildFile; fileRef = 68A260D519D8CA41046E4B92 /* RepositoryLFSSheets.swift */; };
@@ -516,6 +517,7 @@
 		C3B51D27782B4B9DA6FCE76D /* ReftableReflogServiceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7FFC7529182B4651A072C1B2 /* ReftableReflogServiceTests.swift */; };
 		862161E1BEF54A378D346E4E /* RepositoryFormatCompatibilityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6BF225FB214947CF868254A4 /* RepositoryFormatCompatibilityTests.swift */; };
 		ACD6D1E32A6A4B1CBFB15859 /* RepositoryFocusRefreshCoordinatorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6ADC6D33E9B14DA397D6C1D9 /* RepositoryFocusRefreshCoordinatorTests.swift */; };
+		6214DE38AD614D8180BBE4EB /* RepositoryGitCompatibilityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 88360FAF620D46C397564709 /* RepositoryGitCompatibilityTests.swift */; };
 		4C584BD1CCD5441E9FC66115 /* ReflogBrowserController.swift in Sources */ = {isa = PBXBuildFile; fileRef = F70CA399F3A642658072C91E /* ReflogBrowserController.swift */; };
 		5D8C48E3584A4A8980BC33AA /* ReflogBrowserTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 83CE4A252DCB425DB373A9E2 /* ReflogBrowserTests.swift */; };
 		C38599D0B4BF490F8D4C1F0E /* ReflogWorkflowUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70DB5064CACD43EEA1C89BAF /* ReflogWorkflowUITests.swift */; };
@@ -1298,6 +1300,7 @@
 		F51E192AB871481CA7B9BEDC /* RepositoryWorktreeService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RepositoryWorktreeService.swift; sourceTree = "<group>"; };
 		C022FA47ADE04E199C4B8478 /* RepositoryWatchPaths.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RepositoryWatchPaths.swift; sourceTree = "<group>"; };
 		62168ADB4EE54D0397BAAF60 /* RepositoryOpenFailure.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RepositoryOpenFailure.swift; sourceTree = "<group>"; };
+		8555E61A2DD24FCCBEA8EC64 /* RepositoryGitCompatibility.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RepositoryGitCompatibility.swift; sourceTree = "<group>"; };
 		1B9FE902FF834C2EA1B707CA /* PBGitWindowController+Worktrees.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PBGitWindowController+Worktrees.swift"; sourceTree = "<group>"; };
 		472BD1E7FFF862B5C993CAEE /* PBGitWindowController+LFS.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PBGitWindowController+LFS.swift"; sourceTree = "<group>"; };
 		68A260D519D8CA41046E4B92 /* RepositoryLFSSheets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RepositoryLFSSheets.swift; sourceTree = "<group>"; };
@@ -1317,6 +1320,7 @@
 		7FFC7529182B4651A072C1B2 /* ReftableReflogServiceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReftableReflogServiceTests.swift; sourceTree = "<group>"; };
 		6BF225FB214947CF868254A4 /* RepositoryFormatCompatibilityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RepositoryFormatCompatibilityTests.swift; sourceTree = "<group>"; };
 		6ADC6D33E9B14DA397D6C1D9 /* RepositoryFocusRefreshCoordinatorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RepositoryFocusRefreshCoordinatorTests.swift; sourceTree = "<group>"; };
+		88360FAF620D46C397564709 /* RepositoryGitCompatibilityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RepositoryGitCompatibilityTests.swift; sourceTree = "<group>"; };
 		F70CA399F3A642658072C91E /* ReflogBrowserController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReflogBrowserController.swift; sourceTree = "<group>"; };
 		83CE4A252DCB425DB373A9E2 /* ReflogBrowserTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReflogBrowserTests.swift; sourceTree = "<group>"; };
 		70DB5064CACD43EEA1C89BAF /* ReflogWorkflowUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReflogWorkflowUITests.swift; sourceTree = "<group>"; };
@@ -1797,6 +1801,7 @@
 				C0DE90000000000000000015 /* RepositoryReferenceStore.swift */,
 				C022FA47ADE04E199C4B8478 /* RepositoryWatchPaths.swift */,
 				62168ADB4EE54D0397BAAF60 /* RepositoryOpenFailure.swift */,
+				8555E61A2DD24FCCBEA8EC64 /* RepositoryGitCompatibility.swift */,
 				F51E192AB871481CA7B9BEDC /* RepositoryWorktreeService.swift */,
 				C0DE90000000000000000016 /* RepositoryHookRunner.swift */,
 				C0DE90000000000000000018 /* PBGitRepository+ServiceForwarding.m */,
@@ -2016,6 +2021,7 @@
 				7FFC7529182B4651A072C1B2 /* ReftableReflogServiceTests.swift */,
 				6BF225FB214947CF868254A4 /* RepositoryFormatCompatibilityTests.swift */,
 				6ADC6D33E9B14DA397D6C1D9 /* RepositoryFocusRefreshCoordinatorTests.swift */,
+				88360FAF620D46C397564709 /* RepositoryGitCompatibilityTests.swift */,
 				D64F65A8B879413CA83C3729 /* ReflogRecoveryCharacterizationTests.swift */,
 				C0DE60000000000000000003 /* GitXTests-Bridging-Header.h */,
 				C0DE91000000000000000003 /* PBQLOutlineViewCompatibility.h */,
@@ -2601,6 +2607,7 @@
 				F076BD7ECCD0E941FB1A826F /* RepositoryLFSSheets.swift in Sources */,
 				66FB4AEA1AD547DA9AD0FA7F /* RepositoryWatchPaths.swift in Sources */,
 				9039398B69594912B757FDAA /* RepositoryOpenFailure.swift in Sources */,
+				A655301B9CA346BFB11E3CCA /* RepositoryGitCompatibility.swift in Sources */,
 				4F3BDC0D4DDA469895258C70 /* RepositoryWorktreeService.swift in Sources */,
 				C0DEAC0F0000000000000002 /* GitOutputFormatting.swift in Sources */,
 				C0DEAC0F0000000000000001 /* ErrorMessagePresentation.swift in Sources */,
@@ -2869,6 +2876,7 @@
 				C3B51D27782B4B9DA6FCE76D /* ReftableReflogServiceTests.swift in Sources */,
 				862161E1BEF54A378D346E4E /* RepositoryFormatCompatibilityTests.swift in Sources */,
 				ACD6D1E32A6A4B1CBFB15859 /* RepositoryFocusRefreshCoordinatorTests.swift in Sources */,
+				6214DE38AD614D8180BBE4EB /* RepositoryGitCompatibilityTests.swift in Sources */,
 				F7F05374F3D84792A303E64E /* ReflogRecoveryCharacterizationTests.swift in Sources */,
 				C0DE88000000000000000032 /* WorktreePresentationTests.swift in Sources */,
 				FBFB6B67DFBB4AF8B4916F5F /* WorktreeAppKitTests.swift in Sources */,

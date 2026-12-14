@@ -58,6 +58,13 @@ NSString *PBGitRepositoryDocumentType = @"Git Repository";
 		return NO;
 	}
 
+	// The selected Git must be able to operate on repositories that use
+	// format extensions, such as reftable, which ObjectiveGit opened anyway.
+	NSError *compatibilityError = [PBRepositoryGitCompatibility openErrorForRepository:_repository url:absoluteURL];
+	if (compatibilityError) {
+		if (outError) *outError = compatibilityError;
+		return NO;
+	}
 
 	[NSFileCoordinator addFilePresenter:self];
 
@@ -131,6 +138,7 @@ NSString *PBGitRepositoryDocumentType = @"Git Repository";
 	//	[revisionList cleanup];
 
 	[self.repository.index close];
+	[PBRepositoryGitCompatibility repositoryDidClose:self.repository];
 	[NSFileCoordinator removeFilePresenter:self];
 
 	[super close];

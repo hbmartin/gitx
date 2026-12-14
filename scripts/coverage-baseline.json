@@ -225,6 +225,7 @@
     "Classes/git/PBSourceViewOtherRevItem.m": 1.0,
     "Classes/git/PBUncommittedChanges.m": 1.0,
     "Classes/git/PBWorkingTree.m": 0.9862,
+    "Classes/git/RepositoryGitCompatibility.swift": 0.9533,
     "Classes/git/RepositoryHookRunner.swift": 0.9176,
     "Classes/git/RepositoryIgnoreFileService.swift": 1.0,
     "Classes/git/RepositoryLFSDownloadOperation.swift": 0.9392,
