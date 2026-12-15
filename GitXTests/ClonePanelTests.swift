@@ -101,6 +101,58 @@ final class ClonePanelTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: scratch.path), [])
     }
 
+    /// Browse… beside the address opens a sheet for choosing one folder
+    /// that holds a repository, with "Show hidden files" beneath it; Cancel
+    /// leaves the address alone.
+    func testBrowsingForTheRepositoryChoosesOneFolder() throws {
+        let panel = try makePanel()
+        defer { panel.close() }
+        panel.showWindow(nil)
+        let window = try XCTUnwrap(panel.window)
+        let field = try XCTUnwrap(panel.repositoryURL)
+        field.stringValue = source.url.path
+
+        panel.browseRepository(nil)
+
+        let sheet = try XCTUnwrap(window.attachedSheet as? NSOpenPanel)
+        XCTAssertEqual(sheet.title, "Browse for git repository")
+        XCTAssertEqual(sheet.message, "Select a folder with a git repository")
+        XCTAssertEqual(sheet.prompt, "Select")
+        XCTAssertFalse(sheet.canChooseFiles)
+        XCTAssertTrue(sheet.canChooseDirectories)
+        XCTAssertFalse(sheet.allowsMultipleSelection)
+        XCTAssertFalse(sheet.canCreateDirectories)
+        XCTAssertTrue(sheet.accessoryView === panel.repositoryAccessoryView, "Show hidden files sits under the browser")
+        try attachScreenshot(of: sheet, named: "Clone-Browse-Repository-Sheet")
+        end(sheet, on: window)
+        XCTAssertEqual(field.stringValue, source.url.path, "Cancel keeps the address")
+    }
+
+    /// Browse… beside the destination opens a sheet for choosing, or making,
+    /// the one folder to clone into; Cancel leaves the destination alone.
+    func testBrowsingForTheDestinationChoosesOrMakesOneFolder() throws {
+        let panel = try makePanel()
+        defer { panel.close() }
+        panel.showWindow(nil)
+        let window = try XCTUnwrap(panel.window)
+        let field = try XCTUnwrap(panel.destinationPath)
+        field.stringValue = scratch.path
+
+        panel.browseDestination(nil)
+
+        let sheet = try XCTUnwrap(window.attachedSheet as? NSOpenPanel)
+        XCTAssertEqual(sheet.title, "Browse clone destination")
+        XCTAssertEqual(sheet.message, "Select a folder to clone the git repository into")
+        XCTAssertEqual(sheet.prompt, "Select")
+        XCTAssertFalse(sheet.canChooseFiles)
+        XCTAssertTrue(sheet.canChooseDirectories)
+        XCTAssertFalse(sheet.allowsMultipleSelection)
+        XCTAssertTrue(sheet.canCreateDirectories)
+        XCTAssertNil(sheet.accessoryView)
+        end(sheet, on: window)
+        XCTAssertEqual(field.stringValue, scratch.path, "Cancel keeps the destination")
+    }
+
     func testCloningALocalRepositoryOpensItAndRemembersItsFolder() async throws {
         let destination = scratch.appendingPathComponent("clone")
 
@@ -540,6 +592,13 @@ final class ClonePanelTests: XCTestCase {
     /// holds closed, escaped and reopened.
     private static func shellQuoted(_ text: String) -> String {
         "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    /// Cancels a Browse… sheet and waits until it has gone.
+    private func end(_ sheet: NSOpenPanel, on window: NSWindow) {
+        window.endSheet(sheet, returnCode: .cancel)
+        let gone = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in window.attachedSheet == nil }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [gone], timeout: 10), .completed, "The Browse… sheet closes")
     }
 
     private func makePanel() throws -> PBCloneRepositoryPanel {
