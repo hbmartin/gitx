@@ -202,6 +202,16 @@ class PBRepositoryDocumentController: NSDocumentController {
         completionHandler(document, alreadyOpen, error)
     }
 
+    #if DEBUG
+        override func noteNewRecentDocumentURL(_ url: URL) {
+            guard !RecentRepositoryStore.isExcludedFromRecents(url) else {
+                NSLog("[RepositoryOpening] Leaving %@ out of the recent documents", url.path)
+                return
+            }
+            super.noteNewRecentDocumentURL(url)
+        }
+    #endif
+
     private func finishOpenAccounting() {
         openState.finishOpen()
         didUpdateOpenState()

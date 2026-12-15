@@ -54,7 +54,33 @@ final class RecentRepositoryStore: NSObject {
             .map { $0 }
     }
 
+    #if DEBUG
+        /// Folders whose repositories stay out of the recent lists. App-hosted
+        /// tests share the lists with the user's own copy of the app, so they
+        /// keep their fixtures out rather than try to undo what they added.
+        static var excludedRootsForTesting: [URL] = []
+    #endif
+
+    /// Whether `url` is kept out of the recent lists; only tests keep any out.
+    static func isExcludedFromRecents(_ url: URL) -> Bool {
+        #if DEBUG
+            // AppKit may name a document by its resolved path, as
+            // /private/var for /var.
+            let path = url.resolvingSymlinksInPath().standardizedFileURL.path
+            return excludedRootsForTesting.contains { root in
+                let rootPath = root.resolvingSymlinksInPath().standardizedFileURL.path
+                return path == rootPath || path.hasPrefix(rootPath + "/")
+            }
+        #else
+            return false
+        #endif
+    }
+
     @objc func record(_ url: URL) {
+        guard !Self.isExcludedFromRecents(url) else {
+            NSLog("[RecentRepositories] Leaving %@ out of the recent repositories", url.path)
+            return
+        }
         var entries = entries().filter { $0.url.standardizedFileURL != url.standardizedFileURL }
         entries.insert(Entry(url: url.standardizedFileURL, lastOpened: Date()), at: 0)
         persist(entries: Array(entries.prefix(20)))
