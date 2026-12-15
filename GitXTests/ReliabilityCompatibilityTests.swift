@@ -100,7 +100,7 @@ final class ReliabilityCompatibilityTests: XCTestCase {
         XCTAssertTrue(NSApp.windows.contains { !original.contains(ObjectIdentifier($0)) })
         _ = NSApp.perform(NSSelectorFromString("initRepositoryScriptCommand:"), with: ScriptCommand(directory))
         let opened = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            controller.documents.contains { $0.fileURL?.resolvingSymlinksInPath() == directory.resolvingSymlinksInPath() }
+            controller.documents.contains { $0.fileURL?.resolvingSymlinksInPath().path == directory.resolvingSymlinksInPath().path }
         }, object: nil)
         wait(for: [opened], timeout: 5)
         XCTAssertTrue(FileManager.default.fileExists(atPath: directory.appendingPathComponent(".git/HEAD").path))

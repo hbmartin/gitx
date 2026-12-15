@@ -162,8 +162,8 @@ final class RepositoryLFSDownloadOperationTests: XCTestCase, @unchecked Sendable
         XCTAssertEqual(plan.checkoutArguments, ["lfs", "checkout", "--", "/a.bin", "/b c.bin"], "A space is literal in a git-lfs pattern")
 
         let environment = fake.environment
-        XCTAssertEqual(environment["gitDirectory"].map { URL(fileURLWithPath: $0).resolvingSymlinksInPath() }, repositoryURL.appendingPathComponent(".git").resolvingSymlinksInPath())
-        XCTAssertEqual(environment["workingDirectory"].map { URL(fileURLWithPath: $0).resolvingSymlinksInPath() }, repositoryURL.resolvingSymlinksInPath())
+        XCTAssertEqual(environment["gitDirectory"].map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }, repositoryURL.appendingPathComponent(".git").resolvingSymlinksInPath().path)
+        XCTAssertEqual(environment["workingDirectory"].map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }, repositoryURL.resolvingSymlinksInPath().path)
         XCTAssertEqual(environment["configGlobal"], "/dev/null")
         XCTAssertEqual(environment["GIT_TERMINAL_PROMPT"], "0")
         XCTAssertEqual(environment["checkoutPrompt"], "0")

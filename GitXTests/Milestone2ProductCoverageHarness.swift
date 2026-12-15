@@ -1205,7 +1205,7 @@
                 return bitProof([
                     missingRepositoryWasReported,
                     reaped == process && status == 0,
-                    URL(fileURLWithPath: path).resolvingSymlinksInPath() == directory.resolvingSymlinksInPath(),
+                    URL(fileURLWithPath: path).resolvingSymlinksInPath().path == directory.resolvingSymlinksInPath().path,
                     missingChildObservation, missingChildReap, missingGroupSignal, invalidDescriptor,
                     schedule.terminationDeadline == 10_000_000_100 && schedule.forceKillDeadline == 30_000_000_100,
                     requested && failedSignalSystem.completedAfterEscalation,
