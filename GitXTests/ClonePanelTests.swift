@@ -44,6 +44,21 @@ final class ClonePanelTests: XCTestCase {
         try await super.tearDown()
     }
 
+    /// The wrapper Git runs the real Git by its path, which may hold any
+    /// character, a quote included.
+    func testTheWrappersGitPathIsOneShellWord() throws {
+        for path in ["/usr/bin/git", "/Users/o'brien/My Git/bin/git", "'", "$HOME/`id`/git"] {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.arguments = ["-c", "printf '%s' " + Self.shellQuoted(path)]
+            let output = Pipe()
+            process.standardOutput = output
+            try process.run()
+            process.waitUntilExit()
+            XCTAssertEqual(String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self), path)
+        }
+    }
+
     func testCloneRequiresASourceAndADestination() throws {
         let panel = try makePanel()
         defer { panel.close() }
@@ -280,7 +295,7 @@ final class ClonePanelTests: XCTestCase {
           i=0
           while [ ! -e "$0.release" ] && [ "$i" -lt 600 ]; do sleep 0.05; i=$((i + 1)); done
         fi
-        exec '\(realGit)' "$@"
+        exec \(Self.shellQuoted(realGit)) "$@"
 
         """
         try script.write(to: wrapper, atomically: true, encoding: .utf8)
@@ -289,6 +304,12 @@ final class ClonePanelTests: XCTestCase {
     }
 
     // MARK: - Helpers
+
+    /// `text` as one POSIX shell word: single-quoted, with each quote it
+    /// holds closed, escaped and reopened.
+    private static func shellQuoted(_ text: String) -> String {
+        "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
 
     private func makePanel() throws -> PBCloneRepositoryPanel {
         let panel = try XCTUnwrap(PBCloneRepositoryPanel.panel() as? PBCloneRepositoryPanel)
