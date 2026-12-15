@@ -263,6 +263,12 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
         state.withLock { $0.refusedPreference }
     }
 
+    /// How `refusedPreference` names `preference`: normalized, or empty for
+    /// automatic discovery.
+    private static func refusalKey(_ preference: String?) -> String {
+        preference.map(GitOutputFormatting.normalizedExecutableCandidate) ?? ""
+    }
+
     @objc private func defaultsChanged(_: Notification) {
         start(retryingFailure: false, retryingTemporary: false)
     }
@@ -287,8 +293,7 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
                 state.closeRetryPending = true
                 deferredRetry = true
             }
-            let refused = retryingRefusal && state.refusedPreference != nil
-                && state.refusedPreference == requested.map(GitOutputFormatting.normalizedExecutableCandidate)
+            let refused = retryingRefusal && state.refusedPreference != nil && state.refusedPreference == Self.refusalKey(requested)
             let retry = state.search == nil
                 && ((retryingTemporary && state.outcome.isTemporary) || (retryingFailure && state.selection == nil) || refused)
             guard !state.started || state.preference != requested || retry else { return nil }
@@ -598,7 +603,13 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
             state.attemptedPaths = search.paths
             state.search = nil
             let rejectionReason = rejected != nil && rejected == search.rejected ? search.rejectionReason : nil
-            state.refusedPreference = rejectionReason == nil ? nil : rejected
+            // A validation that could not run to the end says nothing about
+            // the open repositories, so a refusal of the same preference stands.
+            let undecided = search.rejected == nil && rejectionReason == nil && (final.isTemporary || final.isTimeout)
+                && state.refusedPreference == Self.refusalKey(search.preference)
+            if !undecided {
+                state.refusedPreference = rejectionReason == nil ? nil : rejected
+            }
             let waiters = state.waiters
             state.waiters.removeAll()
             // A repository that closed during this validation may be what its

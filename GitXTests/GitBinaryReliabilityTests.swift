@@ -1013,6 +1013,68 @@ final class GitBinaryReliabilityTests: XCTestCase {
                        "Cancellation must match the priority of the probe worker that owns and drains it")
     }
 
+    /// A refusal outlasts a retry that could not run: queue congestion says
+    /// nothing about whether the open repositories can use the refused Git,
+    /// so closing one still retries the switch.
+    func testARefusalSurvivesARetryThatCouldNotRun() {
+        let clock = Clock()
+        let blocked = Mutex(true)
+        let occupied = expectation(description: "Both probe slots are taken")
+        occupied.expectedFulfillmentCount = 2
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal(); release.signal() }
+        let runner = GitDiscoveryProbeRunner(timing: clock.timing, factory: { path, _, _ in
+            if path.hasPrefix("/occupied") {
+                occupied.fulfill()
+                _ = release.wait(timeout: .now() + 10)
+                return .init(output: { nil }, cancel: {})
+            }
+            let output = ["/old": "git version 2.54.0", "/older": "git version 2.39.5"][path]
+            return .init(output: { output }, cancel: {})
+        })
+        let preference = Mutex<String?>("/old")
+        let deliveries = Mutex(0)
+        let refused = expectation(description: "An open repository refuses the switch")
+        let switched = expectation(description: "Closing the repository switches once the slots are free")
+        let discovery = GitBinaryDiscovery(
+            preference: { preference.withLock { $0 } }, environment: [:], locations: [], timing: clock.timing, runner: runner,
+            selectionDidChange: { _ in deliveries.withLock { $0 += 1 } },
+            compatibility: GitSwitchCompatibility(problem: { _ in blocked.withLock { $0 } ? "Git 2.39.5 can’t operate on the open repository “widgets”" : nil }),
+            notify: { selection, rejected, reason in
+                if rejected == "/older", reason != nil {
+                    refused.fulfill()
+                }
+                if selection?.path == "/older" {
+                    switched.fulfill()
+                }
+            }
+        )
+        XCTAssertTrue(discovery.accept("/old"))
+        preference.withLock { $0 = "/older" }
+        discovery.start()
+        wait(for: [refused], timeout: 5)
+        XCTAssertEqual(discovery.refusedPreference, "/older")
+        for index in 0 ..< 2 {
+            runner.run(path: "/occupied\(index)", arguments: [], timeout: 100) { _ in }
+        }
+        wait(for: [occupied], timeout: 3)
+        let before = deliveries.withLock { $0 }
+
+        // A repository closes; the retry waits in the queue until it expires.
+        discovery.retryRefusedSwitch()
+        clock.advance(5)
+        let expired = expectation(for: NSPredicate { _, _ in deliveries.withLock { $0 } > before }, evaluatedWith: nil)
+        wait(for: [expired], timeout: 3)
+
+        XCTAssertEqual(discovery.refusedPreference, "/older", "The refusal stands")
+        XCTAssertEqual(discovery.path, "/old")
+        release.signal()
+        release.signal()
+        blocked.withLock { $0 = false }
+        discovery.retryRefusedSwitch()
+        wait(for: [switched], timeout: 3)
+    }
+
     /// A switch whose check outlasts validation's budget ends there, timed
     /// out, rather than checking the open repositories again because one
     /// opened meanwhile.
