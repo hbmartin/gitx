@@ -148,7 +148,9 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         var untracked: Set<String> = []
         if targetSide == .workingTree, case .object = baseSide {
             untracked = try await untrackedPaths(in: repositoryURL).subtracting(unmerged)
-            changedFiles = Self.adding(untracked: untracked, to: changedFiles)
+            changedFiles = HistoryFlowChangeSet.reconciling(untracked: untracked, with: changedFiles) { path in
+                SourceLanguage(path: path) != nil
+            }
         }
         guard changedFiles.count <= limits.maximumChangedFiles else {
             throw GitRevisionProviderError.changedFileLimitExceeded(
@@ -180,6 +182,13 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
                         path: path, side: targetSide, goPackageImportPath: targetGoPackages[path],
                         in: repositoryURL, limits: limits
                     )
+                }
+                if let oldRead, let newRead, untracked.contains(oldRead.snapshot.path),
+                   oldRead.snapshot.path == newRead.snapshot.path, oldRead.snapshot.text == newRead.snapshot.text
+                {
+                    // An untracked file back on disk unchanged, as a restored rename source, changes nothing.
+                    Self.logger.debug("Skipping \(oldRead.snapshot.path, privacy: .private): both sides are identical")
+                    continue
                 }
                 // A diff of LFS pointers says nothing about the source analyzed in their place.
                 let readsStoredObject = oldRead?.isStoredLFSObject == true || newRead?.isStoredLFSObject == true
@@ -298,7 +307,8 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
 
     private func changedFiles(from base: Side, to target: Side, in repositoryURL: URL) async throws -> [HistoryFlowChangedFile] {
         let nameStatus = try await runGit(
-            ["diff", "--name-status", "-z", "--find-renames", "--diff-filter=ACDMR"]
+            // T is a type change, such as a file that became a symbolic link: the same path on both sides.
+            ["diff", "--name-status", "-z", "--find-renames", "--diff-filter=ACDMRT"]
                 + Self.diffSelection(from: base, to: target) + ["--"],
             in: repositoryURL,
             context: "changed-file list",
@@ -348,20 +358,6 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             paths.insert(path)
         }
         return paths
-    }
-
-    /// `files` with each analyzable untracked file added. One the index no longer tracks, which `git diff`
-    /// reports deleted, is compared with its file on disk instead.
-    private static func adding(untracked: Set<String>, to files: [HistoryFlowChangedFile]) -> [HistoryFlowChangedFile] {
-        var files = files
-        for path in untracked.sorted() where SourceLanguage(path: path) != nil {
-            if let deletion = files.firstIndex(where: { $0.oldPath == path && $0.newPath == nil }) {
-                files[deletion] = HistoryFlowChangedFile(oldPath: path, newPath: path)
-            } else {
-                files.append(HistoryFlowChangedFile(oldPath: nil, newPath: path))
-            }
-        }
-        return files
     }
 
     /// One file's `git diff -U0`, as FlowDelta's own provider runs it, for the source gutter's marks of changes

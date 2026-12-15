@@ -88,4 +88,37 @@ final class HistoryFlowChangeSetTests: XCTestCase {
             "Git returned malformed NUL-delimited name-status data."
         )
     }
+
+    /// Git compares the working tree through the index, so files on disk at
+    /// paths the index dropped are reconciled with the listed changes.
+    func testUntrackedFilesAreReconciledWithTheChangesGitListed() {
+        func file(_ old: String?, _ new: String?) -> HistoryFlowChangedFile {
+            HistoryFlowChangedFile(oldPath: old, newPath: new)
+        }
+        let listed = [
+            file("Old.swift", "New.swift"), // a staged rename whose source is back on disk
+            file("Gone.swift", nil), // a staged deletion that is back on disk
+            file("Moved.swift", "Elsewhere.swift"), // a rename whose source stays gone
+            file("Kept.swift", "Kept.swift"),
+        ]
+        let reconciled = HistoryFlowChangeSet.reconciling(
+            untracked: ["Old.swift", "Gone.swift", "Added.swift", "notes.txt"],
+            with: listed,
+            isAnalyzable: { $0.hasSuffix(".swift") }
+        )
+
+        XCTAssertEqual(reconciled, [
+            file(nil, "New.swift"),
+            file("Gone.swift", "Gone.swift"),
+            file("Moved.swift", "Elsewhere.swift"),
+            file("Kept.swift", "Kept.swift"),
+            file(nil, "Added.swift"),
+            file("Old.swift", "Old.swift"),
+        ])
+        XCTAssertEqual(
+            HistoryFlowChangeSet.reconciling(untracked: [], with: listed, isAnalyzable: { _ in true }),
+            listed,
+            "Nothing untracked changes nothing"
+        )
+    }
 }

@@ -88,3 +88,37 @@ public enum HistoryFlowChangeSet {
         return files
     }
 }
+
+public extension HistoryFlowChangeSet {
+    /// `files`, from comparing a commit with the working tree, with the
+    /// `untracked` files Git lists apart from them. Git compares the working
+    /// tree through the index, so a file on disk at a path the index no
+    /// longer has goes unseen by `files`:
+    ///
+    /// - A deleted path that is back on disk compares the commit's file with
+    ///   the one on disk.
+    /// - A rename's source that is back on disk does the same, and the
+    ///   rename's target is an addition: in the working tree the source was
+    ///   never moved, only copied.
+    /// - Any other analyzable untracked file is an addition.
+    static func reconciling(
+        untracked: Set<String>,
+        with files: [HistoryFlowChangedFile],
+        isAnalyzable: (String) -> Bool
+    ) -> [HistoryFlowChangedFile] {
+        var files = files
+        for path in untracked.sorted() where isAnalyzable(path) {
+            guard let index = files.firstIndex(where: { $0.oldPath == path }) else {
+                files.append(HistoryFlowChangedFile(oldPath: nil, newPath: path))
+                continue
+            }
+            if let target = files[index].newPath, target != path {
+                files[index] = HistoryFlowChangedFile(oldPath: nil, newPath: target)
+                files.append(HistoryFlowChangedFile(oldPath: path, newPath: path))
+            } else {
+                files[index] = HistoryFlowChangedFile(oldPath: path, newPath: path)
+            }
+        }
+        return files
+    }
+}

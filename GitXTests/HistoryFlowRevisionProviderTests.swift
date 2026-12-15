@@ -335,6 +335,68 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(texts(loaded.comparison), ["Link.swift": ["Old.swift", "New.swift"]])
     }
 
+    /// Git reports a file that became a symbolic link, or a link that became
+    /// a file, as a type change (T): one path, compared on both sides, in
+    /// every scope and between commits.
+    func testTypeChangesAreComparedInEveryScopeAndBetweenCommits() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("let config = 1\n", to: "Config.swift")
+        try fixture.write("let other = 1\n", to: "Other.swift")
+        let link = fixture.url.appendingPathComponent("Link.swift")
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "Config.swift")
+        let base = try fixture.commit("base")
+        // A file becomes a link, staged; a link becomes a file, not staged.
+        try FileManager.default.removeItem(at: fixture.url.appendingPathComponent("Config.swift"))
+        try FileManager.default.createSymbolicLink(
+            atPath: fixture.url.appendingPathComponent("Config.swift").path, withDestinationPath: "Other.swift"
+        )
+        try fixture.git(["add", "Config.swift"])
+        try FileManager.default.removeItem(at: link)
+        try fixture.write("let link = 1\n", to: "Link.swift")
+
+        let all = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "WORKTREE")
+        let staged = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "INDEX")
+        let unstaged = try await uncommittedComparison(repositoryURL: fixture.url, base: "INDEX", target: "WORKTREE")
+
+        let fileToLink = ["let config = 1\n", "Other.swift"]
+        let linkToFile = ["Config.swift", "let link = 1\n"]
+        XCTAssertEqual(texts(all.comparison), ["Config.swift": fileToLink, "Link.swift": linkToFile])
+        XCTAssertEqual(texts(staged.comparison), ["Config.swift": fileToLink])
+        XCTAssertEqual(texts(unstaged.comparison), ["Link.swift": linkToFile])
+
+        try fixture.git(["add", "Link.swift"])
+        let target = try fixture.commit("change types")
+        let commits = try await uncommittedComparison(repositoryURL: fixture.url, base: base, target: target)
+        XCTAssertEqual(texts(commits.comparison), ["Config.swift": fileToLink, "Link.swift": linkToFile])
+    }
+
+    /// A staged rename whose source is back on disk is, in the working tree,
+    /// a new file beside its unchanged or edited source: the source keeps its
+    /// committed text as the baseline.
+    func testARestoredRenameSourceIsComparedWithItsFileOnDisk() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("let order = 1\n", to: "Old.swift")
+        try fixture.commit("base")
+        try fixture.git(["mv", "Old.swift", "New.swift"])
+        try fixture.write("let order = 1\n", to: "Old.swift")
+
+        let unchanged = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "WORKTREE")
+        XCTAssertEqual(texts(unchanged.comparison), ["New.swift": [nil, "let order = 1\n"]])
+
+        try fixture.write("let order = 2\n", to: "Old.swift")
+        let edited = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "WORKTREE")
+        XCTAssertEqual(texts(edited.comparison), [
+            "New.swift": [nil, "let order = 1\n"],
+            "Old.swift": ["let order = 1\n", "let order = 2\n"],
+        ])
+
+        let staged = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "INDEX")
+        XCTAssertEqual(staged.comparison.files.map(\.old?.path), ["Old.swift"], "The index still holds the rename")
+        XCTAssertEqual(texts(staged.comparison), ["New.swift": ["let order = 1\n", "let order = 1\n"]])
+    }
+
     /// A working tree file over the blob limit fails the comparison as an
     /// oversized blob does, before it is read.
     func testAnOversizedWorkingTreeFileExceedsTheBlobLimit() async throws {
