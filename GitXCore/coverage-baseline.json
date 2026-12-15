@@ -6,6 +6,7 @@
     "ApplicationPreferencesPolicy.swift": 1.0,
     "CommitPolicy.swift": 1.0,
     "HistoryFlowChangeSet.swift": 0.9857,
+    "HistoryFlowCoverage.swift": 1.0,
     "HistoryFlowDiagnosticsSummary.swift": 1.0,
     "HistoryFlowGoModules.swift": 1.0,
     "HistoryFlowReview.swift": 1.0,

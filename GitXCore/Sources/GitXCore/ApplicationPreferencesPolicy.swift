@@ -38,6 +38,7 @@ public enum ApplicationPreferenceKey: String, CaseIterable, Sendable {
     case historyFlowExportFormat = "PBHistoryFlowExportFormat"
     case historyFlowCollapsesUnchanged = "PBHistoryFlowCollapsesUnchanged"
     case historyFlowShowsCoverage = "PBHistoryFlowShowsCoverage"
+    case historyFlowUncommittedScope = "PBHistoryFlowUncommittedScope"
 }
 
 public enum ApplicationPreferencePolicy {

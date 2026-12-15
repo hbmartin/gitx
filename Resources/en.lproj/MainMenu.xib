@@ -700,6 +700,27 @@ DQ
                                                 <action selector="performHistoryFlowCommand:" target="-1" id="flow-review-groupbyconcern-action"/>
                                             </connections>
                                         </menuItem>
+                                        <menuItem title="Collapse Unchanged" tag="131" identifier="GitX.FlowReview.CollapseUnchanged" id="flow-review-collapseunchanged">
+                                            <connections>
+                                                <action selector="performHistoryFlowCommand:" target="-1" id="flow-review-collapseunchanged-action"/>
+                                            </connections>
+                                        </menuItem>
+                                        <menuItem title="Show Coverage" tag="132" identifier="GitX.FlowReview.ShowCoverage" id="flow-review-showcoverage">
+                                            <connections>
+                                                <action selector="performHistoryFlowCommand:" target="-1" id="flow-review-showcoverage-action"/>
+                                            </connections>
+                                        </menuItem>
+                                        <menuItem isSeparatorItem="YES" id="flow-review-separator-overlays"/>
+                                        <menuItem title="Load Coverage…" tag="180" identifier="GitX.FlowReview.LoadCoverage" id="flow-review-loadcoverage">
+                                            <connections>
+                                                <action selector="performHistoryFlowCommand:" target="-1" id="flow-review-loadcoverage-action"/>
+                                            </connections>
+                                        </menuItem>
+                                        <menuItem title="Clear Coverage" tag="181" identifier="GitX.FlowReview.ClearCoverage" id="flow-review-clearcoverage">
+                                            <connections>
+                                                <action selector="performHistoryFlowCommand:" target="-1" id="flow-review-clearcoverage-action"/>
+                                            </connections>
+                                        </menuItem>
                                         <menuItem isSeparatorItem="YES" id="flow-review-separator-noise"/>
                                         <menuItem title="Start Walkthrough" tag="140" identifier="GitX.FlowReview.StartWalkthrough" id="flow-review-startwalkthrough">
                                             <connections>
@@ -717,6 +738,55 @@ DQ
                                             <connections>
                                                 <action selector="performHistoryFlowCommand:" target="-1" id="flow-review-previousstep-action"/>
                                             </connections>
+                                        </menuItem>
+                                        <menuItem title="End Walkthrough" tag="143" identifier="GitX.FlowReview.EndWalkthrough" id="flow-review-endwalkthrough">
+                                            <connections>
+                                                <action selector="performHistoryFlowCommand:" target="-1" id="flow-review-endwalkthrough-action"/>
+                                            </connections>
+                                        </menuItem>
+                                        <menuItem isSeparatorItem="YES" id="flow-review-separator-endwalkthrough"/>
+                                        <menuItem title="Zoom In" tag="170" identifier="GitX.FlowReview.ZoomIn" id="flow-review-zoomin">
+                                            <connections>
+                                                <action selector="performHistoryFlowCommand:" target="-1" id="flow-review-zoomin-action"/>
+                                            </connections>
+                                        </menuItem>
+                                        <menuItem title="Zoom Out" tag="171" identifier="GitX.FlowReview.ZoomOut" id="flow-review-zoomout">
+                                            <connections>
+                                                <action selector="performHistoryFlowCommand:" target="-1" id="flow-review-zoomout-action"/>
+                                            </connections>
+                                        </menuItem>
+                                        <menuItem title="Actual Size" tag="172" identifier="GitX.FlowReview.ActualSize" id="flow-review-actualsize">
+                                            <connections>
+                                                <action selector="performHistoryFlowCommand:" target="-1" id="flow-review-actualsize-action"/>
+                                            </connections>
+                                        </menuItem>
+                                        <menuItem title="Zoom to Fit" tag="173" identifier="GitX.FlowReview.ZoomToFit" id="flow-review-zoomtofit">
+                                            <connections>
+                                                <action selector="performHistoryFlowCommand:" target="-1" id="flow-review-zoomtofit-action"/>
+                                            </connections>
+                                        </menuItem>
+                                        <menuItem isSeparatorItem="YES" id="flow-review-separator-zoom"/>
+                                        <menuItem title="Uncommitted Changes" identifier="GitX.FlowReview.UncommittedChanges" id="flow-review-uncommitted">
+                                            <modifierMask key="keyEquivalentModifierMask"/>
+                                            <menu key="submenu" title="Uncommitted Changes" id="flow-review-uncommitted-menu">
+                                                <items>
+                                                    <menuItem title="All Changes" tag="190" identifier="GitX.FlowReview.UncommittedAll" id="flow-review-uncommittedall">
+                                                        <connections>
+                                                            <action selector="performHistoryFlowCommand:" target="-1" id="flow-review-uncommittedall-action"/>
+                                                        </connections>
+                                                    </menuItem>
+                                                    <menuItem title="Staged Changes" tag="191" identifier="GitX.FlowReview.UncommittedStaged" id="flow-review-uncommittedstaged">
+                                                        <connections>
+                                                            <action selector="performHistoryFlowCommand:" target="-1" id="flow-review-uncommittedstaged-action"/>
+                                                        </connections>
+                                                    </menuItem>
+                                                    <menuItem title="Unstaged Changes" tag="192" identifier="GitX.FlowReview.UncommittedUnstaged" id="flow-review-uncommittedunstaged">
+                                                        <connections>
+                                                            <action selector="performHistoryFlowCommand:" target="-1" id="flow-review-uncommittedunstaged-action"/>
+                                                        </connections>
+                                                    </menuItem>
+                                                </items>
+                                            </menu>
                                         </menuItem>
                                         <menuItem isSeparatorItem="YES" id="flow-review-separator-walkthrough"/>
                                         <menuItem title="Copy Flow Report As" identifier="GitX.FlowReview.CopyAs" id="flow-review-copy-as">
@@ -736,6 +806,11 @@ DQ
                                                     <menuItem title="Mermaid" tag="152" identifier="GitX.FlowReview.CopyMermaid" id="flow-review-copymermaid">
                                                         <connections>
                                                             <action selector="performHistoryFlowCommand:" target="-1" id="flow-review-copymermaid-action"/>
+                                                        </connections>
+                                                    </menuItem>
+                                                    <menuItem title="Pull Request Comment" tag="153" identifier="GitX.FlowReview.CopyPullRequestComment" id="flow-review-copyprcomment">
+                                                        <connections>
+                                                            <action selector="performHistoryFlowCommand:" target="-1" id="flow-review-copyprcomment-action"/>
                                                         </connections>
                                                     </menuItem>
                                                 </items>

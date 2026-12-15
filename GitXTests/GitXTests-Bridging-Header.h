@@ -160,6 +160,16 @@ typedef BOOL (NS_SWIFT_UI_ACTOR ^PBWorktreePresentationOwner)(void) NS_SWIFT_SEN
 												   maximumChangedFiles:(NSInteger)maximumChangedFiles
 													  maximumBlobBytes:(NSInteger)maximumBlobBytes
 													 completionHandler:(void (^)(NSData *_Nullable data, NSString *_Nullable errorDescription))completionHandler;
++ (PBHistoryFlowRevisionProviderTestOperation *)compareRepositoryAtURL:(NSURL *)repositoryURL
+													  gitExecutableURL:(NSURL *)gitExecutableURL
+														  baseEndpoint:(NSString *)baseEndpoint
+														targetEndpoint:(NSString *)targetEndpoint
+												   maximumChangedFiles:(NSInteger)maximumChangedFiles
+													  maximumBlobBytes:(NSInteger)maximumBlobBytes
+													 completionHandler:(void (^)(NSData *_Nullable data, NSArray<NSString *> *diagnostics, NSString *_Nullable errorDescription))completionHandler;
++ (void)headCommitInRepositoryAtURL:(NSURL *)repositoryURL
+				   gitExecutableURL:(NSURL *)gitExecutableURL
+				  completionHandler:(void (^)(NSString *_Nullable head, NSString *_Nullable errorDescription))completionHandler;
 @end
 #endif
 

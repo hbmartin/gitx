@@ -20,10 +20,12 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         .historyFlowExportFormat,
         .historyFlowCollapsesUnchanged,
         .historyFlowShowsCoverage,
+        .historyFlowUncommittedScope,
     ].map(\.rawValue)
 
     private var savedPreferences: [String: Any] = [:]
     private var savedChooser: (@MainActor (NSSavePanel, NSWindow, @escaping @MainActor (URL?) -> Void) -> Void)?
+    private var savedCoverageChooser: (@MainActor (NSOpenPanel, NSWindow, @escaping @MainActor (URL?) -> Void) -> Void)?
     private var window: NSWindow?
     private var temporaryDirectory: URL?
 
@@ -51,6 +53,7 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
             defaults.removeObject(forKey: key)
         }
         savedChooser = FlowDeltaAdapterView.chooseExportDestination
+        savedCoverageChooser = FlowDeltaAdapterView.chooseCoverageFile
         let directory = GitXTestGitEnvironment.temporaryDirectory
             .appendingPathComponent("GitXFlowReview-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -66,6 +69,9 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         }
         if let savedChooser {
             FlowDeltaAdapterView.chooseExportDestination = savedChooser
+        }
+        if let savedCoverageChooser {
+            FlowDeltaAdapterView.chooseCoverageFile = savedCoverageChooser
         }
         window?.close()
         window = nil
@@ -297,6 +303,163 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(adapter.reviewView.state.walkthroughStep, 0, "An unknown tag changes nothing")
     }
 
+    func testOverlayZoomAndWalkthroughCommandsDriveTheReview() throws {
+        let adapter = try makeAdapter()
+        try adapter.display(Self.report())
+
+        XCTAssertTrue(validate(.toggleCollapseUnchanged, in: adapter, checked: false))
+        adapter.performHistoryFlowCommand(menuItem(for: .toggleCollapseUnchanged))
+        XCTAssertEqual(adapter.reviewView.state.collapsesUnchanged, true)
+        XCTAssertEqual(defaults.object(forKey: "PBHistoryFlowCollapsesUnchanged") as? Bool, true)
+        XCTAssertTrue(validate(.toggleCollapseUnchanged, in: adapter, checked: true))
+        XCTAssertFalse(validate(.toggleShowCoverage, in: adapter, checked: false), "Nothing loaded covers this review")
+        XCTAssertTrue(validate(.loadCoverage, in: adapter, checked: false))
+        XCTAssertFalse(validate(.clearCoverage, in: adapter, checked: false))
+
+        adapter.performHistoryFlowCommand(menuItem(for: .zoomToActualSize))
+        XCTAssertEqual(adapter.reviewView.graphMagnification, 1, accuracy: 0.001)
+        adapter.performHistoryFlowCommand(menuItem(for: .zoomIn))
+        XCTAssertGreaterThan(adapter.reviewView.graphMagnification, 1)
+        adapter.performHistoryFlowCommand(menuItem(for: .zoomToActualSize))
+        adapter.performHistoryFlowCommand(menuItem(for: .zoomOut))
+        XCTAssertLessThan(adapter.reviewView.graphMagnification, 1)
+        adapter.performHistoryFlowCommand(menuItem(for: .zoomToFit))
+        XCTAssertTrue(validate(.zoomToFit, in: adapter, checked: false))
+
+        XCTAssertFalse(validate(.endWalkthrough, in: adapter, checked: false))
+        adapter.performHistoryFlowCommand(menuItem(for: .startWalkthrough))
+        XCTAssertEqual(adapter.reviewView.state.walkthroughStep, 0)
+        XCTAssertTrue(validate(.endWalkthrough, in: adapter, checked: false))
+        adapter.performHistoryFlowCommand(menuItem(for: .endWalkthrough))
+        XCTAssertNil(adapter.reviewView.state.walkthroughStep)
+        XCTAssertFalse(validate(.uncommittedScope(.all), in: adapter, checked: false), "A commit has no uncommitted scope")
+    }
+
+    /// The Paths pop-up lists the displayed function's changed paths once the
+    /// adapter supplies them, after each report and noise change.
+    func testThePathsOverlayIsSuppliedForTheReportOnScreen() throws {
+        let adapter = try makeAdapter()
+        try adapter.display(Self.report())
+        let paths = try XCTUnwrap(control(NSPopUpButton.self, "FlowDelta.Review.Paths", in: adapter))
+
+        XCTAssertTrue(waitUntil { paths.isEnabled && paths.numberOfItems > 1 }, "Paths: \(paths.itemTitles)")
+        XCTAssertEqual(paths.itemTitles.first, "Paths")
+
+        adapter.performHistoryFlowCommand(menuItem(for: .noise(.showAll)))
+        XCTAssertTrue(waitUntil { paths.isEnabled && paths.numberOfItems > 1 }, "Paths after a noise change: \(paths.itemTitles)")
+        try attachScreenshot(of: adapter, named: "Flow review with changed paths")
+    }
+
+    // MARK: Coverage
+
+    /// Coverage loaded for the window enables Show Coverage only for a review
+    /// it describes, and marks the untested change once shown.
+    func testLoadedCoverageEnablesShowCoverageOnlyWhereItApplies() throws {
+        let adapter = try makeAdapter()
+        try adapter.display(Self.report())
+        let directory = try XCTUnwrap(temporaryDirectory)
+        let tracefile = directory.appendingPathComponent("coverage.info")
+        // shippingTotal's new lines 1-8; its guard on line 2 never ran.
+        let lines = (1 ... 8).map { "DA:\($0),\($0 == 2 ? 0 : 1)" }.joined(separator: "\n")
+        try "TN:\nSF:/checkout/Shipping.swift\n\(lines)\nend_of_record\n".write(to: tracefile, atomically: true, encoding: .utf8)
+        FlowDeltaAdapterView.chooseCoverageFile = { _, _, completion in completion(tracefile) }
+
+        adapter.performHistoryFlowCommand(menuItem(for: .loadCoverage))
+
+        XCTAssertTrue(waitUntil { adapter.loadedCoverage != nil }, "The coverage was not loaded")
+        XCTAssertEqual(adapter.loadedCoverage?.fileName, "coverage.info")
+        XCTAssertTrue(validate(.clearCoverage, in: adapter, checked: false))
+        XCTAssertFalse(validate(.toggleShowCoverage, in: adapter, checked: false), "A commit that is not HEAD")
+
+        adapter.loadedCoverage = try HistoryFlowLoadedCoverage(
+            data: XCTUnwrap(adapter.loadedCoverage).data, root: "/checkout", fileName: "coverage.info"
+        )
+        try adapter.display(Self.report(), coverageApplies: true)
+        let toggle = try XCTUnwrap(control(NSButton.self, "FlowDelta.Review.Coverage", in: adapter))
+        XCTAssertTrue(waitUntil { toggle.isEnabled }, "FlowDelta enables its toggle once the coverage matches the review")
+        XCTAssertTrue(validate(.toggleShowCoverage, in: adapter, checked: false))
+        adapter.performHistoryFlowCommand(menuItem(for: .toggleShowCoverage))
+        XCTAssertEqual(adapter.reviewView.state.showsCoverage, true)
+        XCTAssertEqual(defaults.object(forKey: "PBHistoryFlowShowsCoverage") as? Bool, true)
+        XCTAssertTrue(waitUntil { toggle.title.contains("untested") }, "Coverage button: \(toggle.title)")
+        try attachScreenshot(of: adapter, named: "Flow review with loaded coverage")
+
+        adapter.performHistoryFlowCommand(menuItem(for: .clearCoverage))
+        XCTAssertNil(adapter.loadedCoverage)
+        XCTAssertFalse(validate(.toggleShowCoverage, in: adapter, checked: true), "The saved choice stays checked")
+        XCTAssertTrue(waitUntil { !toggle.isEnabled }, "Clearing the coverage disables FlowDelta's toggle")
+    }
+
+    func testCoverageFilesAreBoundedParsedAndRootedInTheirRepository() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        try "module example.com/shop // the root module\n".write(
+            to: directory.appendingPathComponent("go.mod"), atomically: true, encoding: .utf8
+        )
+        let profile = directory.appendingPathComponent("cover.out")
+        try "mode: set\nexample.com/shop/cart.go:3.14,5.2 1 1\n".write(to: profile, atomically: true, encoding: .utf8)
+        let tracefile = directory.appendingPathComponent("lcov.info")
+        try "SF:\(directory.path)/a.swift\nDA:1,1\nend_of_record\n".write(to: tracefile, atomically: true, encoding: .utf8)
+        let binary = directory.appendingPathComponent("binary.info")
+        try Data([0xFF, 0xFE, 0x00]).write(to: binary)
+        let malformed = directory.appendingPathComponent("malformed.info")
+        try "SF:a.swift\nDA:one,two\nend_of_record\n".write(to: malformed, atomically: true, encoding: .utf8)
+        // Sparse, so it takes no room on disk.
+        let oversized = directory.appendingPathComponent("oversized.info")
+        XCTAssertTrue(FileManager.default.createFile(atPath: oversized.path, contents: nil))
+        let handle = try FileHandle(forWritingTo: oversized)
+        try handle.truncate(atOffset: UInt64(HistoryFlowCoveragePolicy.maximumBytes + 1))
+        try handle.close()
+
+        let go = try await FlowDeltaAdapterView.readCoverage(at: profile, workingDirectory: directory)
+        let lcov = try await FlowDeltaAdapterView.readCoverage(at: tracefile, workingDirectory: directory)
+        let unrooted = try await FlowDeltaAdapterView.readCoverage(at: profile, workingDirectory: nil)
+
+        XCTAssertEqual(go.root, "example.com/shop")
+        XCTAssertEqual(go.data.files.count, 1)
+        XCTAssertEqual(lcov.root, directory.standardizedFileURL.path)
+        XCTAssertNil(unrooted.root)
+        let failures: [(URL, String?)] = [
+            (binary, "It is not UTF-8 text."),
+            (oversized, "It is larger than 64 MB."),
+            (malformed, nil),
+            (directory.appendingPathComponent("missing.info"), nil),
+        ]
+        for (url, reason) in failures {
+            do {
+                _ = try await FlowDeltaAdapterView.readCoverage(at: url, workingDirectory: directory)
+                XCTFail("\(url.lastPathComponent) loaded")
+            } catch let error as HistoryFlowCoverageLoadError {
+                XCTAssertEqual(error.errorDescription, "Could not load coverage from “\(url.lastPathComponent)”.")
+                if let reason {
+                    XCTAssertEqual(error.failureReason, reason)
+                } else {
+                    XCTAssertFalse(error.reason.isEmpty)
+                }
+            }
+        }
+    }
+
+    func testACoverageFileThatFailsToLoadIsPresentedOnTheWindow() throws {
+        let adapter = try makeAdapter()
+        try adapter.display(Self.report())
+        let directory = try XCTUnwrap(temporaryDirectory)
+        FlowDeltaAdapterView.chooseCoverageFile = { _, _, completion in
+            completion(directory.appendingPathComponent("missing.info"))
+        }
+
+        adapter.performHistoryFlowCommand(menuItem(for: .loadCoverage))
+
+        XCTAssertTrue(waitUntil { self.window?.attachedSheet != nil }, "The failure was not presented")
+        if let sheet = window?.attachedSheet {
+            window?.endSheet(sheet)
+        }
+        XCTAssertNil(adapter.loadedCoverage)
+
+        FlowDeltaAdapterView.chooseCoverageFile = { _, _, completion in completion(nil) }
+        adapter.performHistoryFlowCommand(menuItem(for: .loadCoverage))
+        XCTAssertNil(adapter.loadedCoverage, "Cancelling the panel loads nothing")
+    }
+
     func testCommandsIgnoreAHiddenFlowTab() throws {
         let adapter = try makeAdapter()
         try adapter.display(Self.report())
@@ -328,6 +491,11 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
 
         adapter.performHistoryFlowCommand(menuItem(for: .copyReport(.mermaid)))
         XCTAssertNotNil(waitForString(on: pasteboard) { $0.hasPrefix("flowchart") })
+
+        adapter.performHistoryFlowCommand(menuItem(for: .copyReport(.pullRequestComment)))
+        // FlowDelta's marker, which lets a bot find and update its earlier comment.
+        let comment = try XCTUnwrap(waitForString(on: pasteboard) { $0.contains("<!-- flowdelta:pr-comment -->") })
+        XCTAssertTrue(comment.contains("shippingTotal"), comment)
     }
 
     func testExportWritesTheChosenFormatAndRemembersIt() throws {
@@ -342,7 +510,7 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
                 completion(nil)
                 return
             }
-            XCTAssertEqual(formats.itemTitles, ["Markdown", "JSON", "Mermaid"])
+            XCTAssertEqual(formats.itemTitles, ["Markdown", "JSON", "Mermaid", "Pull Request Comment"])
             panel.nameFieldStringValue = "Sprint Review.md"
             formats.selectItem(withTitle: "Mermaid")
             XCTAssertTrue(formats.sendAction(formats.action, to: formats.target))

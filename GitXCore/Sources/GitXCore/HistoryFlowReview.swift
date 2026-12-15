@@ -33,18 +33,22 @@ public enum HistoryFlowExportFormat: String, CaseIterable, Sendable {
     case markdown
     case json
     case mermaid
+    /// A GitHub pull request comment: a summary, change tables and diagrams of the most changed functions, within
+    /// GitHub's comment limit.
+    case pullRequestComment = "pull-request-comment"
 
     public var displayName: String {
         switch self {
         case .markdown: "Markdown"
         case .json: "JSON"
         case .mermaid: "Mermaid"
+        case .pullRequestComment: "Pull Request Comment"
         }
     }
 
     public var fileExtension: String {
         switch self {
-        case .markdown: "md"
+        case .markdown, .pullRequestComment: "md"
         case .json: "json"
         case .mermaid: "mmd"
         }
@@ -63,6 +67,8 @@ public struct HistoryFlowReviewPreferences: Equatable, Sendable {
     public var collapsesUnchanged: Bool
     /// Whether the delta graph marks untested changes when the review has coverage.
     public var showsCoverage: Bool
+    /// Which uncommitted changes the Uncommitted Changes row reviews.
+    public var uncommittedScope: HistoryFlowUncommittedScope
 
     /// Cosmetic noise is hidden by default; its count stays visible as an "N hidden — Show" link.
     public static let `default` = HistoryFlowReviewPreferences(
@@ -72,7 +78,8 @@ public struct HistoryFlowReviewPreferences: Equatable, Sendable {
         groupsByConcern: false,
         exportFormat: .markdown,
         collapsesUnchanged: false,
-        showsCoverage: false
+        showsCoverage: false,
+        uncommittedScope: .all
     )
 
     private static let noSlice = "none"
@@ -84,7 +91,8 @@ public struct HistoryFlowReviewPreferences: Equatable, Sendable {
         groupsByConcern: Bool,
         exportFormat: HistoryFlowExportFormat,
         collapsesUnchanged: Bool = false,
-        showsCoverage: Bool = false
+        showsCoverage: Bool = false,
+        uncommittedScope: HistoryFlowUncommittedScope = .all
     ) {
         self.presentation = presentation
         self.slice = slice
@@ -93,6 +101,7 @@ public struct HistoryFlowReviewPreferences: Equatable, Sendable {
         self.exportFormat = exportFormat
         self.collapsesUnchanged = collapsesUnchanged
         self.showsCoverage = showsCoverage
+        self.uncommittedScope = uncommittedScope
     }
 
     /// Reads stored values, keeping the default for any value that is missing, of the wrong type or unknown.
@@ -112,6 +121,8 @@ public struct HistoryFlowReviewPreferences: Equatable, Sendable {
             .flatMap(HistoryFlowExportFormat.init(rawValue:)) ?? fallback.exportFormat
         collapsesUnchanged = (value(.historyFlowCollapsesUnchanged) as? Bool) ?? fallback.collapsesUnchanged
         showsCoverage = (value(.historyFlowShowsCoverage) as? Bool) ?? fallback.showsCoverage
+        uncommittedScope = (value(.historyFlowUncommittedScope) as? String)
+            .flatMap(HistoryFlowUncommittedScope.init(rawValue:)) ?? fallback.uncommittedScope
     }
 
     /// The values to store, as property-list strings and Booleans.
@@ -124,6 +135,7 @@ public struct HistoryFlowReviewPreferences: Equatable, Sendable {
             (.historyFlowExportFormat, .string(exportFormat.rawValue)),
             (.historyFlowCollapsesUnchanged, .bool(collapsesUnchanged)),
             (.historyFlowShowsCoverage, .bool(showsCoverage)),
+            (.historyFlowUncommittedScope, .string(uncommittedScope.rawValue)),
         ]
     }
 }
@@ -143,6 +155,7 @@ public enum HistoryFlowPreferenceChange: Sendable {
     case exportFormat(HistoryFlowExportFormat)
     case collapseUnchanged(Bool)
     case showCoverage(Bool)
+    case uncommittedScope(HistoryFlowUncommittedScope)
 
     public var storedValue: (key: ApplicationPreferenceKey, value: HistoryFlowStoredValue) {
         switch self {
@@ -153,6 +166,7 @@ public enum HistoryFlowPreferenceChange: Sendable {
         case let .exportFormat(value): (.historyFlowExportFormat, .string(value.rawValue))
         case let .collapseUnchanged(value): (.historyFlowCollapsesUnchanged, .bool(value))
         case let .showCoverage(value): (.historyFlowShowsCoverage, .bool(value))
+        case let .uncommittedScope(value): (.historyFlowUncommittedScope, .string(value.rawValue))
         }
     }
 }
@@ -197,11 +211,21 @@ public enum HistoryFlowCommand: Equatable, Sendable {
     case slice(HistoryFlowSliceDirection)
     case noise(HistoryFlowNoiseLevel)
     case toggleGroupByConcern
+    case toggleCollapseUnchanged
+    case toggleShowCoverage
     case startWalkthrough
     case nextWalkthroughStep
     case previousWalkthroughStep
+    case endWalkthrough
     case copyReport(HistoryFlowExportFormat)
     case exportReport
+    case zoomIn
+    case zoomOut
+    case zoomToActualSize
+    case zoomToFit
+    case loadCoverage
+    case clearCoverage
+    case uncommittedScope(HistoryFlowUncommittedScope)
 
     /// Menu items carry their command as a tag, so one action serves the whole Flow Review menu.
     public var tag: Int {
@@ -215,13 +239,26 @@ public enum HistoryFlowCommand: Equatable, Sendable {
         case .noise(.hideFormatting): 121
         case .noise(.hideCosmetic): 122
         case .toggleGroupByConcern: 130
+        case .toggleCollapseUnchanged: 131
+        case .toggleShowCoverage: 132
         case .startWalkthrough: 140
         case .nextWalkthroughStep: 141
         case .previousWalkthroughStep: 142
+        case .endWalkthrough: 143
         case .copyReport(.markdown): 150
         case .copyReport(.json): 151
         case .copyReport(.mermaid): 152
+        case .copyReport(.pullRequestComment): 153
         case .exportReport: 160
+        case .zoomIn: 170
+        case .zoomOut: 171
+        case .zoomToActualSize: 172
+        case .zoomToFit: 173
+        case .loadCoverage: 180
+        case .clearCoverage: 181
+        case .uncommittedScope(.all): 190
+        case .uncommittedScope(.staged): 191
+        case .uncommittedScope(.unstaged): 192
         }
     }
 
@@ -234,9 +271,11 @@ public enum HistoryFlowCommand: Equatable, Sendable {
         HistoryFlowPresentation.allCases.map(Self.presentation)
             + HistoryFlowSliceDirection.allCases.map(Self.slice)
             + HistoryFlowNoiseLevel.allCases.map(Self.noise)
-            + [.toggleGroupByConcern, .startWalkthrough, .nextWalkthroughStep, .previousWalkthroughStep]
+            + [.toggleGroupByConcern, .toggleCollapseUnchanged, .toggleShowCoverage]
+            + [.startWalkthrough, .nextWalkthroughStep, .previousWalkthroughStep, .endWalkthrough]
             + HistoryFlowExportFormat.allCases.map(Self.copyReport)
-            + [.exportReport]
+            + [.exportReport, .zoomIn, .zoomOut, .zoomToActualSize, .zoomToFit, .loadCoverage, .clearCoverage]
+            + HistoryFlowUncommittedScope.allCases.map(Self.uncommittedScope)
 }
 
 /// What the Flow tab shows, as far as its menu commands care.
@@ -257,6 +296,17 @@ public struct HistoryFlowCommandContext: Equatable, Sendable {
     public var walkthroughStep: Int?
     /// How many steps the running walkthrough has.
     public var walkthroughStepCount: Int
+    /// Whether the delta graph folds its unchanged regions.
+    public var collapsesUnchanged: Bool
+    /// Whether the saved choice is to mark untested changes, which shows only while the review has coverage.
+    public var showsCoverage: Bool
+    /// Whether loaded coverage covers the comparison on screen.
+    public var hasCoverage: Bool
+    /// Whether this window has coverage loaded, whatever comparison it covers.
+    public var hasLoadedCoverage: Bool
+    /// The scope of the uncommitted changes on screen, or nil when the Flow tab does not show the Uncommitted
+    /// Changes row. It may show a message rather than a report.
+    public var uncommittedScope: HistoryFlowUncommittedScope?
 
     public init(
         hasReport: Bool,
@@ -268,7 +318,12 @@ public struct HistoryFlowCommandContext: Equatable, Sendable {
         groupsByConcern: Bool,
         canStartWalkthrough: Bool,
         walkthroughStep: Int?,
-        walkthroughStepCount: Int
+        walkthroughStepCount: Int,
+        collapsesUnchanged: Bool = false,
+        showsCoverage: Bool = false,
+        hasCoverage: Bool = false,
+        hasLoadedCoverage: Bool = false,
+        uncommittedScope: HistoryFlowUncommittedScope? = nil
     ) {
         self.hasReport = hasReport
         self.hasFunction = hasFunction
@@ -280,6 +335,11 @@ public struct HistoryFlowCommandContext: Equatable, Sendable {
         self.canStartWalkthrough = canStartWalkthrough
         self.walkthroughStep = walkthroughStep
         self.walkthroughStepCount = walkthroughStepCount
+        self.collapsesUnchanged = collapsesUnchanged
+        self.showsCoverage = showsCoverage
+        self.hasCoverage = hasCoverage
+        self.hasLoadedCoverage = hasLoadedCoverage
+        self.uncommittedScope = uncommittedScope
     }
 
     /// The context of a Flow tab that is hidden or shows no report.
@@ -312,8 +372,16 @@ public enum HistoryFlowCommandPolicy {
     public static func state(for command: HistoryFlowCommand, in context: HistoryFlowCommandContext)
         -> HistoryFlowCommandState
     {
-        guard context.hasReport else { return HistoryFlowCommandState(isEnabled: false, isChecked: false) }
         switch command {
+        case let .uncommittedScope(scope):
+            // The scope applies to the Uncommitted Changes row while it shows a message too, as when nothing in
+            // the scope changed.
+            return HistoryFlowCommandState(
+                isEnabled: context.uncommittedScope != nil,
+                isChecked: context.uncommittedScope == scope
+            )
+        case _ where !context.hasReport:
+            return HistoryFlowCommandState(isEnabled: false, isChecked: false)
         case let .presentation(presentation):
             return HistoryFlowCommandState(
                 isEnabled: context.hasFunction,
@@ -327,6 +395,11 @@ public enum HistoryFlowCommandPolicy {
             return HistoryFlowCommandState(isEnabled: true, isChecked: context.noise == level)
         case .toggleGroupByConcern:
             return HistoryFlowCommandState(isEnabled: true, isChecked: context.groupsByConcern)
+        case .toggleCollapseUnchanged:
+            return HistoryFlowCommandState(isEnabled: true, isChecked: context.collapsesUnchanged)
+        case .toggleShowCoverage:
+            // Like the review's own toggle, the saved choice shows while coverage is unavailable.
+            return HistoryFlowCommandState(isEnabled: context.hasCoverage, isChecked: context.showsCoverage)
         case .startWalkthrough:
             return HistoryFlowCommandState(
                 isEnabled: context.walkthroughStep == nil && context.canStartWalkthrough,
@@ -340,8 +413,15 @@ public enum HistoryFlowCommandPolicy {
             )
         case .previousWalkthroughStep:
             return HistoryFlowCommandState(isEnabled: (context.walkthroughStep ?? 0) > 0, isChecked: false)
-        case .copyReport, .exportReport:
+        case .endWalkthrough:
+            return HistoryFlowCommandState(isEnabled: context.walkthroughStep != nil, isChecked: false)
+        case .zoomIn, .zoomOut, .zoomToActualSize, .zoomToFit:
+            // Only a selected function has a graph to zoom.
+            return HistoryFlowCommandState(isEnabled: context.hasFunction, isChecked: false)
+        case .copyReport, .exportReport, .loadCoverage:
             return HistoryFlowCommandState(isEnabled: true, isChecked: false)
+        case .clearCoverage:
+            return HistoryFlowCommandState(isEnabled: context.hasLoadedCoverage, isChecked: false)
         }
     }
 }
