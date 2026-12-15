@@ -106,20 +106,24 @@ nonisolated struct GitCloneProgressParser: Sendable {
     /// whatever their language: Git translates "fatal:", and explains a failed
     /// checkout in lines with no prefix.
     private(set) var diagnostics: [String] = []
-    /// The last line, when a carriage return ended it at the end of a chunk:
+    /// Whether a carriage return ended the last line at the end of a chunk:
     /// a newline that starts the next chunk makes it a line Git ended.
-    private var lineBeforeCarriageReturn: String?
+    private var awaitsSplitNewline = false
+    /// What the last line handled would have kept as a diagnostic, had a
+    /// newline ended it: decided with the phase title it may follow.
+    private var diagnosticIfNewline: String?
 
     mutating func consume(_ chunk: Data) -> [GitCloneProgress] {
         pending.append(chunk)
-        if let line = lineBeforeCarriageReturn, pending.first == 0x0A {
-            // CRLF, split between two chunks.
+        if awaitsSplitNewline, pending.first == 0x0A {
+            // CRLF, split between two chunks: the line was classified when
+            // its carriage return arrived.
             pending.removeFirst()
-            if let diagnostic = Self.diagnostic(line) {
+            if let diagnostic = diagnosticIfNewline {
                 keep(diagnostic)
             }
         }
-        lineBeforeCarriageReturn = nil
+        awaitsSplitNewline = false
         var updates: [GitCloneProgress] = []
         while let end = pending.firstIndex(where: { $0 == 0x0A || $0 == 0x0D }) {
             let line = String(decoding: pending[pending.startIndex ..< end], as: UTF8.self)
@@ -132,19 +136,10 @@ nonisolated struct GitCloneProgressParser: Sendable {
                 updates.append(update)
             }
             if endsChunk {
-                lineBeforeCarriageReturn = line
+                awaitsSplitNewline = true
             }
         }
         return updates
-    }
-
-    /// `rawLine` as a diagnostic, had Git ended it with a newline: redacted
-    /// and trimmed, unless it is empty or reports a percentage.
-    private static func diagnostic(_ rawLine: String) -> String? {
-        let line = PBTaskDiagnosticRedactor.redacted(rawLine).trimmingCharacters(in: .whitespaces)
-        guard !line.isEmpty else { return nil }
-        let progress = isEnglishError(line) ? nil : progress(forLine: line)
-        return progress?.fraction == nil ? line : nil
     }
 
     /// Handles a final line that Git did not end.
@@ -156,6 +151,7 @@ nonisolated struct GitCloneProgressParser: Sendable {
     }
 
     private mutating func handle(_ rawLine: String, endsWithNewline: Bool) -> GitCloneProgress? {
+        diagnosticIfNewline = nil
         // An address Git repeats can carry a user name and password.
         let line = PBTaskDiagnosticRedactor.redacted(rawLine).trimmingCharacters(in: .whitespaces)
         guard !line.isEmpty else { return nil }
@@ -173,17 +169,18 @@ nonisolated struct GitCloneProgressParser: Sendable {
             return GitCloneProgress(text: text, fraction: Self.percentage(in: text).map { Double($0) / 100 })
         }
         splitTitle = nil
-        if let text = progress?.text, text.hasSuffix(":") {
-            splitTitle = (text, line)
-            if endsWithNewline {
-                keep(line)
-            }
-            return nil
+        let title = progress.map(\.text).flatMap { $0.hasSuffix(":") ? $0 : nil }
+        if let title {
+            splitTitle = (title, line)
         }
-        if endsWithNewline, progress?.fraction == nil {
-            keep(line)
+        // Counters split from their title return above and are never kept.
+        if title != nil || progress?.fraction == nil {
+            diagnosticIfNewline = line
         }
-        return progress
+        if endsWithNewline, let diagnostic = diagnosticIfNewline {
+            keep(diagnostic)
+        }
+        return title == nil ? progress : nil
     }
 
     private mutating func keep(_ line: String) {
