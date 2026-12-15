@@ -1,5 +1,5 @@
 {
-  "originHash" : "33f7376a7b062fb656741195b93581627a08957e52a7f44b318938709539578f",
+  "originHash" : "03052aeff84ae4fcd51d146ff2ed746acee8cded89fc1b82c69b797bce9ad4dd",
   "pins" : [
     {
       "identity" : "apollo-ios",
@@ -15,7 +15,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/hbmartin/FlowDelta.git",
       "state" : {
-        "revision" : "9bde3f6ea2f6e15299f2ac19d757acd2aaf1d09f"
+        "revision" : "2f68c666871a7311ba0c2f95d95a6888972aac6b"
       }
     },
     {
@@ -77,8 +77,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/tree-sitter/tree-sitter-go.git",
       "state" : {
-        "revision" : "3c3775faa968158a8b4ac190a7fda867fd5fb748",
-        "version" : "0.23.4"
+        "revision" : "1547678a9da59885853f5f5cc8a99cc203fa2e2c",
+        "version" : "0.25.0"
       }
     },
     {
@@ -97,6 +97,15 @@
       "state" : {
         "revision" : "bffb65a8cfe4e46290331dfef0dbf0ef3679de11",
         "version" : "0.23.6"
+      }
+    },
+    {
+      "identity" : "tree-sitter-rust",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/tree-sitter/tree-sitter-rust.git",
+      "state" : {
+        "revision" : "77a3747266f4d621d0757825e6b11edcbf991ca5",
+        "version" : "0.24.2"
       }
     },
     {

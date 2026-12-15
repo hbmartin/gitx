@@ -376,7 +376,8 @@ final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
 
     // MARK: Review preferences
 
-    /// Applies the saved noise, grouping and presentation as host changes, so applying them never saves them again.
+    /// Applies the saved noise, grouping, presentation, collapsing and coverage marks as host changes, so applying
+    /// them never saves them again.
     func applyPreferences(_ preferences: HistoryFlowReviewPreferences) {
         let current = reviewView.state
         let noise = FlowNoisePolicy(rawValue: preferences.noise.rawValue) ?? .showAll
@@ -389,6 +390,12 @@ final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
         let presentation = Self.flowPresentation(preferences.presentation)
         if current.presentation != presentation {
             reviewView.setPresentation(presentation)
+        }
+        if (current.collapsesUnchanged ?? false) != preferences.collapsesUnchanged {
+            reviewView.setCollapsesUnchanged(preferences.collapsesUnchanged)
+        }
+        if (current.showsCoverage ?? false) != preferences.showsCoverage {
+            reviewView.setShowsCoverage(preferences.showsCoverage)
         }
     }
 
@@ -424,6 +431,10 @@ final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
             }
         case let .groupByConcern(grouped):
             rememberPreference(.groupByConcern(grouped))
+        case let .collapseUnchanged(collapses):
+            rememberPreference(.collapseUnchanged(collapses))
+        case let .showCoverage(shows):
+            rememberPreference(.showCoverage(shows))
         }
     }
 

@@ -114,6 +114,12 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
 
         // FlowDelta 0.2.2 stores `FileComparison.unifiedDiff` but nothing reads
         // it, so the per-file `git diff` its own provider runs is skipped here.
+        let baseGoPackages = try await goImportPaths(
+            for: changedFiles.compactMap(\.oldPath), revision: canonicalBase, in: repositoryURL, limits: limits
+        )
+        let targetGoPackages = try await goImportPaths(
+            for: changedFiles.compactMap(\.newPath), revision: canonicalTarget, in: repositoryURL, limits: limits
+        )
         var files: [FileComparison] = []
         files.reserveCapacity(changedFiles.count)
         var diagnostics: [HistoryFlowDiagnosticInput] = []
@@ -121,11 +127,17 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             do {
                 var oldSnapshot: SourceSnapshot?
                 if let path = file.oldPath {
-                    oldSnapshot = try await snapshot(path: path, revision: canonicalBase, in: repositoryURL, limits: limits)
+                    oldSnapshot = try await snapshot(
+                        path: path, revision: canonicalBase, goPackageImportPath: baseGoPackages[path],
+                        in: repositoryURL, limits: limits
+                    )
                 }
                 var newSnapshot: SourceSnapshot?
                 if let path = file.newPath {
-                    newSnapshot = try await snapshot(path: path, revision: canonicalTarget, in: repositoryURL, limits: limits)
+                    newSnapshot = try await snapshot(
+                        path: path, revision: canonicalTarget, goPackageImportPath: targetGoPackages[path],
+                        in: repositoryURL, limits: limits
+                    )
                 }
                 files.append(FileComparison(old: oldSnapshot, new: newSnapshot))
             } catch let HistoryFlowRevisionProviderError.lfsObjectNotDownloaded(path) {
@@ -166,9 +178,79 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// The import path of each Go file's package at `revision`, read from the
+    /// nearest go.mod as FlowDelta's own provider does, so calls between
+    /// packages resolve. A file with no readable module gets none.
+    private func goImportPaths(
+        for paths: [String],
+        revision: String,
+        in repositoryURL: URL,
+        limits: AnalysisLimits
+    ) async throws -> [String: String] {
+        let goPaths = paths.filter { SourceLanguage(path: $0) == .go }
+        guard !goPaths.isEmpty else { return [:] }
+        let listing = try await runGit(
+            ["--literal-pathspecs", "ls-tree", "-z", revision, "--"]
+                + HistoryFlowGoModules.manifestCandidates(for: goPaths),
+            in: repositoryURL,
+            context: "Go module list",
+            maximumOutputBytes: Self.maximumNameStatusOutputBytes
+        )
+        let present = Set(listing.split(separator: 0).compactMap(Self.blobPath))
+        var modules: [String: String?] = [:]
+        var importPaths: [String: String] = [:]
+        for path in goPaths {
+            guard let manifest = HistoryFlowGoModules.nearestManifest(for: path, among: present) else { continue }
+            if modules[manifest] == nil {
+                modules[manifest] = try await goModuleName(at: manifest, revision: revision, in: repositoryURL, limits: limits)
+            }
+            if let module = modules[manifest].flatMap(\.self) {
+                importPaths[path] = HistoryFlowGoModules.importPath(of: path, manifest: manifest, module: module)
+            }
+        }
+        Self.logger.debug(
+            "Found Go import paths for \(importPaths.count) of \(goPaths.count) Go files at \(revision, privacy: .public)"
+        )
+        return importPaths
+    }
+
+    /// The path of an `ls-tree -z` entry, `<mode> <type> <object>\t<path>`,
+    /// when it names a file rather than a folder or a submodule.
+    private static func blobPath(_ entry: Data.SubSequence) -> String? {
+        guard let line = String(bytes: entry, encoding: .utf8),
+              let tab = line.firstIndex(of: "\t"),
+              line[..<tab].split(separator: " ").dropFirst().first == "blob"
+        else { return nil }
+        return String(line[line.index(after: tab)...])
+    }
+
+    /// The module a go.mod at `revision` declares, or nil when it declares
+    /// none or is larger than a source file may be.
+    private func goModuleName(
+        at manifest: String,
+        revision: String,
+        in repositoryURL: URL,
+        limits: AnalysisLimits
+    ) async throws -> String? {
+        let text: Data
+        do {
+            text = try await runGit(
+                ["cat-file", "blob", "\(revision):\(manifest)"],
+                in: repositoryURL,
+                context: "Go module \(manifest)",
+                maximumOutputBytes: limits.maximumBlobBytes
+            )
+        } catch HistoryFlowRevisionProviderError.outputLimitExceeded {
+            Self.logger.notice("Skipped \(manifest, privacy: .private): larger than the Flow blob limit")
+            return nil
+        }
+        return String(data: text, encoding: .utf8).flatMap(HistoryFlowGoModules.moduleName(in:))
+    }
+
     private func snapshot(
         path: String,
         revision: String,
+        goPackageImportPath: String?,
         in repositoryURL: URL,
         limits: AnalysisLimits
     ) async throws -> SourceSnapshot {
@@ -220,7 +302,10 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         guard let text = String(data: source, encoding: .utf8) else {
             throw GitRevisionProviderError.invalidUTF8(context: path)
         }
-        return SourceSnapshot(path: path, revision: RevisionIdentity(revision), language: language, text: text)
+        return SourceSnapshot(
+            path: path, revision: RevisionIdentity(revision), language: language, text: text,
+            goPackageImportPath: goPackageImportPath
+        )
     }
 
     /// The source a blob stands for: itself, or its stored Git LFS object within the blob limit.

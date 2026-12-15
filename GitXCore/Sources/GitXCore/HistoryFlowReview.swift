@@ -59,6 +59,10 @@ public struct HistoryFlowReviewPreferences: Equatable, Sendable {
     public var noise: HistoryFlowNoiseLevel
     public var groupsByConcern: Bool
     public var exportFormat: HistoryFlowExportFormat
+    /// Whether the delta graph folds its fully unchanged regions into summary nodes.
+    public var collapsesUnchanged: Bool
+    /// Whether the delta graph marks untested changes when the review has coverage.
+    public var showsCoverage: Bool
 
     /// Cosmetic noise is hidden by default; its count stays visible as an "N hidden — Show" link.
     public static let `default` = HistoryFlowReviewPreferences(
@@ -66,7 +70,9 @@ public struct HistoryFlowReviewPreferences: Equatable, Sendable {
         slice: nil,
         noise: .hideCosmetic,
         groupsByConcern: false,
-        exportFormat: .markdown
+        exportFormat: .markdown,
+        collapsesUnchanged: false,
+        showsCoverage: false
     )
 
     private static let noSlice = "none"
@@ -76,13 +82,17 @@ public struct HistoryFlowReviewPreferences: Equatable, Sendable {
         slice: HistoryFlowSliceDirection?,
         noise: HistoryFlowNoiseLevel,
         groupsByConcern: Bool,
-        exportFormat: HistoryFlowExportFormat
+        exportFormat: HistoryFlowExportFormat,
+        collapsesUnchanged: Bool = false,
+        showsCoverage: Bool = false
     ) {
         self.presentation = presentation
         self.slice = slice
         self.noise = noise
         self.groupsByConcern = groupsByConcern
         self.exportFormat = exportFormat
+        self.collapsesUnchanged = collapsesUnchanged
+        self.showsCoverage = showsCoverage
     }
 
     /// Reads stored values, keeping the default for any value that is missing, of the wrong type or unknown.
@@ -100,6 +110,8 @@ public struct HistoryFlowReviewPreferences: Equatable, Sendable {
         groupsByConcern = (value(.historyFlowGroupsByConcern) as? Bool) ?? fallback.groupsByConcern
         exportFormat = (value(.historyFlowExportFormat) as? String)
             .flatMap(HistoryFlowExportFormat.init(rawValue:)) ?? fallback.exportFormat
+        collapsesUnchanged = (value(.historyFlowCollapsesUnchanged) as? Bool) ?? fallback.collapsesUnchanged
+        showsCoverage = (value(.historyFlowShowsCoverage) as? Bool) ?? fallback.showsCoverage
     }
 
     /// The values to store, as property-list strings and Booleans.
@@ -110,6 +122,8 @@ public struct HistoryFlowReviewPreferences: Equatable, Sendable {
             (.historyFlowNoiseLevel, .string(noise.rawValue)),
             (.historyFlowGroupsByConcern, .bool(groupsByConcern)),
             (.historyFlowExportFormat, .string(exportFormat.rawValue)),
+            (.historyFlowCollapsesUnchanged, .bool(collapsesUnchanged)),
+            (.historyFlowShowsCoverage, .bool(showsCoverage)),
         ]
     }
 }
@@ -127,6 +141,8 @@ public enum HistoryFlowPreferenceChange: Sendable {
     case noise(HistoryFlowNoiseLevel)
     case groupByConcern(Bool)
     case exportFormat(HistoryFlowExportFormat)
+    case collapseUnchanged(Bool)
+    case showCoverage(Bool)
 
     public var storedValue: (key: ApplicationPreferenceKey, value: HistoryFlowStoredValue) {
         switch self {
@@ -135,6 +151,8 @@ public enum HistoryFlowPreferenceChange: Sendable {
         case let .noise(value): (.historyFlowNoiseLevel, .string(value.rawValue))
         case let .groupByConcern(value): (.historyFlowGroupsByConcern, .bool(value))
         case let .exportFormat(value): (.historyFlowExportFormat, .string(value.rawValue))
+        case let .collapseUnchanged(value): (.historyFlowCollapsesUnchanged, .bool(value))
+        case let .showCoverage(value): (.historyFlowShowsCoverage, .bool(value))
         }
     }
 }
