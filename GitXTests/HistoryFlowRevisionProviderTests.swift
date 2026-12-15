@@ -242,6 +242,58 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(comparison.files.first?.new?.goPackageImportPath)
     }
 
+    /// A go.mod Git lists but cannot read, as in a partial clone whose remote
+    /// is unavailable, is missing package metadata, not a failed comparison:
+    /// the source files are present, so they are still compared.
+    func testAnUnreadableGoModuleGivesItsFilesNoImportPath() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("module example.com/m\n", to: "go.mod")
+        try fixture.write("package main\n", to: "main.go")
+        try fixture.commit("base")
+        try fixture.write("package main\nfunc main() {}\n", to: "main.go")
+        try fixture.commit("target")
+        let executable = try makeExecutableScript(in: fixture, name: "git-go-mod-unreadable", body: """
+        case " $* " in
+          *" cat-file blob "*":go.mod "*) echo "fatal: could not fetch go.mod from promisor remote" >&2; exit 128 ;;
+        esac
+        exec /usr/bin/git "$@"
+        """)
+
+        let comparison = try await successfulComparison(repositoryURL: fixture.url, gitExecutableURL: executable)
+
+        XCTAssertEqual(comparison.files.map(\.path), ["main.go"])
+        XCTAssertNotNil(comparison.files.first?.new)
+        XCTAssertNil(comparison.files.first?.new?.goPackageImportPath)
+    }
+
+    /// The go.mod files that could own 500 deeply nested Go files would make
+    /// one `ls-tree` argument list larger than macOS allows, so the lookup
+    /// runs in batches.
+    func testManyDeeplyNestedGoFilesStayWithinTheArgumentLimit() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("module example.com/m\n", to: "go.mod")
+        try fixture.write("package root\n", to: "root.go")
+        try fixture.commit("base")
+        let level = String(repeating: "n", count: 60)
+        for index in 0 ..< 499 {
+            let folder = (["p\(index)"] + Array(repeating: level, count: 9)).joined(separator: "/")
+            try fixture.write("package n\n", to: folder + "/f.go")
+        }
+        try fixture.write("package root\nfunc Root() {}\n", to: "root.go")
+        try fixture.commit("target")
+
+        let comparison = try await successfulComparison(repositoryURL: fixture.url)
+
+        XCTAssertEqual(comparison.files.count, 500)
+        let nested = (["p498"] + Array(repeating: level, count: 9)).joined(separator: "/")
+        XCTAssertEqual(
+            comparison.files.first { $0.path == nested + "/f.go" }?.new?.goPackageImportPath,
+            "example.com/m/" + nested
+        )
+    }
+
     func testLFSTrackedSourceIsAnalyzedFromItsStoredObjectAndSkippedWithoutOne() async throws {
         let fixture = try RepositoryFixture()
         defer { fixture.remove() }

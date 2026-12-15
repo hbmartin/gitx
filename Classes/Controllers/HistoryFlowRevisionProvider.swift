@@ -189,14 +189,35 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
     ) async throws -> [String: String] {
         let goPaths = paths.filter { SourceLanguage(path: $0) == .go }
         guard !goPaths.isEmpty else { return [:] }
-        let listing = try await runGit(
-            ["--literal-pathspecs", "ls-tree", "-z", revision, "--"]
-                + HistoryFlowGoModules.manifestCandidates(for: goPaths),
-            in: repositoryURL,
-            context: "Go module list",
-            maximumOutputBytes: Self.maximumNameStatusOutputBytes
+        // Every changed file's folders can name hundreds of thousands of
+        // bytes of candidates, past what one command line may hold.
+        let batches = HistoryFlowGoModules.batches(
+            of: HistoryFlowGoModules.manifestCandidates(for: goPaths),
+            maximumBytes: HistoryFlowGoModules.maximumArgumentBytes
         )
-        let present = Set(listing.split(separator: 0).compactMap(Self.blobPath))
+        var present: Set<String> = []
+        for batch in batches {
+            let listing: Data
+            do {
+                listing = try await runGit(
+                    ["--literal-pathspecs", "ls-tree", "-z", revision, "--"] + batch,
+                    in: repositoryURL,
+                    context: "Go module list",
+                    maximumOutputBytes: Self.maximumNameStatusOutputBytes
+                )
+            } catch let error where !(error is CancellationError) {
+                // Package metadata only helps calls between packages resolve;
+                // the source comparison stands without it.
+                Self.logger.error(
+                    "Could not list Go modules at \(revision, privacy: .public); comparing without import paths: \(String(describing: error), privacy: .private)"
+                )
+                return [:]
+            }
+            present.formUnion(listing.split(separator: 0).compactMap(Self.blobPath))
+        }
+        Self.logger.debug(
+            "Listed \(present.count) go.mod files at \(revision, privacy: .public) in \(batches.count) batches"
+        )
         var modules: [String: String?] = [:]
         var importPaths: [String: String] = [:]
         for path in goPaths {
@@ -242,6 +263,13 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             )
         } catch HistoryFlowRevisionProviderError.outputLimitExceeded {
             Self.logger.notice("Skipped \(manifest, privacy: .private): larger than the Flow blob limit")
+            return nil
+        } catch let error where !(error is CancellationError) {
+            // A partial clone may list a go.mod whose blob it cannot fetch;
+            // its packages then have no import path, as without a module.
+            Self.logger.error(
+                "Could not read \(manifest, privacy: .private) at \(revision, privacy: .public); its files get no import path: \(String(describing: error), privacy: .private)"
+            )
             return nil
         }
         return String(data: text, encoding: .utf8).flatMap(HistoryFlowGoModules.moduleName(in:))
