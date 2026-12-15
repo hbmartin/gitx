@@ -12,6 +12,7 @@
 
 @property (weak) IBOutlet NSTextField *descriptionField;
 @property (weak) IBOutlet NSProgressIndicator *progressIndicator;
+@property (weak) IBOutlet NSTextField *statusField;
 
 @property NSString *title;
 @property NSString *progressDescription;
@@ -63,9 +64,33 @@
 	}];
 }
 
+- (void)updateProgressWithFraction:(double)fraction text:(NSString *)text
+{
+	NSAssert(NSThread.isMainThread, @"Progress updates the sheet's views on the main thread");
+	[self window]; // loads the window (if it wasn't already)
+
+	self.statusField.stringValue = text;
+	NSProgressIndicator *bar = self.progressIndicator;
+	if (fraction >= 0) {
+		if (bar.isIndeterminate) {
+			NSLog(@"[Progress] Showing a percentage: %@", text);
+			[bar stopAnimation:nil];
+			bar.indeterminate = NO;
+		}
+		bar.doubleValue = MIN(fraction, 1.0) * bar.maxValue;
+	} else if (!bar.isIndeterminate) {
+		NSLog(@"[Progress] Waiting for a percentage: %@", text);
+		bar.indeterminate = YES;
+		[bar startAnimation:nil];
+	}
+}
+
 - (void)awakeFromNib
 {
 	[self window]; // loads the window (if it wasn't already)
+
+	// Without a repository window the progress runs in its own titled window.
+	self.window.title = self.title ?: @"";
 
 	// resize window if the description is larger than the default text field
 	NSRect originalFrame = self.descriptionField.frame;

@@ -9,6 +9,7 @@
 #import "PBCloneRepositoryPanel.h"
 #import "PBRemoteProgressSheet.h"
 #import "PBGitDefaults.h"
+#import "GitX-Swift.h"
 
 
 @implementation PBCloneRepositoryPanel
@@ -109,31 +110,31 @@
 		return;
 	}
 
-	NSMutableArray *arguments = [NSMutableArray arrayWithObjects:@"clone", @"--", url, path, nil];
-	if (isBare)
-		[arguments insertObject:@"--bare" atIndex:1];
+	// The selected Git clones, so any address and repository format it
+	// supports works here, with its credential helpers and SSH settings.
+	PBRepositoryCloneOperation *operation = [[PBRepositoryCloneOperation alloc] initWithSource:url destinationPath:path bare:self.isBare];
+	NSURL *documentURL = operation.destinationURL;
+	NSLog(@"[Clone] Cloning into %@ with the selected Git (bare=%@)", documentURL.path, self.isBare ? @"YES" : @"NO");
 
 	NSString *title = NSLocalizedString(@"Cloning Repository", @"Title of clone dialogue while clone is running");
 	NSString *description = [NSString stringWithFormat:NSLocalizedString(@"Cloning repository at: %@", @"Message in clone dialogue while clone is running."), url];
 
 
-	NSURL *documentURL = [NSURL fileURLWithPath:path];
 	PBRemoteProgressSheet *sheet = [PBRemoteProgressSheet progressSheetWithTitle:title description:description];
+	__weak PBRemoteProgressSheet *weakSheet = sheet;
 	[sheet
 		beginProgressSheetForBlock:^NSError * {
-			NSURL *repoURL = [NSURL URLWithString:url];
 			NSError *error = nil;
-			GTRepository *repo = [GTRepository cloneFromURL:repoURL
-										 toWorkingDirectory:documentURL
-													options:@{GTRepositoryCloneOptionsBare : @(self.isBare)}
-													  error:&error
-									  transferProgressBlock:nil];
-			if (!repo)
-				return error;
-			return nil;
+			BOOL cloned = [operation
+				runReportingProgress:^(NSString *text, double fraction) {
+					[weakSheet updateProgressWithFraction:fraction text:text];
+				}
+							   error:&error];
+			return cloned ? nil : error;
 		}
 		completionHandler:^(NSError *error) {
 			if (error) {
+				NSLog(@"[Clone] Clone into %@ failed: %@", documentURL.path, error.localizedRecoverySuggestion ?: error.localizedDescription);
 				[self close];
 				[self showErrorSheet:error];
 				return;
@@ -143,13 +144,14 @@
 																				   display:YES
 																		 completionHandler:^(NSDocument *_Nullable document, BOOL documentWasAlreadyOpen, NSError *_Nullable error) {
 																			 if (!document && error) {
+																				 NSLog(@"[Clone] Cloned %@, but it could not be opened: %@", documentURL.path, error.localizedDescription);
 																				 [self showErrorSheet:error];
 																				 return;
 																			 }
 
 																			 [self close];
 
-																			 NSString *containingPath = [self->path stringByDeletingLastPathComponent];
+																			 NSString *containingPath = [documentURL.path stringByDeletingLastPathComponent];
 																			 [PBGitDefaults setRecentCloneDestination:containingPath];
 																			 [self.destinationPath setStringValue:containingPath];
 																			 [self.repositoryURL setStringValue:@""];

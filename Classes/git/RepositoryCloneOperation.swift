@@ -1,0 +1,265 @@
+import Foundation
+import OSLog // swiftlint:disable:this unused_import -- Logger requires OSLog.
+import Synchronization
+
+/// What the Clone panel asks Git to clone, and where.
+nonisolated struct RepositoryCloneRequest: Equatable, Sendable {
+    let source: String
+    let destination: URL
+    let bare: Bool
+
+    /// The source goes to Git as typed, apart from surrounding whitespace, so
+    /// scp-style addresses and paths with spaces reach Git unchanged.
+    init(source: String, destinationPath: String, bare: Bool) {
+        self.source = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        destination = URL(fileURLWithPath: (destinationPath as NSString).expandingTildeInPath).standardizedFileURL
+        self.bare = bare
+    }
+
+    /// Git reports progress only to a terminal unless `--progress` asks for it.
+    var arguments: [String] {
+        ["clone", "--progress"] + (bare ? ["--bare"] : []) + ["--", source, destination.path]
+    }
+
+    /// The closest existing folder above the destination, for Git to run in.
+    /// Git creates any missing folders itself.
+    var workingDirectory: URL {
+        var candidate = destination.deletingLastPathComponent()
+        var isDirectory: ObjCBool = false
+        while !(FileManager.default.fileExists(atPath: candidate.path, isDirectory: &isDirectory) && isDirectory.boolValue) {
+            let parent = candidate.deletingLastPathComponent()
+            guard parent.path != candidate.path else { break }
+            candidate = parent
+        }
+        return candidate
+    }
+}
+
+/// One line of `git clone --progress` output worth showing.
+nonisolated struct GitCloneProgress: Equatable, Sendable {
+    let text: String
+    /// The current phase's completion, or nil while Git reports no percentage.
+    let fraction: Double?
+}
+
+/// Turns Git's progress stream into lines to show and keeps Git's last errors.
+/// Git rewrites a progress line in place with carriage returns, so both CR and
+/// LF end a line.
+nonisolated struct GitCloneProgressParser: Sendable {
+    static let diagnosticLimit = 5
+
+    private var pending = Data()
+    private(set) var diagnostics: [String] = []
+
+    mutating func consume(_ chunk: Data) -> [GitCloneProgress] {
+        pending.append(chunk)
+        var updates: [GitCloneProgress] = []
+        while let end = pending.firstIndex(where: { $0 == 0x0A || $0 == 0x0D }) {
+            let line = String(decoding: pending[pending.startIndex ..< end], as: UTF8.self)
+            pending.removeSubrange(pending.startIndex ... end)
+            if let update = handle(line) {
+                updates.append(update)
+            }
+        }
+        return updates
+    }
+
+    /// Handles a final line that Git did not end.
+    mutating func finish() -> [GitCloneProgress] {
+        guard !pending.isEmpty else { return [] }
+        let line = String(decoding: pending, as: UTF8.self)
+        pending.removeAll()
+        return handle(line).map { [$0] } ?? []
+    }
+
+    private mutating func handle(_ rawLine: String) -> GitCloneProgress? {
+        let line = rawLine.trimmingCharacters(in: .whitespaces)
+        guard !line.isEmpty else { return nil }
+        if Self.isDiagnostic(line) {
+            diagnostics.append(line)
+            if diagnostics.count > Self.diagnosticLimit {
+                diagnostics.removeFirst(diagnostics.count - Self.diagnosticLimit)
+            }
+            return nil
+        }
+        return Self.progress(forLine: line)
+    }
+
+    private static func isDiagnostic(_ line: String) -> Bool {
+        ["fatal:", "error:", "remote: fatal:", "remote: error:"].contains { line.hasPrefix($0) }
+    }
+
+    /// "Receiving objects:  45% (556/1234), 1.20 MiB | 2.00 MiB/s" has a
+    /// fraction; "Cloning into 'x'..." does not. A remote's own lines lose
+    /// their "remote: " prefix. Hints and warnings are not progress.
+    static func progress(forLine line: String) -> GitCloneProgress? {
+        var text = line
+        if text.hasPrefix("remote: ") {
+            text = String(text.dropFirst("remote: ".count)).trimmingCharacters(in: .whitespaces)
+        }
+        guard !text.isEmpty, !text.hasPrefix("hint:"), !text.hasPrefix("warning:") else { return nil }
+        return GitCloneProgress(text: text, fraction: percentage(in: text).map { Double($0) / 100 })
+    }
+
+    /// The percentage in "<phase>: NN% (a/b)", the shape Git uses for every
+    /// phase in every language.
+    private static func percentage(in text: String) -> Int? {
+        guard let colon = text.firstIndex(of: ":") else { return nil }
+        let rest = text[text.index(after: colon)...].drop(while: { $0 == " " })
+        let digits = rest.prefix(while: { $0.isASCII && $0.isNumber })
+        guard !digits.isEmpty, digits.count <= 3 else { return nil }
+        let afterDigits = rest.dropFirst(digits.count)
+        guard afterDigits.hasPrefix("% ("), let value = Int(digits), value <= 100 else { return nil }
+        return value
+    }
+}
+
+/// Clones with the selected Git for the Clone panel, reporting Git's progress.
+/// Runs to completion: there is no cancel, and no timeout, so GitX never
+/// signals a clone. Git runs in its own process group, so a clone still in
+/// progress when GitX quits finishes on its own.
+@objc(PBRepositoryCloneOperation)
+final nonisolated class RepositoryCloneOperation: NSObject, Sendable {
+    typealias ProgressHandler = @Sendable (GitCloneProgress) -> Void
+
+    private static let logger = Logger(subsystem: "com.gitx.gitx", category: "Clone")
+
+    let request: RepositoryCloneRequest
+    private let gitPath: @Sendable () -> String?
+    private let deliveryQueue: DispatchQueue
+
+    @objc var destinationURL: URL {
+        request.destination
+    }
+
+    @objc convenience init(source: String, destinationPath: String, bare: Bool) {
+        self.init(request: RepositoryCloneRequest(source: source, destinationPath: destinationPath, bare: bare))
+    }
+
+    init(
+        request: RepositoryCloneRequest,
+        gitPath: @escaping @Sendable () -> String? = { PBGitBinary.path() },
+        deliveryQueue: DispatchQueue = .main
+    ) {
+        self.request = request
+        self.gitPath = gitPath
+        self.deliveryQueue = deliveryQueue
+    }
+
+    /// Runs Git and waits for it; call it off the main thread. Progress goes to
+    /// `progress` on the main queue as text and a fraction, negative while Git
+    /// reports no percentage.
+    @objc(runReportingProgress:error:)
+    func run(reportingProgress progress: @escaping @Sendable (String, Double) -> Void) throws {
+        try run(progress: { update in progress(update.text, update.fraction ?? -1) })
+    }
+
+    func run(progress: @escaping ProgressHandler) throws {
+        guard let task = makeTask() else {
+            Self.logger.error("Clone could not start: no Git is selected")
+            throw failure(
+                reason: NSLocalizedString(
+                    "Half Dark couldn’t find a Git to clone with. Choose one in Settings, then try again.",
+                    comment: "Clone failure when no Git is selected"
+                ),
+                underlyingError: nil
+            )
+        }
+        let bare = request.bare
+        let source = request.source
+        Self.logger.notice("Clone started bare=\(bare, privacy: .public) source=\(source, privacy: .private(mask: .hash))")
+        let output = CloneOutput(deliveryQueue: deliveryQueue, progress: progress)
+        do {
+            try task.launch(outputChunkHandler: { output.consume($0) })
+        } catch {
+            output.finish()
+            let reason = output.diagnostics.joined(separator: "\n")
+            Self.logger.error(
+                "Clone failed: \((error as NSError).domain, privacy: .public) \((error as NSError).code, privacy: .public) \(reason, privacy: .public)"
+            )
+            throw failure(
+                reason: reason.isEmpty
+                    ? NSLocalizedString("Git stopped without explaining why.", comment: "Clone failure without Git diagnostics")
+                    : reason,
+                underlyingError: error as NSError
+            )
+        }
+        output.finish()
+        Self.logger.notice("Clone finished")
+    }
+
+    /// The task that runs the clone, or nil when no Git is selected.
+    func makeTask() -> PBTask? {
+        guard let gitPath = gitPath(), !gitPath.isEmpty else { return nil }
+        let task = PBTask(launchPath: gitPath, arguments: request.arguments, inDirectory: request.workingDirectory.path)
+        task.timeout = 0
+        task.capturesStandardOutput = false
+        task.additionalEnvironment = ["GIT_TERMINAL_PROMPT": "0"]
+        return task
+    }
+
+    private func failure(reason: String, underlyingError: NSError?) -> NSError {
+        let description = String(
+            format: NSLocalizedString("Couldn’t clone %@", comment: "Clone failure title; the argument is the repository's address"),
+            request.source
+        )
+        return NSError.pb_error(
+            withDescription: description,
+            failureReason: reason,
+            underlyingError: underlyingError,
+            userInfo: [NSLocalizedRecoverySuggestionErrorKey: reason]
+        ) as NSError
+    }
+}
+
+/// Collects Git's output on PBTask's reader and hands progress to the main queue.
+private final nonisolated class CloneOutput: Sendable {
+    private struct State {
+        var parser = GitCloneProgressParser()
+        var lastDelivered: GitCloneProgress?
+        var lastLoggedPhase: String?
+    }
+
+    private static let logger = Logger(subsystem: "com.gitx.gitx", category: "Clone")
+
+    private let state = Mutex(State())
+    private let deliveryQueue: DispatchQueue
+    private let progress: RepositoryCloneOperation.ProgressHandler
+
+    init(deliveryQueue: DispatchQueue, progress: @escaping RepositoryCloneOperation.ProgressHandler) {
+        self.deliveryQueue = deliveryQueue
+        self.progress = progress
+    }
+
+    var diagnostics: [String] {
+        state.withLock { $0.parser.diagnostics }
+    }
+
+    func consume(_ chunk: Data) {
+        deliver(state.withLock { state in latest(state.parser.consume(chunk), in: &state) })
+    }
+
+    func finish() {
+        deliver(state.withLock { state in latest(state.parser.finish(), in: &state) })
+    }
+
+    /// Only the newest update of a chunk is shown, and only when it changed.
+    private func latest(_ updates: [GitCloneProgress], in state: inout State) -> GitCloneProgress? {
+        for update in updates {
+            let phase = update.text.split(separator: ":", maxSplits: 1).first.map(String.init) ?? update.text
+            if phase != state.lastLoggedPhase {
+                state.lastLoggedPhase = phase
+                Self.logger.info("Clone phase \(phase, privacy: .public)")
+            }
+        }
+        guard let newest = updates.last, newest != state.lastDelivered else { return nil }
+        state.lastDelivered = newest
+        return newest
+    }
+
+    private func deliver(_ update: GitCloneProgress?) {
+        guard let update else { return }
+        let progress = progress
+        deliveryQueue.async { progress(update) }
+    }
+}

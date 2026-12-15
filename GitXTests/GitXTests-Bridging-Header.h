@@ -29,6 +29,7 @@
 #import "PBHistorySearchControllerCompatibility.h"
 #import "RepositoryIgnoreTestSupport.h"
 #import "PBGitBinary.h"
+#import "PBCloneRepositoryPanel.h"
 #import "PBGitWindowControllerCompatibility.h"
 #import "PBRepositoryDocumentControllerCompatibility.h"
 #import "PBAutoFetchManagerCompatibility.h"
