@@ -121,6 +121,13 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
             // Opening already refuses a missing Git before it gets here.
             guard let selection = currentSelection() else { return nil }
             if let problem = probe(selection.path, gitDirectory) {
+                // A switch may have replaced the Git while it was probed:
+                // refuse only for the Git still selected. Read with the
+                // registry locked, as a registration reads it.
+                guard registry.withLock({ _ in currentSelection() == selection }) else {
+                    logger.notice("The selected Git changed while its probe failed; probing again attempt=\(attempt, privacy: .public)")
+                    continue
+                }
                 logger.error(
                     "Selected Git cannot operate on the repository version=\(selection.version, privacy: .public) problem=\(problem, privacy: .public)"
                 )

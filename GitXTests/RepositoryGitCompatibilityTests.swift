@@ -275,6 +275,29 @@ final class RepositoryGitCompatibilityTests: XCTestCase {
         XCTAssertFalse(RepositoryGitCompatibility.trackedGitDirectories.contains(standardized(fixture.url.appendingPathComponent(".git"))))
     }
 
+    /// An open whose probe fails after a switch replaced the probed Git
+    /// probes the new Git, rather than refusing for a Git no longer in use.
+    func testAnOpenWhoseProbeFailsAfterItsGitWasReplacedProbesTheNewGit() throws {
+        let fixture = try RepositoryFormatFixture(objectFormat: "sha1", refFormat: "reftable")
+        defer { fixture.remove() }
+        let repository = try PBGitRepository(url: fixture.url)
+        defer { RepositoryGitCompatibility.repositoryDidClose(repository) {} }
+        let selection = Mutex(GitBinarySelection(path: "/older", version: "2.39.5"))
+        let probed = Mutex<[String]>([])
+
+        let error = RepositoryGitCompatibility.openError(for: repository, url: fixture.url, selection: { selection.withLock { $0 } }) { path, _ in
+            probed.withLock { $0.append(path) }
+            guard path == "/older" else { return nil }
+            // A switch to a newer Git lands while the older one is probed.
+            selection.withLock { $0 = GitBinarySelection(path: "/newer", version: "2.54.0") }
+            return "fatal: unknown repository extension found: refstorage"
+        }
+
+        XCTAssertNil(error, error?.localizedFailureReason ?? "")
+        XCTAssertEqual(probed.withLock { $0 }, ["/older", "/newer"])
+        XCTAssertTrue(RepositoryGitCompatibility.trackedGitDirectories.contains(standardized(fixture.url.appendingPathComponent(".git"))))
+    }
+
     func testAnOpenGivesUpWhileTheSelectedGitKeepsChanging() throws {
         let fixture = try RepositoryFormatFixture(objectFormat: "sha1", refFormat: "reftable")
         defer { fixture.remove() }
