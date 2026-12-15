@@ -27,6 +27,14 @@ final nonisolated class GitBinaryDiscoveryPolicy: NSObject {
         String(format: NSLocalizedString("Could not find a git binary version %@ or higher.\nPlease make sure there is a git binary in one of the following locations:\n\n\t%@", comment: "Git discovery failure"),
                PBGitMinimumVersion, paths.joined(separator: "\n\t"))
     }
+
+    /// Why no Git is available while discovery has yet to finish.
+    static var pendingError: NSError {
+        NSError(domain: "PBGitBinaryErrorDomain", code: 3, userInfo: [
+            NSLocalizedDescriptionKey: NSLocalizedString("Git is not ready", comment: "Pending Git discovery"),
+            NSLocalizedFailureReasonErrorKey: NSLocalizedString("Git executable discovery has not completed.", comment: "Pending Git discovery"),
+        ])
+    }
 }
 
 nonisolated struct GitBinarySelection: Equatable, Sendable {
@@ -34,7 +42,7 @@ nonisolated struct GitBinarySelection: Equatable, Sendable {
     let version: String
 }
 
-nonisolated enum GitBinaryDiscoveryOutcome: Sendable {
+nonisolated enum GitBinaryDiscoveryOutcome: Equatable, Sendable {
     case success(GitBinarySelection)
     case exhausted
     case timedOut

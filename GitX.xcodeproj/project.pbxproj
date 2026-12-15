@@ -25,11 +25,13 @@
 		C0DE90340000000000000001 /* GitBinaryTestIsolation.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0DE90340000000000000002 /* GitBinaryTestIsolation.swift */; };
 		C0DE90330000000000000001 /* RepositoryDocumentScripting.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0DE90330000000000000002 /* RepositoryDocumentScripting.swift */; };
 		C0DE90320000000000000001 /* GitBinaryReliabilityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0DE90320000000000000002 /* GitBinaryReliabilityTests.swift */; };
+		91E06A7CF21D49AB83A53F83 /* GitDiscoveryMachineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3CF96DFE222648A7A227F469 /* GitDiscoveryMachineTests.swift */; };
 		C0DE90310000000000000001 /* GitBinaryDiscoveryPresenter.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0DE90310000000000000002 /* GitBinaryDiscoveryPresenter.swift */; };
 		C0DE90300000000000000001 /* GitDiscoveryProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0DE90300000000000000002 /* GitDiscoveryProbe.swift */; };
         AAB112000000000000000001 /* InspectorActionGeometryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAB112000000000000000003 /* InspectorActionGeometryTests.swift */; };
         AAB112000000000000000002 /* InspectorActionViewport.swift in Sources */ = {isa = PBXBuildFile; fileRef = FCB410853D8E493688875043 /* InspectorActionViewport.swift */; };
 		C0DE90260000000000000001 /* GitBinaryDiscovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0DE90260000000000000002 /* GitBinaryDiscovery.swift */; };
+		D8341E38F0A848E19875E826 /* GitDiscoveryMachine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 13506ECE5BB842FC8925F7FB /* GitDiscoveryMachine.swift */; };
 		AB1020010000000000000001 /* SidebarLifecycleTestSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB1020010000000000000002 /* SidebarLifecycleTestSupport.swift */; };
 		8D66D8FE296C4D12B236E789 /* HistoryIndexWriterObservation.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB3B555D89634B23ACA1C3D3 /* HistoryIndexWriterObservation.swift */; };
 		E1AA5104C33F4D2AB7BB05AF /* GitXManagedTestBootstrap.m in Sources */ = {isa = PBXBuildFile; fileRef = A57EDD0D21754349A7D903BA /* GitXManagedTestBootstrap.m */; };
@@ -787,10 +789,12 @@
 		C0DE90340000000000000002 /* GitBinaryTestIsolation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GitBinaryTestIsolation.swift; sourceTree = "<group>"; };
 		C0DE90330000000000000002 /* RepositoryDocumentScripting.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RepositoryDocumentScripting.swift; sourceTree = "<group>"; };
 		C0DE90320000000000000002 /* GitBinaryReliabilityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GitBinaryReliabilityTests.swift; sourceTree = "<group>"; };
+		3CF96DFE222648A7A227F469 /* GitDiscoveryMachineTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GitDiscoveryMachineTests.swift; sourceTree = "<group>"; };
 		C0DE90310000000000000002 /* GitBinaryDiscoveryPresenter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GitBinaryDiscoveryPresenter.swift; sourceTree = "<group>"; };
 		C0DE90300000000000000002 /* GitDiscoveryProbe.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GitDiscoveryProbe.swift; sourceTree = "<group>"; };
         AAB112000000000000000003 /* InspectorActionGeometryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InspectorActionGeometryTests.swift; sourceTree = "<group>"; };
 		C0DE90260000000000000002 /* GitBinaryDiscovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GitBinaryDiscovery.swift; sourceTree = "<group>"; };
+		13506ECE5BB842FC8925F7FB /* GitDiscoveryMachine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GitDiscoveryMachine.swift; sourceTree = "<group>"; };
 		AB1020010000000000000002 /* SidebarLifecycleTestSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarLifecycleTestSupport.swift; sourceTree = "<group>"; };
 		FB3B555D89634B23ACA1C3D3 /* HistoryIndexWriterObservation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HistoryIndexWriterObservation.swift; sourceTree = "<group>"; };
 		A57EDD0D21754349A7D903BA /* GitXManagedTestBootstrap.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = GitXManagedTestBootstrap.m; sourceTree = "<group>"; };
@@ -1778,6 +1782,7 @@
 				C0DE10000000000000000008 /* PBWorkingTree.m */,
 				4A5D764E14A9A9CC00DF6C68 /* PBGitBinary.h */,
 				C0DE90260000000000000002 /* GitBinaryDiscovery.swift */,
+				13506ECE5BB842FC8925F7FB /* GitDiscoveryMachine.swift */,
 				C0DE90310000000000000002 /* GitBinaryDiscoveryPresenter.swift */,
 				C0DE90300000000000000002 /* GitDiscoveryProbe.swift */,
 				4A5D764F14A9A9CC00DF6C68 /* PBGitBinary.m */,
@@ -2118,6 +2123,7 @@
 				C0DE81000000000000000002 /* GitBinaryTests.swift */,
 				C0DF22000000000000000002 /* ForgeDraftStoreTests.swift */,
 				C0DE90320000000000000002 /* GitBinaryReliabilityTests.swift */,
+				3CF96DFE222648A7A227F469 /* GitDiscoveryMachineTests.swift */,
 				C0DE90340000000000000002 /* GitBinaryTestIsolation.swift */,
 				C0DE90260000000000000006 /* ReliabilityCompatibilityTests.swift */,
 				C0DE82000000000000000002 /* StagingDiffLoadCoordinatorTests.swift */,
@@ -2792,6 +2798,7 @@
 				4A5D76F214A9A9CC00DF6C68 /* PBWebDiffController.m in Sources */,
 				4A5D76F314A9A9CC00DF6C68 /* PBWebHistoryController.swift in Sources */,
 				C0DE90260000000000000001 /* GitBinaryDiscovery.swift in Sources */,
+				D8341E38F0A848E19875E826 /* GitDiscoveryMachine.swift in Sources */,
 				C0DE90310000000000000001 /* GitBinaryDiscoveryPresenter.swift in Sources */,
 				C0DE90300000000000000001 /* GitDiscoveryProbe.swift in Sources */,
 				4A5D76F414A9A9CC00DF6C68 /* PBGitBinary.m in Sources */,
@@ -2977,6 +2984,7 @@
 				C0DE81000000000000000001 /* GitBinaryTests.swift in Sources */,
 				C0DF22000000000000000001 /* ForgeDraftStoreTests.swift in Sources */,
 				C0DE90320000000000000001 /* GitBinaryReliabilityTests.swift in Sources */,
+				91E06A7CF21D49AB83A53F83 /* GitDiscoveryMachineTests.swift in Sources */,
 				C0DE90340000000000000001 /* GitBinaryTestIsolation.swift in Sources */,
 				C0DE90260000000000000005 /* ReliabilityCompatibilityTests.swift in Sources */,
 				C0DE82000000000000000001 /* StagingDiffLoadCoordinatorTests.swift in Sources */,
