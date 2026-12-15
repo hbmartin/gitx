@@ -164,6 +164,16 @@ private final class SidebarMenuActionRecorder: NSResponder {
 
 @MainActor
 final class WorktreeAppKitTests: XCTestCase {
+    override func setUp() async throws {
+        try await super.setUp()
+        PBRepositoryWorktreeService.selectedExecutableProviderForTesting = WorktreeSettingsGit.executable
+    }
+
+    override func tearDown() async throws {
+        PBRepositoryWorktreeService.selectedExecutableProviderForTesting = nil
+        try await super.tearDown()
+    }
+
     func testMainMenuRefreshReachesWindowWithHistoryFirstResponder() async throws {
         let fixture = try Fixture()
         defer { fixture.cleanup() }

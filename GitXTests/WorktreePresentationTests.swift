@@ -16,6 +16,16 @@ func establishHandledWorktreeRepairOffer(_ owner: NSWindowController) -> Bool {
 #if DEBUG
     @MainActor
     final class WorktreePresentationTests: XCTestCase {
+        override func setUp() async throws {
+            try await super.setUp()
+            PBRepositoryWorktreeService.selectedExecutableProviderForTesting = WorktreeSettingsGit.executable
+        }
+
+        override func tearDown() async throws {
+            PBRepositoryWorktreeService.selectedExecutableProviderForTesting = nil
+            try await super.tearDown()
+        }
+
         private var beforeGitPreferenceRestoration: (@MainActor () -> Void)?
         private var gitPreferenceRestoration: GitPreferenceRestoration?
         private var drainedFixtures: [Fixture] = []

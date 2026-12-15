@@ -446,8 +446,30 @@ private final class WorktreeFacadeFixture {
     }
 }
 
+/// The Git the Worktrees service ran before it followed Git discovery: the
+/// one named in Settings, else discovery's. Worktree tests name fake Gits in
+/// Settings and expect the service to run them.
+enum WorktreeSettingsGit {
+    static let executable: @Sendable () -> String = {
+        if let configured = UserDefaults.standard.string(forKey: "gitExecutable"), !configured.isEmpty {
+            return configured
+        }
+        return PBGitBinary.path() ?? ""
+    }
+}
+
 @MainActor
 final class WorktreeServiceTests: XCTestCase {
+    override func setUp() async throws {
+        try await super.setUp()
+        PBRepositoryWorktreeService.selectedExecutableProviderForTesting = WorktreeSettingsGit.executable
+    }
+
+    override func tearDown() async throws {
+        PBRepositoryWorktreeService.selectedExecutableProviderForTesting = nil
+        try await super.tearDown()
+    }
+
     private let snapshot = Data("worktree /main\0HEAD abc\0branch refs/heads/main\0\0worktree /linked\0HEAD def\0branch refs/heads/topic\0locked offline disk\0\0".utf8)
     private let discoveryArguments = ["worktree", "list", "--porcelain", "-z"]
 
@@ -2175,6 +2197,70 @@ final class WorktreeServiceTests: XCTestCase {
         }
     #endif
 
+    #if DEBUG
+        /// Worktrees run the Git that discovery validated. A Settings path
+        /// that discovery has not accepted, here one that is no Git at all,
+        /// leaves them on the active Git: no new capability check, and the
+        /// feature stays available.
+        func testASettingsPathDiscoveryHasNotAcceptedLeavesWorktreesOnTheActiveGit() async throws {
+            PBRepositoryWorktreeService.selectedExecutableProviderForTesting = nil
+            let original = try await PBGitBinary.whenAvailable()
+            let fixture = try WorktreeMutationFixture()
+            let defaults = UserDefaults.standard
+            let previous = defaults.object(forKey: "gitExecutable")
+            let installed = fixture.makeService()
+            let service = installed.service
+            let results = WorktreeObservationCounter()
+            addTeardownBlock { @MainActor in
+                service.cancel()
+                service.preferenceFingerprintResultObserver = nil
+                fixture.cleanup()
+                defaults.set(previous, forKey: "gitExecutable")
+                NotificationCenter.default.post(name: UserDefaults.didChangeNotification, object: defaults)
+            }
+            try await start(installed)
+            service.preferenceFingerprintResultObserver = { results.advance() }
+
+            defaults.set(GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("no-such-git-\(UUID().uuidString)").path, forKey: "gitExecutable")
+            NotificationCenter.default.post(name: UserDefaults.didChangeNotification, object: defaults)
+            await fulfillment(of: [results.expectation(atLeast: 1)], timeout: 5)
+            await drainMainQueue()
+
+            XCTAssertEqual(installed.tasks.requests.filter { $0.arguments == ["--version"] }.count, 1, "No new capability check")
+            XCTAssertTrue(service.isSupported)
+            XCTAssertEqual(PBGitBinary.path(), original)
+        }
+
+        /// Once discovery adopts another Git, worktrees check it.
+        func testWorktreesCheckTheGitDiscoveryAdopts() async throws {
+            PBRepositoryWorktreeService.selectedExecutableProviderForTesting = nil
+            let original = try await PBGitBinary.whenAvailable()
+            let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXAdoptedGit-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let adopted = directory.appendingPathComponent("git")
+            try Data("#!/bin/sh\nexec '\(original.replacingOccurrences(of: "'", with: "'\\''"))' \"$@\"\n".utf8).write(to: adopted)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: adopted.path)
+            let fixture = try WorktreeMutationFixture()
+            let installed = fixture.makeService()
+            let service = installed.service
+            addTeardownBlock { @MainActor in
+                service.cancel()
+                fixture.cleanup()
+                XCTAssertTrue(PBGitBinary.accept(original))
+                if GitBinaryTestIsolation.prepareToRemove(directory) {
+                    try? FileManager.default.removeItem(at: directory)
+                }
+            }
+            try await start(installed)
+            let checked = installed.tasks.expect(["--version"])
+
+            XCTAssertTrue(PBGitBinary.accept(adopted.path))
+
+            await fulfillment(of: [checked], timeout: 5)
+            XCTAssertEqual(installed.tasks.requests.filter { $0.arguments == ["--version"] }.count, 2)
+        }
+    #endif
+
     private enum PreferenceFingerprintScenario: Equatable { case unchangedBurst, replacedGeneration, closed }
 
     @MainActor
@@ -2507,6 +2593,16 @@ final class WorktreeServiceTests: XCTestCase {
 
 @MainActor
 final class WorktreeRepairSafetyTests: XCTestCase {
+    override func setUp() async throws {
+        try await super.setUp()
+        PBRepositoryWorktreeService.selectedExecutableProviderForTesting = WorktreeSettingsGit.executable
+    }
+
+    override func tearDown() async throws {
+        PBRepositoryWorktreeService.selectedExecutableProviderForTesting = nil
+        try await super.tearDown()
+    }
+
     func testFixtureApprovalNeverConfirmsUnexpectedScopeOrImplicitReclaim() async throws {
         for requiresReclaim in [false, true] {
             let fixture = try RepairFixture(label: "fixture-approval-scope")
