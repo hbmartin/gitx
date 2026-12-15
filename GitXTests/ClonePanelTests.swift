@@ -128,6 +128,25 @@ final class ClonePanelTests: XCTestCase {
         XCTAssertEqual(field.stringValue, source.url.path, "Cancel keeps the address")
     }
 
+    /// "Show hidden files" under the repository browser shows them there and
+    /// hides them again when cleared.
+    func testShowHiddenFilesShowsThemInTheRepositoryBrowser() throws {
+        let panel = try makePanel()
+        defer { panel.close() }
+        panel.showWindow(nil)
+        let window = try XCTUnwrap(panel.window)
+        let checkbox = try XCTUnwrap(Self.buttons(in: panel.repositoryAccessoryView).first { $0.title == "Show hidden files" })
+        panel.browseRepository(nil)
+        let sheet = try XCTUnwrap(window.attachedSheet as? NSOpenPanel)
+        defer { end(sheet, on: window) }
+        XCTAssertFalse(sheet.showsHiddenFiles)
+
+        checkbox.performClick(nil)
+        XCTAssertTrue(sheet.showsHiddenFiles, "Ticking it shows hidden files")
+        checkbox.performClick(nil)
+        XCTAssertFalse(sheet.showsHiddenFiles, "Clearing it hides them again")
+    }
+
     /// Browse… beside the destination opens a sheet for choosing, or making,
     /// the one folder to clone into; Cancel leaves the destination alone.
     func testBrowsingForTheDestinationChoosesOrMakesOneFolder() throws {

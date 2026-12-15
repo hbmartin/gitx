@@ -255,9 +255,10 @@
 
 - (IBAction)showHideHiddenFiles:(id)sender
 {
-	// This uses undocumented OpenPanel features to show hidden files (required for 10.5 support)
-	NSNumber *showHidden = [NSNumber numberWithBool:[sender state] == NSControlStateValueOn];
-	[[browseRepositoryPanel valueForKey:@"_navView"] setValue:showHidden forKey:@"showsHiddenFiles"];
+	// NSOpenPanel's own setting; the private _navView key it once needed is gone.
+	BOOL showHidden = [sender state] == NSControlStateValueOn;
+	NSLog(@"[Clone] The repository browser %@ hidden files", showHidden ? @"shows" : @"hides");
+	browseRepositoryPanel.showsHiddenFiles = showHidden;
 }
 
 
