@@ -10,23 +10,21 @@ import XCTest
 /// panel learns that Git finished.
 @MainActor
 final class ClonePanelTests: XCTestCase {
-    private static let recentDestinationKey = "PBRecentCloneDestination"
-
-    private var savedRecentDestination: String?
-    private var savedRecentDocuments: [URL] = []
+    private var recentLists: RecentListsSnapshot?
     private var scratch: URL!
     private var source: ReflogGitFixture!
 
     override func setUp() async throws {
         try await super.setUp()
-        // Opening a clone waits for Git discovery, so finish it first.
-        let gitPath = try await PBGitBinary.whenAvailable()
-        XCTAssertFalse(gitPath.isEmpty)
-        savedRecentDestination = PBGitDefaults.recentCloneDestination()
-        savedRecentDocuments = NSDocumentController.shared.recentDocumentURLs
+        // First, before anything that can throw: tearDown restores the
+        // user's recent lists only from a snapshot taken here.
+        recentLists = RecentListsSnapshot()
         scratch = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXClone-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
         source = try ReflogGitFixture()
+        // Opening a clone waits for Git discovery, so finish it first.
+        let gitPath = try await PBGitBinary.whenAvailable()
+        XCTAssertFalse(gitPath.isEmpty)
     }
 
     override func tearDown() async throws {
@@ -34,14 +32,26 @@ final class ClonePanelTests: XCTestCase {
             for document in documents(under: scratch) {
                 close(document)
             }
+        }
+        // App-hosted tests share the real defaults domain and recent lists
+        // with the user's copy of the app, so take out what the clones added.
+        recentLists?.restore(removingEntriesUnder: [scratch, source?.url].compactMap(\.self))
+        if let scratch {
             try? FileManager.default.removeItem(at: scratch)
         }
         source?.remove()
-        // App-hosted tests share the real defaults domain and recent documents,
-        // so put the user's values back.
-        PBApplicationComposition.shared().applicationPreferences.setObject(savedRecentDestination, forKey: Self.recentDestinationKey)
-        restoreRecentDocuments()
         try await super.tearDown()
+    }
+
+    func testRestoringRecentListsKeepsOthersEntriesAndPutsBackWhatATestPushedOut() {
+        let restored = RecentListsSnapshot.restored(
+            current: ["/fixture/clone", "/user/new", "/user/a"],
+            saved: ["/user/a", "/user/b", "/fixture/old"],
+            isFixture: { $0.hasPrefix("/fixture/") },
+            same: ==
+        )
+
+        XCTAssertEqual(restored, ["/user/new", "/user/a", "/user/b"])
     }
 
     /// The wrapper Git runs the real Git by its path, which may hold any
@@ -327,18 +337,6 @@ final class ClonePanelTests: XCTestCase {
         )
     }
 
-    /// Opening a clone adds it to the app's recent documents, which the test
-    /// host shares with the user's copy of the app.
-    private func restoreRecentDocuments() {
-        let controller = NSDocumentController.shared
-        guard controller.recentDocumentURLs != savedRecentDocuments else { return }
-        controller.clearRecentDocuments(nil)
-        for url in savedRecentDocuments.reversed() {
-            controller.noteNewRecentDocumentURL(url)
-        }
-        XCTAssertEqual(controller.recentDocumentURLs, savedRecentDocuments, "The user's recent documents are restored")
-    }
-
     private func git(_ arguments: [String], in directory: URL) throws -> String {
         try GitXTestGitFixture.run(arguments, in: directory).standardOutput.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -385,5 +383,84 @@ final class ClonePanelTests: XCTestCase {
         guard let view else { return [] }
         let own = (view as? NSTextField).map { [$0.stringValue] } ?? []
         return own + view.subviews.flatMap { texts(in: $0) }
+    }
+}
+
+/// The recent lists a Clone panel test changes, which the test host shares
+/// with the user's own copy of the app: the recent clone folder, AppKit's
+/// recent documents and Half Dark's recent repositories, which keeps 20.
+/// Restoring takes out only what a test added under its own folders and puts
+/// back what a test pushed out of a full list, so an entry the user's app
+/// adds meanwhile stays.
+@MainActor
+private struct RecentListsSnapshot {
+    private static let recentDestinationKey = "PBRecentCloneDestination"
+    private static let recentRepositoriesKey = "PBRecentRepositories"
+
+    private let recentDestination: String?
+    private let recentDocuments: [URL]
+    private let recentRepositories: [[String: Any]]?
+
+    init() {
+        recentDestination = PBGitDefaults.recentCloneDestination()
+        recentDocuments = NSDocumentController.shared.recentDocumentURLs
+        recentRepositories = UserDefaults.standard.array(forKey: Self.recentRepositoriesKey) as? [[String: Any]]
+    }
+
+    /// `current` without what `isFixture` claims, then each saved entry it
+    /// lacks, in saved order.
+    static func restored<Entry>(
+        current: [Entry],
+        saved: [Entry],
+        isFixture: (Entry) -> Bool,
+        same: (Entry, Entry) -> Bool
+    ) -> [Entry] {
+        var result = current.filter { !isFixture($0) }
+        for entry in saved where !isFixture(entry) && !result.contains(where: { same($0, entry) }) {
+            result.append(entry)
+        }
+        return result
+    }
+
+    func restore(removingEntriesUnder roots: [URL]) {
+        let rootPaths = roots.map(\.standardizedFileURL.path)
+        func isFixture(_ path: String) -> Bool {
+            let path = URL(fileURLWithPath: path).standardizedFileURL.path
+            return rootPaths.contains { path == $0 || path.hasPrefix($0 + "/") }
+        }
+
+        if let current = PBGitDefaults.recentCloneDestination(), isFixture(current) {
+            PBApplicationComposition.shared().applicationPreferences.setObject(recentDestination, forKey: Self.recentDestinationKey)
+        }
+
+        let controller = NSDocumentController.shared
+        let currentDocuments = controller.recentDocumentURLs
+        let documents = Self.restored(current: currentDocuments, saved: recentDocuments, isFixture: { isFixture($0.path) }, same: ==)
+        if documents != currentDocuments {
+            NSLog("[ClonePanelTests] Restoring %ld recent documents", documents.count)
+            controller.clearRecentDocuments(nil)
+            for url in documents.reversed() {
+                controller.noteNewRecentDocumentURL(url)
+            }
+        }
+
+        let defaults = UserDefaults.standard
+        let currentRepositories = defaults.array(forKey: Self.recentRepositoriesKey) as? [[String: Any]]
+        func path(_ entry: [String: Any]) -> String {
+            entry["path"] as? String ?? ""
+        }
+        let repositories = Self.restored(
+            current: currentRepositories ?? [],
+            saved: recentRepositories ?? [],
+            isFixture: { isFixture(path($0)) },
+            same: { path($0) == path($1) }
+        )
+        guard repositories.map(path) != (currentRepositories ?? []).map(path) else { return }
+        NSLog("[ClonePanelTests] Restoring %ld recent repositories", repositories.count)
+        if repositories.isEmpty, recentRepositories == nil {
+            defaults.removeObject(forKey: Self.recentRepositoriesKey)
+        } else {
+            defaults.set(repositories, forKey: Self.recentRepositoriesKey)
+        }
     }
 }
