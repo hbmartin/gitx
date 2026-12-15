@@ -8,31 +8,35 @@
 
 #import <Cocoa/Cocoa.h>
 
+NS_ASSUME_NONNULL_BEGIN
 
-@interface PBCloneRepositoryPanel : NSWindowController {
-	NSOpenPanel *browseRepositoryPanel;
-	NSOpenPanel *browseDestinationPanel;
+@class PBGitBinaryDiscovery;
 
-	NSString *path;
-	BOOL isBare;
-}
+@interface PBCloneRepositoryPanel : NSWindowController
 
-+ (id)panel;
-+ (void)beginCloneRepository:(NSString *)repository toURL:(NSURL *)targetURL isBare:(BOOL)bare;
++ (instancetype)panel NS_SWIFT_NAME(panel());
+/// Shows the panel filled in and starts the clone; does nothing without a
+/// repository or a destination.
++ (void)beginCloneRepository:(nullable NSString *)repository toURL:(nullable NSURL *)targetURL isBare:(BOOL)bare;
 
 - (void)showErrorSheet:(NSError *)error;
 
-- (IBAction)closeCloneRepositoryPanel:(id)sender;
-- (IBAction)clone:(id)sender;
-- (IBAction)browseRepository:(id)sender;
-- (IBAction)showHideHiddenFiles:(id)sender;
-- (IBAction)browseDestination:(id)sender;
+- (IBAction)closeCloneRepositoryPanel:(nullable id)sender;
+- (IBAction)clone:(nullable id)sender;
+- (IBAction)browseRepository:(nullable id)sender;
+- (IBAction)showHideHiddenFiles:(nullable id)sender;
+- (IBAction)browseDestination:(nullable id)sender;
 
-@property (nonatomic, weak) IBOutlet NSTextField *repositoryURL;
-@property (nonatomic, weak) IBOutlet NSTextField *destinationPath;
-@property (nonatomic, weak) IBOutlet NSTextField *errorMessage;
-@property (nonatomic, weak) IBOutlet NSView *repositoryAccessoryView;
+@property (nonatomic, weak, nullable) IBOutlet NSTextField *repositoryURL;
+@property (nonatomic, weak, nullable) IBOutlet NSTextField *destinationPath;
+@property (nonatomic, weak, nullable) IBOutlet NSTextField *errorMessage;
+@property (nonatomic, weak, nullable) IBOutlet NSView *repositoryAccessoryView;
 
 @property (assign) BOOL isBare;
+/// The Git discovery a clone waits for: the app's own unless a test
+/// replaces it.
+@property (nonatomic, strong) PBGitBinaryDiscovery *gitDiscovery;
 
 @end
+
+NS_ASSUME_NONNULL_END

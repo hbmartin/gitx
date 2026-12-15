@@ -13,7 +13,13 @@
 #import "GitX-Swift.h"
 
 
-@implementation PBCloneRepositoryPanel
+@implementation PBCloneRepositoryPanel {
+	NSOpenPanel *browseRepositoryPanel;
+	NSOpenPanel *browseDestinationPanel;
+
+	NSString *path;
+	BOOL isBare;
+}
 
 
 @synthesize repositoryURL;
@@ -22,14 +28,22 @@
 @synthesize repositoryAccessoryView;
 
 @synthesize isBare;
+@synthesize gitDiscovery = _gitDiscovery;
 
 
 #pragma mark -
 #pragma mark PBCloneRepositoryPanel
 
-+ (id)panel
++ (instancetype)panel
 {
 	return [[self alloc] initWithWindowNibName:@"PBCloneRepositoryPanel"];
+}
+
+- (PBGitBinaryDiscovery *)gitDiscovery
+{
+	if (!_gitDiscovery)
+		_gitDiscovery = PBGitBinaryDiscovery.shared;
+	return _gitDiscovery;
 }
 
 + (void)beginCloneRepository:(NSString *)repository toURL:(NSURL *)targetURL isBare:(BOOL)bare
@@ -111,11 +125,36 @@
 		return;
 	}
 
+	NSString *destination = path;
+	BOOL bare = self.isBare;
+	PBGitBinaryDiscovery *discovery = self.gitDiscovery;
+	if (!discovery.path)
+		NSLog(@"[Clone] Waiting for Git discovery before cloning into %@", destination);
+	__weak PBCloneRepositoryPanel *weakSelf = self;
+	// Right after launch, Git discovery may still be running; the clone waits
+	// for it rather than failing for want of a Git.
+	[PBRepositoryCloneOperation resolveGitWithDiscovery:discovery
+											 completion:^(NSString *_Nullable gitPath, NSError *_Nullable error) {
+												 PBCloneRepositoryPanel *panel = weakSelf;
+												 if (!panel)
+													 return;
+												 if (!gitPath) {
+													 NSLog(@"[Clone] No Git to clone into %@ with: %@", destination, error.localizedDescription);
+													 NSError *reason = error ?: [NSError errorWithDomain:@"PBGitBinaryErrorDomain" code:1 userInfo:@{NSLocalizedDescriptionKey : NSLocalizedString(@"No usable Git executable was found.", @"Clone failure when Git discovery found no Git")}];
+													 [panel showErrorSheet:reason];
+													 return;
+												 }
+												 [panel cloneFrom:url into:destination bare:bare gitPath:gitPath];
+											 }];
+}
+
+- (void)cloneFrom:(NSString *)url into:(NSString *)destination bare:(BOOL)bare gitPath:(NSString *)gitPath
+{
 	// The selected Git clones, so any address and repository format it
 	// supports works here, with its credential helpers and SSH settings.
-	PBRepositoryCloneOperation *operation = [[PBRepositoryCloneOperation alloc] initWithSource:url destinationPath:path bare:self.isBare];
+	PBRepositoryCloneOperation *operation = [[PBRepositoryCloneOperation alloc] initWithSource:url destinationPath:destination bare:bare gitPath:gitPath];
 	NSURL *documentURL = operation.destinationURL;
-	NSLog(@"[Clone] Cloning into %@ with the selected Git (bare=%@)", documentURL.path, self.isBare ? @"YES" : @"NO");
+	NSLog(@"[Clone] Cloning into %@ with %@ (bare=%@)", documentURL.path, gitPath, bare ? @"YES" : @"NO");
 
 	NSString *title = NSLocalizedString(@"Cloning Repository", @"Title of clone dialogue while clone is running");
 	// An address can carry a user name and password; the window never shows them.

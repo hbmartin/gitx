@@ -229,18 +229,46 @@ final nonisolated class RepositoryCloneOperation: NSObject, Sendable {
         request.destination
     }
 
-    @objc convenience init(source: String, destinationPath: String, bare: Bool) {
-        self.init(request: RepositoryCloneRequest(source: source, destinationPath: destinationPath, bare: bare))
+    /// Clones with `gitPath`, the Git that `resolveGit(discovery:completion:)` found.
+    @objc convenience init(source: String, destinationPath: String, bare: Bool, gitPath: String) {
+        self.init(request: RepositoryCloneRequest(source: source, destinationPath: destinationPath, bare: bare), gitPath: { gitPath })
     }
 
     init(
         request: RepositoryCloneRequest,
-        gitPath: @escaping @Sendable () -> String? = { PBGitBinary.path() },
+        gitPath: @escaping @Sendable () -> String?,
         deliveryQueue: DispatchQueue = .main
     ) {
         self.request = request
         self.gitPath = gitPath
         self.deliveryQueue = deliveryQueue
+    }
+
+    /// Calls back with the Git to clone with. When discovery already has one
+    /// that happens at once, so a clone starts within the action that asked
+    /// for it, as AppleScript expects. Right after launch discovery may still
+    /// be running: the clone then waits for it and is called back on a later
+    /// turn of the main run loop, with discovery's error if it found no Git.
+    @MainActor
+    @objc(resolveGitWithDiscovery:completion:)
+    static func resolveGit(discovery: GitBinaryDiscovery, completion: @escaping @MainActor @Sendable (String?, NSError?) -> Void) {
+        if let path = discovery.path, !path.isEmpty {
+            completion(path, nil)
+            return
+        }
+        logger.notice("Clone waits for Git discovery")
+        discovery.start(retryingFailure: true)
+        discovery.whenSelectionAvailable { selection, error in
+            Self.logger.notice("Clone resumes after Git discovery found=\(selection != nil, privacy: .public)")
+            // Discovery calls back from a main-queue job. The progress window
+            // runs app-modal and learns from the main queue that Git finished,
+            // which a modal loop entered inside such a job cannot run, so the
+            // clone starts from the run loop instead.
+            RunLoop.main.perform(inModes: [.common]) {
+                // swift6-safety-justification: RunLoop.main performs its blocks on the main thread.
+                MainActor.assumeIsolated { completion(selection?.path, error) }
+            }
+        }
     }
 
     /// Runs Git and waits for it; call it off the main thread. Progress goes to

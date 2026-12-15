@@ -73,15 +73,15 @@ final class ClonePanelTests: XCTestCase {
         let panel = try makePanel()
         defer { panel.close() }
 
-        panel.repositoryURL.stringValue = ""
-        panel.destinationPath.stringValue = scratch.appendingPathComponent("clone").path
+        try XCTUnwrap(panel.repositoryURL).stringValue = ""
+        try XCTUnwrap(panel.destinationPath).stringValue = scratch.appendingPathComponent("clone").path
         panel.clone(nil)
-        XCTAssertEqual(panel.errorMessage.stringValue, "Repository URL is required")
+        XCTAssertEqual(panel.errorMessage?.stringValue, "Repository URL is required")
 
-        panel.repositoryURL.stringValue = source.url.path
-        panel.destinationPath.stringValue = ""
+        try XCTUnwrap(panel.repositoryURL).stringValue = source.url.path
+        try XCTUnwrap(panel.destinationPath).stringValue = ""
         panel.clone(nil)
-        XCTAssertEqual(panel.errorMessage.stringValue, "Destination path is required")
+        XCTAssertEqual(panel.errorMessage?.stringValue, "Destination path is required")
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: scratch.path), [])
     }
 
@@ -131,8 +131,8 @@ final class ClonePanelTests: XCTestCase {
         XCTAssertEqual(checkbox.state, .off, "The checkbox follows the bare option")
         checkbox.performClick(nil)
 
-        panel.repositoryURL.stringValue = source.url.path
-        panel.destinationPath.stringValue = destination.path
+        try XCTUnwrap(panel.repositoryURL).stringValue = source.url.path
+        try XCTUnwrap(panel.destinationPath).stringValue = destination.path
         try await runClone { panel.clone(nil) }
 
         let document = try await openedDocument(under: destination)
@@ -147,8 +147,8 @@ final class ClonePanelTests: XCTestCase {
         let panel = try makePanel()
         defer { panel.close() }
         panel.showWindow(nil)
-        panel.repositoryURL.stringValue = source.url.path
-        panel.destinationPath.stringValue = destination.path
+        try XCTUnwrap(panel.repositoryURL).stringValue = source.url.path
+        try XCTUnwrap(panel.destinationPath).stringValue = destination.path
 
         try await runClone { panel.clone(nil) }
 
@@ -169,8 +169,8 @@ final class ClonePanelTests: XCTestCase {
         let panel = try makePanel()
         defer { panel.close() }
         panel.showWindow(nil)
-        panel.repositoryURL.stringValue = spaced.path
-        panel.destinationPath.stringValue = destination.path
+        try XCTUnwrap(panel.repositoryURL).stringValue = spaced.path
+        try XCTUnwrap(panel.destinationPath).stringValue = destination.path
 
         try await runClone { panel.clone(nil) }
 
@@ -194,8 +194,8 @@ final class ClonePanelTests: XCTestCase {
         let panel = try makePanel()
         defer { panel.close() }
         panel.showWindow(nil)
-        panel.repositoryURL.stringValue = source.url.path
-        panel.destinationPath.stringValue = destination.path
+        try XCTUnwrap(panel.repositoryURL).stringValue = source.url.path
+        try XCTUnwrap(panel.destinationPath).stringValue = destination.path
         let observation = SheetObservation()
         let release = wrapper.path + ".release"
         // The progress window runs app-modal; a common-mode timer still fires.
@@ -221,6 +221,66 @@ final class ClonePanelTests: XCTestCase {
         XCTAssertEqual(try git(["rev-parse", "HEAD"], in: destination), try source.git(["rev-parse", "HEAD"]))
     }
 
+    /// Right after launch, Git discovery can still be running when a clone
+    /// starts. The panel waits for it rather than failing for want of a Git,
+    /// then clones with the Git it found.
+    func testACloneWaitsForGitDiscoveryToFinish() async throws {
+        let realGit = try XCTUnwrap(PBGitBinary.path())
+        let release = DispatchSemaphore(value: 0)
+        let discovery = GitBinaryDiscovery(preference: { realGit }, environment: [:], output: { _, _ in
+            _ = release.wait(timeout: .now() + 30)
+            return "git version 2.54.0"
+        }, locations: [])
+        defer { release.signal() }
+        let destination = scratch.appendingPathComponent("clone")
+        let panel = try makePanel()
+        defer { panel.close() }
+        panel.gitDiscovery = discovery
+        panel.showWindow(nil)
+        try XCTUnwrap(panel.repositoryURL).stringValue = source.url.path
+        try XCTUnwrap(panel.destinationPath).stringValue = destination.path
+        let clonedAtOnce = Flag()
+
+        try await runAppModal("the clone action returns") {
+            panel.clone(nil)
+            clonedAtOnce.value = FileManager.default.fileExists(atPath: destination.path)
+        }
+
+        XCTAssertFalse(clonedAtOnce.value, "The clone waits for Git discovery")
+        XCTAssertNil(panel.window?.attachedSheet, "Nothing is reported while discovery runs")
+        release.signal()
+        let document = try await openedDocument(under: destination)
+        defer { close(document) }
+        XCTAssertEqual(discovery.path, realGit)
+        XCTAssertEqual(try git(["rev-parse", "HEAD"], in: destination), try source.git(["rev-parse", "HEAD"]))
+        try await waitUntil("the progress window closes") {
+            !NSApp.windows.contains { $0.windowController is PBRemoteProgressSheet && $0.isVisible }
+        }
+    }
+
+    /// When discovery finds no Git at all, the panel says so instead of cloning.
+    func testACloneWithoutAnyGitSaysWhy() async throws {
+        let discovery = GitBinaryDiscovery(preference: { "/nonexistent/git" }, environment: [:], output: { _, _ in nil }, locations: [])
+        let destination = scratch.appendingPathComponent("clone")
+        let panel = try makePanel()
+        defer { panel.close() }
+        panel.gitDiscovery = discovery
+        panel.showWindow(nil)
+        try XCTUnwrap(panel.repositoryURL).stringValue = source.url.path
+        try XCTUnwrap(panel.destinationPath).stringValue = destination.path
+
+        try await runAppModal("the clone action returns") { panel.clone(nil) }
+
+        let window = try XCTUnwrap(panel.window)
+        try await waitUntil("the missing Git is reported") { window.attachedSheet != nil }
+        let alert = try XCTUnwrap(window.attachedSheet)
+        let text = Self.texts(in: alert.contentView).joined(separator: "\n")
+        window.endSheet(alert)
+        XCTAssertTrue(text.contains(GitBinaryDiscoveryPolicy.failureDescription), text)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+        XCTAssertTrue(documents(under: destination).isEmpty)
+    }
+
     /// Half Dark can't open SHA-256 repositories, but Git can clone them; the
     /// clone stays for Terminal and the open explains why it failed.
     func testASha256RepositoryIsClonedAndItsFormatExplained() async throws {
@@ -233,8 +293,8 @@ final class ClonePanelTests: XCTestCase {
         let panel = try makePanel()
         defer { panel.close() }
         panel.showWindow(nil)
-        panel.repositoryURL.stringValue = sha256.path
-        panel.destinationPath.stringValue = destination.path
+        try XCTUnwrap(panel.repositoryURL).stringValue = sha256.path
+        try XCTUnwrap(panel.destinationPath).stringValue = destination.path
 
         try await runClone { panel.clone(nil) }
 
@@ -249,6 +309,11 @@ final class ClonePanelTests: XCTestCase {
     }
 
     // MARK: - Progress helpers
+
+    @MainActor
+    private final class Flag {
+        var value = false
+    }
 
     @MainActor
     private final class SheetObservation {
@@ -322,7 +387,7 @@ final class ClonePanelTests: XCTestCase {
     }
 
     private func makePanel() throws -> PBCloneRepositoryPanel {
-        let panel = try XCTUnwrap(PBCloneRepositoryPanel.panel() as? PBCloneRepositoryPanel)
+        let panel = PBCloneRepositoryPanel.panel()
         _ = panel.window
         return panel
     }
