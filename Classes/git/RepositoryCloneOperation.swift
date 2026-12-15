@@ -2,6 +2,17 @@ import Foundation
 import OSLog // swiftlint:disable:this unused_import -- Logger requires OSLog.
 import Synchronization
 
+/// The variables that tell Git which repository to use. GitX inherits them
+/// when it starts from a shell or a Git hook inside a repository, and they
+/// would make `git clone` write there instead of the destination.
+/// scripts/run_app.sh clears the same list.
+nonisolated enum GitRepositoryEnvironment {
+    static let selectorKeys = [
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_QUARANTINE_PATH", "GIT_NAMESPACE",
+    ]
+}
+
 /// What the Clone panel asks Git to clone, and where.
 nonisolated struct RepositoryCloneRequest: Equatable, Sendable {
     let source: String
@@ -168,6 +179,10 @@ final nonisolated class RepositoryCloneOperation: NSObject, Sendable {
         let bare = request.bare
         let source = request.source
         Self.logger.notice("Clone started bare=\(bare, privacy: .public) source=\(source, privacy: .private(mask: .hash))")
+        let inherited = GitRepositoryEnvironment.selectorKeys.filter { ProcessInfo.processInfo.environment[$0] != nil }
+        if !inherited.isEmpty {
+            Self.logger.notice("Clone leaves out inherited repository variables \(inherited.joined(separator: ","), privacy: .public)")
+        }
         let output = CloneOutput(deliveryQueue: deliveryQueue, progress: progress)
         do {
             try task.launch(outputChunkHandler: { output.consume($0) })
@@ -195,6 +210,8 @@ final nonisolated class RepositoryCloneOperation: NSObject, Sendable {
         task.timeout = 0
         task.capturesStandardOutput = false
         task.additionalEnvironment = ["GIT_TERMINAL_PROMPT": "0"]
+        // Global configuration, GIT_CONFIG_*, SSH and credential settings still apply.
+        task.removedEnvironmentKeys = GitRepositoryEnvironment.selectorKeys
         return task
     }
 

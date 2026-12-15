@@ -102,6 +102,9 @@ typedef void(NS_SWIFT_SENDABLE ^ PBTaskOutputChunkHandler)(NSData *chunk);
 /// Set this if you want to pass data to the command on its standard input
 @property (nullable, retain) NSData *standardInputData;
 @property (nullable, retain) NSDictionary<NSString *, id> *additionalEnvironment;
+/// Variables to leave out of the inherited environment, applied before
+/// additionalEnvironment, which can set them again.
+@property (nullable, copy) NSArray<NSString *> *removedEnvironmentKeys;
 
 /// Requests SIGTERM for the running process group before returning.
 - (void)terminate;

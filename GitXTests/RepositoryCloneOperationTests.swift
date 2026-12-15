@@ -145,6 +145,10 @@ final class RepositoryCloneOperationTests: XCTestCase {
         XCTAssertEqual(task.timeout, 0, "A clone may take as long as it needs; a timeout would kill it")
         XCTAssertFalse(task.capturesStandardOutput)
         XCTAssertEqual(task.additionalEnvironment?["GIT_TERMINAL_PROMPT"] as? String, "0")
+        XCTAssertEqual(Set(task.removedEnvironmentKeys ?? []), [
+            "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_QUARANTINE_PATH", "GIT_NAMESPACE",
+        ])
     }
 
     func testWithoutASelectedGitTheCloneFailsBeforeRunning() {
@@ -210,6 +214,25 @@ final class RepositoryCloneOperationTests: XCTestCase {
     }
 
     // MARK: - Real Git
+
+    /// GitX can inherit GIT_DIR or GIT_WORK_TREE, as when it is started from
+    /// a shell inside a repository. The clone must still land where the
+    /// panel says.
+    func testInheritedRepositorySelectorsDoNotRedirectTheClone() throws {
+        let source = try makeSource()
+        defer { source.remove() }
+        let decoy = scratch.appendingPathComponent("decoy")
+        try FileManager.default.createDirectory(at: decoy, withIntermediateDirectories: true)
+        let destination = scratch.appendingPathComponent("clone")
+
+        try withEnvironment(["GIT_DIR": decoy.appendingPathComponent(".git").path, "GIT_WORK_TREE": decoy.path]) {
+            try realOperation(source: source.url.path, destination: destination, bare: false).run(progress: { _ in })
+        }
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: destination.appendingPathComponent(".git").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: destination.appendingPathComponent("file-1.txt").path))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: decoy.path), [])
+    }
 
     func testCloningOverTheFileTransportReportsGitsProgress() throws {
         let source = try makeSource()
@@ -301,6 +324,24 @@ final class RepositoryCloneOperationTests: XCTestCase {
             gitPath: { "/usr/bin/git" },
             deliveryQueue: queue
         )
+    }
+
+    /// Sets process environment variables around `body`, restoring them after.
+    private func withEnvironment(_ values: [String: String], _ body: () throws -> Void) throws {
+        let saved = values.keys.map { ($0, getenv($0).map { String(cString: $0) }) }
+        defer {
+            for (name, value) in saved {
+                if let value {
+                    setenv(name, value, 1)
+                } else {
+                    unsetenv(name)
+                }
+            }
+        }
+        for (name, value) in values {
+            setenv(name, value, 1)
+        }
+        try body()
     }
 
     private func fakeGit(_ body: String) throws -> URL {
