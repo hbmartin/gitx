@@ -213,6 +213,50 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(baseMarks.filter { $0.kind == .removed }.map(\.line), [6, 7, 8], "The base side marks each deleted line")
     }
 
+    /// The gutter marks the working tree text Flow shows. Git diffs a working
+    /// tree file after its clean filter, which here drops a header line, so
+    /// Git's own diff would put the change a line too high.
+    func testTheGutterMarksTheTextShownWhenACleanFilterChangesIt() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.git(["config", "filter.strip.clean", "sed 1d"])
+        try fixture.git(["config", "filter.strip.smudge", "cat"])
+        try fixture.write("*.swift filter=strip\n", to: ".gitattributes")
+        let body = "import Foundation\nfunc total() -> Int {\n    return 1\n}\n"
+        try fixture.write("// generated\n" + body, to: "Total.swift")
+        try fixture.commit("base")
+        try fixture.write("// generated\n" + body.replacingOccurrences(of: "return 1", with: "return 2"), to: "Total.swift")
+
+        let loaded = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "WORKTREE")
+        let report = try FlowDeltaAnalyzer().analyze(loaded.comparison)
+        let file = try XCTUnwrap(report.files.first)
+        let marks = try XCTUnwrap(FlowSourceMarks(file: file, side: .target)).marks
+
+        XCTAssertEqual(file.comparison.old?.text, body, "Git stores the filtered text")
+        XCTAssertTrue(marks.contains(FlowSourceMark(kind: .added, line: 0)), "The header is new to the text shown: \(marks)")
+        XCTAssertTrue(marks.contains(FlowSourceMark(kind: .modified, line: 3)), "return 2 is on line 4 of the text shown: \(marks)")
+        XCTAssertFalse(marks.contains(FlowSourceMark(kind: .modified, line: 2)), "Git's filtered diff names line 3: \(marks)")
+    }
+
+    /// A CRLF file's patch keeps each hunk, so the gutter marks every change.
+    func testTheGutterMarksEveryHunkOfCRLFSource() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        let source = "func total() -> Int {\r\n    return 1\r\n}\r\n\r\nlet x = 1\r\nlet y = 2\r\n"
+        try fixture.write(source, to: "Total.swift")
+        let base = try fixture.commit("base")
+        let changed = source.replacingOccurrences(of: "return 1", with: "return 2").replacingOccurrences(of: "y = 2", with: "y = 3")
+        try fixture.write(changed, to: "Total.swift")
+        let target = try fixture.commit("target")
+
+        let comparison = try await successfulComparison(repositoryURL: fixture.url, base: base, target: target)
+        let report = try FlowDeltaAnalyzer().analyze(comparison)
+        let marks = try XCTUnwrap(FlowSourceMarks(file: XCTUnwrap(report.files.first), side: .target)).marks
+
+        XCTAssertTrue(marks.contains(FlowSourceMark(kind: .modified, line: 1)), "\(marks)")
+        XCTAssertTrue(marks.contains(FlowSourceMark(kind: .modified, line: 5)), "The second hunk is kept: \(marks)")
+    }
+
     /// A file's diff only adds gutter marks: when Git cannot produce it, the
     /// file is still compared, and the gutter marks what the function deltas show.
     func testAFailedUnifiedDiffLeavesTheFileComparedWithoutOne() async throws {
@@ -690,7 +734,10 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(comparison.files.map(\.path), ["Stored.swift"], "Generated.swift has no stored object, so Flow skips it")
         XCTAssertEqual(comparison.files.first?.old?.text, "func stored() -> Int { 1 }\n")
         XCTAssertEqual(comparison.files.first?.new?.text, "func stored() -> Int { 2 }\n")
-        XCTAssertNil(comparison.files.first?.unifiedDiff, "A diff of the pointers would mark the wrong lines of the source")
+        // The diff compares the stored sources shown, not the pointers Git holds.
+        let diff = comparison.files.first?.unifiedDiff ?? ""
+        XCTAssertTrue(diff.contains("+func stored() -> Int { 2 }"), diff)
+        XCTAssertFalse(diff.contains("oid sha256"), diff)
     }
 
     func testPointerTextGitLFSDoesNotTrackIsSourceAndAnOversizedObjectIsOmitted() async throws {

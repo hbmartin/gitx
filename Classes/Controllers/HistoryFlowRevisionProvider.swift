@@ -167,35 +167,32 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         )
         var files: [FileComparison] = []
         files.reserveCapacity(changedFiles.count)
+        let patchFolder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GitX-FlowPatches-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: patchFolder) }
         for file in changedFiles {
             do {
-                var oldRead: SnapshotRead?
+                var old: SourceSnapshot?
                 if let path = file.oldPath {
-                    oldRead = try await snapshot(
+                    old = try await snapshot(
                         path: path, side: baseSide, goPackageImportPath: baseGoPackages[path],
                         in: repositoryURL, limits: limits
                     )
                 }
-                var newRead: SnapshotRead?
+                var new: SourceSnapshot?
                 if let path = file.newPath {
-                    newRead = try await snapshot(
+                    new = try await snapshot(
                         path: path, side: targetSide, goPackageImportPath: targetGoPackages[path],
                         in: repositoryURL, limits: limits
                     )
                 }
-                if let oldRead, let newRead, untracked.contains(oldRead.snapshot.path),
-                   oldRead.snapshot.path == newRead.snapshot.path, oldRead.snapshot.text == newRead.snapshot.text
-                {
+                if let old, let new, untracked.contains(old.path), old.path == new.path, old.text == new.text {
                     // An untracked file back on disk unchanged, as a restored rename source, changes nothing.
-                    Self.logger.debug("Skipping \(oldRead.snapshot.path, privacy: .private): both sides are identical")
+                    Self.logger.debug("Skipping \(old.path, privacy: .private): both sides are identical")
                     continue
                 }
-                // A diff of LFS pointers says nothing about the source analyzed in their place.
-                let readsStoredObject = oldRead?.isStoredLFSObject == true || newRead?.isStoredLFSObject == true
-                let diff = readsStoredObject ? nil : try await unifiedDiff(
-                    for: file, from: baseSide, to: targetSide, untracked: untracked, in: repositoryURL, limits: limits
-                )
-                files.append(FileComparison(old: oldRead?.snapshot, new: newRead?.snapshot, unifiedDiff: diff))
+                let diff = try await unifiedDiff(from: old, to: new, in: patchFolder, limits: limits)
+                files.append(FileComparison(old: old, new: new, unifiedDiff: diff))
             } catch let HistoryFlowRevisionProviderError.lfsObjectNotDownloaded(path) {
                 // Pointer text is not source; analyzing it would report a meaningless change.
                 Self.logger.notice("Skipping \(path, privacy: .private): \(LFSPresentation.flowSkipReason, privacy: .public)")
@@ -362,42 +359,35 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         return paths
     }
 
-    /// One file's `git diff -U0`, as FlowDelta's own provider runs it, for the source gutter's marks of changes
-    /// outside functions and of deleted lines. Nil when git cannot produce it within bounds: the gutter then marks
-    /// only what the function deltas show.
+    /// One file's `git diff -U0` of exactly the texts handed to FlowDelta, for the source gutter's marks of changes
+    /// outside functions and of deleted lines. As FlowDelta's own `diffAgainstDisk` does, both texts are written
+    /// below `folder` as `a/<old path>` and `b/<new path>` and compared there with `git diff --no-index`, which
+    /// applies no clean filter, end-of-line conversion or attribute: a diff from the repository would describe the
+    /// filtered working tree, or Git LFS pointers, and mark the wrong lines of the text shown. Nil when git cannot
+    /// produce it within bounds: the gutter then marks only what the function deltas show.
     private func unifiedDiff(
-        for file: HistoryFlowChangedFile,
-        from base: Side,
-        to target: Side,
-        untracked: Set<String>,
-        in repositoryURL: URL,
+        from old: SourceSnapshot?,
+        to new: SourceSnapshot?,
+        in folder: URL,
         limits: AnalysisLimits
     ) async throws -> String? {
-        let options = ["-U0", "--no-color", "--no-ext-diff", "--no-textconv"]
-        let arguments: [String]
-        var acceptedStatuses: Set<Int32> = [0]
-        if let path = file.newPath, untracked.contains(path) {
-            guard file.oldPath == nil else {
-                // Git can diff the index's deletion or the file on disk, not the blob against the file.
-                Self.logger.debug("No unified diff for \(path, privacy: .private): the index no longer tracks it")
-                return nil
-            }
-            // An untracked file compares with nothing; --no-index exits 1 when the sides differ.
-            arguments = ["diff", "--no-index"] + options + ["--", "/dev/null", path]
-            acceptedStatuses = [0, 1]
-        } else {
-            let paths = [file.oldPath, file.newPath].compactMap(\.self)
-            arguments = ["--literal-pathspecs", "diff"] + options + ["--find-renames"]
-                + Self.diffSelection(from: base, to: target) + ["--"] + (paths.first == paths.last ? [paths[0]] : paths)
-        }
-        let path = file.newPath ?? file.oldPath ?? ""
+        let path = new?.path ?? old?.path ?? ""
         do {
+            let oldArgument = try Self.writePatchSide("a", of: old, in: folder)
+            let newArgument = try Self.writePatchSide("b", of: new, in: folder)
+            defer {
+                for side in ["a", "b"] {
+                    try? FileManager.default.removeItem(at: folder.appendingPathComponent(side, isDirectory: true))
+                }
+            }
             let data = try await runGit(
-                arguments,
-                in: repositoryURL,
+                ["-c", "core.attributesFile=/dev/null", "diff", "--no-index", "--no-prefix", "-U0", "--no-color",
+                 "--no-ext-diff", "--no-textconv", "--text", "--", oldArgument, newArgument],
+                in: folder,
                 context: "unified diff for \(path)",
                 maximumOutputBytes: 2 * limits.maximumBlobBytes + Self.unifiedDiffOverheadBytes,
-                acceptedStatuses: acceptedStatuses
+                acceptedStatuses: [0, 1],
+                environment: ["GIT_ATTR_NOSYSTEM": "1"]
             )
             guard let text = String(data: data, encoding: .utf8) else {
                 Self.logger.notice("No unified diff for \(path, privacy: .private): git returned non-UTF-8 text")
@@ -410,6 +400,17 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             )
             return nil
         }
+    }
+
+    /// Writes `snapshot`'s text as `<side>/<path>` below `folder`, and returns the argument naming it for
+    /// `git diff --no-index`: that relative path, or /dev/null for a side the file does not have.
+    private static func writePatchSide(_ side: String, of snapshot: SourceSnapshot?, in folder: URL) throws -> String {
+        guard let snapshot else { return "/dev/null" }
+        let relative = "\(side)/\(snapshot.path)"
+        let file = folder.appendingPathComponent(relative, isDirectory: false)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(snapshot.text.utf8).write(to: file)
+        return relative
     }
 
     /// The import path of each Go file's package on `side`, read from the
@@ -535,19 +536,13 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         return String(data: text, encoding: .utf8).flatMap(HistoryFlowGoModules.moduleName(in:))
     }
 
-    /// A snapshot, and whether a stored Git LFS object stands in for its blob.
-    private struct SnapshotRead {
-        let snapshot: SourceSnapshot
-        let isStoredLFSObject: Bool
-    }
-
     private func snapshot(
         path: String,
         side: Side,
         goPackageImportPath: String?,
         in repositoryURL: URL,
         limits: AnalysisLimits
-    ) async throws -> SnapshotRead {
+    ) async throws -> SourceSnapshot {
         // HistoryFlowChangeSet only keeps analyzable sides; failing softly here
         // keeps a future filter change from becoming a trap.
         guard let language = SourceLanguage(path: path) else {
@@ -559,15 +554,14 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         } else {
             data = try Self.workingTreeData(path: path, in: repositoryURL, limit: limits.maximumBlobBytes)
         }
-        let (source, isStoredObject) = try lfsSource(data, path: path, in: repositoryURL, limits: limits)
+        let source = try lfsSource(data, path: path, in: repositoryURL, limits: limits)
         guard let text = String(data: source, encoding: .utf8) else {
             throw GitRevisionProviderError.invalidUTF8(context: path)
         }
-        let snapshot = SourceSnapshot(
+        return SourceSnapshot(
             path: path, revision: side.identity, language: language, text: text,
             goPackageImportPath: goPackageImportPath
         )
-        return SnapshotRead(snapshot: snapshot, isStoredLFSObject: isStoredObject)
     }
 
     private func blob(_ object: String, path: String, in repositoryURL: URL, limits: AnalysisLimits) async throws -> Data {
@@ -659,11 +653,9 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         }
     }
 
-    /// The source a blob stands for: itself, or its stored Git LFS object within the blob limit, and which.
-    private func lfsSource(
-        _ data: Data, path: String, in repositoryURL: URL, limits: AnalysisLimits
-    ) throws -> (source: Data, isStoredObject: Bool) {
-        guard data.count < LFSPointer.maximumSize, LFSPointer.parse(data) != nil else { return (data, false) }
+    /// The source a blob stands for: itself, or its stored Git LFS object within the blob limit.
+    private func lfsSource(_ data: Data, path: String, in repositoryURL: URL, limits: AnalysisLimits) throws -> Data {
+        guard data.count < LFSPointer.maximumSize, LFSPointer.parse(data) != nil else { return data }
         let inspector = LFSPointerInspector(
             executablePath: gitExecutableURL.path,
             gitDirectoryPath: nil,
@@ -671,10 +663,10 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         )
         switch inspector.resolve(data, path: path, maximumObjectBytes: Int64(limits.maximumBlobBytes)) {
         case .ordinary:
-            return (data, false)
+            return data
         case let .stored(_, url):
             Self.logger.info("Analyzing the stored Git LFS object for \(path, privacy: .private)")
-            return try (Data(contentsOf: url), true)
+            return try Data(contentsOf: url)
         case let .pointer(pointer, .tooLargeToPreview):
             throw HistoryFlowRevisionProviderError.lfsObjectExceedsBlobLimit(path: path, limit: limits.maximumBlobBytes, size: pointer.size)
         case .pointer:
@@ -689,12 +681,14 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         in repositoryURL: URL,
         context: String,
         maximumOutputBytes: Int,
-        acceptedStatuses: Set<Int32> = [0]
+        acceptedStatuses: Set<Int32> = [0],
+        environment: [String: String] = [:]
     ) async throws -> Data {
         try Task.checkCancellation()
         let run = HistoryFlowGitProcessRun(
             executableURL: gitExecutableURL,
             arguments: ["-C", repositoryURL.path] + arguments,
+            extraEnvironment: environment,
             maximumOutputBytes: maximumOutputBytes,
             maximumErrorOutputBytes: Self.maximumErrorOutputBytes
         )
@@ -960,6 +954,7 @@ private final nonisolated class HistoryFlowGitProcessRun: Sendable {
     private static let logger = Logger(subsystem: "com.gitx.gitx", category: "FlowGitProcess")
     private let executableURL: URL
     private let arguments: [String]
+    private let extraEnvironment: [String: String]
     private let maximumOutputBytes: Int
     private let maximumErrorOutputBytes: Int
     private let owner = PBChildProcessOwner(queueLabel: "com.gitx.flow-git-process")
@@ -969,11 +964,13 @@ private final nonisolated class HistoryFlowGitProcessRun: Sendable {
     init(
         executableURL: URL,
         arguments: [String],
+        extraEnvironment: [String: String] = [:],
         maximumOutputBytes: Int,
         maximumErrorOutputBytes: Int
     ) {
         self.executableURL = executableURL
         self.arguments = arguments
+        self.extraEnvironment = extraEnvironment
         self.maximumOutputBytes = max(0, maximumOutputBytes)
         self.maximumErrorOutputBytes = max(0, maximumErrorOutputBytes)
     }
@@ -1013,6 +1010,7 @@ private final nonisolated class HistoryFlowGitProcessRun: Sendable {
         environment["LC_ALL"] = "C"
         environment["GIT_OPTIONAL_LOCKS"] = "0"
         environment["GIT_TERMINAL_PROMPT"] = "0"
+        environment.merge(extraEnvironment) { _, extra in extra }
         let output = Pipe()
         let error = Pipe()
         var writeEndsAreClosed = false
