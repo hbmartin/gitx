@@ -116,6 +116,25 @@ final class RepositoryCloneOperationTests: XCTestCase {
         XCTAssertEqual(parser.diagnostics, ["fatal: early EOF"])
     }
 
+    /// Past 80 columns Git ends a phase's title with a newline and prints only
+    /// the counters after it, both for its own phases and behind "remote: ".
+    func testAPhaseGitSplitsOverTwoLinesIsReadAsOne() {
+        var parser = GitCloneProgressParser()
+        let stream = "remote: Compressing objects:" + String(repeating: " ", count: 20) + "\n"
+            + "remote:   50% (1/2)" + String(repeating: " ", count: 10) + "\r"
+            + "remote:  100% (2/2), done.     \n"
+            + "Receiving objects:     \n  45% (45/100), 1.00 MiB | 2.00 MiB/s   \r"
+            + "  100% (100/100), 2.00 MiB | 2.00 MiB/s, done.\n"
+
+        XCTAssertEqual(parser.consume(Data(stream.utf8)), [
+            GitCloneProgress(text: "Compressing objects: 50% (1/2)", fraction: 0.5),
+            GitCloneProgress(text: "Compressing objects: 100% (2/2), done.", fraction: 1),
+            GitCloneProgress(text: "Receiving objects: 45% (45/100), 1.00 MiB | 2.00 MiB/s", fraction: 0.45),
+            GitCloneProgress(text: "Receiving objects: 100% (100/100), 2.00 MiB | 2.00 MiB/s, done.", fraction: 1),
+        ])
+        XCTAssertEqual(parser.diagnostics, [], "A title waiting for its counters is not Git explaining a failure")
+    }
+
     func testAPercentageCountsOnlyInGitsPhaseShape() {
         XCTAssertNil(GitCloneProgressParser.progress(forLine: "Note: 50% of nothing")?.fraction)
         XCTAssertNil(GitCloneProgressParser.progress(forLine: "Receiving objects: 101% (1/1)")?.fraction)

@@ -100,6 +100,8 @@ nonisolated struct GitCloneProgressParser: Sendable {
     static let diagnosticLimit = 8
 
     private var pending = Data()
+    /// A phase title that Git split from its counters, and the line it came on.
+    private var splitTitle: (text: String, line: String)?
     /// Git's last lines that ended with a newline and reported no percentage,
     /// whatever their language: Git translates "fatal:", and explains a failed
     /// checkout in lines with no prefix.
@@ -133,6 +135,25 @@ nonisolated struct GitCloneProgressParser: Sendable {
         guard !line.isEmpty else { return nil }
         // Errors Git reports in English are not shown as progress.
         let progress = Self.isEnglishError(line) ? nil : Self.progress(forLine: line)
+        // Past the terminal's width (80 columns without one), Git ends a
+        // phase's title with a newline and prints only the counters after it:
+        // "Receiving objects:" then "  45% (45/100)…", each behind "remote: "
+        // for the remote's phases. The counters always start with a digit.
+        if let title = splitTitle, let counters = progress?.text, counters.first?.isASCII == true, counters.first?.isNumber == true {
+            if diagnostics.last == title.line {
+                diagnostics.removeLast()
+            }
+            let text = title.text + " " + counters
+            return GitCloneProgress(text: text, fraction: Self.percentage(in: text).map { Double($0) / 100 })
+        }
+        splitTitle = nil
+        if let text = progress?.text, text.hasSuffix(":") {
+            splitTitle = (text, line)
+            if endsWithNewline {
+                keep(line)
+            }
+            return nil
+        }
         if endsWithNewline, progress?.fraction == nil {
             keep(line)
         }
