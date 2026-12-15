@@ -1,5 +1,6 @@
 import CryptoKit
 import Darwin
+import FlowDeltaAnalysis
 import FlowDeltaCore
 import Foundation
 import XCTest
@@ -185,6 +186,56 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(files["Modified.swift"]?.new?.text, "let modified = 2\n")
     }
 
+    /// Each file carries its `git diff -U0`, so the source gutter marks
+    /// changes outside any function, such as an import, and where lines were
+    /// deleted, which the function deltas alone cannot show.
+    func testTheSourceGutterMarksChangesOutsideFunctionsAndDeletedLines() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        let function = "func shippingTotal() -> Int {\n    return 1\n}\n"
+        try fixture.write("import Foundation\n// Shipping\n\n" + function + "\nlet removedA = 1\nlet removedB = 2\n", to: "Shipping.swift")
+        let base = try fixture.commit("base")
+        try fixture.write("import AppKit\n// Shipping\n\n" + function, to: "Shipping.swift")
+        let target = try fixture.commit("target")
+
+        let comparison = try await successfulComparison(repositoryURL: fixture.url, base: base, target: target)
+        let report = try FlowDeltaAnalyzer().analyze(comparison)
+        let file = try XCTUnwrap(report.files.first)
+        let marks = try XCTUnwrap(FlowSourceMarks(file: file, side: .target)).marks
+
+        XCTAssertTrue(file.comparison.unifiedDiff?.contains("@@ -1 +1 @@") == true, file.comparison.unifiedDiff ?? "no diff")
+        XCTAssertTrue(marks.contains(FlowSourceMark(kind: .modified, line: 0)), "The changed import is marked: \(marks)")
+        XCTAssertTrue(marks.contains(FlowSourceMark(kind: .removed, line: 6, isBetweenLines: true)),
+                      "The deleted lines are marked where they were cut: \(marks)")
+        let baseMarks = try XCTUnwrap(FlowSourceMarks(file: file, side: .base)).marks
+        XCTAssertEqual(baseMarks.filter { $0.kind == .removed }.map(\.line), [6, 7, 8], "The base side marks each deleted line")
+    }
+
+    /// A file's diff only adds gutter marks: when Git cannot produce it, the
+    /// file is still compared, and the gutter marks what the function deltas show.
+    func testAFailedUnifiedDiffLeavesTheFileComparedWithoutOne() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("let value = 1\n", to: "Value.swift")
+        let base = try fixture.commit("base")
+        try fixture.write("let value = 2\n", to: "Value.swift")
+        let target = try fixture.commit("target")
+        let executable = try makeExecutableScript(in: fixture, name: "git-no-unified-diff", body: """
+        case " $* " in
+          *" -U0 "*) echo "fatal: forced unified diff failure" >&2; exit 128 ;;
+        esac
+        exec /usr/bin/git "$@"
+        """)
+
+        let comparison = try await successfulComparison(
+            repositoryURL: fixture.url, gitExecutableURL: executable, base: base, target: target
+        )
+
+        XCTAssertEqual(comparison.files.map(\.path), ["Value.swift"])
+        XCTAssertEqual(comparison.files.first?.new?.text, "let value = 2\n")
+        XCTAssertNil(comparison.files.first?.unifiedDiff)
+    }
+
     /// Go files carry their package's import path, from the nearest go.mod at
     /// each side's revision, so FlowDelta can resolve calls between packages.
     func testGoFilesCarryTheImportPathOfTheirPackageAtEachRevision() async throws {
@@ -322,6 +373,7 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(comparison.files.map(\.path), ["Stored.swift"], "Generated.swift has no stored object, so Flow skips it")
         XCTAssertEqual(comparison.files.first?.old?.text, "func stored() -> Int { 1 }\n")
         XCTAssertEqual(comparison.files.first?.new?.text, "func stored() -> Int { 2 }\n")
+        XCTAssertNil(comparison.files.first?.unifiedDiff, "A diff of the pointers would mark the wrong lines of the source")
     }
 
     func testPointerTextGitLFSDoesNotTrackIsSourceAndAnOversizedObjectIsOmitted() async throws {

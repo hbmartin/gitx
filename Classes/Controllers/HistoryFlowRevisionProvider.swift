@@ -58,6 +58,8 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
     private static let maximumRevisionOutputBytes = 4 * 1024
     private static let maximumNameStatusOutputBytes = 8 * 1024 * 1024
     private static let maximumErrorOutputBytes = 64 * 1024
+    /// Room a unified diff needs beyond both sides' text, for its headers and line prefixes.
+    private static let unifiedDiffOverheadBytes = 64 * 1024
 
     let gitExecutableURL: URL
 
@@ -112,8 +114,6 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             )
         }
 
-        // FlowDelta 0.2.2 stores `FileComparison.unifiedDiff` but nothing reads
-        // it, so the per-file `git diff` its own provider runs is skipped here.
         let baseGoPackages = try await goImportPaths(
             for: changedFiles.compactMap(\.oldPath), revision: canonicalBase, in: repositoryURL, limits: limits
         )
@@ -125,21 +125,26 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         var diagnostics: [HistoryFlowDiagnosticInput] = []
         for file in changedFiles {
             do {
-                var oldSnapshot: SourceSnapshot?
+                var oldRead: SnapshotRead?
                 if let path = file.oldPath {
-                    oldSnapshot = try await snapshot(
+                    oldRead = try await snapshot(
                         path: path, revision: canonicalBase, goPackageImportPath: baseGoPackages[path],
                         in: repositoryURL, limits: limits
                     )
                 }
-                var newSnapshot: SourceSnapshot?
+                var newRead: SnapshotRead?
                 if let path = file.newPath {
-                    newSnapshot = try await snapshot(
+                    newRead = try await snapshot(
                         path: path, revision: canonicalTarget, goPackageImportPath: targetGoPackages[path],
                         in: repositoryURL, limits: limits
                     )
                 }
-                files.append(FileComparison(old: oldSnapshot, new: newSnapshot))
+                // A diff of LFS pointers says nothing about the source analyzed in their place.
+                let readsStoredObject = oldRead?.isStoredLFSObject == true || newRead?.isStoredLFSObject == true
+                let diff = readsStoredObject ? nil : try await unifiedDiff(
+                    for: file, base: canonicalBase, target: canonicalTarget, in: repositoryURL, limits: limits
+                )
+                files.append(FileComparison(old: oldRead?.snapshot, new: newRead?.snapshot, unifiedDiff: diff))
             } catch let HistoryFlowRevisionProviderError.lfsObjectNotDownloaded(path) {
                 // Pointer text is not source; analyzing it would report a meaningless change.
                 Self.logger.notice("Skipping \(path, privacy: .private): \(LFSPresentation.flowSkipReason, privacy: .public)")
@@ -176,6 +181,39 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             throw GitRevisionProviderError.invalidUTF8(context: context)
         }
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// One file's `git diff -U0`, as FlowDelta's own provider runs it, for the source gutter's marks of changes
+    /// outside functions and of deleted lines. Nil when git cannot produce it within bounds: the gutter then marks
+    /// only what the function deltas show.
+    private func unifiedDiff(
+        for file: HistoryFlowChangedFile,
+        base: String,
+        target: String,
+        in repositoryURL: URL,
+        limits: AnalysisLimits
+    ) async throws -> String? {
+        let paths = [file.oldPath, file.newPath].compactMap(\.self)
+        let path = file.newPath ?? file.oldPath ?? ""
+        do {
+            let data = try await runGit(
+                ["--literal-pathspecs", "diff", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "--find-renames",
+                 base, target, "--"] + (paths.first == paths.last ? [path] : paths),
+                in: repositoryURL,
+                context: "unified diff for \(path)",
+                maximumOutputBytes: 2 * limits.maximumBlobBytes + Self.unifiedDiffOverheadBytes
+            )
+            guard let text = String(data: data, encoding: .utf8) else {
+                Self.logger.notice("No unified diff for \(path, privacy: .private): git returned non-UTF-8 text")
+                return nil
+            }
+            return text
+        } catch let error where !(error is CancellationError) {
+            Self.logger.notice(
+                "No unified diff for \(path, privacy: .private); the gutter marks only function changes: \(String(describing: error), privacy: .private)"
+            )
+            return nil
+        }
     }
 
     /// The import path of each Go file's package at `revision`, read from the
@@ -275,13 +313,19 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         return String(data: text, encoding: .utf8).flatMap(HistoryFlowGoModules.moduleName(in:))
     }
 
+    /// A snapshot, and whether a stored Git LFS object stands in for its blob.
+    private struct SnapshotRead {
+        let snapshot: SourceSnapshot
+        let isStoredLFSObject: Bool
+    }
+
     private func snapshot(
         path: String,
         revision: String,
         goPackageImportPath: String?,
         in repositoryURL: URL,
         limits: AnalysisLimits
-    ) async throws -> SourceSnapshot {
+    ) async throws -> SnapshotRead {
         // HistoryFlowChangeSet only keeps analyzable sides; failing softly here
         // keeps a future filter change from becoming a trap.
         guard let language = SourceLanguage(path: path) else {
@@ -326,19 +370,22 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
                 actual: max(blobSize, limits.maximumBlobBytes + 1)
             )
         }
-        let source = try lfsSource(data, path: path, in: repositoryURL, limits: limits)
+        let (source, isStoredObject) = try lfsSource(data, path: path, in: repositoryURL, limits: limits)
         guard let text = String(data: source, encoding: .utf8) else {
             throw GitRevisionProviderError.invalidUTF8(context: path)
         }
-        return SourceSnapshot(
+        let snapshot = SourceSnapshot(
             path: path, revision: RevisionIdentity(revision), language: language, text: text,
             goPackageImportPath: goPackageImportPath
         )
+        return SnapshotRead(snapshot: snapshot, isStoredLFSObject: isStoredObject)
     }
 
-    /// The source a blob stands for: itself, or its stored Git LFS object within the blob limit.
-    private func lfsSource(_ data: Data, path: String, in repositoryURL: URL, limits: AnalysisLimits) throws -> Data {
-        guard data.count < LFSPointer.maximumSize, LFSPointer.parse(data) != nil else { return data }
+    /// The source a blob stands for: itself, or its stored Git LFS object within the blob limit, and which.
+    private func lfsSource(
+        _ data: Data, path: String, in repositoryURL: URL, limits: AnalysisLimits
+    ) throws -> (source: Data, isStoredObject: Bool) {
+        guard data.count < LFSPointer.maximumSize, LFSPointer.parse(data) != nil else { return (data, false) }
         let inspector = LFSPointerInspector(
             executablePath: gitExecutableURL.path,
             gitDirectoryPath: nil,
@@ -346,10 +393,10 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         )
         switch inspector.resolve(data, path: path, maximumObjectBytes: Int64(limits.maximumBlobBytes)) {
         case .ordinary:
-            return data
+            return (data, false)
         case let .stored(_, url):
             Self.logger.info("Analyzing the stored Git LFS object for \(path, privacy: .private)")
-            return try Data(contentsOf: url)
+            return try (Data(contentsOf: url), true)
         case let .pointer(pointer, .tooLargeToPreview):
             throw HistoryFlowRevisionProviderError.lfsObjectExceedsBlobLimit(path: path, limit: limits.maximumBlobBytes, size: pointer.size)
         case .pointer:
