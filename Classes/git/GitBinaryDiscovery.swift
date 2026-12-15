@@ -496,12 +496,18 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
                 }
             }
             state.withLock { state in
-                if state.search?.generation == generation,
-                   state.search?.preference.map(GitOutputFormatting.normalizedExecutableCandidate) == candidate.path
-                {
-                    state.search?.rejected = candidate.path
-                    state.search?.rejectionReason = incompatibility
+                guard var search = state.search, search.generation == generation else { return }
+                if search.preference.map(GitOutputFormatting.normalizedExecutableCandidate) == candidate.path {
+                    search.rejected = candidate.path
+                    search.rejectionReason = incompatibility
+                } else if let incompatibility, Self.refusalKey(search.preference).isEmpty, search.rejected == nil {
+                    // Automatic discovery found a Git that an open repository
+                    // cannot use. Its refusal, under the automatic marker "",
+                    // lets closing the repository retry automatic discovery.
+                    search.rejected = ""
+                    search.rejectionReason = incompatibility
                 }
+                state.search = search
             }
         }
         advance(generation)
@@ -585,7 +591,8 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
             switch final {
             case let .success(selection):
                 state.selection = selection
-                rejected = search.rejected
+                // Another automatic candidate replaced the one refused.
+                rejected = search.rejected?.isEmpty == true ? nil : search.rejected
             case .exhausted, .timedOut:
                 if let failed = search.rejected {
                     rejected = failed

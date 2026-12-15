@@ -1075,6 +1075,45 @@ final class GitBinaryReliabilityTests: XCTestCase {
         wait(for: [switched], timeout: 3)
     }
 
+    /// Settings can return to automatic discovery while an open repository
+    /// needs the current Git. The Git discovery finds is refused with the
+    /// reason, and closing the repository retries automatic discovery.
+    func testAnAutomaticGitAnOpenRepositoryCannotUseIsRefusedAndRetriedOnClose() {
+        let blocked = Mutex(true)
+        let preference = Mutex<String?>("/custom")
+        let refused = expectation(description: "The automatic Git is refused with a reason")
+        let switched = expectation(description: "Retrying after the close switches to the automatic Git")
+        let discovery = GitBinaryDiscovery(
+            preference: { preference.withLock { $0 } }, environment: [:],
+            output: { path, _ in ["/custom": "git version 2.54.0", "/auto": "git version 2.39.5"][path] },
+            locations: ["/auto"],
+            compatibility: GitSwitchCompatibility(problem: { selection in
+                selection.path == "/auto" && blocked.withLock { $0 } ? "Git 2.39.5 can’t operate on the open repository “widgets”" : nil
+            }),
+            notify: { selection, rejected, reason in
+                if rejected?.isEmpty == true, reason != nil {
+                    XCTAssertEqual(selection?.path, "/custom")
+                    refused.fulfill()
+                }
+                if selection?.path == "/auto" {
+                    XCTAssertNil(rejected)
+                    switched.fulfill()
+                }
+            }
+        )
+        XCTAssertTrue(discovery.accept("/custom"))
+        preference.withLock { $0 = nil }
+
+        discovery.start()
+        wait(for: [refused], timeout: 5)
+
+        XCTAssertEqual(discovery.refusedPreference, "")
+        XCTAssertEqual(discovery.path, "/custom")
+        blocked.withLock { $0 = false }
+        discovery.retryRefusedSwitch()
+        wait(for: [switched], timeout: 5)
+    }
+
     /// A switch whose check outlasts validation's budget ends there, timed
     /// out, rather than checking the open repositories again because one
     /// opened meanwhile.
