@@ -124,3 +124,15 @@ NSString *GitXCommandLineLiteralPathQuery(NSArray<NSString *> *paths)
 {
 	return GitXJoinSearchOperands(paths, PBHistorySearchModePath);
 }
+
+NSString *GitXCommandLineCloneSource(NSString *source, NSString *directory)
+{
+	if (source.length == 0 || [source hasPrefix:@"/"] || [source hasPrefix:@"~"] || [source containsString:@"://"])
+		return source;
+	// Git's url_is_local_not_ssh: a colon before any slash makes an scp-style address.
+	NSRange colon = [source rangeOfString:@":"];
+	NSRange slash = [source rangeOfString:@"/"];
+	if (colon.location != NSNotFound && (slash.location == NSNotFound || slash.location > colon.location))
+		return source;
+	return [directory stringByAppendingPathComponent:source];
+}

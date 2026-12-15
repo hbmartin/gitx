@@ -37,4 +37,11 @@ NSString *GitXCommandLineSearchQuery(NSArray<NSString *> *arguments, PBHistorySe
 /// A path-mode query after a -- delimiter. Every nonempty argument is an operand.
 NSString *GitXCommandLineLiteralPathQuery(NSArray<NSString *> *paths);
 
+/// The source `gitx --clone` sends GitX for `source`, typed in the shell's
+/// folder `directory`. A relative local path, by Git's own rule (no "://",
+/// and no ":" before the first "/"), is made absolute against `directory`,
+/// where the user typed it; GitX would read it against the home folder.
+/// Addresses, absolute paths and "~" paths are sent as typed.
+NSString *GitXCommandLineCloneSource(NSString *source, NSString *directory);
+
 NS_ASSUME_NONNULL_END
