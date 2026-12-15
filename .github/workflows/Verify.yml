@@ -123,6 +123,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/apollo-ios-cli-2.3.0"
           curl \
             --fail \
+            --proto '=https' \
+            --proto-redir '=https' \
             --location \
             --silent \
             --show-error \
