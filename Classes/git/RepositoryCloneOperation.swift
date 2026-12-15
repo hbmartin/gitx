@@ -93,7 +93,7 @@ nonisolated struct GitCloneProgress: Equatable, Sendable {
 
 /// Turns Git's progress stream into lines to show and keeps Git's last
 /// lines to explain a failure. Git rewrites a progress line in place with
-/// carriage returns, so both CR and LF end a line.
+/// carriage returns, so both CR and LF end a line, and CRLF ends one as LF does.
 nonisolated struct GitCloneProgressParser: Sendable {
     /// How many of Git's last lines a failure shows. A failed checkout takes
     /// eight, from "Cloning into" to Git's advice on retrying.
@@ -106,19 +106,45 @@ nonisolated struct GitCloneProgressParser: Sendable {
     /// whatever their language: Git translates "fatal:", and explains a failed
     /// checkout in lines with no prefix.
     private(set) var diagnostics: [String] = []
+    /// The last line, when a carriage return ended it at the end of a chunk:
+    /// a newline that starts the next chunk makes it a line Git ended.
+    private var lineBeforeCarriageReturn: String?
 
     mutating func consume(_ chunk: Data) -> [GitCloneProgress] {
         pending.append(chunk)
+        if let line = lineBeforeCarriageReturn, pending.first == 0x0A {
+            // CRLF, split between two chunks.
+            pending.removeFirst()
+            if let diagnostic = Self.diagnostic(line) {
+                keep(diagnostic)
+            }
+        }
+        lineBeforeCarriageReturn = nil
         var updates: [GitCloneProgress] = []
         while let end = pending.firstIndex(where: { $0 == 0x0A || $0 == 0x0D }) {
             let line = String(decoding: pending[pending.startIndex ..< end], as: UTF8.self)
-            let endsWithNewline = pending[end] == 0x0A
-            pending.removeSubrange(pending.startIndex ... end)
+            let next = pending.index(after: end)
+            let crlf = pending[end] == 0x0D && next < pending.endIndex && pending[next] == 0x0A
+            let endsWithNewline = pending[end] == 0x0A || crlf
+            let endsChunk = !endsWithNewline && next == pending.endIndex
+            pending.removeSubrange(pending.startIndex ..< (crlf ? pending.index(after: next) : next))
             if let update = handle(line, endsWithNewline: endsWithNewline) {
                 updates.append(update)
             }
+            if endsChunk {
+                lineBeforeCarriageReturn = line
+            }
         }
         return updates
+    }
+
+    /// `rawLine` as a diagnostic, had Git ended it with a newline: redacted
+    /// and trimmed, unless it is empty or reports a percentage.
+    private static func diagnostic(_ rawLine: String) -> String? {
+        let line = PBTaskDiagnosticRedactor.redacted(rawLine).trimmingCharacters(in: .whitespaces)
+        guard !line.isEmpty else { return nil }
+        let progress = isEnglishError(line) ? nil : progress(forLine: line)
+        return progress?.fraction == nil ? line : nil
     }
 
     /// Handles a final line that Git did not end.
