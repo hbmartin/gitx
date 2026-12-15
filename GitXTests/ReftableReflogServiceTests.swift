@@ -325,6 +325,63 @@ final class ReftableReflogServiceTests: XCTestCase {
         XCTAssertEqual(try fixture.git(["-C", linkedURL.path, "rev-parse", "HEAD"]), target)
     }
 
+    /// Git can fail to read ORIG_HEAD before the reset. That says nothing
+    /// about what it held, so with the reflogs unreadable too an ORIG_HEAD
+    /// naming the previewed commit afterwards cannot verify the reset: it
+    /// may have held that commit all along. The reset is reported
+    /// unverified, with the backup kept.
+    func testAnOrigHeadUnreadableBeforeTheResetDoesNotVerifyItWhileReflogsAreUnreadable() throws {
+        let fixture = try makeFixture()
+        defer { fixture.remove() }
+        try fixture.git(["commit", "--allow-empty", "-m", "second"])
+        try fixture.git(["config", "core.logAllRefUpdates", "false"])
+        let linkedURL = fixture.url.appendingPathComponent("linked")
+        try fixture.git(["worktree", "add", "--detach", linkedURL.path])
+        let target = try fixture.git(["-C", linkedURL.path, "rev-parse", "HEAD"])
+        try fixture.git(["-C", linkedURL.path, "commit", "--allow-empty", "-m", "linked-only"])
+        let previous = try fixture.git(["-C", linkedURL.path, "rev-parse", "HEAD"])
+        try fixture.git(["-C", linkedURL.path, "update-ref", "ORIG_HEAD", previous])
+        try damageFirstLogBlock(of: fixture)
+        let repository = try GitXTestGitRepository(url: linkedURL)
+        let linked = try RepositoryReflogService(repository: repository,
+                                                 context: firstOrigHeadReadFailsContext(repository: repository, fixture: fixture))
+
+        XCTAssertThrowsError(try linked.reset(confirmed: linked.preview(target: target, mode: .soft), discardConfirmed: false)) { error in
+            guard case let RepositoryReflogError.resetFailed(backup, reason) = error else {
+                return XCTFail("Expected an unverified reset, got \(error)")
+            }
+            XCTAssertTrue(reason.contains("could not read ORIG_HEAD before the reset"), reason)
+            XCTAssertEqual(try? fixture.git(["rev-parse", backup]), previous)
+        }
+        XCTAssertEqual(try fixture.git(["-C", linkedURL.path, "rev-parse", "HEAD"]), target)
+    }
+
+    /// Runs the real Git, except that the first `show-ref --verify ORIG_HEAD`
+    /// fails, as when Git cannot read it before a reset.
+    private func firstOrigHeadReadFailsContext(repository: PBGitRepository, fixture: ReflogGitFixture) throws -> GitX.PBTaskExecutionContext {
+        let original = try repository.task(withArguments: []).executionContext()
+        let wrapper = fixture.url.appendingPathComponent(".git/gitx-first-orig-head-read-fails")
+        let script = """
+        #!/bin/sh
+        case " $* " in
+            *" show-ref --verify ORIG_HEAD "*)
+                if [ ! -e "$0.failed" ]; then
+                    : > "$0.failed"
+                    echo "fatal: cannot read ORIG_HEAD" >&2
+                    exit 128
+                fi
+                ;;
+        esac
+        exec "$GITX_REAL_GIT" "$@"
+        """
+        try Data(script.utf8).write(to: wrapper)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: wrapper.path)
+        var environment = original.environment
+        environment["GITX_REAL_GIT"] = original.launchPath
+        return GitX.PBTaskExecutionContext(launchPath: wrapper.path, arguments: original.arguments,
+                                           environment: environment, workingDirectory: original.workingDirectory)
+    }
+
     /// Packs the common stack into one table and damages its first log block.
     private func damageFirstLogBlock(of fixture: ReflogGitFixture) throws {
         try fixture.git(["pack-refs", "--all"])

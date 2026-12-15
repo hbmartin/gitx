@@ -359,15 +359,34 @@ final class ReflogServiceTests: XCTestCase {
         let other = String(repeating: "b", count: 40)
 
         let stale = RepositoryResetOutcomePolicy.problem(expected: expected, original: expected, predecessor: nil,
-                                                         originalBefore: expected, predecessorUndetermined: true)
+                                                         originalBefore: .observed(expected), predecessorUndetermined: true)
 
         XCTAssertTrue(stale?.contains("already named \(expected) before the reset") == true, stale ?? "verified")
         XCTAssertNil(RepositoryResetOutcomePolicy.problem(expected: expected, original: expected, predecessor: nil,
-                                                          originalBefore: other, predecessorUndetermined: true))
+                                                          originalBefore: .observed(other), predecessorUndetermined: true))
         XCTAssertNil(RepositoryResetOutcomePolicy.problem(expected: expected, original: expected, predecessor: nil,
-                                                          originalBefore: nil, predecessorUndetermined: true))
+                                                          originalBefore: .absent, predecessorUndetermined: true))
         XCTAssertNil(RepositoryResetOutcomePolicy.problem(expected: expected, original: expected, predecessor: nil,
-                                                          originalBefore: expected, predecessorUndetermined: false),
+                                                          originalBefore: .observed(expected), predecessorUndetermined: false),
+                     "A HEAD without a reflog leaves ORIG_HEAD to verify the reset, as it always has")
+    }
+
+    /// A pre-reset ORIG_HEAD that Git could not read is not a confirmed
+    /// absence: it may have held the previewed commit already. With the
+    /// reflogs unreadable too, nothing shows that this reset wrote ORIG_HEAD.
+    func testAnUnreadableOrigHeadBeforeTheResetDoesNotCountAsAbsent() {
+        let expected = String(repeating: "a", count: 40)
+
+        let unread = RepositoryResetOutcomePolicy.problem(expected: expected, original: expected, predecessor: nil,
+                                                          originalBefore: .unreadable, predecessorUndetermined: true)
+
+        XCTAssertTrue(unread?.hasPrefix("Reset outcome is unverified") == true, unread ?? "verified")
+        XCTAssertTrue(unread?.contains("could not read ORIG_HEAD before the reset") == true, unread ?? "verified")
+        XCTAssertNil(RepositoryResetOutcomePolicy.problem(expected: expected, original: expected, predecessor: expected,
+                                                          originalBefore: .unreadable, predecessorUndetermined: false),
+                     "HEAD's reflog still verifies the reset")
+        XCTAssertNil(RepositoryResetOutcomePolicy.problem(expected: expected, original: expected, predecessor: nil,
+                                                          originalBefore: .unreadable, predecessorUndetermined: false),
                      "A HEAD without a reflog leaves ORIG_HEAD to verify the reset, as it always has")
     }
 
