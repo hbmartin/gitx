@@ -281,6 +281,87 @@ final class ClonePanelTests: XCTestCase {
         XCTAssertTrue(documents(under: destination).isEmpty)
     }
 
+    /// Cancel drops a clone that is still waiting for Git discovery: the
+    /// app keeps its panel, so a forgotten request would still start Git.
+    func testCancellingACloneThatWaitsForGitDiscoveryClonesNothing() async throws {
+        let git = try makeRecordingGit(realGit: XCTUnwrap(PBGitBinary.path()))
+        let release = DispatchSemaphore(value: 0)
+        let discovery = heldDiscovery(of: git, until: release)
+        defer { release.signal() }
+        let destination = scratch.appendingPathComponent("clone")
+        let panel = try makePanel()
+        defer { panel.close() }
+        panel.gitDiscovery = discovery
+        panel.showWindow(nil)
+        try XCTUnwrap(panel.repositoryURL).stringValue = source.url.path
+        try XCTUnwrap(panel.destinationPath).stringValue = destination.path
+
+        try await runAppModal("the clone action returns") { panel.clone(nil) }
+        XCTAssertEqual(panel.cloneButton?.isEnabled, false, "Clone is off while its clone waits")
+        try await runAppModal("Cancel returns") { panel.close(nil) }
+        XCTAssertEqual(panel.cloneButton?.isEnabled, true, "Cancel drops the waiting clone")
+        release.signal()
+        try await waitForDiscoveryCallbacks(of: discovery)
+
+        XCTAssertEqual(try cloneRuns(of: git), 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+        XCTAssertTrue(documents(under: destination).isEmpty)
+    }
+
+    /// A second click while the first clone waits for Git discovery adds no
+    /// second clone into the same folder.
+    func testCloningTwiceWhileGitDiscoveryRunsClonesOnce() async throws {
+        let git = try makeRecordingGit(realGit: XCTUnwrap(PBGitBinary.path()))
+        let release = DispatchSemaphore(value: 0)
+        let discovery = heldDiscovery(of: git, until: release)
+        defer { release.signal() }
+        let destination = scratch.appendingPathComponent("clone")
+        let panel = try makePanel()
+        defer { panel.close() }
+        panel.gitDiscovery = discovery
+        panel.showWindow(nil)
+        try XCTUnwrap(panel.repositoryURL).stringValue = source.url.path
+        try XCTUnwrap(panel.destinationPath).stringValue = destination.path
+
+        try await runAppModal("both clone actions return") {
+            panel.clone(nil)
+            panel.clone(nil)
+        }
+        release.signal()
+        let document = try await openedDocument(under: destination)
+        defer { close(document) }
+        try await waitForDiscoveryCallbacks(of: discovery)
+
+        XCTAssertEqual(try cloneRuns(of: git), 1)
+        XCTAssertNil(panel.window?.attachedSheet, "No second clone fails into the first one's folder")
+        XCTAssertEqual(panel.cloneButton?.isEnabled, true)
+    }
+
+    /// `gitx --clone` and AppleScript start a clone right after launch, while
+    /// Git discovery runs, from a panel nothing else holds; the clone still
+    /// happens once discovery finishes.
+    func testAScriptedCloneDuringGitDiscoveryStillClones() async throws {
+        let realGit = try XCTUnwrap(PBGitBinary.path())
+        let release = DispatchSemaphore(value: 0)
+        let discovery = heldDiscovery(of: URL(fileURLWithPath: realGit), until: release)
+        defer { release.signal() }
+        defer { closeClonePanels() }
+        let destination = scratch.appendingPathComponent("clone")
+
+        try await runAppModal("the scripted clone returns") {
+            PBCloneRepositoryPanel.beginCloneRepository(self.source.url.path, to: destination, isBare: false, gitDiscovery: discovery)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path), "The clone waits for Git discovery")
+        release.signal()
+
+        let document = try await openedDocument(under: destination)
+        defer { close(document) }
+        XCTAssertEqual(try git(["rev-parse", "HEAD"], in: destination), try source.git(["rev-parse", "HEAD"]))
+        try await waitUntil("the progress window closes") {
+            !NSApp.windows.contains { $0.windowController is PBRemoteProgressSheet && $0.isVisible }
+        }
+    }
+
     /// Half Dark can't open SHA-256 repositories, but Git can clone them; the
     /// clone stays for Terminal and the open explains why it failed.
     func testASha256RepositoryIsClonedAndItsFormatExplained() async throws {
@@ -355,6 +436,62 @@ final class ClonePanelTests: XCTestCase {
     private static func progressIndicators(in view: NSView?) -> [NSProgressIndicator] {
         guard let view else { return [] }
         return ((view as? NSProgressIndicator).map { [$0] } ?? []) + view.subviews.flatMap { progressIndicators(in: $0) }
+    }
+
+    /// A discovery of `git` whose version probe waits for `release`, as
+    /// discovery right after launch can.
+    private func heldDiscovery(of git: URL, until release: DispatchSemaphore) -> GitBinaryDiscovery {
+        GitBinaryDiscovery(preference: { git.path }, environment: [:], output: { _, _ in
+            _ = release.wait(timeout: .now() + 30)
+            return "git version 2.54.0"
+        }, locations: [])
+    }
+
+    /// Waits until discovery has called back everything registered before
+    /// this, and until any clone that started has finished: the panel starts
+    /// its clone from the run loop once discovery calls back.
+    private func waitForDiscoveryCallbacks(of discovery: GitBinaryDiscovery) async throws {
+        let calledBack = Flag()
+        discovery.whenSelectionAvailable { _, _ in
+            RunLoop.main.perform(inModes: [.common]) {
+                // swift6-safety-justification: RunLoop.main performs its blocks on the main thread.
+                MainActor.assumeIsolated { calledBack.value = true }
+            }
+        }
+        try await waitUntil("discovery's callbacks have run") {
+            calledBack.value && !NSApp.windows.contains { $0.windowController is PBRemoteProgressSheet && $0.isVisible }
+        }
+    }
+
+    /// A Git that notes each command it runs in `<git>.log`, then runs the
+    /// real Git.
+    private func makeRecordingGit(realGit: String) throws -> URL {
+        let directory = scratch.appendingPathComponent("recording-git")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let wrapper = directory.appendingPathComponent("git")
+        let script = """
+        #!/bin/sh
+        printf '%s\\n' "$1" >> "$0.log"
+        exec \(Self.shellQuoted(realGit)) "$@"
+
+        """
+        try script.write(to: wrapper, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: wrapper.path)
+        return wrapper
+    }
+
+    /// How many clones the recording Git `git` has run.
+    private func cloneRuns(of git: URL) throws -> Int {
+        let log = git.appendingPathExtension("log")
+        guard FileManager.default.fileExists(atPath: log.path) else { return 0 }
+        return try String(contentsOf: log, encoding: .utf8).split(separator: "\n").filter { $0 == "clone" }.count
+    }
+
+    /// Closes any Clone panel a scripted clone left open.
+    private func closeClonePanels() {
+        for window in NSApp.windows where window.isVisible && window.title == "Clone Git Repository" {
+            window.close()
+        }
     }
 
     /// A Git that reports one progress line for a clone, waits for the test to

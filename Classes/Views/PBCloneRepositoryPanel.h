@@ -18,6 +18,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// Shows the panel filled in and starts the clone; does nothing without a
 /// repository or a destination.
 + (void)beginCloneRepository:(nullable NSString *)repository toURL:(nullable NSURL *)targetURL isBare:(BOOL)bare;
+/// As above, waiting for `gitDiscovery` rather than the app's own.
++ (void)beginCloneRepository:(nullable NSString *)repository toURL:(nullable NSURL *)targetURL isBare:(BOOL)bare gitDiscovery:(PBGitBinaryDiscovery *)gitDiscovery;
 
 - (void)showErrorSheet:(NSError *)error;
 
@@ -31,6 +33,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, weak, nullable) IBOutlet NSTextField *destinationPath;
 @property (nonatomic, weak, nullable) IBOutlet NSTextField *errorMessage;
 @property (nonatomic, weak, nullable) IBOutlet NSView *repositoryAccessoryView;
+@property (nonatomic, weak, nullable) IBOutlet NSButton *cloneButton;
 
 @property (assign) BOOL isBare;
 /// The Git discovery a clone waits for: the app's own unless a test
