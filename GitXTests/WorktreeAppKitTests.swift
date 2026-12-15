@@ -166,11 +166,15 @@ private final class SidebarMenuActionRecorder: NSResponder {
 final class WorktreeAppKitTests: XCTestCase {
     override func setUp() async throws {
         try await super.setUp()
-        PBRepositoryWorktreeService.selectedExecutableProviderForTesting = WorktreeSettingsGit.executable
+        #if DEBUG
+            PBRepositoryWorktreeService.selectedExecutableProviderForTesting = WorktreeSettingsGit.executable
+        #endif
     }
 
     override func tearDown() async throws {
-        PBRepositoryWorktreeService.selectedExecutableProviderForTesting = nil
+        #if DEBUG
+            PBRepositoryWorktreeService.selectedExecutableProviderForTesting = nil
+        #endif
         try await super.tearDown()
     }
 
