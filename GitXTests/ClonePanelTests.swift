@@ -54,6 +54,22 @@ final class ClonePanelTests: XCTestCase {
         XCTAssertEqual(restored, ["/user/new", "/user/a", "/user/b"])
     }
 
+    /// An entry missing now was removed on purpose unless a fixture's entry
+    /// pushed it out of a full list, which drops its oldest entries.
+    func testRestoringRecentListsPutsBackOnlyWhatFixturesPushedOut() {
+        func restored(current: [String], saved: [String]) -> [String] {
+            RecentListsSnapshot.restored(current: current, saved: saved, isFixture: { $0.hasPrefix("/fixture/") }, same: ==)
+        }
+
+        XCTAssertEqual(restored(current: ["/user/new", "/user/a"], saved: ["/user/a", "/user/b"]), ["/user/new", "/user/a"],
+                       "With no fixture entry, nothing was pushed out")
+        XCTAssertEqual(
+            restored(current: ["/fixture/clone", "/user/a", "/user/c"], saved: ["/user/a", "/user/b", "/user/c", "/user/d"]),
+            ["/user/a", "/user/c", "/user/d"],
+            "One fixture entry pushes out only the oldest entry; one removed before a listed entry stays out"
+        )
+    }
+
     /// The wrapper Git runs the real Git by its path, which may hold any
     /// character, a quote included.
     func testTheWrappersGitPathIsOneShellWord() throws {
@@ -593,7 +609,7 @@ final class ClonePanelTests: XCTestCase {
 /// recent documents and Half Dark's recent repositories, which keeps 20.
 /// Restoring takes out only what a test added under its own folders and puts
 /// back what a test pushed out of a full list, so an entry the user's app
-/// adds meanwhile stays.
+/// adds meanwhile stays, and one the user removes stays out.
 @MainActor
 private struct RecentListsSnapshot {
     private static let recentDestinationKey = "PBRecentCloneDestination"
@@ -609,18 +625,24 @@ private struct RecentListsSnapshot {
         recentRepositories = UserDefaults.standard.array(forKey: Self.recentRepositoriesKey) as? [[String: Any]]
     }
 
-    /// `current` without what `isFixture` claims, then each saved entry it
-    /// lacks, in saved order.
+    /// `current` without what `isFixture` claims, then the saved entries the
+    /// fixture's entries pushed out. A full list drops its oldest entry for
+    /// each one added, so only saved entries past the last one still listed
+    /// can have been pushed out, at most one for each fixture entry. Any other
+    /// missing entry was removed on purpose.
     static func restored<Entry>(
         current: [Entry],
         saved: [Entry],
         isFixture: (Entry) -> Bool,
         same: (Entry, Entry) -> Bool
     ) -> [Entry] {
+        let added = current.count(where: isFixture)
         var result = current.filter { !isFixture($0) }
-        for entry in saved where !isFixture(entry) && !result.contains(where: { same($0, entry) }) {
-            result.append(entry)
+        let lastListed = saved.lastIndex { entry in result.contains { same($0, entry) } }
+        let pushedOut = saved[(lastListed.map { $0 + 1 } ?? saved.startIndex)...].filter { entry in
+            !isFixture(entry) && !result.contains { same($0, entry) }
         }
+        result.append(contentsOf: pushedOut.prefix(added))
         return result
     }
 
