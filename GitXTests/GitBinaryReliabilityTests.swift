@@ -506,10 +506,14 @@ final class GitBinaryReliabilityTests: XCTestCase {
     }
 
     func testExecutedPreferenceRejectionSurvivesLaterBusyAdmission() {
+        // Both workers and every waiting slot: validation no longer holds a
+        // worker, so the fallback probe finds no room whichever comes first,
+        // the preference's worker freeing or the queue filling.
+        let occupiedProbes = 2 + GitDiscoveryProbeRunner.pendingCapacity
         let release = DispatchSemaphore(value: 0)
-        let drained = expectation(description: "All accepted occupied probes finish")
-        drained.expectedFulfillmentCount = 17
-        defer { for _ in 0 ..< 17 {
+        let drained = expectation(description: "Every occupied probe finishes")
+        drained.expectedFulfillmentCount = occupiedProbes
+        defer { for _ in 0 ..< occupiedProbes {
             release.signal()
         } }
         let runner = GitDiscoveryProbeRunner(factory: { path, _, _ in
@@ -523,7 +527,7 @@ final class GitBinaryReliabilityTests: XCTestCase {
         let discovery = GitBinaryDiscovery(preference: { "/configured" }, environment: [:], locations: [], runner: runner,
                                            log: { message in
                                                if message.contains("Attempt /usr/bin/which"), filled.withLock({ let first = !$0; $0 = true; return first }) {
-                                                   for index in 0 ..< 17 {
+                                                   for index in 0 ..< occupiedProbes {
                                                        runner.run(path: "/occupied\(index)", arguments: [], timeout: 100) { _ in drained.fulfill() }
                                                    }
                                                }
@@ -540,7 +544,7 @@ final class GitBinaryReliabilityTests: XCTestCase {
         }
         wait(for: [finished], timeout: 3)
         XCTAssertEqual(warnings.withLock { $0 }, ["/configured"])
-        for _ in 0 ..< 17 {
+        for _ in 0 ..< occupiedProbes {
             release.signal()
         }
         wait(for: [drained], timeout: 3)
@@ -1348,6 +1352,46 @@ final class GitBinaryReliabilityTests: XCTestCase {
         let switched = expectation(for: NSPredicate { _, _ in discovery.path == "/newer" }, evaluatedWith: nil)
         wait(for: [switched], timeout: 5)
         XCTAssertEqual(probed.withLock { $0.filter { $0.hasPrefix("/older ") } }, ["/older alpha"])
+    }
+
+    /// Checking a switch probes the open repositories, for up to ten seconds
+    /// each, and that check must not hold one of the probe runner's two
+    /// workers: two switches that a newer choice replaced while their checks
+    /// still ran would otherwise leave the newest choice's `--version` probe
+    /// waiting until it expired, and the newest choice would never be made.
+    func testSupersededSwitchChecksLeaveTheProbeWorkersToTheNewestChoice() {
+        let preference = Mutex<String?>("/old")
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal(); release.signal() }
+        let compatibility = GitSwitchCompatibility(check: { selection, _ in
+            if selection.path != "/newer" {
+                // A repository's probe that takes a while, as a slow disk can.
+                entered.signal()
+                _ = release.wait(timeout: .now() + 15)
+            }
+            return (nil, 1)
+        }, commit: { _, publish in
+            publish()
+            return true
+        })
+        let discovery = GitBinaryDiscovery(preference: { preference.withLock { $0 } }, environment: [:],
+                                           output: { path, _ in
+                                               ["/old": "git version 2.54.0", "/first": "git version 2.50.0",
+                                                "/second": "git version 2.51.0", "/newer": "git version 2.53.0"][path]
+                                           }, locations: [], compatibility: compatibility)
+        XCTAssertTrue(discovery.accept("/old"))
+        for held in ["/first", "/second"] {
+            preference.withLock { $0 = held }
+            discovery.start()
+            XCTAssertEqual(entered.wait(timeout: .now() + 5), .success, "\(held)'s check began")
+        }
+        preference.withLock { $0 = "/newer" }
+
+        discovery.start()
+
+        let switched = expectation(for: NSPredicate { _, _ in discovery.path == "/newer" }, evaluatedWith: nil)
+        wait(for: [switched], timeout: 4)
     }
 
     func testLiveProbeCancellationReapsItsOwnedProcess() throws {

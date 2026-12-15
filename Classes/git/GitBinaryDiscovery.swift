@@ -314,7 +314,13 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
             logProbe(result, of: candidate)
             finish(outcome, generation: generation)
         case let .validate(path, output, deadline):
-            validate(path, output: output, deadline: deadline, generation: generation)
+            // Validation can check the open repositories for seconds; doing
+            // that here would hold the probe worker this result arrived on,
+            // and two superseded checks would leave none for the newest choice.
+            log("[GitDiscovery] Validating \(path) off the probe worker, generation \(generation)")
+            DispatchQueue.global(qos: .userInitiated).async { [self] in
+                validate(path, output: output, deadline: deadline, generation: generation)
+            }
         case .advance:
             logProbe(result, of: candidate)
             advance(generation)
