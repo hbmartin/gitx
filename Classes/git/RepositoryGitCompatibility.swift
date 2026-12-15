@@ -142,7 +142,7 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
                     continue
                 }
                 logger.error(
-                    "Selected Git cannot operate on the repository version=\(selection.version, privacy: .public) problem=\(problem, privacy: .public)"
+                    "Selected Git cannot operate on the repository version=\(selection.version, privacy: .public) problem=\(problem, privacy: .private)"
                 )
                 return openError(url: url, selection: selection, problem: problem)
             }
@@ -235,7 +235,7 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
             }
             guard let problem = probe(selection.path, gitDirectory, budget) else { continue }
             logger.error(
-                "Refusing a Git that cannot operate on an open repository version=\(selection.version, privacy: .public) problem=\(problem, privacy: .public)"
+                "Refusing a Git that cannot operate on an open repository version=\(selection.version, privacy: .public) blockers=\(blockers.count + 1, privacy: .public) problem=\(problem, privacy: .private)"
             )
             blockers.append((displayName(for: gitDirectory), problem))
             if blockers.count == 1 {
