@@ -117,10 +117,54 @@ final class RepositoryCloneOperationTests: XCTestCase {
 
     // MARK: - Request
 
-    func testTheSourceStaysBehindTheOptionSeparatorExactlyAsTyped() {
+    func testATypedAddressLosesSurroundingWhitespaceAndStaysBehindTheOptionSeparator() {
+        let request = RepositoryCloneRequest(source: "  https://example.com/r.git \n", destinationPath: "/tmp/a b/c", bare: false)
+
+        XCTAssertEqual(request.arguments, ["clone", "--progress", "--", "https://example.com/r.git", "/tmp/a b/c"])
+    }
+
+    /// Something that looks like an option is a folder name to Git after
+    /// "--", and like any relative path it names a folder in the home folder.
+    func testASourceThatLooksLikeAnOptionIsAPathBehindTheOptionSeparator() {
         let request = RepositoryCloneRequest(source: "  -uploadpack=evil \n", destinationPath: "/tmp/a b/c", bare: false)
 
-        XCTAssertEqual(request.arguments, ["clone", "--progress", "--", "-uploadpack=evil", "/tmp/a b/c"])
+        XCTAssertEqual(request.arguments, ["clone", "--progress", "--", NSHomeDirectory() + "/-uploadpack=evil", "/tmp/a b/c"])
+    }
+
+    /// A browsed folder whose name ends in a space is cloned, not a sibling
+    /// that lacks the space.
+    func testAnExistingSourceFolderIsKeptExactlyAsNamed() throws {
+        let spaced = scratch.appendingPathComponent("repo ")
+        try FileManager.default.createDirectory(at: spaced, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: scratch.appendingPathComponent("repo"), withIntermediateDirectories: true)
+
+        let request = RepositoryCloneRequest(source: spaced.path, destinationPath: "/tmp/x", bare: false)
+
+        XCTAssertEqual(request.source, spaced.path)
+    }
+
+    /// Git would read a relative path from the folder it runs in, the
+    /// destination's closest existing folder, so the same text could name
+    /// different repositories. It names one in the home folder instead.
+    func testALocalSourceResolvesAgainstTheHomeFolder() {
+        let home = NSHomeDirectory()
+        for (typed, expected) in [
+            ("Projects/repo", home + "/Projects/repo"),
+            ("~/Projects/repo", home + "/Projects/repo"),
+            ("./repo", home + "/repo"),
+            ("/srv/../srv/repo", "/srv/repo"),
+        ] {
+            XCTAssertEqual(RepositoryCloneRequest(source: typed, destinationPath: "/tmp/x", bare: false).source, expected, typed)
+        }
+    }
+
+    func testAddressesReachGitAsTyped() {
+        for address in [
+            "git@example.com:owner/repo.git", "host:repo", "https://example.com/r.git",
+            "file:///tmp/r", "ssh://git@example.com/r.git",
+        ] {
+            XCTAssertEqual(RepositoryCloneRequest(source: address, destinationPath: "/tmp/x", bare: false).source, address)
+        }
     }
 
     func testAnScpStyleSourceReachesGitUnchangedForABareClone() {
@@ -136,6 +180,12 @@ final class RepositoryCloneOperationTests: XCTestCase {
         let request = RepositoryCloneRequest(source: "x", destinationPath: "~/Projects/../Code/x", bare: false)
 
         XCTAssertEqual(request.destination.path, NSHomeDirectory() + "/Code/x")
+    }
+
+    func testARelativeDestinationResolvesAgainstTheHomeFolder() {
+        let request = RepositoryCloneRequest(source: "x", destinationPath: "Clones/r", bare: false)
+
+        XCTAssertEqual(request.destination.path, NSHomeDirectory() + "/Clones/r")
     }
 
     func testGitRunsInTheClosestFolderThatExists() {

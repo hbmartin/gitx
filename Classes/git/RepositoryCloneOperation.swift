@@ -15,16 +15,54 @@ nonisolated enum GitRepositoryEnvironment {
 
 /// What the Clone panel asks Git to clone, and where.
 nonisolated struct RepositoryCloneRequest: Equatable, Sendable {
+    /// What Git clones: an address as typed, or a local folder's absolute path.
     let source: String
+    /// The source as typed, for messages: without surrounding whitespace, and
+    /// with any user name and password in an address redacted.
+    let displaySource: String
     let destination: URL
     let bare: Bool
 
-    /// The source goes to Git as typed, apart from surrounding whitespace, so
-    /// scp-style addresses and paths with spaces reach Git unchanged.
-    init(source: String, destinationPath: String, bare: Bool) {
-        self.source = source.trimmingCharacters(in: .whitespacesAndNewlines)
-        destination = URL(fileURLWithPath: (destinationPath as NSString).expandingTildeInPath).standardizedFileURL
+    /// Relative paths name folders in the home folder, for the source and the
+    /// destination alike.
+    init(source typed: String, destinationPath: String, bare: Bool) {
+        let home = NSHomeDirectory()
+        source = Self.resolvedSource(typed, home: home)
+        displaySource = PBTaskDiagnosticRedactor.redacted(typed.trimmingCharacters(in: .whitespacesAndNewlines))
+        destination = URL(fileURLWithPath: Self.absolutePath(destinationPath, home: home)).standardizedFileURL
         self.bare = bare
+    }
+
+    /// A source that names an existing file or folder is kept exactly, so a
+    /// browsed folder whose name ends in a space is cloned, not a sibling
+    /// without the space. Anything else loses surrounding whitespace, then a
+    /// local path, by Git's own rule (no "://", and no ":" before the first
+    /// "/"), becomes absolute. Git would read a relative path from the folder
+    /// it runs in, which depends on the destination. scp-style addresses and
+    /// URLs reach Git as typed.
+    static func resolvedSource(_ typed: String, home: String) -> String {
+        if !typed.isEmpty {
+            let exact = absolutePath(typed, home: home)
+            if FileManager.default.fileExists(atPath: exact) {
+                return exact
+            }
+        }
+        let trimmed = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, isLocalPath(trimmed) else { return trimmed }
+        return URL(fileURLWithPath: absolutePath(trimmed, home: home)).standardizedFileURL.path
+    }
+
+    /// Git's `url_is_local_not_ssh`, for sources that are not URLs.
+    static func isLocalPath(_ source: String) -> Bool {
+        guard !source.contains("://") else { return false }
+        guard let colon = source.firstIndex(of: ":") else { return true }
+        guard let slash = source.firstIndex(of: "/") else { return false }
+        return slash < colon
+    }
+
+    private static func absolutePath(_ path: String, home: String) -> String {
+        let expanded = (path as NSString).expandingTildeInPath
+        return expanded.hasPrefix("/") ? expanded : (home as NSString).appendingPathComponent(expanded)
     }
 
     /// Git reports progress only to a terminal unless `--progress` asks for it.
@@ -191,7 +229,7 @@ final nonisolated class RepositoryCloneOperation: NSObject, Sendable {
             )
         }
         let bare = request.bare
-        let source = PBTaskDiagnosticRedactor.redacted(request.source)
+        let source = request.displaySource
         Self.logger.notice("Clone started bare=\(bare, privacy: .public) source=\(source, privacy: .private(mask: .hash))")
         let inherited = GitRepositoryEnvironment.selectorKeys.filter { ProcessInfo.processInfo.environment[$0] != nil }
         if !inherited.isEmpty {
@@ -234,7 +272,7 @@ final nonisolated class RepositoryCloneOperation: NSObject, Sendable {
     private func failure(reason: String, underlyingError: NSError?) -> NSError {
         let description = String(
             format: NSLocalizedString("Couldn’t clone %@", comment: "Clone failure title; the argument is the repository's address"),
-            PBTaskDiagnosticRedactor.redacted(request.source)
+            request.displaySource
         )
         return NSError.pb_error(
             withDescription: description,
