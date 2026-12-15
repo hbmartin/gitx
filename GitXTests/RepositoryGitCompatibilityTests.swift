@@ -147,7 +147,7 @@ final class RepositoryGitCompatibilityTests: XCTestCase {
         XCTAssertNil(RepositoryGitCompatibility.probe(gitPath: "/usr/bin/git", gitDirectory: fixture.url.appendingPathComponent(".git/worktrees/linked")))
     }
 
-    func testSwitchProblemNamesTheFirstOpenRepositoryTheGitCannotUse() {
+    func testSwitchProblemNamesTheOpenRepositoryTheGitCannotUse() {
         let readable = URL(fileURLWithPath: "/tmp/readable/.git", isDirectory: true)
         let unreadable = URL(fileURLWithPath: "/tmp/widgets/.git", isDirectory: true)
         let bare = URL(fileURLWithPath: "/tmp/mirror.git", isDirectory: true)
@@ -158,10 +158,146 @@ final class RepositoryGitCompatibilityTests: XCTestCase {
             RepositoryGitCompatibility.switchProblem(for: selection, gitDirectories: [readable, unreadable, bare], probe: probes.probe),
             "Git 2.39.5 can’t operate on the open repository “widgets”: fatal: unknown repository extension found:\n\trefstorage"
         )
-        XCTAssertEqual(probes.calls, [readable.path, unreadable.path])
+        XCTAssertEqual(probes.calls, [readable.path, unreadable.path, bare.path], "Every open repository is checked")
         XCTAssertNil(RepositoryGitCompatibility.switchProblem(for: selection, gitDirectories: [readable, bare], probe: probes.probe))
         XCTAssertNil(RepositoryGitCompatibility.switchProblem(for: selection, gitDirectories: [], probe: probes.probe))
         XCTAssertEqual(RepositoryGitCompatibility.displayName(for: bare), "mirror.git")
+    }
+
+    /// A refusal names each open repository that holds the switch back, up
+    /// to three, then counts the rest, with the first one's problem.
+    func testSwitchProblemNamesUpToThreeBlockingRepositoriesAndCountsTheRest() {
+        let directories = ["alpha", "beta", "gamma", "delta", "epsilon"].map { URL(fileURLWithPath: "/tmp/\($0)/.git", isDirectory: true) }
+        let probes = ProbeLog(result: "fatal: unknown repository extension found: refstorage")
+        let selection = GitBinarySelection(path: "/usr/local/bin/git", version: "2.39.5")
+        func problem(_ count: Int) -> String? {
+            RepositoryGitCompatibility.switchProblem(for: selection, gitDirectories: Array(directories.prefix(count)), probe: probes.probe)
+        }
+
+        XCTAssertEqual(problem(2), "Git 2.39.5 can’t operate on the open repositories “alpha” and “beta”: fatal: unknown repository extension found: refstorage")
+        XCTAssertEqual(problem(3), "Git 2.39.5 can’t operate on the open repositories “alpha”, “beta” and “gamma”: fatal: unknown repository extension found: refstorage")
+        XCTAssertEqual(problem(5), "Git 2.39.5 can’t operate on the open repositories “alpha”, “beta”, “gamma” and 2 more: fatal: unknown repository extension found: refstorage")
+    }
+
+    /// A repository can close while a switch checks the open ones. The
+    /// refusal that check reaches is out of date, so the switch is retried
+    /// at once, and goes through without showing the refusal.
+    func testARepositoryThatClosesWhileASwitchIsCheckedLetsItThrough() throws {
+        let fixture = try RepositoryFormatFixture(objectFormat: "sha1", refFormat: "reftable")
+        defer { fixture.remove() }
+        let repository = try PBGitRepository(url: fixture.url)
+        let open = Mutex(true)
+        defer {
+            if open.withLock({ $0 }) {
+                RepositoryGitCompatibility.repositoryDidClose(repository) {}
+            }
+        }
+        let probe = Self.olderGitRefuses(fixture.url)
+        XCTAssertNil(RepositoryGitCompatibility.openError(for: repository, url: fixture.url, selection: GitBinarySelection(path: "/old", version: "2.54.0"),
+                                                          probe: probe))
+        let (compatibility, paused, resume, checks) = Self.pausingCompatibility(probe: probe, pausingAt: 1)
+        let preference = Mutex<String?>("/old")
+        let refusals = Mutex(0)
+        let switched = expectation(description: "The switch goes through once the repository has closed")
+        let discovery = GitBinaryDiscovery(preference: { preference.withLock { $0 } }, environment: [:],
+                                           output: { path, _ in ["/old": "git version 2.54.0", "/older": "git version 2.39.5"][path] },
+                                           locations: [], compatibility: compatibility,
+                                           notify: { selection, rejected, _ in
+                                               if rejected == "/older" {
+                                                   refusals.withLock { $0 += 1 }
+                                               }
+                                               if selection?.path == "/older" {
+                                                   switched.fulfill()
+                                               }
+                                           })
+        XCTAssertTrue(discovery.accept("/old"))
+        preference.withLock { $0 = "/older" }
+        discovery.start()
+        XCTAssertEqual(paused.wait(timeout: .now() + 5), .success, "The switch looked at the open repositories")
+
+        RepositoryGitCompatibility.repositoryDidClose(repository) { discovery.retryRefusedSwitch() }
+        open.withLock { $0 = false }
+        resume.signal()
+        wait(for: [switched], timeout: 5)
+
+        XCTAssertEqual(discovery.path, "/older")
+        XCTAssertEqual(checks(), 2)
+        XCTAssertEqual(refusals.withLock { $0 }, 0, "The out-of-date refusal is not shown")
+    }
+
+    /// A repository can also close while a retry, after another one closed,
+    /// checks the rest. That close retries the switch again.
+    func testARepositoryThatClosesWhileARetryIsCheckedRetriesAgain() throws {
+        let first = try RepositoryFormatFixture(objectFormat: "sha1", refFormat: "reftable")
+        defer { first.remove() }
+        let second = try RepositoryFormatFixture(objectFormat: "sha1", refFormat: "reftable")
+        defer { second.remove() }
+        let repositories = try [PBGitRepository(url: first.url), PBGitRepository(url: second.url)]
+        let open = Mutex([true, true])
+        defer {
+            for (index, repository) in repositories.enumerated() where open.withLock({ $0[index] }) {
+                RepositoryGitCompatibility.repositoryDidClose(repository) {}
+            }
+        }
+        let refusesFirst = Self.olderGitRefuses(first.url)
+        let refusesSecond = Self.olderGitRefuses(second.url)
+        let probe: RepositoryGitCompatibility.Probe = { path, gitDirectory in refusesFirst(path, gitDirectory) ?? refusesSecond(path, gitDirectory) }
+        for (repository, fixture) in zip(repositories, [first, second]) {
+            XCTAssertNil(RepositoryGitCompatibility.openError(for: repository, url: fixture.url, selection: GitBinarySelection(path: "/old", version: "2.54.0"),
+                                                              probe: probe))
+        }
+        let (compatibility, paused, resume, checks) = Self.pausingCompatibility(probe: probe, pausingAt: 2)
+        let preference = Mutex<String?>("/old")
+        let refusals = Mutex(0)
+        let refused = expectation(description: "Both open repositories refuse the switch")
+        let switched = expectation(description: "The switch goes through once both have closed")
+        let discovery = GitBinaryDiscovery(preference: { preference.withLock { $0 } }, environment: [:],
+                                           output: { path, _ in ["/old": "git version 2.54.0", "/older": "git version 2.39.5"][path] },
+                                           locations: [], compatibility: compatibility,
+                                           notify: { selection, rejected, _ in
+                                               if rejected == "/older", refusals.withLock({ $0 += 1; return $0 }) == 1 {
+                                                   refused.fulfill()
+                                               }
+                                               if selection?.path == "/older" {
+                                                   switched.fulfill()
+                                               }
+                                           })
+        XCTAssertTrue(discovery.accept("/old"))
+        preference.withLock { $0 = "/older" }
+        discovery.start()
+        wait(for: [refused], timeout: 5)
+
+        RepositoryGitCompatibility.repositoryDidClose(repositories[0]) { discovery.retryRefusedSwitch() }
+        open.withLock { $0[0] = false }
+        XCTAssertEqual(paused.wait(timeout: .now() + 5), .success, "The retry looked at the repository still open")
+        RepositoryGitCompatibility.repositoryDidClose(repositories[1]) { discovery.retryRefusedSwitch() }
+        open.withLock { $0[1] = false }
+        resume.signal()
+        wait(for: [switched], timeout: 5)
+
+        XCTAssertEqual(discovery.path, "/older")
+        XCTAssertEqual(checks(), 3)
+        XCTAssertEqual(refusals.withLock { $0 }, 1, "Only the first refusal is shown")
+    }
+
+    /// The real switch check, which pauses after its `pausingAt`th check
+    /// until `resume` is signalled.
+    private nonisolated static func pausingCompatibility(probe: @escaping RepositoryGitCompatibility.Probe, pausingAt pause: Int)
+        -> (GitSwitchCompatibility, paused: DispatchSemaphore, resume: DispatchSemaphore, checks: @Sendable () -> Int)
+    {
+        let real = RepositoryGitCompatibility.switchCompatibility(probe: probe)
+        let paused = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        let checks = Mutex(0)
+        let compatibility = GitSwitchCompatibility(check: { selection, remaining in
+            let verdict = real.check(selection, remaining)
+            if checks.withLock({ $0 += 1; return $0 }) == pause {
+                paused.signal()
+                _ = resume.wait(timeout: .now() + 10)
+            }
+            return verdict
+        }, commit: real.commit)
+        return (compatibility, paused, resume, { checks.withLock { $0 } })
     }
 
     /// Each repository's probe gets the time validation has left, up to the

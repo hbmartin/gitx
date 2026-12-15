@@ -147,6 +147,8 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
         let finishedAt: TimeInterval
         let probe: GitDiscoveryProbeRunner.Request?
         let shouldNotify: Bool
+        /// A repository closed during the validation that this refusal ends.
+        var retryAfterClose = false
     }
 
     private struct State {
@@ -161,6 +163,10 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
         /// The preference last refused because an open repository cannot
         /// use it, until a validation ends without refusing it.
         var refusedPreference: String?
+        /// A tracked repository closed while a validation was running. Its
+        /// check may have seen that repository, so a refusal it reaches is
+        /// retried at once.
+        var closeRetryPending = false
     }
 
     @objc static let shared: GitBinaryDiscovery = {
@@ -275,7 +281,12 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
     /// Explicit user opens can retry a failed cold discovery; background consumers cannot self-loop.
     func start(retryingFailure: Bool, retryingTemporary: Bool = true, retryingRefusal: Bool = false) {
         let requested = preference()
+        var deferredRetry = false
         let launch = state.withLock { state -> (UInt, GitDiscoveryProbeRunner.Request?)? in
+            if retryingRefusal, state.search != nil {
+                state.closeRetryPending = true
+                deferredRetry = true
+            }
             let refused = retryingRefusal && state.refusedPreference != nil
                 && state.refusedPreference == requested.map(GitOutputFormatting.normalizedExecutableCandidate)
             let retry = state.search == nil
@@ -289,6 +300,9 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
                                   deadline: timing.now() + totalBudget,
                                   candidates: candidates(preference: requested, hasSelection: state.selection != nil))
             return (state.generation, previous)
+        }
+        if deferredRetry {
+            log("[GitDiscovery] A repository closed during validation; a refusal it reaches will be retried")
         }
         guard let (generation, previous) = launch else { return }
         previous?.cancel()
@@ -548,6 +562,10 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
             return true
         }
         deliver(publication)
+        if publication.retryAfterClose {
+            log("[GitDiscovery] Retrying a refusal that a repository closed during")
+            retryRefusedSwitch()
+        }
         return true
     }
 
@@ -583,11 +601,15 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
             state.refusedPreference = rejectionReason == nil ? nil : rejected
             let waiters = state.waiters
             state.waiters.removeAll()
+            // A repository that closed during this validation may be what its
+            // refusal names: try again at once, and show only that outcome.
+            let retryAfterClose = state.closeRetryPending && state.refusedPreference != nil
+            state.closeRetryPending = false
             return Publication(generation: generation, preference: requested, selection: state.selection, rejected: rejected,
                                rejectionReason: rejectionReason, waiters: waiters,
                                error: state.selection == nil ? unavailableError(outcome: final, paths: search.paths) : nil,
                                timeoutError: unavailableError(outcome: .timedOut, paths: search.paths), finishedAt: finishedAt, probe: search.probe,
-                               shouldNotify: rejected != nil || final.isSuccess)
+                               shouldNotify: (rejected != nil || final.isSuccess) && !retryAfterClose, retryAfterClose: retryAfterClose)
         }
     }
 

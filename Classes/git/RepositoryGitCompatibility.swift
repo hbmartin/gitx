@@ -190,7 +190,9 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
     // MARK: Switching Git
 
     /// Why `selection` cannot replace the current Git, or nil when it can
-    /// operate on every open repository that uses format extensions.
+    /// operate on every open repository that uses format extensions. Every
+    /// open repository is checked, so that the refusal can name each one that
+    /// holds the switch back.
     static func switchProblem(for selection: GitBinarySelection, gitDirectories: [URL], probe: Probe) -> String? {
         switchProblem(for: selection, gitDirectories: gitDirectories, remaining: { .infinity }) { path, gitDirectory, _ in
             probe(path, gitDirectory)
@@ -204,10 +206,15 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
     static func switchProblem(for selection: GitBinarySelection, gitDirectories: [URL], remaining: () -> TimeInterval,
                               probe: BudgetedProbe) -> String?
     {
+        var blockers: [(name: String, problem: String)] = []
         for gitDirectory in gitDirectories {
             let budget = min(probeTimeout, remaining())
             guard budget > 0 else {
-                logger.error("Ran out of time checking the open repositories version=\(selection.version, privacy: .public)")
+                logger.error(
+                    "Ran out of time checking the open repositories version=\(selection.version, privacy: .public) blockers=\(blockers.count, privacy: .public)"
+                )
+                // Those found already refuse the switch.
+                guard blockers.isEmpty else { break }
                 return String(
                     format: NSLocalizedString(
                         "Half Dark ran out of time checking whether Git %@ can operate on the open repository “%@”.",
@@ -220,15 +227,39 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
             logger.error(
                 "Refusing a Git that cannot operate on an open repository version=\(selection.version, privacy: .public) problem=\(problem, privacy: .public)"
             )
+            blockers.append((displayName(for: gitDirectory), problem))
+        }
+        guard let first = blockers.first else { return nil }
+        guard blockers.count > 1 else {
             return String(
                 format: NSLocalizedString(
                     "Git %@ can’t operate on the open repository “%@”: %@",
                     comment: "Why a Git chosen in Settings was refused"
                 ),
-                selection.version, displayName(for: gitDirectory), problem
+                selection.version, first.name, first.problem
             )
         }
-        return nil
+        return String(
+            format: NSLocalizedString(
+                "Git %@ can’t operate on the open repositories %@: %@",
+                comment: "Why a Git chosen in Settings was refused by several open repositories"
+            ),
+            selection.version, repositoryList(blockers.map(\.name)), first.problem
+        )
+    }
+
+    /// Two or more repository names, quoted: up to three, then how many more.
+    private static func repositoryList(_ names: [String]) -> String {
+        let quoted = names.prefix(3).map { String(format: NSLocalizedString("“%@”", comment: "A quoted repository name"), $0) }
+        switch names.count {
+        case 2:
+            return String(format: NSLocalizedString("%@ and %@", comment: "Two repositories"), quoted[0], quoted[1])
+        case 3:
+            return String(format: NSLocalizedString("%@, %@ and %@", comment: "Three repositories"), quoted[0], quoted[1], quoted[2])
+        default:
+            return String(format: NSLocalizedString("%@, %@, %@ and %ld more", comment: "Three repositories and how many others"),
+                          quoted[0], quoted[1], quoted[2], names.count - 3)
+        }
     }
 
     /// What Git discovery checks before switching Git: `probe` for every

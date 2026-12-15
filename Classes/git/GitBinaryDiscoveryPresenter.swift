@@ -124,7 +124,7 @@ final class GitBinaryDiscoveryPresenter: NSObject {
             alert.messageText = NSLocalizedString("The selected Git can’t be used", comment: "Configured Git cannot operate on an open repository")
             alert.informativeText = String(format: NSLocalizedString("“%@” can’t replace the current Git. %@\n\n%@", comment: "Git switch refused for an open repository"),
                                            requested, reason,
-                                           String(format: NSLocalizedString("Still using %@. Half Dark switches to it once the repository closes, or you can choose a newer Git.",
+                                           String(format: NSLocalizedString("Still using %@. Half Dark tries the switch again whenever an open repository closes, or you can choose a newer Git.",
                                                                             comment: "The Git kept after a refused switch"), selection.path))
         } else {
             alert.messageText = NSLocalizedString("Invalid git path", comment: "Configured Git executable is invalid")
