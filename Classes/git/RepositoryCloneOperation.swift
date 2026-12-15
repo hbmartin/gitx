@@ -91,13 +91,18 @@ nonisolated struct GitCloneProgress: Equatable, Sendable {
     let fraction: Double?
 }
 
-/// Turns Git's progress stream into lines to show and keeps Git's last errors.
-/// Git rewrites a progress line in place with carriage returns, so both CR and
-/// LF end a line.
+/// Turns Git's progress stream into lines to show and keeps Git's last
+/// lines to explain a failure. Git rewrites a progress line in place with
+/// carriage returns, so both CR and LF end a line.
 nonisolated struct GitCloneProgressParser: Sendable {
-    static let diagnosticLimit = 5
+    /// How many of Git's last lines a failure shows. A failed checkout takes
+    /// eight, from "Cloning into" to Git's advice on retrying.
+    static let diagnosticLimit = 8
 
     private var pending = Data()
+    /// Git's last lines that ended with a newline and reported no percentage,
+    /// whatever their language: Git translates "fatal:", and explains a failed
+    /// checkout in lines with no prefix.
     private(set) var diagnostics: [String] = []
 
     mutating func consume(_ chunk: Data) -> [GitCloneProgress] {
@@ -105,8 +110,9 @@ nonisolated struct GitCloneProgressParser: Sendable {
         var updates: [GitCloneProgress] = []
         while let end = pending.firstIndex(where: { $0 == 0x0A || $0 == 0x0D }) {
             let line = String(decoding: pending[pending.startIndex ..< end], as: UTF8.self)
+            let endsWithNewline = pending[end] == 0x0A
             pending.removeSubrange(pending.startIndex ... end)
-            if let update = handle(line) {
+            if let update = handle(line, endsWithNewline: endsWithNewline) {
                 updates.append(update)
             }
         }
@@ -118,24 +124,29 @@ nonisolated struct GitCloneProgressParser: Sendable {
         guard !pending.isEmpty else { return [] }
         let line = String(decoding: pending, as: UTF8.self)
         pending.removeAll()
-        return handle(line).map { [$0] } ?? []
+        return handle(line, endsWithNewline: true).map { [$0] } ?? []
     }
 
-    private mutating func handle(_ rawLine: String) -> GitCloneProgress? {
+    private mutating func handle(_ rawLine: String, endsWithNewline: Bool) -> GitCloneProgress? {
         // An address Git repeats can carry a user name and password.
         let line = PBTaskDiagnosticRedactor.redacted(rawLine).trimmingCharacters(in: .whitespaces)
         guard !line.isEmpty else { return nil }
-        if Self.isDiagnostic(line) {
-            diagnostics.append(line)
-            if diagnostics.count > Self.diagnosticLimit {
-                diagnostics.removeFirst(diagnostics.count - Self.diagnosticLimit)
-            }
-            return nil
+        // Errors Git reports in English are not shown as progress.
+        let progress = Self.isEnglishError(line) ? nil : Self.progress(forLine: line)
+        if endsWithNewline, progress?.fraction == nil {
+            keep(line)
         }
-        return Self.progress(forLine: line)
+        return progress
     }
 
-    private static func isDiagnostic(_ line: String) -> Bool {
+    private mutating func keep(_ line: String) {
+        diagnostics.append(line)
+        if diagnostics.count > Self.diagnosticLimit {
+            diagnostics.removeFirst(diagnostics.count - Self.diagnosticLimit)
+        }
+    }
+
+    private static func isEnglishError(_ line: String) -> Bool {
         ["fatal:", "error:", "remote: fatal:", "remote: error:"].contains { line.hasPrefix($0) }
     }
 
@@ -179,8 +190,10 @@ nonisolated struct GitCloneProgressParser: Sendable {
 
 /// Clones with the selected Git for the Clone panel, reporting Git's progress.
 /// Runs to completion: there is no cancel, and no timeout, so GitX never
-/// signals a clone. Git runs in its own process group, so a clone still in
-/// progress when GitX quits finishes on its own.
+/// signals a clone. The app-modal progress window keeps Quit from running
+/// meanwhile. If GitX exits anyway, Git loses the pipe its progress goes to
+/// and stops at its next update, removing the partial clone as it does after
+/// any failure (`git clone --progress … 2>&1 | head -c 200` shows this).
 @objc(PBRepositoryCloneOperation)
 final nonisolated class RepositoryCloneOperation: NSObject, Sendable {
     typealias ProgressHandler = @Sendable (GitCloneProgress) -> Void
@@ -218,7 +231,7 @@ final nonisolated class RepositoryCloneOperation: NSObject, Sendable {
     }
 
     func run(progress: @escaping ProgressHandler) throws {
-        guard let task = makeTask() else {
+        guard let gitPath = gitPath(), !gitPath.isEmpty else {
             Self.logger.error("Clone could not start: no Git is selected")
             throw failure(
                 reason: NSLocalizedString(
@@ -228,6 +241,7 @@ final nonisolated class RepositoryCloneOperation: NSObject, Sendable {
                 underlyingError: nil
             )
         }
+        let task = makeTask(gitPath: gitPath)
         let bare = request.bare
         let source = request.displaySource
         Self.logger.notice("Clone started bare=\(bare, privacy: .public) source=\(source, privacy: .private(mask: .hash))")
@@ -240,26 +254,55 @@ final nonisolated class RepositoryCloneOperation: NSObject, Sendable {
             try task.launch(outputChunkHandler: { output.consume($0) })
         } catch {
             output.finish()
-            let reason = output.diagnostics.joined(separator: "\n")
             let taskError = error as NSError
+            let reason = Self.failureReason(for: taskError, diagnostics: output.diagnostics, gitPath: gitPath)
             let status = (taskError.userInfo[PBTaskTerminationStatusKey] as? NSNumber)?.intValue ?? -1
             Self.logger.error(
                 "Clone failed domain=\(taskError.domain, privacy: .public) code=\(taskError.code, privacy: .public) status=\(status, privacy: .public) reason=\(reason, privacy: .private)"
             )
-            throw failure(
-                reason: reason.isEmpty
-                    ? NSLocalizedString("Git stopped without explaining why.", comment: "Clone failure without Git diagnostics")
-                    : reason,
-                underlyingError: error as NSError
-            )
+            throw failure(reason: reason, underlyingError: taskError)
         }
         output.finish()
         Self.logger.notice("Clone finished")
     }
 
+    /// Git's own last lines when it wrote any. Otherwise what happened to it:
+    /// it could not start, exited with a status, or was stopped by a signal.
+    static func failureReason(for error: NSError, diagnostics: [String], gitPath: String) -> String {
+        let taskError = error.domain == PBTaskErrorDomain ? UInt(exactly: error.code).flatMap(PBTaskErrorCode.init(rawValue:)) : nil
+        if taskError == .launchError {
+            return String(
+                format: NSLocalizedString(
+                    "Half Dark couldn’t run Git at %@. Choose another Git in Settings, then try again.",
+                    comment: "Clone failure when the selected Git could not be started; the argument is its path"
+                ),
+                gitPath
+            )
+        }
+        if !diagnostics.isEmpty {
+            return diagnostics.joined(separator: "\n")
+        }
+        switch taskError {
+        case .nonZeroExitCodeError:
+            let status = (error.userInfo[PBTaskTerminationStatusKey] as? NSNumber)?.intValue ?? -1
+            return String(
+                format: NSLocalizedString("Git exited with status %ld without explaining why.", comment: "Clone failure without Git diagnostics"),
+                status
+            )
+        case .caughtSignalError:
+            return NSLocalizedString("Git was stopped before it finished.", comment: "Clone failure when Git was killed by a signal")
+        default:
+            return NSLocalizedString("Git stopped without explaining why.", comment: "Clone failure without Git diagnostics")
+        }
+    }
+
     /// The task that runs the clone, or nil when no Git is selected.
     func makeTask() -> PBTask? {
         guard let gitPath = gitPath(), !gitPath.isEmpty else { return nil }
+        return makeTask(gitPath: gitPath)
+    }
+
+    private func makeTask(gitPath: String) -> PBTask {
         let task = PBTask(launchPath: gitPath, arguments: request.arguments, inDirectory: request.workingDirectory.path)
         task.timeout = 0
         task.capturesStandardOutput = false

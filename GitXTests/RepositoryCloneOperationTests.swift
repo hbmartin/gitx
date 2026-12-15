@@ -64,7 +64,7 @@ final class RepositoryCloneOperationTests: XCTestCase {
         XCTAssertEqual(parser.finish(), [])
     }
 
-    func testErrorsAreKeptForTheFailureAndHintsAndWarningsAreNotShown() {
+    func testHintsAndWarningsAreNotShownButAreKeptForTheFailure() {
         var parser = GitCloneProgressParser()
 
         let updates = parser.consume(Data("""
@@ -80,15 +80,40 @@ final class RepositoryCloneOperationTests: XCTestCase {
         XCTAssertEqual(parser.diagnostics, [
             "fatal: destination path 'x' already exists and is not an empty directory.",
             "remote: error: denied",
+            "hint: try again",
+            "warning: careful",
+            "remote: warning: careful too",
         ])
     }
 
     func testOnlyTheLastFewDiagnosticsAreKept() {
         var parser = GitCloneProgressParser()
 
-        _ = parser.consume(Data((1 ... 7).map { "error: \($0)\n" }.joined().utf8))
+        _ = parser.consume(Data((1 ... 10).map { "error: \($0)\n" }.joined().utf8))
 
-        XCTAssertEqual(parser.diagnostics, (3 ... 7).map { "error: \($0)" })
+        XCTAssertEqual(parser.diagnostics, (3 ... 10).map { "error: \($0)" })
+    }
+
+    /// Git translates "fatal:", and a failed checkout explains itself in
+    /// lines with no prefix at all, so every line Git ends with a newline
+    /// counts, whatever its language.
+    func testGitsLastLinesAreKeptInAnyLanguage() {
+        var parser = GitCloneProgressParser()
+
+        _ = parser.consume(Data("Klone nach '/tmp/x' ...\nSchwerwiegend: Repository 'https://example.com/r.git/' nicht gefunden\n".utf8))
+
+        XCTAssertEqual(parser.diagnostics, [
+            "Klone nach '/tmp/x' ...",
+            "Schwerwiegend: Repository 'https://example.com/r.git/' nicht gefunden",
+        ])
+    }
+
+    func testProgressLinesAreNotPartOfTheExplanation() {
+        var parser = GitCloneProgressParser()
+
+        _ = parser.consume(Data("Receiving objects:  45% (45/100)\rReceiving objects: 100% (100/100), done.\nfatal: early EOF\n".utf8))
+
+        XCTAssertEqual(parser.diagnostics, ["fatal: early EOF"])
     }
 
     func testAPercentageCountsOnlyInGitsPhaseShape() {
@@ -304,6 +329,43 @@ final class RepositoryCloneOperationTests: XCTestCase {
         }
     }
 
+    func testAGitThatCannotRunIsNamedInTheFailure() {
+        let missing = scratch.appendingPathComponent("no-such-git").path
+        let operation = RepositoryCloneOperation(
+            request: RepositoryCloneRequest(source: "x", destinationPath: scratch.appendingPathComponent("y").path, bare: false),
+            gitPath: { missing }
+        )
+
+        XCTAssertThrowsError(try operation.run(progress: { _ in })) { error in
+            let reason = (error as NSError).localizedRecoverySuggestion ?? ""
+            XCTAssertTrue(reason.contains("couldn’t run Git at \(missing)"), reason)
+        }
+    }
+
+    func testAGitThatExitsSilentlyIsReportedWithItsStatus() throws {
+        let git = try fakeGit("exit 3")
+        let operation = RepositoryCloneOperation(
+            request: RepositoryCloneRequest(source: "x", destinationPath: scratch.appendingPathComponent("y").path, bare: false),
+            gitPath: { git.path }
+        )
+
+        XCTAssertThrowsError(try operation.run(progress: { _ in })) { error in
+            XCTAssertEqual((error as NSError).localizedRecoverySuggestion, "Git exited with status 3 without explaining why.")
+        }
+    }
+
+    func testAGitStoppedByASignalSaysSo() throws {
+        let git = try fakeGit("kill -KILL $$")
+        let operation = RepositoryCloneOperation(
+            request: RepositoryCloneRequest(source: "x", destinationPath: scratch.appendingPathComponent("y").path, bare: false),
+            gitPath: { git.path }
+        )
+
+        XCTAssertThrowsError(try operation.run(progress: { _ in })) { error in
+            XCTAssertEqual((error as NSError).localizedRecoverySuggestion, "Git was stopped before it finished.")
+        }
+    }
+
     // MARK: - Real Git
 
     /// GitX can inherit GIT_DIR or GIT_WORK_TREE, as when it is started from
@@ -323,6 +385,29 @@ final class RepositoryCloneOperationTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: destination.appendingPathComponent(".git").path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: destination.appendingPathComponent("file-1.txt").path))
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: decoy.path), [])
+    }
+
+    /// A clone whose checkout fails ends Git's explanation with advice in
+    /// lines that have no "fatal:" prefix.
+    func testAFailedCheckoutKeepsGitsAdvice() throws {
+        let source = try makeSource()
+        defer { source.remove() }
+        try source.write(".gitattributes", "* filter=gitxfail\n")
+        try source.git(["add", "."])
+        try source.git(["commit", "--quiet", "-m", "filtered"])
+        let destination = scratch.appendingPathComponent("clone")
+
+        try withEnvironment([
+            "GIT_CONFIG_COUNT": "2",
+            "GIT_CONFIG_KEY_0": "filter.gitxfail.smudge", "GIT_CONFIG_VALUE_0": "false",
+            "GIT_CONFIG_KEY_1": "filter.gitxfail.required", "GIT_CONFIG_VALUE_1": "true",
+        ]) {
+            XCTAssertThrowsError(try realOperation(source: source.url.path, destination: destination, bare: false).run(progress: { _ in })) { error in
+                let reason = (error as NSError).localizedRecoverySuggestion ?? ""
+                XCTAssertTrue(reason.contains("Clone succeeded, but checkout failed."), reason)
+                XCTAssertTrue(reason.contains("git restore --source=HEAD :/"), reason)
+            }
+        }
     }
 
     func testCloningOverTheFileTransportReportsGitsProgress() throws {
