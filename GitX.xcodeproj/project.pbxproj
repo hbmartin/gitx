@@ -150,7 +150,7 @@
 		4A5D772214A9A9CC00DF6C68 /* PBEasyFS.m in Sources */ = {isa = PBXBuildFile; fileRef = 4A5D76B014A9A9CC00DF6C68 /* PBEasyFS.m */; };
 		4A5D772514A9A9CC00DF6C68 /* GLFileView.m in Sources */ = {isa = PBXBuildFile; fileRef = 4A5D76B714A9A9CC00DF6C68 /* GLFileView.m */; };
 		4A5D772614A9A9CC00DF6C68 /* PBAddRemoteSheet.m in Sources */ = {isa = PBXBuildFile; fileRef = 4A5D76B914A9A9CC00DF6C68 /* PBAddRemoteSheet.m */; };
-		4A5D772714A9A9CC00DF6C68 /* PBCloneRepositoryPanel.m in Sources */ = {isa = PBXBuildFile; fileRef = 4A5D76BB14A9A9CC00DF6C68 /* PBCloneRepositoryPanel.m */; };
+		4A5D772714A9A9CC00DF6C68 /* PBCloneRepositoryPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4A5D76BB14A9A9CC00DF6C68 /* PBCloneRepositoryPanel.swift */; };
 		4A5D772A14A9A9CC00DF6C68 /* PBCommitHookFailedSheet.m in Sources */ = {isa = PBXBuildFile; fileRef = 4A5D76C114A9A9CC00DF6C68 /* PBCommitHookFailedSheet.m */; };
 		4A5D772B14A9A9CC00DF6C68 /* PBCommitMessageView.m in Sources */ = {isa = PBXBuildFile; fileRef = 4A5D76C314A9A9CC00DF6C68 /* PBCommitMessageView.m */; };
 		C0DE61000000000000000001 /* CommitMessageDropPathPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0DE61000000000000000011 /* CommitMessageDropPathPolicy.swift */; };
@@ -968,8 +968,7 @@
 		4A5D76B714A9A9CC00DF6C68 /* GLFileView.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; lineEnding = 0; path = GLFileView.m; sourceTree = "<group>"; xcLanguageSpecificationIdentifier = xcode.lang.objc; };
 		4A5D76B814A9A9CC00DF6C68 /* PBAddRemoteSheet.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = PBAddRemoteSheet.h; sourceTree = "<group>"; };
 		4A5D76B914A9A9CC00DF6C68 /* PBAddRemoteSheet.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = PBAddRemoteSheet.m; sourceTree = "<group>"; };
-		4A5D76BA14A9A9CC00DF6C68 /* PBCloneRepositoryPanel.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = PBCloneRepositoryPanel.h; sourceTree = "<group>"; };
-		4A5D76BB14A9A9CC00DF6C68 /* PBCloneRepositoryPanel.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = PBCloneRepositoryPanel.m; sourceTree = "<group>"; };
+		4A5D76BB14A9A9CC00DF6C68 /* PBCloneRepositoryPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PBCloneRepositoryPanel.swift; sourceTree = "<group>"; };
 		4A5D76C014A9A9CC00DF6C68 /* PBCommitHookFailedSheet.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = PBCommitHookFailedSheet.h; sourceTree = "<group>"; };
 		4A5D76C114A9A9CC00DF6C68 /* PBCommitHookFailedSheet.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = PBCommitHookFailedSheet.m; sourceTree = "<group>"; };
 		4A5D76C214A9A9CC00DF6C68 /* PBCommitMessageView.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = PBCommitMessageView.h; sourceTree = "<group>"; };
@@ -1942,8 +1941,7 @@
 				4A5D76B714A9A9CC00DF6C68 /* GLFileView.m */,
 				4A5D76B814A9A9CC00DF6C68 /* PBAddRemoteSheet.h */,
 				4A5D76B914A9A9CC00DF6C68 /* PBAddRemoteSheet.m */,
-				4A5D76BA14A9A9CC00DF6C68 /* PBCloneRepositoryPanel.h */,
-				4A5D76BB14A9A9CC00DF6C68 /* PBCloneRepositoryPanel.m */,
+				4A5D76BB14A9A9CC00DF6C68 /* PBCloneRepositoryPanel.swift */,
 				4A5D76C014A9A9CC00DF6C68 /* PBCommitHookFailedSheet.h */,
 				4A5D76C114A9A9CC00DF6C68 /* PBCommitHookFailedSheet.m */,
 				C0DE61000000000000000011 /* CommitMessageDropPathPolicy.swift */,
@@ -2846,7 +2844,7 @@
 				4A5D772214A9A9CC00DF6C68 /* PBEasyFS.m in Sources */,
 				4A5D772514A9A9CC00DF6C68 /* GLFileView.m in Sources */,
 				4A5D772614A9A9CC00DF6C68 /* PBAddRemoteSheet.m in Sources */,
-				4A5D772714A9A9CC00DF6C68 /* PBCloneRepositoryPanel.m in Sources */,
+				4A5D772714A9A9CC00DF6C68 /* PBCloneRepositoryPanel.swift in Sources */,
 				4A5D772A14A9A9CC00DF6C68 /* PBCommitHookFailedSheet.m in Sources */,
 				C0DE61000000000000000001 /* CommitMessageDropPathPolicy.swift in Sources */,
 				4A5D772B14A9A9CC00DF6C68 /* PBCommitMessageView.m in Sources */,

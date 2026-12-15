@@ -21,6 +21,16 @@ final class RepositoryCloneOperationTests: XCTestCase {
 
     // MARK: - Progress parsing
 
+    /// The Clone panel asks for the address first, then the destination;
+    /// anything else typed is left for Git to judge.
+    func testTheClonePanelNeedsAnAddressAndADestination() {
+        XCTAssertEqual(ClonePanelInput(source: "", destination: "/tmp/clone").problem, "Repository URL is required")
+        XCTAssertEqual(ClonePanelInput(source: "", destination: "").problem, "Repository URL is required")
+        XCTAssertEqual(ClonePanelInput(source: "https://example.invalid/repo.git", destination: "").problem, "Destination path is required")
+        XCTAssertNil(ClonePanelInput(source: "https://example.invalid/repo.git", destination: "/tmp/clone").problem)
+        XCTAssertNil(ClonePanelInput(source: " ", destination: " ").problem)
+    }
+
     func testCarriageReturnsSeparateEachRewriteOfAProgressLine() {
         var parser = GitCloneProgressParser()
 

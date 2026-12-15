@@ -235,6 +235,24 @@ nonisolated struct GitCloneProgressParser: Sendable {
     }
 }
 
+/// What the Clone panel's address and destination fields hold when a clone
+/// starts, as typed.
+nonisolated struct ClonePanelInput: Equatable, Sendable {
+    let source: String
+    let destination: String
+
+    /// Why these fields can't start a clone, or nil when they can.
+    var problem: String? {
+        if source.isEmpty {
+            return NSLocalizedString("Repository URL is required", comment: "Error message for missing source location when starting a clone operation")
+        }
+        if destination.isEmpty {
+            return NSLocalizedString("Destination path is required", comment: "Error message for missing target location when starting a clone operation")
+        }
+        return nil
+    }
+}
+
 /// Clones with the selected Git for the Clone panel, reporting Git's progress.
 /// Runs to completion: there is no cancel, and no timeout, so GitX never
 /// signals a clone. The app-modal progress window keeps Quit from running

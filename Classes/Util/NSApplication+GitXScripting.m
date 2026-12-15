@@ -10,9 +10,9 @@
 #import "GitXScriptingConstants.h"
 #import "PBDiffWindowController.h"
 #import "PBGitRepository.h"
-#import "PBCloneRepositoryPanel.h"
 #import "PBGitBinary.h"
 #import "PBTask.h"
+#import "GitX-Swift.h"
 
 
 @implementation NSApplication (GitXScripting)

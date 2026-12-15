@@ -101,6 +101,17 @@ final class ClonePanelTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: scratch.path), [])
     }
 
+    /// The panel suggests the folder the last clone went into.
+    func testThePanelStartsInTheLastClonesFolder() throws {
+        PBGitDefaults.setRecentCloneDestination(scratch.path)
+
+        let panel = try makePanel()
+        defer { panel.close() }
+
+        XCTAssertEqual(panel.destinationPath?.stringValue, scratch.path)
+        XCTAssertEqual(panel.errorMessage?.stringValue, "")
+    }
+
     /// Browse… beside the address opens a sheet for choosing one folder
     /// that holds a repository, with "Show hidden files" beneath it; Cancel
     /// leaves the address alone.
@@ -170,6 +181,20 @@ final class ClonePanelTests: XCTestCase {
         XCTAssertNil(sheet.accessoryView)
         end(sheet, on: window)
         XCTAssertEqual(field.stringValue, scratch.path, "Cancel keeps the destination")
+    }
+
+    /// AppleScript and `gitx --clone` without an address or a destination
+    /// show no panel and clone nothing.
+    func testAScriptedCloneNeedsAnAddressAndADestination() {
+        let destination = scratch.appendingPathComponent("clone")
+
+        PBCloneRepositoryPanel.beginCloneRepository(nil, to: destination, isBare: false)
+        PBCloneRepositoryPanel.beginCloneRepository("", to: destination, isBare: false)
+        PBCloneRepositoryPanel.beginCloneRepository(source.url.path, to: nil, isBare: false)
+        PBCloneRepositoryPanel.beginCloneRepository(source.url.path, to: URL(string: "file://"), isBare: false)
+
+        XCTAssertFalse(NSApp.windows.contains { $0.isVisible && $0.title == "Clone Git Repository" })
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
     }
 
     func testCloningALocalRepositoryOpensItAndRemembersItsFolder() async throws {
@@ -363,7 +388,7 @@ final class ClonePanelTests: XCTestCase {
 
         try await runAppModal("the clone action returns") { panel.clone(nil) }
         XCTAssertEqual(panel.cloneButton?.isEnabled, false, "Clone is off while its clone waits")
-        try await runAppModal("Cancel returns") { panel.close(nil) }
+        try await runAppModal("Cancel returns") { panel.closeCloneRepositoryPanel(nil) }
         XCTAssertEqual(panel.cloneButton?.isEnabled, true, "Cancel drops the waiting clone")
         held.release.signal()
         try await waitForDiscoveryCallbacks(of: held.discovery)
