@@ -69,18 +69,32 @@ nonisolated enum GitBinaryDiscoveryOutcome: Sendable {
 /// repositories that use format extensions, then publishes the switch only if
 /// no repository opened after the check looked.
 nonisolated struct GitSwitchCompatibility: Sendable {
+    typealias Check = @Sendable (
+        _ selection: GitBinarySelection,
+        _ remaining: @escaping @Sendable () -> TimeInterval,
+        _ refused: @escaping @Sendable (String) -> Void
+    ) -> (problem: String?, generation: UInt64)
+
     /// Why `selection` cannot replace the active Git, or nil, with the
     /// generation of the open repositories it checked. `remaining` gives the
-    /// time validation has left; no repository's probe may run longer.
-    let check: @Sendable (_ selection: GitBinarySelection, _ remaining: @escaping @Sendable () -> TimeInterval) -> (problem: String?, generation: UInt64)
+    /// time validation has left, and none once a newer validation has
+    /// replaced it; no repository's probe may run longer. `refused` hears the
+    /// first refusal as soon as a repository gives one, before the check goes
+    /// on to name the others.
+    let check: Check
     /// Runs `publish` while no repository can open, if none has since
     /// `generation`; otherwise returns false without running it.
     let commit: @Sendable (_ generation: UInt64, _ publish: () -> Void) -> Bool
 
+    /// A check that reports its refusal only when it returns.
     init(check: @escaping @Sendable (_ selection: GitBinarySelection, _ remaining: @escaping @Sendable () -> TimeInterval) -> (problem: String?, generation: UInt64),
          commit: @escaping @Sendable (_ generation: UInt64, _ publish: () -> Void) -> Bool)
     {
-        self.check = check
+        self.init(reportingCheck: { selection, remaining, _ in check(selection, remaining) }, commit: commit)
+    }
+
+    init(reportingCheck: @escaping Check, commit: @escaping @Sendable (_ generation: UInt64, _ publish: () -> Void) -> Bool) {
+        check = reportingCheck
         self.commit = commit
     }
 
@@ -122,6 +136,8 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
         /// Why `rejected` was refused, when it was a valid Git that an open
         /// repository cannot use.
         var rejectionReason: String?
+        /// The candidate whose refusal `rejectionReason` gives.
+        var refusedCandidate: String?
         var probeTimedOut = false
         var probeID: UUID?
         var probe: GitDiscoveryProbeRunner.Request?
@@ -495,22 +511,34 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
                     return
                 }
             }
-            state.withLock { state in
-                guard var search = state.search, search.generation == generation else { return }
-                if search.preference.map(GitOutputFormatting.normalizedExecutableCandidate) == candidate.path {
-                    search.rejected = candidate.path
-                    search.rejectionReason = incompatibility
-                } else if let incompatibility, Self.refusalKey(search.preference).isEmpty, search.rejected == nil {
-                    // Automatic discovery found a Git that an open repository
-                    // cannot use. Its refusal, under the automatic marker "",
-                    // lets closing the repository retry automatic discovery.
-                    search.rejected = ""
-                    search.rejectionReason = incompatibility
-                }
-                state.search = search
-            }
+            noteRefusal(of: candidate.path, incompatibility: incompatibility, generation: generation)
         }
         advance(generation)
+    }
+
+    /// Notes that validation `generation` refused the candidate at `path`,
+    /// because of `incompatibility` when an open repository cannot use it.
+    /// A refusal noted before the validation times out still stands then, so
+    /// closing the repository retries the switch.
+    private func noteRefusal(of path: String, incompatibility: String?, generation: UInt) {
+        state.withLock { state in
+            guard var search = state.search, search.generation == generation else { return }
+            if search.preference.map(GitOutputFormatting.normalizedExecutableCandidate) == path {
+                search.rejected = path
+                search.rejectionReason = incompatibility
+                search.refusedCandidate = path
+            } else if let incompatibility, Self.refusalKey(search.preference).isEmpty,
+                      search.rejected == nil || search.refusedCandidate == path
+            {
+                // Automatic discovery found a Git that an open repository
+                // cannot use. Its refusal, under the automatic marker "",
+                // lets closing the repository retry automatic discovery.
+                search.rejected = ""
+                search.rejectionReason = incompatibility
+                search.refusedCandidate = path
+            }
+            state.search = search
+        }
     }
 
     /// Publishes a valid `selection`, or returns why it cannot replace the
@@ -537,7 +565,21 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
                 return nil
             }
             let timing = timing
-            let verdict = compatibility.check(selection) { deadline - timing.now() }
+            // A validation that a newer one replaced has no time left, so the
+            // check stops before its next repository rather than keep a probe
+            // worker from the newer validation. The first refusal is noted at
+            // once: validation can time out while the check goes on to name
+            // the other repositories.
+            let verdict = compatibility.check(selection, { [self] in
+                state.withLock { $0.search?.generation == generation } ? deadline - timing.now() : 0
+            }, { [self] refusal in
+                log("[GitDiscovery] An open repository refuses \(selection.path); noting it before the others are named")
+                noteRefusal(of: selection.path, incompatibility: refusal, generation: generation)
+            })
+            guard state.withLock({ $0.search?.generation == generation }) else {
+                log("[GitDiscovery] Validation generation \(generation) ended or was superseded while \(selection.path) was checked")
+                return nil
+            }
             if let problem = verdict.problem {
                 log("[GitDiscovery] \(selection.path) cannot operate on an open repository; keeping \(active.path)")
                 return problem

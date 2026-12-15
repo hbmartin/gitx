@@ -1199,6 +1199,83 @@ final class GitBinaryReliabilityTests: XCTestCase {
         XCTAssertNotEqual(discovery.path, "/older")
     }
 
+    /// A repository that refuses a switch can close while the check goes on
+    /// to name the others, and validation can run out of time before the
+    /// check returns. The refusal found first still stands, so the close
+    /// retries the switch.
+    func testARefusalFoundBeforeATimeoutIsRetriedWhenItsRepositoryCloses() {
+        let clock = Clock()
+        let checks = Mutex(0)
+        let owner = Mutex<GitBinaryDiscovery?>(nil)
+        let compatibility = GitSwitchCompatibility(reportingCheck: { _, _, refused in
+            guard checks.withLock({ $0 += 1; return $0 }) == 1 else { return (nil, 2) }
+            refused("Git 2.39.5 can’t operate on the open repository “widgets”: fatal: unknown repository extension found")
+            // “widgets” closes while slower repositories are checked, and
+            // validation runs out of time before the check returns.
+            owner.withLock { $0 }?.retryRefusedSwitch()
+            clock.advance(31)
+            return ("Git 2.39.5 can’t operate on the open repositories “widgets” and “gadgets”: fatal: unknown repository extension found", 1)
+        }, commit: { _, publish in
+            publish()
+            return true
+        })
+        let preference = Mutex<String?>("/old")
+        let discovery = GitBinaryDiscovery(preference: { preference.withLock { $0 } }, environment: [:],
+                                           output: { path, _ in ["/old": "git version 2.54.0", "/older": "git version 2.39.5"][path] },
+                                           locations: [], timing: clock.timing, compatibility: compatibility)
+        owner.withLock { $0 = discovery }
+        defer { owner.withLock { $0 = nil } }
+        XCTAssertTrue(discovery.accept("/old"))
+        preference.withLock { $0 = "/older" }
+
+        discovery.start()
+
+        let switched = expectation(for: NSPredicate { _, _ in discovery.path == "/older" }, evaluatedWith: nil)
+        wait(for: [switched], timeout: 5)
+        XCTAssertEqual(checks.withLock { $0 }, 2)
+    }
+
+    /// A validation that a newer one replaces while it checks the open
+    /// repositories stops before the next repository: its probes would only
+    /// keep the probe runner's workers from the newer validation.
+    func testASupersededSwitchStopsCheckingTheOpenRepositories() {
+        let directories = ["alpha", "beta", "gamma"].map { URL(fileURLWithPath: "/tmp/\($0)/.git", isDirectory: true) }
+        let probed = Mutex<[String]>([])
+        let preference = Mutex<String?>("/old")
+        let owner = Mutex<GitBinaryDiscovery?>(nil)
+        let compatibility = GitSwitchCompatibility(reportingCheck: { selection, remaining, refused in
+            let problem = RepositoryGitCompatibility.switchProblem(
+                for: selection, gitDirectories: directories, remaining: remaining, firstRefusal: refused
+            ) { path, gitDirectory, _ in
+                probed.withLock { $0.append("\(path) \(RepositoryGitCompatibility.displayName(for: gitDirectory))") }
+                if path == "/older", gitDirectory == directories[0] {
+                    // Settings changes while /older is checked.
+                    preference.withLock { $0 = "/newer" }
+                    owner.withLock { $0 }?.start()
+                }
+                return path == "/older" ? "fatal: unknown repository extension found" : nil
+            }
+            return (problem, 1)
+        }, commit: { _, publish in
+            publish()
+            return true
+        })
+        let discovery = GitBinaryDiscovery(preference: { preference.withLock { $0 } }, environment: [:],
+                                           output: { path, _ in
+                                               ["/old": "git version 2.54.0", "/older": "git version 2.39.5", "/newer": "git version 2.53.0"][path]
+                                           }, locations: [], compatibility: compatibility)
+        owner.withLock { $0 = discovery }
+        defer { owner.withLock { $0 = nil } }
+        XCTAssertTrue(discovery.accept("/old"))
+        preference.withLock { $0 = "/older" }
+
+        discovery.start()
+
+        let switched = expectation(for: NSPredicate { _, _ in discovery.path == "/newer" }, evaluatedWith: nil)
+        wait(for: [switched], timeout: 5)
+        XCTAssertEqual(probed.withLock { $0.filter { $0.hasPrefix("/older ") } }, ["/older alpha"])
+    }
+
     func testLiveProbeCancellationReapsItsOwnedProcess() throws {
         let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

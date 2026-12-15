@@ -289,8 +289,8 @@ final class RepositoryGitCompatibilityTests: XCTestCase {
         let paused = DispatchSemaphore(value: 0)
         let resume = DispatchSemaphore(value: 0)
         let checks = Mutex(0)
-        let compatibility = GitSwitchCompatibility(check: { selection, remaining in
-            let verdict = real.check(selection, remaining)
+        let compatibility = GitSwitchCompatibility(reportingCheck: { selection, remaining, refused in
+            let verdict = real.check(selection, remaining, refused)
             if checks.withLock({ $0 += 1; return $0 }) == pause {
                 paused.signal()
                 _ = resume.wait(timeout: .now() + 10)
@@ -321,6 +321,30 @@ final class RepositoryGitCompatibilityTests: XCTestCase {
 
         XCTAssertEqual(problem, "Half Dark ran out of time checking whether Git 2.39.5 can operate on the open repository “alpha”.")
         XCTAssertEqual(timeouts.withLock { $0 }.count, 2, "Nothing is probed without time left")
+    }
+
+    /// Once one repository refuses a switch, the rest are checked only to be
+    /// named, and only while more than a second is left, so that the refusal
+    /// reaches discovery before validation's deadline. The first refusal is
+    /// reported as soon as it is found.
+    func testASwitchStopsNamingRefusingRepositoriesWhenTimeRunsLow() {
+        let directories = ["alpha", "beta", "gamma"].map { URL(fileURLWithPath: "/tmp/\($0)/.git", isDirectory: true) }
+        let selection = GitBinarySelection(path: "/usr/local/bin/git", version: "2.39.5")
+        let timeouts = Mutex<[TimeInterval]>([])
+        let left = Mutex<[TimeInterval]>([30, 1.5, 0.8])
+        let refusals = Mutex<[String]>([])
+
+        let problem = RepositoryGitCompatibility.switchProblem(
+            for: selection, gitDirectories: directories, remaining: { left.withLock { $0.removeFirst() } },
+            firstRefusal: { refusal in refusals.withLock { $0.append(refusal) } }
+        ) { _, _, timeout in
+            timeouts.withLock { $0.append(timeout) }
+            return "fatal: unknown repository extension found: refstorage"
+        }
+
+        XCTAssertEqual(timeouts.withLock { $0 }, [10, 0.5])
+        XCTAssertEqual(problem, "Git 2.39.5 can’t operate on the open repositories “alpha” and “beta”: fatal: unknown repository extension found: refstorage")
+        XCTAssertEqual(refusals.withLock { $0 }, ["Git 2.39.5 can’t operate on the open repository “alpha”: fatal: unknown repository extension found: refstorage"])
     }
 
     /// Opening a document checks the Git selected in Settings the same way,
@@ -363,8 +387,8 @@ final class RepositoryGitCompatibilityTests: XCTestCase {
         let paused = DispatchSemaphore(value: 0)
         let resume = DispatchSemaphore(value: 0)
         let checks = Mutex(0)
-        let compatibility = GitSwitchCompatibility(check: { selection, remaining in
-            let verdict = real.check(selection, remaining)
+        let compatibility = GitSwitchCompatibility(reportingCheck: { selection, remaining, refused in
+            let verdict = real.check(selection, remaining, refused)
             if checks.withLock({ $0 += 1; return $0 }) == 1 {
                 paused.signal()
                 _ = resume.wait(timeout: .now() + 10)
@@ -404,7 +428,7 @@ final class RepositoryGitCompatibilityTests: XCTestCase {
         defer { RepositoryGitCompatibility.repositoryDidClose(repository) {} }
         let published = DispatchSemaphore(value: 0)
         let real = RepositoryGitCompatibility.switchCompatibility(probe: { _, _ in nil })
-        let compatibility = GitSwitchCompatibility(check: real.check, commit: { generation, publish in
+        let compatibility = GitSwitchCompatibility(reportingCheck: real.check, commit: { generation, publish in
             let committed = real.commit(generation, publish)
             published.signal()
             return committed
