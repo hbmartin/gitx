@@ -5,6 +5,21 @@ import Synchronization
 import XCTest
 
 final class GitBinaryReliabilityTests: XCTestCase {
+    /// Counts selection deliveries. Swift 6.2 rejects a local `Mutex` captured
+    /// by the `@MainActor` `selectionDidChange` closure as sending it into
+    /// another region; a shared reference is not sent.
+    private final class DeliveryCounter: Sendable {
+        private let count = Mutex(0)
+
+        var value: Int {
+            count.withLock { $0 }
+        }
+
+        func record() {
+            count.withLock { $0 += 1 }
+        }
+    }
+
     func testAvailabilityErrorSnapshotDoesNotStartDiscoveryAndPreservesASettledFailure() {
         let fixture = Fixture()
         let discovery = fixture.discovery()
@@ -1033,12 +1048,12 @@ final class GitBinaryReliabilityTests: XCTestCase {
             return .init(output: { output }, cancel: {})
         })
         let preference = Mutex<String?>("/old")
-        let deliveries = Mutex(0)
+        let deliveries = DeliveryCounter()
         let refused = expectation(description: "An open repository refuses the switch")
         let switched = expectation(description: "Closing the repository switches once the slots are free")
         let discovery = GitBinaryDiscovery(
             preference: { preference.withLock { $0 } }, environment: [:], locations: [], timing: clock.timing, runner: runner,
-            selectionDidChange: { _ in deliveries.withLock { $0 += 1 } },
+            selectionDidChange: { _ in deliveries.record() },
             compatibility: GitSwitchCompatibility(problem: { _ in blocked.withLock { $0 } ? "Git 2.39.5 can’t operate on the open repository “widgets”" : nil }),
             notify: { selection, rejected, reason in
                 if rejected == "/older", reason != nil {
@@ -1058,12 +1073,12 @@ final class GitBinaryReliabilityTests: XCTestCase {
             runner.run(path: "/occupied\(index)", arguments: [], timeout: 100) { _ in }
         }
         wait(for: [occupied], timeout: 3)
-        let before = deliveries.withLock { $0 }
+        let before = deliveries.value
 
         // A repository closes; the retry waits in the queue until it expires.
         discovery.retryRefusedSwitch()
         clock.advance(5)
-        let expired = expectation(for: NSPredicate { _, _ in deliveries.withLock { $0 } > before }, evaluatedWith: nil)
+        let expired = expectation(for: NSPredicate { _, _ in deliveries.value > before }, evaluatedWith: nil)
         wait(for: [expired], timeout: 3)
 
         XCTAssertEqual(discovery.refusedPreference, "/older", "The refusal stands")
@@ -1122,7 +1137,7 @@ final class GitBinaryReliabilityTests: XCTestCase {
         let checks = Mutex(0)
         let commits = Mutex(0)
         let budgets = Mutex<[TimeInterval]>([])
-        let deliveries = Mutex(0)
+        let deliveries = DeliveryCounter()
         let compatibility = GitSwitchCompatibility(check: { _, remaining in
             checks.withLock { $0 += 1 }
             budgets.withLock { $0.append(remaining()) }
@@ -1141,14 +1156,14 @@ final class GitBinaryReliabilityTests: XCTestCase {
         let discovery = GitBinaryDiscovery(preference: { preference.withLock { $0 } }, environment: [:],
                                            output: { path, _ in ["/old": "git version 2.54.0", "/older": "git version 2.39.5"][path] },
                                            locations: [], timing: clock.timing,
-                                           selectionDidChange: { _ in deliveries.withLock { $0 += 1 } },
+                                           selectionDidChange: { _ in deliveries.record() },
                                            compatibility: compatibility)
         XCTAssertTrue(discovery.accept("/old"))
         preference.withLock { $0 = "/older" }
 
         discovery.start()
 
-        let settled = expectation(for: NSPredicate { _, _ in deliveries.withLock { $0 } >= 2 }, evaluatedWith: nil)
+        let settled = expectation(for: NSPredicate { _, _ in deliveries.value >= 2 }, evaluatedWith: nil)
         wait(for: [settled], timeout: 5)
         XCTAssertEqual(checks.withLock { $0 }, 1)
         XCTAssertEqual(commits.withLock { $0 }, 0, "A validation past its deadline publishes no switch")
