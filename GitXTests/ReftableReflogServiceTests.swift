@@ -297,6 +297,34 @@ final class ReftableReflogServiceTests: XCTestCase {
         }
     }
 
+    /// With every reflog unreadable, an ORIG_HEAD that already named the
+    /// previewed commit cannot show that this reset replaced it, so the reset
+    /// is reported unverified, with the backup kept.
+    func testAStaleOrigHeadDoesNotVerifyAResetWhileReflogsAreUnreadable() throws {
+        let fixture = try makeFixture()
+        defer { fixture.remove() }
+        try fixture.git(["commit", "--allow-empty", "-m", "second"])
+        try fixture.git(["config", "core.logAllRefUpdates", "false"])
+        let linkedURL = fixture.url.appendingPathComponent("linked")
+        try fixture.git(["worktree", "add", "--detach", linkedURL.path])
+        let target = try fixture.git(["-C", linkedURL.path, "rev-parse", "HEAD"])
+        try fixture.git(["-C", linkedURL.path, "commit", "--allow-empty", "-m", "linked-only"])
+        let previous = try fixture.git(["-C", linkedURL.path, "rev-parse", "HEAD"])
+        try fixture.git(["-C", linkedURL.path, "update-ref", "ORIG_HEAD", previous])
+        try damageFirstLogBlock(of: fixture)
+        XCTAssertThrowsError(try fixture.git(["-C", linkedURL.path, "reflog", "list"]), "The damaged log hides every reflog")
+        let linked = try RepositoryReflogService(repository: GitXTestGitRepository(url: linkedURL))
+
+        XCTAssertThrowsError(try linked.reset(confirmed: linked.preview(target: target, mode: .soft), discardConfirmed: false)) { error in
+            guard case let RepositoryReflogError.resetFailed(backup, reason) = error else {
+                return XCTFail("Expected an unverified reset, got \(error)")
+            }
+            XCTAssertTrue(reason.contains("already named \(previous) before the reset"), reason)
+            XCTAssertEqual(try? fixture.git(["rev-parse", backup]), previous)
+        }
+        XCTAssertEqual(try fixture.git(["-C", linkedURL.path, "rev-parse", "HEAD"]), target)
+    }
+
     /// Packs the common stack into one table and damages its first log block.
     private func damageFirstLogBlock(of fixture: ReflogGitFixture) throws {
         try fixture.git(["pack-refs", "--all"])

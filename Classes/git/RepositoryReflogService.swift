@@ -202,18 +202,19 @@ final nonisolated class RepositoryReflogService: @unchecked Sendable {
     ///
     /// Git lists no reftable reflogs while any log in the stack is unreadable,
     /// so it cannot tell a reference without a reflog from one whose own log
-    /// is damaged. A page reports that as unreadable. With
-    /// `undeterminedIsAbsent`, evidence that is only corroborating counts it
+    /// is damaged. A page reports that as unreadable. Evidence that is only
+    /// corroborating passes `ifUndetermined`, which hears of it, and counts it
     /// as no reflog instead.
-    private func reflogEvidencePath(for reference: String, undeterminedIsAbsent: Bool = false) throws -> String? {
+    private func reflogEvidencePath(for reference: String, ifUndetermined: (() -> Void)? = nil) throws -> String? {
         guard try usesReftable() else {
             return try text(["rev-parse", "--path-format=absolute", "--git-path", "logs/" + reference])
         }
         guard try succeeds(["reflog", "exists", reference]) else {
             do {
                 try confirmReftableReflogAbsent(reference)
-            } catch RepositoryReflogError.unavailable where undeterminedIsAbsent {
+            } catch RepositoryReflogError.unavailable where ifUndetermined != nil {
                 Self.logger.notice("Reftable reflogs unlisted; no reflog evidence reference=\(reference == "HEAD" ? "HEAD" : "branch", privacy: .public)")
+                ifUndetermined?()
                 return nil
             }
             Self.logger.debug("Reftable reflog absent reference=\(reference == "HEAD" ? "HEAD" : "branch", privacy: .public)")
@@ -587,10 +588,14 @@ final nonisolated class RepositoryReflogService: @unchecked Sendable {
     }
 
     /// The commit HEAD's reflog names before the reset, or nil when HEAD keeps
-    /// no reflog, or Git cannot tell whether it keeps one. ORIG_HEAD then
-    /// verifies the reset alone.
-    private func headPredecessorEvidence() throws -> String? {
-        guard let path = try reflogEvidencePath(for: "HEAD", undeterminedIsAbsent: true), let before = try fingerprintIfPresent(path) else {
+    /// no reflog, or Git cannot tell whether it keeps one, which sets
+    /// `undetermined`. ORIG_HEAD then verifies the reset alone.
+    private func headPredecessorEvidence(undetermined: inout Bool) throws -> String? {
+        var unlisted = false
+        guard let path = try reflogEvidencePath(for: "HEAD", ifUndetermined: { unlisted = true }),
+              let before = try fingerprintIfPresent(path)
+        else {
+            undetermined = unlisted
             return nil
         }
         // Git can recover the old value from a single retained reflog record.
@@ -619,6 +624,8 @@ final nonisolated class RepositoryReflogService: @unchecked Sendable {
             do {
                 try checkCancellation()
                 guard try self.preview(target: preview.target, mode: preview.mode) == preview else { throw RepositoryReflogError.changed }
+                // A value ORIG_HEAD already held cannot show that this reset wrote it.
+                let originalBefore = try? originalHeadEvidence()
                 _ = try data(["reset", "--" + preview.mode.rawValue, "--no-recurse-submodules", preview.target], execution: .mutation)
                 observedHead = try text(["rev-parse", "--verify", "HEAD"])
                 guard observedHead == preview.target else { throw RepositoryReflogError.changed }
@@ -627,8 +634,11 @@ final nonisolated class RepositoryReflogService: @unchecked Sendable {
                     throw RepositoryReflogError.unavailable("The checkout changed from \(preview.branch) to \(branch) during reset. The backup preserves the preview commit \(preview.previousHead) only; inspect the checkout before continuing.")
                 }
                 original = try originalHeadEvidence()
-                predecessor = try headPredecessorEvidence()
-                if let reason = RepositoryResetOutcomePolicy.problem(expected: preview.previousHead, original: original, predecessor: predecessor) {
+                var undetermined = false
+                predecessor = try headPredecessorEvidence(undetermined: &undetermined)
+                if let reason = RepositoryResetOutcomePolicy.problem(expected: preview.previousHead, original: original, predecessor: predecessor,
+                                                                     originalBefore: originalBefore, predecessorUndetermined: undetermined)
+                {
                     throw RepositoryReflogError.unavailable(reason)
                 }
             } catch {
@@ -644,7 +654,20 @@ final nonisolated class RepositoryReflogService: @unchecked Sendable {
 
 /// Post-reset evidence detects concurrent movement; it cannot prevent external writers.
 nonisolated enum RepositoryResetOutcomePolicy {
-    static func problem(expected: String, original: String?, predecessor: String?) -> String? {
+    /// Why the reset that was to replace `expected` is unverified or was
+    /// overtaken, or nil. `original` is ORIG_HEAD after the reset and
+    /// `originalBefore` before it; `predecessor` is what HEAD's reflog names,
+    /// and `predecessorUndetermined` says Git could not tell whether HEAD
+    /// keeps a reflog. Git reports only HEAD's write, so an ORIG_HEAD write
+    /// that failed leaves the value it held: with no reflog to doubt, that
+    /// value still verifies the reset, as it always has, but not when Git
+    /// cannot read the reflogs at all.
+    static func problem(expected: String, original: String?, predecessor: String?,
+                        originalBefore: String? = nil, predecessorUndetermined: Bool = false) -> String?
+    {
+        if predecessorUndetermined, predecessor == nil, let original, original == originalBefore {
+            return "Reset outcome is unverified: ORIG_HEAD already named \(original) before the reset, and Git could not read the reflogs to show that this reset replaced \(expected). The backup preserves the validated commit. Inspect the repository before continuing."
+        }
         let observations = [original, predecessor].compactMap { $0 }.filter(ReflogParser.isObjectID)
         guard !observations.isEmpty else {
             return "Reset outcome is unverified: expected to replace \(expected), but neither ORIG_HEAD nor the HEAD reflog provides a valid predecessor. Inspect the repository before continuing."

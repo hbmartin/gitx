@@ -350,6 +350,27 @@ final class ReflogServiceTests: XCTestCase {
         XCTAssertNotNil(RepositoryResetOutcomePolicy.problem(expected: expected, original: other, predecessor: nil))
     }
 
+    /// When Git cannot tell whether HEAD keeps a reflog, ORIG_HEAD alone
+    /// verifies a reset, but not with a value it already held before the
+    /// reset: Git reports only HEAD's write, so an ORIG_HEAD write that failed
+    /// would leave that value in place.
+    func testAnOrigHeadThatAlreadyHeldThePreviewedCommitDoesNotAloneVerifyAReset() {
+        let expected = String(repeating: "a", count: 40)
+        let other = String(repeating: "b", count: 40)
+
+        let stale = RepositoryResetOutcomePolicy.problem(expected: expected, original: expected, predecessor: nil,
+                                                         originalBefore: expected, predecessorUndetermined: true)
+
+        XCTAssertTrue(stale?.contains("already named \(expected) before the reset") == true, stale ?? "verified")
+        XCTAssertNil(RepositoryResetOutcomePolicy.problem(expected: expected, original: expected, predecessor: nil,
+                                                          originalBefore: other, predecessorUndetermined: true))
+        XCTAssertNil(RepositoryResetOutcomePolicy.problem(expected: expected, original: expected, predecessor: nil,
+                                                          originalBefore: nil, predecessorUndetermined: true))
+        XCTAssertNil(RepositoryResetOutcomePolicy.problem(expected: expected, original: expected, predecessor: nil,
+                                                          originalBefore: expected, predecessorUndetermined: false),
+                     "A HEAD without a reflog leaves ORIG_HEAD to verify the reset, as it always has")
+    }
+
     func testResetWithoutReflogsUsesTheActualOrigHeadEvidence() throws {
         let fixture = try ReflogGitFixture()
         defer { fixture.remove() }
