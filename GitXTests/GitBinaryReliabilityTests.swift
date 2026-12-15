@@ -1268,7 +1268,7 @@ final class GitBinaryReliabilityTests: XCTestCase {
                     preference.withLock { $0 = "/newer" }
                     owner.withLock { $0 }?.start()
                 }
-                return path == "/older" ? "fatal: unknown repository extension found" : nil
+                return .init(problem: path == "/older" ? "fatal: unknown repository extension found" : nil)
             }
             return (problem, 1)
         }, commit: { _, publish in
