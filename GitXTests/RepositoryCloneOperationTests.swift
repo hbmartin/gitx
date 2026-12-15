@@ -86,6 +86,27 @@ final class RepositoryCloneOperationTests: XCTestCase {
         ])
     }
 
+    /// A remote can end its lines with CRLF. That ends a line as LF does,
+    /// even when a chunk ends between the two, while a carriage return alone
+    /// still only rewrites a progress line.
+    func testLinesEndedWithCRLFAreKeptForTheFailure() {
+        var parser = GitCloneProgressParser()
+
+        let updates = parser.consume(Data("Receiving objects:  50% (1/2)\rremote: fatal: no such repository\r\nschwerwiegend: Ende\r\n".utf8))
+
+        XCTAssertEqual(updates.first, GitCloneProgress(text: "Receiving objects:  50% (1/2)", fraction: 0.5))
+        XCTAssertEqual(parser.diagnostics, ["remote: fatal: no such repository", "schwerwiegend: Ende"])
+
+        var split = GitCloneProgressParser()
+        _ = split.consume(Data("remote: fatal: no such repository\r".utf8))
+        _ = split.consume(Data("\nfatal: Could not read from remote repository.\r".utf8))
+        _ = split.consume(Data("\n".utf8))
+        _ = split.consume(Data("Receiving objects:  50% (1/2)\r".utf8))
+        _ = split.consume(Data("Receiving objects: 100% (2/2)\r".utf8))
+
+        XCTAssertEqual(split.diagnostics, ["remote: fatal: no such repository", "fatal: Could not read from remote repository."])
+    }
+
     func testOnlyTheLastFewDiagnosticsAreKept() {
         var parser = GitCloneProgressParser()
 

@@ -189,7 +189,9 @@ void handleInit(NSURL *repositoryURL)
 void handleClone(NSURL *repositoryURL, NSMutableArray *arguments)
 {
 	if ([arguments count]) {
-		NSString *repository = [arguments objectAtIndex:0];
+		// GitX reads a relative source against the home folder; the user
+		// typed it in this shell's folder.
+		NSString *repository = GitXCommandLineCloneSource([arguments objectAtIndex:0], [[NSFileManager defaultManager] currentDirectoryPath]);
 
 		if ([arguments count] > 1) {
 			NSURL *url = [NSURL fileURLWithPath:[arguments objectAtIndex:1]];

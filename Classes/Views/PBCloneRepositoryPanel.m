@@ -13,12 +13,18 @@
 #import "GitX-Swift.h"
 
 
+@interface PBCloneRepositoryPanel () <NSWindowDelegate>
+@end
+
 @implementation PBCloneRepositoryPanel {
 	NSOpenPanel *browseRepositoryPanel;
 	NSOpenPanel *browseDestinationPanel;
 
 	NSString *path;
 	BOOL isBare;
+	/// The clone waiting for Git discovery, if any. Closing the panel drops
+	/// it, so a clone cancelled while it waited never starts.
+	NSUUID *waitingClone;
 }
 
 
@@ -26,6 +32,7 @@
 @synthesize destinationPath;
 @synthesize errorMessage;
 @synthesize repositoryAccessoryView;
+@synthesize cloneButton;
 
 @synthesize isBare;
 @synthesize gitDiscovery = _gitDiscovery;
@@ -48,10 +55,16 @@
 
 + (void)beginCloneRepository:(NSString *)repository toURL:(NSURL *)targetURL isBare:(BOOL)bare
 {
+	[self beginCloneRepository:repository toURL:targetURL isBare:bare gitDiscovery:PBGitBinaryDiscovery.shared];
+}
+
++ (void)beginCloneRepository:(NSString *)repository toURL:(NSURL *)targetURL isBare:(BOOL)bare gitDiscovery:(PBGitBinaryDiscovery *)gitDiscovery
+{
 	if (!repository || [repository isEqualToString:@""] || !targetURL || [[targetURL path] isEqualToString:@""])
 		return;
 
 	PBCloneRepositoryPanel *clonePanel = [PBCloneRepositoryPanel panel];
+	clonePanel.gitDiscovery = gitDiscovery;
 	[clonePanel showWindow:self];
 
 	[clonePanel.repositoryURL setStringValue:repository];
@@ -64,7 +77,7 @@
 
 - (void)awakeFromNib
 {
-	[self window];
+	[[self window] setDelegate:self];
 	[self.errorMessage setStringValue:@""];
 	path = [PBGitDefaults recentCloneDestination];
 	if (path)
@@ -111,6 +124,10 @@
 
 - (IBAction)clone:(id)sender
 {
+	if (waitingClone) {
+		NSLog(@"[Clone] A clone already waits for Git discovery; ignoring another request");
+		return;
+	}
 	[self.errorMessage setStringValue:@""];
 
 	NSString *url = [self.repositoryURL stringValue];
@@ -130,22 +147,43 @@
 	PBGitBinaryDiscovery *discovery = self.gitDiscovery;
 	if (!discovery.path)
 		NSLog(@"[Clone] Waiting for Git discovery before cloning into %@", destination);
-	__weak PBCloneRepositoryPanel *weakSelf = self;
+	NSUUID *request = [NSUUID UUID];
+	[self updateWaitingClone:request];
 	// Right after launch, Git discovery may still be running; the clone waits
-	// for it rather than failing for want of a Git.
+	// for it rather than failing for want of a Git. The callback keeps the
+	// panel alive, since nothing else owns a scripted clone's panel, and
+	// starts the clone only if it still waits.
 	[PBRepositoryCloneOperation resolveGitWithDiscovery:discovery
 											 completion:^(NSString *_Nullable gitPath, NSError *_Nullable error) {
-												 PBCloneRepositoryPanel *panel = weakSelf;
-												 if (!panel)
+												 if (self->waitingClone != request) {
+													 NSLog(@"[Clone] Dropping the clone into %@: the panel closed while it waited for Git discovery", destination);
 													 return;
+												 }
+												 [self updateWaitingClone:nil];
 												 if (!gitPath) {
 													 NSLog(@"[Clone] No Git to clone into %@ with: %@", destination, error.localizedDescription);
 													 NSError *reason = error ?: [NSError errorWithDomain:@"PBGitBinaryErrorDomain" code:1 userInfo:@{NSLocalizedDescriptionKey : NSLocalizedString(@"No usable Git executable was found.", @"Clone failure when Git discovery found no Git")}];
-													 [panel showErrorSheet:reason];
+													 [self showErrorSheet:reason];
 													 return;
 												 }
-												 [panel cloneFrom:url into:destination bare:bare gitPath:gitPath];
+												 [self cloneFrom:url into:destination bare:bare gitPath:gitPath];
 											 }];
+}
+
+/// Records the clone waiting for Git discovery. Clone stays off while one
+/// waits, so a second click cannot queue another into the same folder.
+- (void)updateWaitingClone:(nullable NSUUID *)request
+{
+	waitingClone = request;
+	[self.cloneButton setEnabled:request == nil];
+}
+
+- (void)windowWillClose:(NSNotification *)notification
+{
+	if (!waitingClone)
+		return;
+	NSLog(@"[Clone] The panel closed while its clone waited for Git discovery; the clone won't start");
+	[self updateWaitingClone:nil];
 }
 
 - (void)cloneFrom:(NSString *)url into:(NSString *)destination bare:(BOOL)bare gitPath:(NSString *)gitPath

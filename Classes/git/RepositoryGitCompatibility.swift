@@ -34,6 +34,10 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
     private static let registry = Mutex(Registry())
     /// The longest one repository's probe may run.
     static let probeTimeout: TimeInterval = 10
+    /// Once one repository refuses a switch, the others are checked only to
+    /// be named, and only while more than this is left, so that the refusal
+    /// reaches Git discovery before validation's deadline.
+    static let namingReserve: TimeInterval = 1
     /// How many times an open probes again because the selected Git changed
     /// while it was probing, before it gives up.
     static let openAttempts = 3
@@ -138,7 +142,7 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
                     continue
                 }
                 logger.error(
-                    "Selected Git cannot operate on the repository version=\(selection.version, privacy: .public) problem=\(problem, privacy: .public)"
+                    "Selected Git cannot operate on the repository version=\(selection.version, privacy: .public) problem=\(problem, privacy: .private)"
                 )
                 return openError(url: url, selection: selection, problem: problem)
             }
@@ -203,18 +207,24 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
     /// `remaining` reports: each probe gets what is left, up to
     /// `probeTimeout`. A repository left unchecked when time runs out
     /// refuses the switch, which must not go through unchecked.
+    /// `firstRefusal` hears the refusal of the first repository that holds
+    /// the switch back as soon as it is found; the others are then checked
+    /// only to be named, while more than `namingReserve` is left.
     static func switchProblem(for selection: GitBinarySelection, gitDirectories: [URL], remaining: () -> TimeInterval,
-                              probe: BudgetedProbe) -> String?
+                              firstRefusal: (String) -> Void = { _ in }, probe: BudgetedProbe) -> String?
     {
         var blockers: [(name: String, problem: String)] = []
         for gitDirectory in gitDirectories {
-            let budget = min(probeTimeout, remaining())
+            let budget = min(probeTimeout, remaining() - (blockers.isEmpty ? 0 : namingReserve))
             guard budget > 0 else {
-                logger.error(
-                    "Ran out of time checking the open repositories version=\(selection.version, privacy: .public) blockers=\(blockers.count, privacy: .public)"
-                )
                 // Those found already refuse the switch.
-                guard blockers.isEmpty else { break }
+                guard blockers.isEmpty else {
+                    logger.notice(
+                        "Stopped naming the open repositories that refuse a switch; little time is left version=\(selection.version, privacy: .public) named=\(blockers.count, privacy: .public)"
+                    )
+                    break
+                }
+                logger.error("Ran out of time checking the open repositories version=\(selection.version, privacy: .public)")
                 return String(
                     format: NSLocalizedString(
                         "Half Dark ran out of time checking whether Git %@ can operate on the open repository “%@”.",
@@ -225,11 +235,21 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
             }
             guard let problem = probe(selection.path, gitDirectory, budget) else { continue }
             logger.error(
-                "Refusing a Git that cannot operate on an open repository version=\(selection.version, privacy: .public) problem=\(problem, privacy: .public)"
+                "Refusing a Git that cannot operate on an open repository version=\(selection.version, privacy: .public) blockers=\(blockers.count + 1, privacy: .public) problem=\(problem, privacy: .private)"
             )
             blockers.append((displayName(for: gitDirectory), problem))
+            if blockers.count == 1 {
+                firstRefusal(refusal(of: selection, by: blockers))
+            }
         }
-        guard let first = blockers.first else { return nil }
+        guard !blockers.isEmpty else { return nil }
+        return refusal(of: selection, by: blockers)
+    }
+
+    /// Why the repositories `blockers` refuse `selection`: their names, with
+    /// the first one's problem.
+    private static func refusal(of selection: GitBinarySelection, by blockers: [(name: String, problem: String)]) -> String {
+        let first = blockers[0]
         guard blockers.count > 1 else {
             return String(
                 format: NSLocalizedString(
@@ -272,11 +292,12 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
     /// `switchCompatibility(probe:)` whose probes get the time validation has left.
     static func switchCompatibility(budgetedProbe probe: @escaping BudgetedProbe) -> GitSwitchCompatibility {
         GitSwitchCompatibility(
-            check: { selection, remaining in
+            reportingCheck: { selection, remaining, refused in
                 let (generation, gitDirectories) = registry.withLock { registry in
                     (registry.generation, registry.open.keys.sorted().map { URL(fileURLWithPath: $0, isDirectory: true) })
                 }
-                return (switchProblem(for: selection, gitDirectories: gitDirectories, remaining: remaining, probe: probe), generation)
+                return (switchProblem(for: selection, gitDirectories: gitDirectories, remaining: remaining, firstRefusal: refused, probe: probe),
+                        generation)
             },
             commit: { generation, publish in
                 registry.withLock { registry in

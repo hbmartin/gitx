@@ -7,6 +7,7 @@
     <objects>
         <customObject id="-2" userLabel="File's Owner" customClass="PBCloneRepositoryPanel">
             <connections>
+                <outlet property="cloneButton" destination="5" id="44"/>
                 <outlet property="destinationPath" destination="15" id="29"/>
                 <outlet property="errorMessage" destination="7" id="38"/>
                 <outlet property="repositoryAccessoryView" destination="21" id="31"/>
