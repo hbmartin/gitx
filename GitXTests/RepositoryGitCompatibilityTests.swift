@@ -310,7 +310,7 @@ final class RepositoryGitCompatibilityTests: XCTestCase {
         let left = Mutex<[TimeInterval]>([30, 4])
         let probe: RepositoryGitCompatibility.BudgetedProbe = { _, _, timeout in
             timeouts.withLock { $0.append(timeout) }
-            return nil
+            return .compatible
         }
 
         XCTAssertNil(RepositoryGitCompatibility.switchProblem(for: selection, gitDirectories: directories,
@@ -339,12 +339,57 @@ final class RepositoryGitCompatibilityTests: XCTestCase {
             firstRefusal: { refusal in refusals.withLock { $0.append(refusal) } }
         ) { _, _, timeout in
             timeouts.withLock { $0.append(timeout) }
-            return "fatal: unknown repository extension found: refstorage"
+            return .refused("fatal: unknown repository extension found: refstorage")
         }
 
         XCTAssertEqual(timeouts.withLock { $0 }, [10, 0.5])
         XCTAssertEqual(problem, "Git 2.39.5 can’t operate on the open repositories “alpha” and “beta”: fatal: unknown repository extension found: refstorage")
         XCTAssertEqual(refusals.withLock { $0 }, ["Git 2.39.5 can’t operate on the open repository “alpha”: fatal: unknown repository extension found: refstorage"])
+    }
+
+    /// A probe that runs out of time says nothing about its repository. Once
+    /// another repository has refused the switch, one whose shortened probe
+    /// timed out is left out of the warning, and naming stops, rather than
+    /// blaming it with the first repository's error. Before any refusal, a
+    /// timeout still refuses: the switch must not go through unchecked.
+    func testATimedOutProbeNeverNamesItsRepositoryAsRefusing() {
+        let directories = ["alpha", "beta", "gamma"].map { URL(fileURLWithPath: "/tmp/\($0)/.git", isDirectory: true) }
+        let selection = GitBinarySelection(path: "/usr/local/bin/git", version: "2.39.5")
+        let left = Mutex<[TimeInterval]>([30, 1.5, 30])
+        let probed = Mutex<[String]>([])
+
+        let problem = RepositoryGitCompatibility.switchProblem(
+            for: selection, gitDirectories: directories, remaining: { left.withLock { $0.removeFirst() } }
+        ) { _, gitDirectory, _ in
+            probed.withLock { $0.append(RepositoryGitCompatibility.displayName(for: gitDirectory)) }
+            return gitDirectory == directories[0] ? .refused("fatal: unknown repository extension found: refstorage") : .timedOut
+        }
+
+        XCTAssertEqual(problem, "Git 2.39.5 can’t operate on the open repository “alpha”: fatal: unknown repository extension found: refstorage")
+        XCTAssertEqual(probed.withLock { $0 }, ["alpha", "beta"], "Naming stops at the first inconclusive probe")
+
+        let unchecked = RepositoryGitCompatibility.switchProblem(for: selection, gitDirectories: directories, remaining: { 30 }) { _, _, _ in
+            .timedOut
+        }
+        XCTAssertEqual(unchecked, "Half Dark ran out of time checking whether Git 2.39.5 can operate on the open repository “alpha”.")
+    }
+
+    /// The probe of a real Git reports a timeout apart from a refusal.
+    func testTheSwitchProbeTellsATimeoutFromARefusal() throws {
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXSlowGit-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let slowGit = directory.appendingPathComponent("git")
+        try Data("#!/bin/sh\nexec /bin/sleep 10\n".utf8).write(to: slowGit)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: slowGit.path)
+        let olderGit = try makeOlderGit()
+        defer { try? FileManager.default.removeItem(at: olderGit.deletingLastPathComponent()) }
+
+        XCTAssertEqual(RepositoryGitCompatibility.switchProbe(gitPath: slowGit.path, gitDirectory: directory, timeout: 0.3), .timedOut)
+        guard case let .refused(problem) = RepositoryGitCompatibility.switchProbe(gitPath: olderGit.path, gitDirectory: directory, timeout: 5) else {
+            return XCTFail("A Git that fails refuses the switch")
+        }
+        XCTAssertTrue(problem.contains("unknown repository extension"), problem)
     }
 
     /// Opening a document checks the Git selected in Settings the same way,

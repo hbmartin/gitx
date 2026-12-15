@@ -625,7 +625,13 @@ final nonisolated class RepositoryReflogService: @unchecked Sendable {
                 try checkCancellation()
                 guard try self.preview(target: preview.target, mode: preview.mode) == preview else { throw RepositoryReflogError.changed }
                 // A value ORIG_HEAD already held cannot show that this reset wrote it.
-                let originalBefore = try? originalHeadEvidence()
+                let originalBefore: ResetOriginalHeadBefore
+                do {
+                    originalBefore = try originalHeadEvidence().map { .observed($0) } ?? .absent
+                } catch {
+                    Self.logger.notice("ORIG_HEAD was unreadable before the reset diagnostic=\(error.localizedDescription, privacy: .private)")
+                    originalBefore = .unreadable
+                }
                 _ = try data(["reset", "--" + preview.mode.rawValue, "--no-recurse-submodules", preview.target], execution: .mutation)
                 observedHead = try text(["rev-parse", "--verify", "HEAD"])
                 guard observedHead == preview.target else { throw RepositoryReflogError.changed }
@@ -652,6 +658,14 @@ final nonisolated class RepositoryReflogService: @unchecked Sendable {
     }
 }
 
+/// What ORIG_HEAD held just before a reset.
+nonisolated enum ResetOriginalHeadBefore: Equatable, Sendable {
+    case observed(String)
+    case absent
+    /// Git could not read it, so it may have held any commit.
+    case unreadable
+}
+
 /// Post-reset evidence detects concurrent movement; it cannot prevent external writers.
 nonisolated enum RepositoryResetOutcomePolicy {
     /// Why the reset that was to replace `expected` is unverified or was
@@ -663,10 +677,18 @@ nonisolated enum RepositoryResetOutcomePolicy {
     /// value still verifies the reset, as it always has, but not when Git
     /// cannot read the reflogs at all.
     static func problem(expected: String, original: String?, predecessor: String?,
-                        originalBefore: String? = nil, predecessorUndetermined: Bool = false) -> String?
+                        originalBefore: ResetOriginalHeadBefore = .absent, predecessorUndetermined: Bool = false) -> String?
     {
-        if predecessorUndetermined, predecessor == nil, let original, original == originalBefore {
-            return "Reset outcome is unverified: ORIG_HEAD already named \(original) before the reset, and Git could not read the reflogs to show that this reset replaced \(expected). The backup preserves the validated commit. Inspect the repository before continuing."
+        if predecessorUndetermined, predecessor == nil, let original {
+            switch originalBefore {
+            case .observed(original):
+                return "Reset outcome is unverified: ORIG_HEAD already named \(original) before the reset, and Git could not read the reflogs to show that this reset replaced \(expected). The backup preserves the validated commit. Inspect the repository before continuing."
+            case .unreadable:
+                // It may have named the previewed commit already.
+                return "Reset outcome is unverified: Git could not read ORIG_HEAD before the reset or the reflogs after it, so nothing shows that this reset replaced \(expected). The backup preserves the validated commit. Inspect the repository before continuing."
+            case .observed, .absent:
+                break
+            }
         }
         let observations = [original, predecessor].compactMap { $0 }.filter(ReflogParser.isObjectID)
         guard !observations.isEmpty else {

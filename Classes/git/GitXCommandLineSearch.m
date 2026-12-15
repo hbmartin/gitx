@@ -48,6 +48,10 @@ NSUInteger GitXCommandLineRepositoryScanLimit(NSArray<NSString *> *arguments)
 	BOOL inDiffMode = NO;
 	for (NSUInteger index = 0; index < arguments.count; index++) {
 		NSString *argument = arguments[index];
+		// The arguments after --clone are the clone's source and destination,
+		// which may be existing folders but are not the repository to open.
+		if ([argument isEqualToString:@"--clone"])
+			return index;
 		if ([argument isEqualToString:@"--"] ||
 			(!inDiffMode && ([argument hasPrefix:GitXSavedSearch] || GitXCommandLineSearchModeForArgument(argument) != 0)))
 			return index;
@@ -125,14 +129,30 @@ NSString *GitXCommandLineLiteralPathQuery(NSArray<NSString *> *paths)
 	return GitXJoinSearchOperands(paths, PBHistorySearchModePath);
 }
 
-NSString *GitXCommandLineCloneSource(NSString *source, NSString *directory)
+// Git's url_is_local_not_ssh: no "://", and no colon before the first slash.
+static BOOL GitXCommandLineCloneSourceIsLocalPath(NSString *source)
 {
-	if (source.length == 0 || [source hasPrefix:@"/"] || [source hasPrefix:@"~"] || [source containsString:@"://"])
-		return source;
-	// Git's url_is_local_not_ssh: a colon before any slash makes an scp-style address.
+	if ([source containsString:@"://"])
+		return NO;
 	NSRange colon = [source rangeOfString:@":"];
 	NSRange slash = [source rangeOfString:@"/"];
-	if (colon.location != NSNotFound && (slash.location == NSNotFound || slash.location > colon.location))
-		return source;
-	return [directory stringByAppendingPathComponent:source];
+	return colon.location == NSNotFound || (slash.location != NSNotFound && slash.location < colon.location);
+}
+
+NSString *GitXCommandLineCloneSource(NSString *source, NSString *directory)
+{
+	// An existing file or folder keeps its exact name, as GitX keeps it, so a
+	// folder whose name ends in a space is cloned rather than a sibling without it.
+	if (source.length > 0) {
+		BOOL anchored = [source hasPrefix:@"/"] || [source hasPrefix:@"~"];
+		NSString *exact = anchored ? source : [directory stringByAppendingPathComponent:source];
+		if ([NSFileManager.defaultManager fileExistsAtPath:exact.stringByExpandingTildeInPath])
+			return exact;
+	}
+	// Anything else loses surrounding whitespace before it is classified, so a
+	// quoted absolute, "~" or address source is not taken for a relative path.
+	NSString *trimmed = [source stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+	if (trimmed.length == 0 || [trimmed hasPrefix:@"/"] || [trimmed hasPrefix:@"~"] || !GitXCommandLineCloneSourceIsLocalPath(trimmed))
+		return trimmed;
+	return [directory stringByAppendingPathComponent:trimmed];
 }

@@ -6,7 +6,8 @@ import GitXCore
 import OSLog // swiftlint:disable:this unused_import -- Logger and privacy interpolation require OSLog.
 import UniformTypeIdentifiers
 
-/// View ▸ Flow Review: presentation, slice, noise, grouping, walkthrough, copy and export commands for the Flow tab.
+/// View ▸ Flow Review: presentation, slice, noise, grouping, overlays, walkthrough, zoom, coverage, uncommitted
+/// scope, copy and export commands for the Flow tab.
 ///
 /// Every menu item sends `performHistoryFlowCommand:` with its `HistoryFlowCommand` tag. The History controller
 /// routes the action here while another History control is focused, and `HistoryFlowCommandPolicy` decides
@@ -24,20 +25,28 @@ extension FlowDeltaAdapterView: NSMenuItemValidation {
 
     /// What the Flow tab shows, as far as the Flow Review menu cares.
     var commandContext: HistoryFlowCommandContext {
-        guard let report = displayedReport, window != nil, !isHiddenOrHasHiddenAncestor else { return .unavailable }
+        guard window != nil, !isHiddenOrHasHiddenAncestor else { return .unavailable }
+        var context = HistoryFlowCommandContext.unavailable
+        if reviewsUncommittedChanges {
+            context.uncommittedScope = ApplicationSettings.historyFlowReviewPreferences.uncommittedScope
+        }
+        guard let report = displayedReport else { return context }
         let state = reviewView.state
-        return HistoryFlowCommandContext(
-            hasReport: true,
-            hasFunction: state.selectedFunctionName != nil,
-            hasSelectedNode: state.selectedNodeStableID != nil,
-            presentation: Self.presentation(state.presentation),
-            slice: state.slice.map(Self.slice),
-            noise: HistoryFlowNoiseLevel(rawValue: state.noise.rawValue) ?? .showAll,
-            groupsByConcern: state.groupsByConcern,
-            canStartWalkthrough: !report.functionDeltas.isEmpty,
-            walkthroughStep: state.walkthroughStep,
-            walkthroughStepCount: reviewView.activeWalkthroughSteps.count
-        )
+        context.hasReport = true
+        context.hasFunction = state.selectedFunctionName != nil
+        context.hasSelectedNode = state.selectedNodeStableID != nil
+        context.presentation = Self.presentation(state.presentation)
+        context.slice = state.slice.map(Self.slice)
+        context.noise = HistoryFlowNoiseLevel(rawValue: state.noise.rawValue) ?? .showAll
+        context.groupsByConcern = state.groupsByConcern
+        context.canStartWalkthrough = !report.functionDeltas.isEmpty
+        context.walkthroughStep = state.walkthroughStep
+        context.walkthroughStepCount = reviewView.activeWalkthroughSteps.count
+        context.collapsesUnchanged = state.collapsesUnchanged ?? false
+        context.showsCoverage = state.showsCoverage ?? false
+        context.hasCoverage = coverageApplies && loadedCoverage != nil
+        context.hasLoadedCoverage = loadedCoverage != nil
+        return context
     }
 
     @objc func performHistoryFlowCommand(_ sender: Any?) {
@@ -81,17 +90,151 @@ extension FlowDeltaAdapterView: NSMenuItemValidation {
         case .toggleGroupByConcern:
             reviewView.setGroupsByConcern(!context.groupsByConcern)
             rememberPreference(.groupByConcern(!context.groupsByConcern))
+        case .toggleCollapseUnchanged:
+            reviewView.setCollapsesUnchanged(!context.collapsesUnchanged)
+            rememberPreference(.collapseUnchanged(!context.collapsesUnchanged))
+        case .toggleShowCoverage:
+            reviewView.setShowsCoverage(!context.showsCoverage)
+            rememberPreference(.showCoverage(!context.showsCoverage))
         case .startWalkthrough:
             reviewView.startWalkthrough()
         case .nextWalkthroughStep:
             reviewView.showNextWalkthroughStep()
         case .previousWalkthroughStep:
             reviewView.showPreviousWalkthroughStep()
+        case .endWalkthrough:
+            reviewView.endWalkthrough()
+        case .zoomIn:
+            reviewView.zoomIn()
+        case .zoomOut:
+            reviewView.zoomOut()
+        case .zoomToActualSize:
+            reviewView.zoomToActualSize()
+        case .zoomToFit:
+            reviewView.zoomToFit()
         case let .copyReport(format):
             copyReport(as: format)
         case .exportReport:
             exportReport()
+        case .loadCoverage:
+            loadCoverage()
+        case .clearCoverage:
+            loadedCoverage = nil
+            announce("Cleared the coverage.")
+        case let .uncommittedScope(scope):
+            rememberPreference(.uncommittedScope(scope))
+            reload()
         }
+    }
+
+    // MARK: Coverage
+
+    /// Asks for an LCOV tracefile or a Go cover profile and keeps it for this window's reviews of the working tree,
+    /// the index and HEAD.
+    private func loadCoverage() {
+        guard let window else { return }
+        let panel = NSOpenPanel()
+        panel.title = "Load Coverage"
+        panel.prompt = "Load"
+        panel.message = "Choose an LCOV tracefile or a Go cover profile from a test run of this working tree."
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        Self.commandLogger.notice("Presenting the coverage open panel")
+        Self.chooseCoverageFile(panel, window) { [weak self] url in
+            guard let url else {
+                Self.commandLogger.info("Cancelled loading coverage")
+                return
+            }
+            self?.loadCoverage(from: url)
+        }
+    }
+
+    /// Reads the coverage file at `url` off the main actor and keeps it for this window.
+    private func loadCoverage(from url: URL) {
+        let workingDirectory = repositoryWorkingDirectory
+        coverageTask?.cancel()
+        coverageTask = Task { [weak self] in
+            do {
+                let coverage = try await Self.readCoverage(at: url, workingDirectory: workingDirectory)
+                try Task.checkCancellation()
+                self?.useCoverage(coverage)
+            } catch is CancellationError {
+                Self.commandLogger.debug("Cancelled a superseded coverage load")
+            } catch {
+                self?.reportCoverageFailure(error)
+            }
+        }
+    }
+
+    #if DEBUG
+        /// Loads coverage as Load Coverage… does, for History tests that cannot reach the open panel.
+        // swiftlint:disable:next unused_declaration -- History XCTest reaches this DEBUG-only hook by selector.
+        @objc func loadCoverageForTesting(at url: URL) {
+            loadCoverage(from: url)
+        }
+    #endif
+
+    /// Keeps `coverage` for this window. A commit under review may be HEAD, which only a reload can tell.
+    func useCoverage(_ coverage: HistoryFlowLoadedCoverage) {
+        loadedCoverage = coverage
+        Self.commandLogger.notice(
+            "Loaded coverage of \(coverage.data.files.count) files from \(coverage.fileName, privacy: .private)"
+        )
+        announce("Loaded coverage from \(coverage.fileName).")
+        if displayedReport != nil, !coverageApplies {
+            reload(keepingDisplayedReport: true)
+        }
+    }
+
+    private func reportCoverageFailure(_ error: any Error) {
+        Self.commandLogger.error("Loading coverage failed: \(String(describing: error), privacy: .private)")
+        guard let window else { return }
+        presentError(error, modalFor: window, delegate: nil, didPresent: nil, contextInfo: nil)
+    }
+
+    /// Reads and parses a coverage file of at most `HistoryFlowCoveragePolicy.maximumBytes`, and finds what its
+    /// paths start with in `workingDirectory`.
+    @concurrent
+    nonisolated static func readCoverage(at url: URL, workingDirectory: URL?) async throws -> HistoryFlowLoadedCoverage {
+        let name = url.lastPathComponent
+        let data: Data
+        do {
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            data = try handle.read(upToCount: HistoryFlowCoveragePolicy.maximumBytes + 1) ?? Data()
+        } catch {
+            throw HistoryFlowCoverageLoadError(fileName: name, reason: error.localizedDescription)
+        }
+        guard data.count <= HistoryFlowCoveragePolicy.maximumBytes else {
+            throw HistoryFlowCoverageLoadError(
+                fileName: name,
+                reason: "It is larger than \(HistoryFlowCoveragePolicy.maximumBytes / (1024 * 1024)) MB."
+            )
+        }
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw HistoryFlowCoverageLoadError(fileName: name, reason: "It is not UTF-8 text.")
+        }
+        let coverage: CoverageData
+        do {
+            coverage = try CoverageFormat.parse(detecting: text)
+        } catch {
+            throw HistoryFlowCoverageLoadError(fileName: name, reason: String(describing: error))
+        }
+        let format: HistoryFlowCoverageFormat = CoverageFormat.detect(text) == .goCoverProfile ? .goProfile : .lcov
+        var rootModule: String?
+        if format == .goProfile, let workingDirectory {
+            // A Go profile names files by import path, under the module the root go.mod declares.
+            let manifest = workingDirectory.appendingPathComponent("go.mod", isDirectory: false)
+            rootModule = (try? FileHandle(forReadingFrom: manifest)).flatMap { handle in
+                defer { try? handle.close() }
+                return try? handle.read(upToCount: 1024 * 1024)
+            }.flatMap { String(data: $0, encoding: .utf8) }.flatMap(HistoryFlowGoModules.moduleName(in:))
+        }
+        let root = workingDirectory.flatMap {
+            HistoryFlowCoveragePolicy.root(for: format, workingDirectory: $0, rootGoModule: rootModule)
+        }
+        return HistoryFlowLoadedCoverage(data: coverage, root: root, fileName: name)
     }
 
     // MARK: Copy and export
@@ -109,7 +252,7 @@ extension FlowDeltaAdapterView: NSMenuItemValidation {
         copyTask?.cancel()
         copyTask = Task { [weak self] in
             do {
-                let text = try await Self.render(report, format: Self.flowFormat(format), options: options)
+                let text = try await Self.render(report, format: format, options: options)
                 try Task.checkCancellation()
                 pasteboard.clearContents()
                 pasteboard.setString(text, forType: .string)
@@ -160,7 +303,7 @@ extension FlowDeltaAdapterView: NSMenuItemValidation {
             self?.exportTask?.cancel()
             self?.exportTask = Task { [weak self] in
                 do {
-                    try await Self.write(report, format: Self.flowFormat(format), options: options, to: url)
+                    try await Self.write(report, format: format, options: options, to: url)
                     Self.commandLogger.notice("Exported the Flow report as \(format.rawValue, privacy: .public)")
                     self?.announce("Exported the Flow report.")
                 } catch is CancellationError {
@@ -172,7 +315,7 @@ extension FlowDeltaAdapterView: NSMenuItemValidation {
         }
     }
 
-    /// Tells VoiceOver that a copy or export finished, since neither moves focus.
+    /// Tells VoiceOver that a copy, export or coverage load finished, since none moves focus.
     private func announce(_ message: String) {
         Self.commandLogger.info("Flow announcement: \(message, privacy: .public)")
         NSAccessibility.post(
@@ -191,22 +334,36 @@ extension FlowDeltaAdapterView: NSMenuItemValidation {
     @concurrent
     private nonisolated static func render(
         _ report: RevisionFlowDeltaReport,
-        format: FlowDeltaExportFormat,
+        format: HistoryFlowExportFormat,
         options: FlowDeltaExportOptions
     ) async throws -> String {
-        try FlowDeltaReportExporter().render(report, format: format, options: options)
+        try text(of: report, format: format, options: options)
     }
 
     @concurrent
     private nonisolated static func write(
         _ report: RevisionFlowDeltaReport,
-        format: FlowDeltaExportFormat,
+        format: HistoryFlowExportFormat,
         options: FlowDeltaExportOptions,
         to url: URL
     ) async throws {
-        let text = try FlowDeltaReportExporter().render(report, format: format, options: options)
+        let text = try text(of: report, format: format, options: options)
         try Task.checkCancellation()
         try Data(text.utf8).write(to: url, options: .atomic)
+    }
+
+    private nonisolated static func text(
+        of report: RevisionFlowDeltaReport,
+        format: HistoryFlowExportFormat,
+        options: FlowDeltaExportOptions
+    ) throws -> String {
+        switch format {
+        case .markdown: try FlowDeltaReportExporter().render(report, format: .markdown, options: options)
+        case .json: try FlowDeltaReportExporter().render(report, format: .json, options: options)
+        case .mermaid: try FlowDeltaReportExporter().render(report, format: .mermaid, options: options)
+        // Within GitHub's comment limit, with a marker a bot can find to update its earlier comment.
+        case .pullRequestComment: PullRequestCommentExporter().render(report, options: options)
+        }
     }
 
     // MARK: Mapping between GitX and FlowDelta
@@ -240,13 +397,26 @@ extension FlowDeltaAdapterView: NSMenuItemValidation {
         case .backward: .backward
         }
     }
+}
 
-    private static func flowFormat(_ format: HistoryFlowExportFormat) -> FlowDeltaExportFormat {
-        switch format {
-        case .markdown: .markdown
-        case .json: .json
-        case .mermaid: .mermaid
-        }
+/// Coverage loaded from a file, with what its paths start with before the repository-relative path.
+struct HistoryFlowLoadedCoverage: Sendable {
+    let data: CoverageData
+    let root: String?
+    let fileName: String
+}
+
+/// Why a coverage file could not be loaded.
+struct HistoryFlowCoverageLoadError: LocalizedError {
+    let fileName: String
+    let reason: String
+
+    var errorDescription: String? {
+        "Could not load coverage from “\(fileName)”."
+    }
+
+    var failureReason: String? {
+        reason
     }
 }
 

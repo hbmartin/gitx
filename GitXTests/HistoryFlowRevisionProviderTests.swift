@@ -1,5 +1,6 @@
 import CryptoKit
 import Darwin
+import FlowDeltaAnalysis
 import FlowDeltaCore
 import Foundation
 import XCTest
@@ -185,6 +186,271 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(files["Modified.swift"]?.new?.text, "let modified = 2\n")
     }
 
+    /// Each file carries its `git diff -U0`, so the source gutter marks
+    /// changes outside any function, such as an import, and where lines were
+    /// deleted, which the function deltas alone cannot show.
+    func testTheSourceGutterMarksChangesOutsideFunctionsAndDeletedLines() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        let function = "func shippingTotal() -> Int {\n    return 1\n}\n"
+        try fixture.write("import Foundation\n// Shipping\n\n" + function + "\nlet removedA = 1\nlet removedB = 2\n", to: "Shipping.swift")
+        let base = try fixture.commit("base")
+        try fixture.write("import AppKit\n// Shipping\n\n" + function, to: "Shipping.swift")
+        let target = try fixture.commit("target")
+
+        let comparison = try await successfulComparison(repositoryURL: fixture.url, base: base, target: target)
+        let report = try FlowDeltaAnalyzer().analyze(comparison)
+        let file = try XCTUnwrap(report.files.first)
+        let marks = try XCTUnwrap(FlowSourceMarks(file: file, side: .target)).marks
+
+        XCTAssertTrue(file.comparison.unifiedDiff?.contains("@@ -1 +1 @@") == true, file.comparison.unifiedDiff ?? "no diff")
+        XCTAssertTrue(marks.contains(FlowSourceMark(kind: .modified, line: 0)), "The changed import is marked: \(marks)")
+        XCTAssertTrue(marks.contains(FlowSourceMark(kind: .removed, line: 6, isBetweenLines: true)),
+                      "The deleted lines are marked where they were cut: \(marks)")
+        let baseMarks = try XCTUnwrap(FlowSourceMarks(file: file, side: .base)).marks
+        XCTAssertEqual(baseMarks.filter { $0.kind == .removed }.map(\.line), [6, 7, 8], "The base side marks each deleted line")
+    }
+
+    /// A file's diff only adds gutter marks: when Git cannot produce it, the
+    /// file is still compared, and the gutter marks what the function deltas show.
+    func testAFailedUnifiedDiffLeavesTheFileComparedWithoutOne() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("let value = 1\n", to: "Value.swift")
+        let base = try fixture.commit("base")
+        try fixture.write("let value = 2\n", to: "Value.swift")
+        let target = try fixture.commit("target")
+        let executable = try makeExecutableScript(in: fixture, name: "git-no-unified-diff", body: """
+        case " $* " in
+          *" -U0 "*) echo "fatal: forced unified diff failure" >&2; exit 128 ;;
+        esac
+        exec /usr/bin/git "$@"
+        """)
+
+        let comparison = try await successfulComparison(
+            repositoryURL: fixture.url, gitExecutableURL: executable, base: base, target: target
+        )
+
+        XCTAssertEqual(comparison.files.map(\.path), ["Value.swift"])
+        XCTAssertEqual(comparison.files.first?.new?.text, "let value = 2\n")
+        XCTAssertNil(comparison.files.first?.unifiedDiff)
+    }
+
+    // MARK: Uncommitted changes
+
+    /// The three scopes of the Uncommitted Changes row compare HEAD, the
+    /// index and the working tree: untracked files count only against a commit.
+    func testUncommittedScopesCompareTheSidesTheyName() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("let a = 1\n", to: "A.swift")
+        try fixture.write("let b = 1\n", to: "B.swift")
+        let head = try fixture.commit("base")
+        try fixture.write("let a = 2\n", to: "A.swift")
+        try fixture.git(["add", "A.swift"])
+        try fixture.write("let a = 3\n", to: "A.swift")
+        try fixture.write("let b = 2\n", to: "B.swift")
+        try fixture.write("let c = 1\n", to: "C.swift")
+
+        let all = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "WORKTREE")
+        let staged = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "INDEX")
+        let unstaged = try await uncommittedComparison(repositoryURL: fixture.url, base: "INDEX", target: "WORKTREE")
+
+        XCTAssertEqual(all.comparison.base.value, head)
+        XCTAssertEqual(all.comparison.target, .workingTree)
+        XCTAssertEqual(texts(all.comparison), [
+            "A.swift": ["let a = 1\n", "let a = 3\n"],
+            "B.swift": ["let b = 1\n", "let b = 2\n"],
+            "C.swift": [nil, "let c = 1\n"],
+        ])
+        XCTAssertEqual(staged.comparison.target, .index)
+        XCTAssertEqual(texts(staged.comparison), ["A.swift": ["let a = 1\n", "let a = 2\n"]])
+        XCTAssertEqual(unstaged.comparison.base, .index)
+        XCTAssertEqual(texts(unstaged.comparison), [
+            "A.swift": ["let a = 2\n", "let a = 3\n"],
+            "B.swift": ["let b = 1\n", "let b = 2\n"],
+        ], "Untracked files are not unstaged changes")
+        let diffs = Dictionary(uniqueKeysWithValues: all.comparison.files.map { ($0.path, $0.unifiedDiff ?? "") })
+        XCTAssertTrue(diffs["A.swift"]?.contains("+let a = 3") == true, diffs["A.swift"] ?? "")
+        XCTAssertTrue(diffs["C.swift"]?.contains("+let c = 1") == true, "An untracked file diffs against nothing")
+        XCTAssertTrue(
+            unstaged.comparison.files.first { $0.path == "A.swift" }?.unifiedDiff?.contains("-let a = 2") == true,
+            "The unstaged diff starts from the index"
+        )
+        XCTAssertEqual(all.diagnostics, [])
+    }
+
+    /// Paths are relative to the top level whichever folder of the working
+    /// tree the window opened, as Git lists them.
+    func testUncommittedChangesAreReadFromTheTopLevel() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("let a = 1\n", to: "Sources/A.swift")
+        try fixture.commit("base")
+        try fixture.write("let a = 2\n", to: "Sources/A.swift")
+        try fixture.write("let b = 1\n", to: "Root.swift")
+
+        let loaded = try await uncommittedComparison(
+            repositoryURL: fixture.url.appendingPathComponent("Sources", isDirectory: true), base: "HEAD", target: "WORKTREE"
+        )
+
+        XCTAssertEqual(Set(loaded.comparison.files.map(\.path)), ["Sources/A.swift", "Root.swift"])
+    }
+
+    /// A file the index stopped tracking but that is still on disk is
+    /// compared with its committed text, as FlowDelta's reader does, rather
+    /// than reported deleted and added.
+    func testAnUntrackedFileOverAStagedDeletionIsAModification() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("let d = 1\n", to: "D.swift")
+        try fixture.commit("base")
+        try fixture.git(["rm", "-q", "--cached", "D.swift"])
+        try fixture.write("let d = 2\n", to: "D.swift")
+
+        let loaded = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "WORKTREE")
+
+        XCTAssertEqual(texts(loaded.comparison), ["D.swift": ["let d = 1\n", "let d = 2\n"]])
+        XCTAssertEqual(loaded.comparison.files.first?.old?.path, "D.swift")
+    }
+
+    /// Git stores a symbolic link as its target path, so the working tree
+    /// side reads the link rather than the file it points to.
+    func testAWorkingTreeSymbolicLinkIsReadAsItsTargetPath() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("let old = 1\n", to: "Old.swift")
+        try fixture.write("let new = 1\n", to: "New.swift")
+        try FileManager.default.createSymbolicLink(
+            atPath: fixture.url.appendingPathComponent("Link.swift").path, withDestinationPath: "Old.swift"
+        )
+        try fixture.commit("base")
+        try FileManager.default.removeItem(at: fixture.url.appendingPathComponent("Link.swift"))
+        try FileManager.default.createSymbolicLink(
+            atPath: fixture.url.appendingPathComponent("Link.swift").path, withDestinationPath: "New.swift"
+        )
+
+        let loaded = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "WORKTREE")
+
+        XCTAssertEqual(texts(loaded.comparison), ["Link.swift": ["Old.swift", "New.swift"]])
+    }
+
+    /// A working tree file over the blob limit fails the comparison as an
+    /// oversized blob does, before it is read.
+    func testAnOversizedWorkingTreeFileExceedsTheBlobLimit() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("let a = 1\n", to: "A.swift")
+        try fixture.commit("base")
+        try fixture.write("let a = 1\n" + String(repeating: "// padding\n", count: 20), to: "A.swift")
+
+        let message = await failedUncommittedComparison(
+            repositoryURL: fixture.url, base: "INDEX", target: "WORKTREE", maximumBlobBytes: 64
+        )
+
+        XCTAssertTrue(message.contains("Blob A.swift is 230 bytes, exceeding the limit of 64"), message)
+    }
+
+    /// A file that stops being a regular file between Git's listing and the
+    /// read is left out with a warning rather than failing the comparison.
+    func testAWorkingTreePathThatIsNoLongerAFileIsLeftOutWithAWarning() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("let a = 1\n", to: "A.swift")
+        try fixture.write("let b = 1\n", to: "B.swift")
+        try fixture.commit("base")
+        try fixture.write("let a = 2\n", to: "A.swift")
+        try fixture.write("let b = 2\n", to: "B.swift")
+        let replaced = fixture.url.appendingPathComponent("A.swift").path
+        // Swaps A.swift for a folder once Git has listed the changes.
+        let executable = try makeExecutableScript(in: fixture, name: "git-swap-after-listing", body: """
+        status=0
+        /usr/bin/git "$@" || status=$?
+        case " $* " in
+          *" --name-status "*) rm -f '\(replaced)'; mkdir '\(replaced)' ;;
+        esac
+        exit $status
+        """)
+
+        let loaded = try await uncommittedComparison(
+            repositoryURL: fixture.url, gitExecutableURL: executable, base: "INDEX", target: "WORKTREE"
+        )
+
+        XCTAssertEqual(texts(loaded.comparison), ["B.swift": ["let b = 1\n", "let b = 2\n"]])
+        XCTAssertEqual(
+            loaded.diagnostics,
+            ["A.swift: Could not read it from the working tree: Expected a regular file or symbolic link."]
+        )
+    }
+
+    /// A file with unresolved conflicts has no single side to compare; the
+    /// rest of the working tree still is.
+    func testUnmergedPathsAreLeftOutWithAWarning() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("let a = 0\n", to: "A.swift")
+        try fixture.write("let b = 0\n", to: "B.swift")
+        try fixture.commit("base")
+        try fixture.git(["checkout", "-q", "-b", "side"])
+        try fixture.write("let a = 1\n", to: "A.swift")
+        try fixture.commit("side")
+        try fixture.git(["checkout", "-q", "-"])
+        try fixture.write("let a = 2\n", to: "A.swift")
+        try fixture.commit("main")
+        XCTAssertThrowsError(try fixture.git(["merge", "-q", "side"]), "The merge conflicts")
+        try fixture.write("let b = 2\n", to: "B.swift")
+
+        let loaded = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "WORKTREE")
+
+        XCTAssertEqual(texts(loaded.comparison), ["B.swift": ["let b = 0\n", "let b = 2\n"]])
+        XCTAssertEqual(loaded.diagnostics, ["A.swift: Resolve this file’s merge conflict to review its flow."])
+    }
+
+    /// Before the first commit, HEAD is the empty tree, so everything staged
+    /// or on disk is new.
+    func testAnUnbornHeadComparesWithTheEmptyTree() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("let a = 1\n", to: "A.swift")
+        try fixture.git(["add", "A.swift"])
+        try fixture.write("let b = 1\n", to: "B.swift")
+
+        let staged = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "INDEX")
+        let all = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "WORKTREE")
+        let unborn = try await headCommit(in: fixture.url)
+
+        XCTAssertEqual(staged.comparison.base.value, "4b825dc642cb6eb9a060e54bf8d69288fbee4904")
+        XCTAssertEqual(texts(staged.comparison), ["A.swift": [nil, "let a = 1\n"]])
+        XCTAssertEqual(texts(all.comparison), ["A.swift": [nil, "let a = 1\n"], "B.swift": [nil, "let b = 1\n"]])
+        XCTAssertNil(unborn)
+        let head = try fixture.commit("first")
+        let born = try await headCommit(in: fixture.url)
+        XCTAssertEqual(born, head)
+    }
+
+    /// Go files in the index and the working tree take their import path
+    /// from the go.mod on the same side.
+    func testUncommittedGoFilesUseTheModuleOnTheirSide() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("module example.com/old\n", to: "go.mod")
+        try fixture.write("package pkg\n", to: "pkg/a.go")
+        try fixture.commit("base")
+        try fixture.write("module example.com/staged\n", to: "go.mod")
+        try fixture.write("package pkg\nfunc A() {}\n", to: "pkg/a.go")
+        try fixture.git(["add", "-A"])
+        try fixture.write("module example.com/disk\n", to: "go.mod")
+        try fixture.write("package pkg\nfunc A() { _ = 1 }\n", to: "pkg/a.go")
+
+        let staged = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "INDEX")
+        let unstaged = try await uncommittedComparison(repositoryURL: fixture.url, base: "INDEX", target: "WORKTREE")
+
+        XCTAssertEqual(staged.comparison.files.first?.old?.goPackageImportPath, "example.com/old/pkg")
+        XCTAssertEqual(staged.comparison.files.first?.new?.goPackageImportPath, "example.com/staged/pkg")
+        XCTAssertEqual(unstaged.comparison.files.first?.old?.goPackageImportPath, "example.com/staged/pkg")
+        XCTAssertEqual(unstaged.comparison.files.first?.new?.goPackageImportPath, "example.com/disk/pkg")
+    }
+
     /// Go files carry their package's import path, from the nearest go.mod at
     /// each side's revision, so FlowDelta can resolve calls between packages.
     func testGoFilesCarryTheImportPathOfTheirPackageAtEachRevision() async throws {
@@ -242,6 +508,58 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(comparison.files.first?.new?.goPackageImportPath)
     }
 
+    /// A go.mod Git lists but cannot read, as in a partial clone whose remote
+    /// is unavailable, is missing package metadata, not a failed comparison:
+    /// the source files are present, so they are still compared.
+    func testAnUnreadableGoModuleGivesItsFilesNoImportPath() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("module example.com/m\n", to: "go.mod")
+        try fixture.write("package main\n", to: "main.go")
+        try fixture.commit("base")
+        try fixture.write("package main\nfunc main() {}\n", to: "main.go")
+        try fixture.commit("target")
+        let executable = try makeExecutableScript(in: fixture, name: "git-go-mod-unreadable", body: """
+        case " $* " in
+          *" cat-file blob "*":go.mod "*) echo "fatal: could not fetch go.mod from promisor remote" >&2; exit 128 ;;
+        esac
+        exec /usr/bin/git "$@"
+        """)
+
+        let comparison = try await successfulComparison(repositoryURL: fixture.url, gitExecutableURL: executable)
+
+        XCTAssertEqual(comparison.files.map(\.path), ["main.go"])
+        XCTAssertNotNil(comparison.files.first?.new)
+        XCTAssertNil(comparison.files.first?.new?.goPackageImportPath)
+    }
+
+    /// The go.mod files that could own 500 deeply nested Go files would make
+    /// one `ls-tree` argument list larger than macOS allows, so the lookup
+    /// runs in batches.
+    func testManyDeeplyNestedGoFilesStayWithinTheArgumentLimit() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("module example.com/m\n", to: "go.mod")
+        try fixture.write("package root\n", to: "root.go")
+        try fixture.commit("base")
+        let level = String(repeating: "n", count: 60)
+        for index in 0 ..< 499 {
+            let folder = (["p\(index)"] + Array(repeating: level, count: 9)).joined(separator: "/")
+            try fixture.write("package n\n", to: folder + "/f.go")
+        }
+        try fixture.write("package root\nfunc Root() {}\n", to: "root.go")
+        try fixture.commit("target")
+
+        let comparison = try await successfulComparison(repositoryURL: fixture.url)
+
+        XCTAssertEqual(comparison.files.count, 500)
+        let nested = (["p498"] + Array(repeating: level, count: 9)).joined(separator: "/")
+        XCTAssertEqual(
+            comparison.files.first { $0.path == nested + "/f.go" }?.new?.goPackageImportPath,
+            "example.com/m/" + nested
+        )
+    }
+
     func testLFSTrackedSourceIsAnalyzedFromItsStoredObjectAndSkippedWithoutOne() async throws {
         let fixture = try RepositoryFixture()
         defer { fixture.remove() }
@@ -270,6 +588,7 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(comparison.files.map(\.path), ["Stored.swift"], "Generated.swift has no stored object, so Flow skips it")
         XCTAssertEqual(comparison.files.first?.old?.text, "func stored() -> Int { 1 }\n")
         XCTAssertEqual(comparison.files.first?.new?.text, "func stored() -> Int { 2 }\n")
+        XCTAssertNil(comparison.files.first?.unifiedDiff, "A diff of the pointers would mark the wrong lines of the source")
     }
 
     func testPointerTextGitLFSDoesNotTrackIsSourceAndAnOversizedObjectIsOmitted() async throws {
@@ -872,6 +1191,95 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         #else
             preconditionFailure("setUpWithError skips this Debug-only harness in Release.")
         #endif
+    }
+
+    private struct UncommittedResult {
+        let comparison: RevisionComparison
+        let diagnostics: [String]
+    }
+
+    /// Compares endpoints the harness names "HEAD", "INDEX" or "WORKTREE", or else a commit.
+    private func uncommittedComparison(
+        repositoryURL: URL,
+        gitExecutableURL: URL = URL(fileURLWithPath: "/usr/bin/git"),
+        base: String,
+        target: String,
+        maximumBlobBytes: Int = 2 * 1024 * 1024
+    ) async throws -> UncommittedResult {
+        let (data, diagnostics, error) = await compareEndpoints(
+            repositoryURL: repositoryURL, gitExecutableURL: gitExecutableURL, base: base, target: target,
+            maximumBlobBytes: maximumBlobBytes
+        )
+        guard let data else {
+            throw NSError(
+                domain: "HistoryFlowRevisionProviderTests",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: error ?? "Unknown provider failure"]
+            )
+        }
+        return try UncommittedResult(comparison: JSONDecoder().decode(RevisionComparison.self, from: data), diagnostics: diagnostics)
+    }
+
+    private func failedUncommittedComparison(
+        repositoryURL: URL,
+        base: String,
+        target: String,
+        maximumBlobBytes: Int
+    ) async -> String {
+        let (data, _, error) = await compareEndpoints(
+            repositoryURL: repositoryURL, gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git"), base: base, target: target,
+            maximumBlobBytes: maximumBlobBytes
+        )
+        XCTAssertNil(data, "Expected the comparison to fail")
+        return error ?? ""
+    }
+
+    private func compareEndpoints(
+        repositoryURL: URL,
+        gitExecutableURL: URL,
+        base: String,
+        target: String,
+        maximumBlobBytes: Int
+    ) async -> (Data?, [String], String?) {
+        #if DEBUG
+            await withCheckedContinuation { continuation in
+                _ = PBHistoryFlowRevisionProviderTestHarness.compareRepository(
+                    at: repositoryURL,
+                    gitExecutableURL: gitExecutableURL,
+                    baseEndpoint: base,
+                    targetEndpoint: target,
+                    maximumChangedFiles: 500,
+                    maximumBlobBytes: maximumBlobBytes
+                ) { data, diagnostics, error in
+                    continuation.resume(returning: (data, diagnostics, error))
+                }
+            }
+        #else
+            preconditionFailure("setUpWithError skips this Debug-only harness in Release.")
+        #endif
+    }
+
+    private func headCommit(in repositoryURL: URL) async throws -> String? {
+        #if DEBUG
+            let (head, error): (String?, String?) = await withCheckedContinuation { continuation in
+                PBHistoryFlowRevisionProviderTestHarness.headCommitInRepository(
+                    at: repositoryURL, gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git")
+                ) { head, error in
+                    continuation.resume(returning: (head, error))
+                }
+            }
+            if let error {
+                throw NSError(domain: "HistoryFlowRevisionProviderTests", code: 1, userInfo: [NSLocalizedDescriptionKey: error])
+            }
+            return head
+        #else
+            preconditionFailure("setUpWithError skips this Debug-only harness in Release.")
+        #endif
+    }
+
+    /// Each file's old and new text, by path.
+    private func texts(_ comparison: RevisionComparison) -> [String: [String?]] {
+        Dictionary(uniqueKeysWithValues: comparison.files.map { ($0.path, [$0.old?.text, $0.new?.text]) })
     }
 
     private func makeGitShim(

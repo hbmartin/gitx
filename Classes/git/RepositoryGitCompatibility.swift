@@ -19,7 +19,21 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
     /// operate on the repository, or else what it reported.
     typealias Probe = @Sendable (_ gitPath: String, _ gitDirectory: URL) -> String?
     /// A probe that may run for at most `timeout` seconds.
-    typealias BudgetedProbe = @Sendable (_ gitPath: String, _ gitDirectory: URL, _ timeout: TimeInterval) -> String?
+    typealias BudgetedProbe = @Sendable (_ gitPath: String, _ gitDirectory: URL, _ timeout: TimeInterval) -> SwitchProbeOutcome
+
+    /// What one repository's probe found when a switch of Git was checked.
+    enum SwitchProbeOutcome: Equatable, Sendable {
+        case compatible
+        /// The Git cannot operate on the repository, for this reason.
+        case refused(String)
+        /// The probe ran out of time, which says nothing about the repository.
+        case timedOut
+
+        /// The outcome of a probe that reports a problem or nil.
+        init(problem: String?) {
+            self = problem.map { .refused($0) } ?? .compatible
+        }
+    }
 
     private static let logger = Logger(subsystem: "com.gitx.gitx", category: "RepositoryGitCompatibility")
     /// Open repositories that use format extensions, by git directory path,
@@ -50,6 +64,30 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
 
     /// `environment` adds to the inherited one, as a test would.
     static func probe(gitPath: String, gitDirectory: URL, environment: [String: String], timeout: TimeInterval = probeTimeout) -> String? {
+        switch outcome(gitPath: gitPath, gitDirectory: gitDirectory, environment: environment, timeout: timeout) {
+        case .compatible:
+            nil
+        case let .refused(problem):
+            problem
+        case .timedOut:
+            timeoutProblem(timeout)
+        }
+    }
+
+    /// Why a probe that ran out of time after `timeout` seconds refused.
+    private static func timeoutProblem(_ timeout: TimeInterval) -> String {
+        String(
+            format: NSLocalizedString(
+                "Git did not answer within %ld seconds.",
+                comment: "Why a repository could not be checked against the selected Git: the probe timed out"
+            ),
+            Int(timeout.rounded(.up))
+        )
+    }
+
+    /// `probe(gitPath:gitDirectory:environment:timeout:)`, telling a probe
+    /// that ran out of time from one that found a problem.
+    private static func outcome(gitPath: String, gitDirectory: URL, environment: [String: String], timeout: TimeInterval) -> SwitchProbeOutcome {
         // Repository setup reads the format extensions, so any command that
         // needs a repository fails in one that this Git does not understand.
         // Name the repository as GitX's own commands do
@@ -62,11 +100,14 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
         task.additionalEnvironment = environment.merging(["GIT_OPTIONAL_LOCKS": "0"]) { _, ours in ours }
         do {
             try task.launch()
-            return nil
+            return .compatible
+        } catch let error as NSError where error.domain == PBTaskErrorDomain && error.code == Int(PBTaskErrorCode.timeoutError.rawValue) {
+            logger.notice("A compatibility probe ran out of time timeout=\(timeout, privacy: .public)")
+            return .timedOut
         } catch {
             let message = String(decoding: task.standardErrorData, as: UTF8.self)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            return message.isEmpty ? error.localizedDescription : message
+            return .refused(message.isEmpty ? error.localizedDescription : message)
         }
     }
 
@@ -76,21 +117,28 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
     /// repository that is out of reach for now, as when a folder above it
     /// loses its permissions, is probed and so still holds the switch back.
     static func switchProbe(gitPath: String, gitDirectory: URL) -> String? {
-        switchProbe(gitPath: gitPath, gitDirectory: gitDirectory, timeout: probeTimeout)
+        switch switchProbe(gitPath: gitPath, gitDirectory: gitDirectory, timeout: probeTimeout) {
+        case .compatible:
+            nil
+        case let .refused(problem):
+            problem
+        case .timedOut:
+            timeoutProblem(probeTimeout)
+        }
     }
 
     /// `switchProbe(gitPath:gitDirectory:)` within `timeout` seconds.
-    static func switchProbe(gitPath: String, gitDirectory: URL, timeout: TimeInterval) -> String? {
+    static func switchProbe(gitPath: String, gitDirectory: URL, timeout: TimeInterval) -> SwitchProbeOutcome {
         var status = stat()
         if stat(gitDirectory.path, &status) != 0 {
             let code = errno
             if code == ENOENT || code == ENOTDIR {
                 logger.notice("Skipping the compatibility probe of a git directory that no longer exists")
-                return nil
+                return .compatible
             }
             logger.notice("Probing a git directory that cannot be examined errno=\(code, privacy: .public)")
         }
-        return probe(gitPath: gitPath, gitDirectory: gitDirectory, environment: [:], timeout: timeout)
+        return outcome(gitPath: gitPath, gitDirectory: gitDirectory, environment: [:], timeout: timeout)
     }
 
     /// Whether the repository's format version allows extensions.
@@ -199,14 +247,16 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
     /// holds the switch back.
     static func switchProblem(for selection: GitBinarySelection, gitDirectories: [URL], probe: Probe) -> String? {
         switchProblem(for: selection, gitDirectories: gitDirectories, remaining: { .infinity }) { path, gitDirectory, _ in
-            probe(path, gitDirectory)
+            SwitchProbeOutcome(problem: probe(path, gitDirectory))
         }
     }
 
     /// `switchProblem(for:gitDirectories:probe:)` within the time
     /// `remaining` reports: each probe gets what is left, up to
-    /// `probeTimeout`. A repository left unchecked when time runs out
-    /// refuses the switch, which must not go through unchecked.
+    /// `probeTimeout`. A repository left unchecked when time runs out, or
+    /// whose probe runs out of time, refuses the switch, which must not go
+    /// through unchecked; once another repository has refused, it is left
+    /// out of the refusal instead, since it may be compatible.
     /// `firstRefusal` hears the refusal of the first repository that holds
     /// the switch back as soon as it is found; the others are then checked
     /// only to be named, while more than `namingReserve` is left.
@@ -214,7 +264,7 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
                               firstRefusal: (String) -> Void = { _ in }, probe: BudgetedProbe) -> String?
     {
         var blockers: [(name: String, problem: String)] = []
-        for gitDirectory in gitDirectories {
+        naming: for gitDirectory in gitDirectories {
             let budget = min(probeTimeout, remaining() - (blockers.isEmpty ? 0 : namingReserve))
             guard budget > 0 else {
                 // Those found already refuse the switch.
@@ -222,18 +272,29 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
                     logger.notice(
                         "Stopped naming the open repositories that refuse a switch; little time is left version=\(selection.version, privacy: .public) named=\(blockers.count, privacy: .public)"
                     )
-                    break
+                    break naming
                 }
                 logger.error("Ran out of time checking the open repositories version=\(selection.version, privacy: .public)")
-                return String(
-                    format: NSLocalizedString(
-                        "Half Dark ran out of time checking whether Git %@ can operate on the open repository “%@”.",
-                        comment: "Why a Git chosen in Settings was refused when checking it took too long"
-                    ),
-                    selection.version, displayName(for: gitDirectory)
-                )
+                return outOfTime(checking: selection, on: gitDirectory)
             }
-            guard let problem = probe(selection.path, gitDirectory, budget) else { continue }
+            let problem: String
+            switch probe(selection.path, gitDirectory, budget) {
+            case .compatible:
+                continue naming
+            case let .refused(reason):
+                problem = reason
+            case .timedOut:
+                // A probe that ran out of time says nothing about its
+                // repository, so it is never named as refusing.
+                guard blockers.isEmpty else {
+                    logger.notice(
+                        "Stopped naming the open repositories that refuse a switch; a probe ran out of time version=\(selection.version, privacy: .public) named=\(blockers.count, privacy: .public)"
+                    )
+                    break naming
+                }
+                logger.error("A compatibility probe ran out of time before any repository refused version=\(selection.version, privacy: .public)")
+                return outOfTime(checking: selection, on: gitDirectory)
+            }
             logger.error(
                 "Refusing a Git that cannot operate on an open repository version=\(selection.version, privacy: .public) blockers=\(blockers.count + 1, privacy: .public) problem=\(problem, privacy: .private)"
             )
@@ -244,6 +305,19 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
         }
         guard !blockers.isEmpty else { return nil }
         return refusal(of: selection, by: blockers)
+    }
+
+    /// Why `selection` was refused when no repository had refused it before
+    /// time ran out checking `gitDirectory`: a switch must not go through
+    /// unchecked.
+    private static func outOfTime(checking selection: GitBinarySelection, on gitDirectory: URL) -> String {
+        String(
+            format: NSLocalizedString(
+                "Half Dark ran out of time checking whether Git %@ can operate on the open repository “%@”.",
+                comment: "Why a Git chosen in Settings was refused when checking it took too long"
+            ),
+            selection.version, displayName(for: gitDirectory)
+        )
     }
 
     /// Why the repositories `blockers` refuse `selection`: their names, with
@@ -286,7 +360,7 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
     /// open repository that uses format extensions, then publication only if
     /// no repository registered since, with the registry locked so none can.
     static func switchCompatibility(probe: @escaping Probe) -> GitSwitchCompatibility {
-        switchCompatibility(budgetedProbe: { path, gitDirectory, _ in probe(path, gitDirectory) })
+        switchCompatibility(budgetedProbe: { path, gitDirectory, _ in SwitchProbeOutcome(problem: probe(path, gitDirectory)) })
     }
 
     /// `switchCompatibility(probe:)` whose probes get the time validation has left.

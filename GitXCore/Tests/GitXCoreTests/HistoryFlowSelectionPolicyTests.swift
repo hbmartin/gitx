@@ -15,6 +15,70 @@ final class HistoryFlowSelectionPolicyTests: XCTestCase {
         )
     }
 
+    /// The Uncommitted Changes row compares the sides its scope names: everything it counts by default, or only
+    /// what is staged or unstaged.
+    func testUncommittedChangesCompareTheSidesTheirScopeNames() {
+        let working = HistoryFlowCommitInput(sha: "", firstParentSHA: nil, isWorkingState: true)
+
+        XCTAssertEqual(
+            policy.decision(repositoryURL: repositoryURL, commits: [working]),
+            .load(HistoryFlowRevisionRequest(repositoryURL: repositoryURL, base: .head, target: .workingTree))
+        )
+        XCTAssertEqual(
+            policy.decision(repositoryURL: repositoryURL, commits: [working], uncommittedScope: .staged),
+            .load(HistoryFlowRevisionRequest(repositoryURL: repositoryURL, base: .head, target: .index))
+        )
+        XCTAssertEqual(
+            policy.decision(repositoryURL: repositoryURL, commits: [working], uncommittedScope: .unstaged),
+            .load(HistoryFlowRevisionRequest(repositoryURL: repositoryURL, base: .index, target: .workingTree))
+        )
+        XCTAssertEqual(
+            policy.decision(repositoryURL: nil, commits: [working]),
+            .message("The repository working directory is unavailable.")
+        )
+    }
+
+    func testEndpointsAndScopesDescribeThemselves() {
+        XCTAssertEqual(HistoryFlowEndpoint.commit("39d18d4b9960adf8").displayName, "39d18d4b")
+        XCTAssertEqual(HistoryFlowEndpoint.head.displayName, "HEAD")
+        XCTAssertEqual(HistoryFlowEndpoint.index.displayName, "the index")
+        XCTAssertEqual(HistoryFlowEndpoint.workingTree.displayName, "the working tree")
+        XCTAssertEqual(
+            [HistoryFlowEndpoint.commit("c"), .head, .index, .workingTree].map(\.isUncommitted),
+            [false, false, true, true]
+        )
+        XCTAssertEqual(HistoryFlowUncommittedScope.allCases.map(\.menuTitle), ["All Changes", "Staged Changes", "Unstaged Changes"])
+        XCTAssertEqual(HistoryFlowUncommittedScope.allCases.map(\.rawValue), ["all", "staged", "unstaged"])
+        XCTAssertTrue(HistoryFlowRevisionRequest(repositoryURL: repositoryURL, base: .head, target: .index).isUncommitted)
+        XCTAssertTrue(HistoryFlowRevisionRequest(repositoryURL: repositoryURL, base: .index, target: .workingTree).isUncommitted)
+        XCTAssertFalse(HistoryFlowRevisionRequest(repositoryURL: repositoryURL, base: "a", target: "b").isUncommitted)
+        XCTAssertEqual(
+            HistoryFlowRevisionRequest(repositoryURL: repositoryURL, base: "a", target: "b"),
+            HistoryFlowRevisionRequest(repositoryURL: repositoryURL, base: .commit("a"), target: .commit("b"))
+        )
+    }
+
+    func testTheEmptyStateNamesWhatWasCompared() {
+        let url = repositoryURL
+        XCTAssertEqual(HistoryFlowEmptyReport.summary(for: nil), "This commit changes no files Flow can analyze.")
+        XCTAssertEqual(
+            HistoryFlowEmptyReport.summary(for: HistoryFlowRevisionRequest(repositoryURL: url, base: "a", target: "b")),
+            "This commit changes no files Flow can analyze."
+        )
+        XCTAssertEqual(
+            HistoryFlowEmptyReport.summary(for: HistoryFlowRevisionRequest(repositoryURL: url, base: .head, target: .workingTree)),
+            "There are no uncommitted changes to files Flow can analyze."
+        )
+        XCTAssertEqual(
+            HistoryFlowEmptyReport.summary(for: HistoryFlowRevisionRequest(repositoryURL: url, base: .head, target: .index)),
+            "There are no staged changes to files Flow can analyze."
+        )
+        XCTAssertEqual(
+            HistoryFlowEmptyReport.summary(for: HistoryFlowRevisionRequest(repositoryURL: url, base: .index, target: .workingTree)),
+            "There are no unstaged changes to files Flow can analyze."
+        )
+    }
+
     func testExplainsUnsupportedSelectionStates() {
         let commit = HistoryFlowCommitInput(sha: "target", firstParentSHA: "base", isWorkingState: false)
 
@@ -25,13 +89,6 @@ final class HistoryFlowSelectionPolicyTests: XCTestCase {
         XCTAssertEqual(
             policy.decision(repositoryURL: repositoryURL, commits: [commit, commit]),
             .message("Select one commit to review its flow delta.")
-        )
-        XCTAssertEqual(
-            policy.decision(
-                repositoryURL: repositoryURL,
-                commits: [HistoryFlowCommitInput(sha: "working", firstParentSHA: "base", isWorkingState: true)]
-            ),
-            .message("Flow review is available for committed revisions.")
         )
         XCTAssertEqual(
             policy.decision(

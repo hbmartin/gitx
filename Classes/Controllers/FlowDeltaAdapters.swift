@@ -12,8 +12,11 @@ final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
     /// Selection changes made while scrolling the commit list are coalesced so
     /// a held arrow key does not start one git chain per row.
     static let selectionDebounce: Duration = .milliseconds(150)
-    static let noAnalyzableFilesMessage = "This commit changes no files Flow can analyze.\nSupported languages: "
-        + SourceLanguage.allCases.map(\.displayName).joined(separator: ", ") + "."
+    /// What the Flow tab says when `request`, or the commit on screen, changes no file Flow can analyze.
+    static func noAnalyzableFilesMessage(for request: HistoryFlowRevisionRequest?) -> String {
+        HistoryFlowEmptyReport.summary(for: request) + "\nSupported languages: "
+            + SourceLanguage.allCases.map(\.displayName).joined(separator: ", ") + "."
+    }
 
     @IBOutlet private weak var historyController: PBGitHistoryController?
 
@@ -38,10 +41,43 @@ final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
     private var selectionObservation: NSKeyValueObservation?
     private var tabObservation: NSKeyValueObservation?
     private var analysisTask: Task<Void, Never>?
+    private var overlayTask: Task<Void, Never>?
+    var coverageTask: Task<Void, Never>?
+    /// Counts overlay refreshes, so a slower earlier one never replaces a later one.
+    private var overlayGeneration = 0
+    private var indexObservation: (any NSObjectProtocol)?
     /// The request whose outcome the view currently shows or is loading.
     /// Cleared whenever the view stops representing it, so the next matching
     /// decision loads again instead of being deduplicated.
     private var representedRequest: HistoryFlowRevisionRequest?
+    /// Whether the History selection is the Uncommitted Changes row, whose scope the Flow Review menu chooses.
+    private(set) var reviewsUncommittedChanges = false
+    /// The files the report on screen left out, so a reload that finds nothing new can keep the review as it is.
+    private var displayedOmissions: [HistoryFlowDiagnosticInput] = []
+    #if DEBUG
+        /// How many reloads found the review on screen unchanged and kept it.
+        @objc private(set) var unchangedReloadCountForTesting = 0
+    #endif
+    /// Coverage loaded into this History window with Load Coverage…, kept across selections until cleared.
+    var loadedCoverage: HistoryFlowLoadedCoverage? {
+        didSet { refreshOverlays() }
+    }
+
+    /// Whether the loaded coverage describes the report on screen: its target is the working tree, the index or
+    /// HEAD.
+    private(set) var coverageApplies = false
+    /// The working directory of the History window's repository, which LCOV paths usually start with.
+    var repositoryWorkingDirectory: URL? {
+        historyController?.repository?.workingDirectoryURL()
+    }
+
+    /// Chooses a coverage file to load. Tests replace it to skip the open panel.
+    static var chooseCoverageFile: @MainActor (NSOpenPanel, NSWindow, @escaping @MainActor (URL?) -> Void)
+        -> Void = { panel, window, completion in
+            panel.beginSheetModal(for: window) { response in
+                completion(response == .OK ? panel.url : nil)
+            }
+        }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -61,10 +97,16 @@ final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
         }
     }
 
-    deinit {
+    /// Isolated, so it can remove the index observer, whose token is not Sendable.
+    isolated deinit {
         analysisTask?.cancel()
+        overlayTask?.cancel()
         exportTask?.cancel()
         copyTask?.cancel()
+        coverageTask?.cancel()
+        if let indexObservation {
+            NotificationCenter.default.removeObserver(indexObservation)
+        }
     }
 
     override func layout() {
@@ -186,10 +228,19 @@ final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
             // swift6-safety-justification: History tab mutations and this observation are main-actor confined.
             MainActor.assumeIsolated { self?.refreshFromHistory() }
         }
+        // The index refreshes after the working tree or the index changes, as History's own row does.
+        indexObservation = NotificationCenter.default.addObserver(
+            forName: Notification.Name(PBGitIndexIndexUpdated),
+            object: historyController.repository?.index,
+            queue: .main
+        ) { [weak self] _ in
+            // swift6-safety-justification: The observer is registered on the main queue.
+            MainActor.assumeIsolated { self?.indexDidUpdate() }
+        }
         Self.logger.notice("Flow adapter began observing History selection")
     }
 
-    private func refreshFromHistory() {
+    private func refreshFromHistory(keepingDisplayedReport: Bool = false) {
         guard let historyController else { return }
         let selectedTabIndex = historyController.selectedCommitDetailsIndex
         guard HistoryDetailMode(rawValue: selectedTabIndex) == .flow else {
@@ -205,25 +256,43 @@ final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
         }
         let decision = HistoryFlowSelectionPolicy().decision(
             repositoryURL: historyController.repository?.workingDirectoryURL(),
-            commits: commits
+            commits: commits,
+            uncommittedScope: ApplicationSettings.historyFlowReviewPreferences.uncommittedScope
         )
-        apply(decision)
+        apply(decision, keepingDisplayedReport: keepingDisplayedReport)
     }
 
-    private func apply(_ decision: HistoryFlowSelectionDecision) {
+    private func apply(_ decision: HistoryFlowSelectionDecision, keepingDisplayedReport: Bool = false) {
         switch decision {
         case .inactive:
             cancelAnalysis()
             representedRequest = nil
+            reviewsUncommittedChanges = false
         case let .message(message):
             cancelAnalysis()
             representedRequest = nil
+            reviewsUncommittedChanges = false
             showMessage(message)
         case let .load(request):
+            reviewsUncommittedChanges = request.isUncommitted
             guard representedRequest != request else { return }
             representedRequest = request
-            load(request)
+            load(request, keepingDisplayedReport: keepingDisplayedReport)
         }
+    }
+
+    /// Reloads uncommitted changes after the index refreshes, keeping the review on screen until the new one is
+    /// ready, so editing a file does not blank the Flow tab.
+    private func indexDidUpdate() {
+        guard let request = representedRequest, request.isUncommitted else { return }
+        Self.logger.info("Reloading the Flow review of \(request.target.displayName, privacy: .public) after an index refresh")
+        reload(keepingDisplayedReport: displayedReport != nil)
+    }
+
+    /// Loads the History selection again, as after a change to the uncommitted scope.
+    func reload(keepingDisplayedReport: Bool = false) {
+        representedRequest = nil
+        refreshFromHistory(keepingDisplayedReport: keepingDisplayedReport)
     }
 
     private func cancelAnalysis() {
@@ -231,23 +300,40 @@ final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
         analysisTask = nil
     }
 
-    private func load(_ request: HistoryFlowRevisionRequest) {
+    private func load(_ request: HistoryFlowRevisionRequest, keepingDisplayedReport: Bool = false) {
         cancelAnalysis()
         // Flow runs the git GitX was configured with; without one the app has
         // already reported the problem at launch, so FlowDelta's default stands in.
         let gitExecutableURL = URL(fileURLWithPath: PBGitBinary.path() ?? "/usr/bin/git")
-        showOverlay("Analyzing \(String(request.target.prefix(8)))…", loading: true)
+        if !keepingDisplayedReport {
+            showOverlay("Analyzing \(request.target.displayName)…", loading: true)
+        }
         Self.logger.notice(
-            "Loading flow delta \(request.base, privacy: .public) → \(request.target, privacy: .public)"
+            "Loading flow delta \(request.base.displayName, privacy: .public) → \(request.target.displayName, privacy: .public)"
         )
+        let needsHead = loadedCoverage != nil
         // Every path that stops showing this request cancels the task first, so
         // a stale task can only ever reach the cancellation branch below.
         analysisTask = Task { [weak self] in
             do {
                 try await Task.sleep(for: Self.selectionDebounce)
-                let (report, diagnostics) = try await Self.analyze(request, gitExecutableURL: gitExecutableURL)
+                let analysis = try await Self.analyze(request, gitExecutableURL: gitExecutableURL, needsHead: needsHead)
                 try Task.checkCancellation()
-                self?.display(report, omitting: diagnostics)
+                let applies = HistoryFlowCoveragePolicy.applies(
+                    to: request.target, resolvedTarget: analysis.report.target.value, head: analysis.head
+                )
+                guard let self else { return }
+                if keepingDisplayedReport, analysis.report == displayedReport,
+                   analysis.diagnostics == displayedOmissions, applies == coverageApplies
+                {
+                    // Showing it again would reset the selection and end a walkthrough for nothing.
+                    Self.logger.info("Kept the Flow review on screen: the reload found no change")
+                    #if DEBUG
+                        unchangedReloadCountForTesting += 1
+                    #endif
+                    return
+                }
+                display(analysis.report, omitting: analysis.diagnostics, coverageApplies: applies)
             } catch is CancellationError {
                 Self.logger.debug("Cancelled stale History flow analysis")
             } catch {
@@ -261,25 +347,44 @@ final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
         }
     }
 
+    /// An analyzed comparison, with the files it left out and the commit HEAD named, when it was needed.
+    private struct Analysis: Sendable {
+        let report: RevisionFlowDeltaReport
+        let diagnostics: [HistoryFlowDiagnosticInput]
+        let head: String?
+    }
+
     @concurrent
     private nonisolated static func analyze(
         _ request: HistoryFlowRevisionRequest,
-        gitExecutableURL: URL
-    ) async throws -> (RevisionFlowDeltaReport, [HistoryFlowDiagnosticInput]) {
-        let (comparison, diagnostics) = try await HistoryFlowRevisionProvider(gitExecutableURL: gitExecutableURL).comparisonWithDiagnostics(
-            repositoryURL: request.repositoryURL,
-            base: request.base,
-            target: request.target
-        )
+        gitExecutableURL: URL,
+        needsHead: Bool
+    ) async throws -> Analysis {
+        let provider = HistoryFlowRevisionProvider(gitExecutableURL: gitExecutableURL)
+        let loaded = try await provider.load(repositoryURL: request.repositoryURL, base: request.base, target: request.target)
         try Task.checkCancellation()
-        return try (FlowDeltaAnalyzer().analyze(comparison), diagnostics)
+        // Coverage needs HEAD only to tell whether a commit under review is HEAD.
+        let head: String? = if needsHead, case .commit = request.target {
+            try await provider.headCommit(in: request.repositoryURL)
+        } else {
+            nil
+        }
+        // The concurrent analysis encodes byte for byte like the serial one and stops when the task is cancelled.
+        let report = try await FlowDeltaAnalyzer().analyzeConcurrently(loaded.comparison)
+        return Analysis(report: report, diagnostics: loaded.diagnostics, head: head)
     }
 
-    /// Shows `report` with the saved Flow review preferences. Tests display reports directly.
-    func display(_ report: RevisionFlowDeltaReport, omitting diagnostics: [HistoryFlowDiagnosticInput] = []) {
+    /// Shows `report` with the saved Flow review preferences, and the loaded coverage when it `coverageApplies`.
+    /// Tests display reports directly.
+    func display(
+        _ report: RevisionFlowDeltaReport,
+        omitting diagnostics: [HistoryFlowDiagnosticInput] = [],
+        coverageApplies: Bool = false
+    ) {
+        self.coverageApplies = coverageApplies
         guard !report.files.isEmpty else {
             Self.logger.notice("History flow delta has no analyzable files")
-            showOverlay(Self.noAnalyzableFilesMessage, loading: false, diagnostics: HistoryFlowDiagnosticsSummary.make(from: diagnostics))
+            showOverlay(Self.noAnalyzableFilesMessage(for: representedRequest), loading: false, diagnostics: HistoryFlowDiagnosticsSummary.make(from: diagnostics))
             return
         }
         let preferences = ApplicationSettings.historyFlowReviewPreferences
@@ -289,12 +394,58 @@ final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
         // Showing a function turns Slice off, so the saved slice applies after the report is on screen.
         applySavedSlice(preferences)
         displayedReport = report
+        displayedOmissions = diagnostics
         showEmptyDiagnostics(nil)
         showDiagnostics(Self.diagnosticsSummary(for: report, omitting: diagnostics))
         reviewView.isHidden = false
         statusOverlay.isHidden = true
         progressIndicator.stopAnimation(nil)
+        refreshOverlays()
         Self.logger.notice("Displayed History flow delta with \(report.functionDeltas.count) functions")
+    }
+
+    // MARK: Overlays
+
+    /// Supplies the Paths overlay and the coverage of the report on screen, as its noise level shows them. Both
+    /// are built off the main actor; a later refresh supersedes an earlier one.
+    func refreshOverlays() {
+        overlayTask?.cancel()
+        overlayGeneration += 1
+        guard let report = displayedReport else { return }
+        let generation = overlayGeneration
+        let noise = reviewView.noise
+        let coverage = coverageApplies ? loadedCoverage : nil
+        if loadedCoverage != nil, !coverageApplies {
+            Self.logger.notice(
+                "Loaded coverage does not apply to \(report.target.value, privacy: .public): coverage describes the working tree, the index and HEAD"
+            )
+        }
+        overlayTask = Task { [weak self] in
+            let overlays = await Self.overlays(for: report, noise: noise, coverage: coverage)
+            guard let self, !Task.isCancelled, overlayGeneration == generation else { return }
+            reviewView.setPathReport(overlays.paths)
+            reviewView.setCoverage(overlays.coverage)
+            Self.logger.debug(
+                "Supplied \(overlays.paths.functions.count) path deltas and \(overlays.coverage == nil ? "no" : "the loaded", privacy: .public) coverage"
+            )
+        }
+    }
+
+    @concurrent
+    private nonisolated static func overlays(
+        for report: RevisionFlowDeltaReport,
+        noise: FlowNoisePolicy,
+        coverage: HistoryFlowLoadedCoverage?
+    ) async -> (paths: FlowPathDeltaReport, coverage: FlowCoverageReport?) {
+        let paths = FlowPathDeltaReport(report: FlowNoiseFilter.apply(noise, to: report))
+        let coverageReport = coverage.map { coverage in
+            FlowCoverageReport(
+                report: report,
+                coverage: coverage.data,
+                options: FlowCoverageOptions(root: coverage.root, noise: noise)
+            )
+        }
+        return (paths, coverageReport)
     }
 
     private static func diagnosticsSummary(for report: RevisionFlowDeltaReport, omitting diagnostics: [HistoryFlowDiagnosticInput]) -> HistoryFlowDiagnosticsSummary? {
@@ -429,6 +580,8 @@ final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
             if let noise = HistoryFlowNoiseLevel(rawValue: policy.rawValue) {
                 rememberPreference(.noise(noise))
             }
+            // Paths and coverage leave out what the noise level hides.
+            refreshOverlays()
         case let .groupByConcern(grouped):
             rememberPreference(.groupByConcern(grouped))
         case let .collapseUnchanged(collapses):

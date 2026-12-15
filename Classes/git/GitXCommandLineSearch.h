@@ -17,7 +17,7 @@ NSArray<NSString *> *GitXCommandLineSearchPrefixes(void);
 /// The history search mode a leading CLI argument selects, or 0 when it is not a search flag.
 PBHistorySearchMode GitXCommandLineSearchModeForArgument(NSString *argument);
 
-/// The number of leading arguments to examine for a repository directory before reaching operands.
+/// The number of leading arguments to examine for a repository directory before reaching operands or `--clone`.
 NSUInteger GitXCommandLineRepositoryScanLimit(NSArray<NSString *> *arguments);
 
 /// The saved search name a `--saved-search=` invocation asks for: the rest of the first argument and any
@@ -38,10 +38,13 @@ NSString *GitXCommandLineSearchQuery(NSArray<NSString *> *arguments, PBHistorySe
 NSString *GitXCommandLineLiteralPathQuery(NSArray<NSString *> *paths);
 
 /// The source `gitx --clone` sends GitX for `source`, typed in the shell's
-/// folder `directory`. A relative local path, by Git's own rule (no "://",
-/// and no ":" before the first "/"), is made absolute against `directory`,
-/// where the user typed it; GitX would read it against the home folder.
-/// Addresses, absolute paths and "~" paths are sent as typed.
+/// folder `directory`. A source that names an existing file or folder keeps
+/// its exact spelling, made absolute against `directory` when relative.
+/// Anything else loses surrounding whitespace; then a relative local path, by
+/// Git's own rule (no "://", and no ":" before the first "/"), is made
+/// absolute against `directory`, where the user typed it, since GitX would
+/// read it against the home folder. Addresses, absolute paths and "~" paths
+/// are sent as typed, without that whitespace.
 NSString *GitXCommandLineCloneSource(NSString *source, NSString *directory);
 
 NS_ASSUME_NONNULL_END

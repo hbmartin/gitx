@@ -117,6 +117,37 @@ final class RepositoryCloneOperationTests: XCTestCase {
         XCTAssertEqual(split.diagnostics, ["remote: fatal: no such repository", "fatal: Could not read from remote repository."])
     }
 
+    /// Where a chunk splits Git's output must not change what a failure
+    /// shows: a CRLF split between two chunks ends its line just as a CRLF
+    /// in one chunk does, including the counters Git wrapped below a phase
+    /// title, which belong to that title and are never a diagnostic.
+    func testDiagnosticsAreTheSameWhereverAChunkSplitsTheOutput() {
+        let output = Data((
+            "remote: Counting objects:\r\nremote: 1234, done.\r\nReceiving objects:\r\n 45% (45/100)\r 100% (100/100), done.\r\n"
+                + "remote: fatal: no such repository\r\nfatal: Could not read from remote repository.\r\n"
+        ).utf8)
+        var whole = GitCloneProgressParser()
+        let wholeUpdates = whole.consume(output) + whole.finish()
+        XCTAssertEqual(whole.diagnostics, [
+            "remote: fatal: no such repository",
+            "fatal: Could not read from remote repository.",
+        ])
+        for split in 1 ..< output.count {
+            var parser = GitCloneProgressParser()
+            let updates = parser.consume(output.prefix(split)) + parser.consume(output.dropFirst(split)) + parser.finish()
+            XCTAssertEqual(parser.diagnostics, whole.diagnostics, "Split after byte \(split)")
+            XCTAssertEqual(updates, wholeUpdates, "Split after byte \(split)")
+        }
+        var bytewise = GitCloneProgressParser()
+        var bytewiseUpdates: [GitCloneProgress] = []
+        for byte in output {
+            bytewiseUpdates += bytewise.consume(Data([byte]))
+        }
+        bytewiseUpdates += bytewise.finish()
+        XCTAssertEqual(bytewise.diagnostics, whole.diagnostics)
+        XCTAssertEqual(bytewiseUpdates, wholeUpdates)
+    }
+
     func testOnlyTheLastFewDiagnosticsAreKept() {
         var parser = GitCloneProgressParser()
 

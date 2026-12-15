@@ -144,6 +144,24 @@ final class GitXSwiftFeatureTests: XCTestCase {
         XCTAssertEqual(GitXCommandLineRepositoryScanLimit(["--raw-search=--since=1.week", "src"]), 0)
     }
 
+    /// `gitx --clone ./source ./destination` names folders that exist, but
+    /// they are the clone's source and destination, not the repository to
+    /// open: the scan for one stops at `--clone`, so both reach the clone.
+    /// A repository named before `--clone` is still where the clone goes.
+    func testCommandLineRepositoryScanLeavesTheCloneSourceAndDestination() throws {
+        let folder = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXCloneArguments-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let source = folder.appendingPathComponent("source-repo")
+        let destination = folder.appendingPathComponent("new-dest")
+        try FileManager.default.createDirectory(at: source.appendingPathComponent(".git"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+
+        XCTAssertEqual(GitXCommandLineRepositoryScanLimit(["--clone", source.path, destination.path]), 0)
+        XCTAssertEqual(GitXCommandLineRepositoryScanLimit(["--clone", source.path]), 0)
+        XCTAssertEqual(GitXCommandLineRepositoryScanLimit([destination.path, "--clone", source.path]), 1)
+        XCTAssertEqual(GitXCommandLineCloneSource("source-repo", folder.path), source.path)
+    }
+
     /// `gitx --clone` sends a relative local source made absolute against
     /// the shell's folder, where it was typed; GitX itself would read it
     /// against the home folder. Addresses and other paths go as typed.
@@ -151,7 +169,7 @@ final class GitXSwiftFeatureTests: XCTestCase {
         let folder = "/Users/ada/work"
         XCTAssertEqual(GitXCommandLineCloneSource("source.bundle", folder), "/Users/ada/work/source.bundle")
         XCTAssertEqual(GitXCommandLineCloneSource("../other/repo", folder), "/Users/ada/work/../other/repo")
-        XCTAssertEqual(GitXCommandLineCloneSource("name ", folder), "/Users/ada/work/name ", "A trailing space is part of a name")
+        XCTAssertEqual(GitXCommandLineCloneSource("name ", folder), "/Users/ada/work/name", "Only an existing name keeps its spaces")
         XCTAssertEqual(GitXCommandLineCloneSource("sub/dir:with-colon", folder), "/Users/ada/work/sub/dir:with-colon")
         XCTAssertEqual(GitXCommandLineCloneSource("/abs/repo", folder), "/abs/repo")
         XCTAssertEqual(GitXCommandLineCloneSource("~/repo", folder), "~/repo")
@@ -160,6 +178,26 @@ final class GitXSwiftFeatureTests: XCTestCase {
         XCTAssertEqual(GitXCommandLineCloneSource("https://host/repo.git", folder), "https://host/repo.git")
         XCTAssertEqual(GitXCommandLineCloneSource("file:///abs/repo", folder), "file:///abs/repo")
         XCTAssertEqual(GitXCommandLineCloneSource("", folder), "")
+    }
+
+    /// The CLI keeps a source's exact spelling only when it names something
+    /// that exists, as GitX does; otherwise it trims surrounding whitespace
+    /// before deciding whether the source is a relative path to make
+    /// absolute, so a quoted absolute, "~" or address source keeps working.
+    func testCommandLineCloneSourcesTrimWhitespaceUnlessTheExactNameExists() throws {
+        let folder = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXCloneSources-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try FileManager.default.createDirectory(at: folder.appendingPathComponent("name "), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: folder.appendingPathComponent(" lead"), withIntermediateDirectories: true)
+
+        XCTAssertEqual(GitXCommandLineCloneSource("name ", folder.path), folder.path + "/name ")
+        XCTAssertEqual(GitXCommandLineCloneSource(" lead", folder.path), folder.path + "/ lead")
+        XCTAssertEqual(GitXCommandLineCloneSource(" other ", folder.path), folder.path + "/other")
+        XCTAssertEqual(GitXCommandLineCloneSource(" /tmp/source.bundle ", folder.path), "/tmp/source.bundle")
+        XCTAssertEqual(GitXCommandLineCloneSource("\t~/repo\n", folder.path), "~/repo")
+        XCTAssertEqual(GitXCommandLineCloneSource(" https://host/repo.git ", folder.path), "https://host/repo.git")
+        XCTAssertEqual(GitXCommandLineCloneSource(" git@host:repo.git", folder.path), "git@host:repo.git")
+        XCTAssertEqual(GitXCommandLineCloneSource("   ", folder.path), "")
     }
 
     func testCommandLineSearchFlagsSelectModesAndQuotePathAndRawArguments() {

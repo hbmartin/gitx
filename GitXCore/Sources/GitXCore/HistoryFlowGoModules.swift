@@ -10,22 +10,72 @@ public enum HistoryFlowGoModules {
         Set(paths.flatMap(manifestsAbove)).sorted()
     }
 
+    /// The most argument bytes one manifest lookup passes Git: well within
+    /// macOS's 1 MiB limit on arguments and environment together.
+    public static let maximumArgumentBytes = 128 * 1024
+
+    /// `candidates` in order, split so that no batch's arguments, each with
+    /// its terminating NUL, take more than `maximumBytes`. A candidate longer
+    /// than that goes alone.
+    public static func batches(of candidates: [String], maximumBytes: Int) -> [[String]] {
+        var batches: [[String]] = []
+        var batch: [String] = []
+        var bytes = 0
+        for candidate in candidates {
+            let size = candidate.utf8.count + 1
+            if !batch.isEmpty, bytes + size > maximumBytes {
+                batches.append(batch)
+                batch = []
+                bytes = 0
+            }
+            batch.append(candidate)
+            bytes += size
+        }
+        if !batch.isEmpty {
+            batches.append(batch)
+        }
+        return batches
+    }
+
     /// The `go.mod` nearest to `path` among the ones a revision has, or nil
     /// when no folder above the file has one.
     public static func nearestManifest(for path: String, among present: Set<String>) -> String? {
         manifestsAbove(path).first(where: present.contains)
     }
 
-    /// The module path a `go.mod` declares on its first `module` line, without
-    /// quotes, or nil when it declares none.
+    /// The module path a `go.mod` declares, read as the Go command reads it:
+    /// `//` comments end at the line's end, even right after a path; a
+    /// `module ( … )` block holds the directive; a double-quoted path is
+    /// unquoted with Go's escapes. Nil when the file declares no module, or
+    /// declares one in a way the Go command refuses: without a path, more
+    /// than once, with backquotes or a quote outside double quotes, or with
+    /// a `/*` comment.
     public static func moduleName(in manifest: String) -> String? {
-        for line in manifest.split(whereSeparator: \.isNewline) {
-            let words = line.split(whereSeparator: \.isWhitespace)
-            guard words.first == "module", words.count > 1 else { continue }
-            let module = words[1].trimmingCharacters(in: CharacterSet(charactersIn: "\"`"))
-            return module.isEmpty ? nil : module
+        guard let lines = GoModLexer.lines(of: manifest) else { return nil }
+        // Each module directive's arguments.
+        var directives: [[GoModLexer.Token]] = []
+        var index = lines.startIndex
+        while index < lines.endIndex {
+            let line = lines[index]
+            index += 1
+            guard line.count == 2, line[1] == .open, case .word = line[0] else {
+                if line.first == .word("module") {
+                    directives.append(Array(line.dropFirst()))
+                }
+                continue
+            }
+            // A block holds its verb's arguments, one directive to a line.
+            while index < lines.endIndex, lines[index] != [.close] {
+                if line[0] == .word("module") {
+                    directives.append(lines[index])
+                }
+                index += 1
+            }
+            guard index < lines.endIndex else { return nil }
+            index += 1
         }
-        return nil
+        guard directives.count == 1, directives[0].count == 1, let path = directives[0][0].modulePath, !path.isEmpty else { return nil }
+        return path
     }
 
     /// The import path of the package holding `path`, a file below the
@@ -56,5 +106,142 @@ public enum HistoryFlowGoModules {
 private extension String {
     func trimmingSuffix(_ suffix: String) -> String {
         hasSuffix(suffix) ? String(dropLast(suffix.count)) : self
+    }
+}
+
+/// Splits a `go.mod` into lines of tokens as the Go command's lexer does.
+private enum GoModLexer {
+    enum Token: Equatable {
+        case word(String)
+        /// A double-quoted string, unquoted, or nil when Go cannot unquote it.
+        case quoted(String?)
+        /// A backquoted string, which Go reserves.
+        case backquoted
+        case open
+        case close
+        /// `[`, `]`, `{`, `}` or `,`, as in a `retract` interval.
+        case punctuation
+
+        /// The path a `module` directive with this argument declares, or nil
+        /// when the Go command refuses it.
+        var modulePath: String? {
+            switch self {
+            case let .word(word):
+                word.contains(where: { $0 == "\"" || $0 == "'" || $0 == "`" }) ? nil : word
+            case let .quoted(text):
+                text
+            case .backquoted, .open, .close, .punctuation:
+                nil
+            }
+        }
+    }
+
+    /// The lines that hold tokens, or nil when Go's lexer refuses the file:
+    /// an unterminated string, or a `/*` comment.
+    static func lines(of text: String) -> [[Token]]? {
+        var lines: [[Token]] = []
+        var line: [Token] = []
+        var scalars = Substring(text).unicodeScalars
+        while let scalar = scalars.first {
+            if scalar == "\n" {
+                scalars.removeFirst()
+                lines.append(line)
+                line = []
+            } else if CharacterSet.whitespaces.contains(scalar) || scalar == "\r" {
+                scalars.removeFirst()
+            } else if scalars.starts(with: "//".unicodeScalars) {
+                while let next = scalars.first, next != "\n" {
+                    scalars.removeFirst()
+                }
+            } else if "()[]{},".unicodeScalars.contains(scalar) {
+                scalars.removeFirst()
+                line.append(scalar == "(" ? .open : scalar == ")" ? .close : .punctuation)
+            } else if scalar == "\"" || scalar == "`" {
+                guard let token = quotedString(&scalars) else { return nil }
+                line.append(token)
+            } else {
+                var word = String.UnicodeScalarView()
+                while let next = scalars.first, isWordScalar(next) {
+                    if scalars.starts(with: "//".unicodeScalars) {
+                        break
+                    }
+                    if scalars.starts(with: "/*".unicodeScalars) {
+                        return nil
+                    }
+                    word.append(next)
+                    scalars.removeFirst()
+                }
+                guard !word.isEmpty else { return nil }
+                line.append(.word(String(word)))
+            }
+        }
+        lines.append(line)
+        return lines.filter { !$0.isEmpty }
+    }
+
+    private static func isWordScalar(_ scalar: Unicode.Scalar) -> Bool {
+        !"()[]{},".unicodeScalars.contains(scalar) && !CharacterSet.whitespacesAndNewlines.contains(scalar)
+            && scalar.properties.generalCategory != .control
+    }
+
+    /// The string at the start of `scalars`, which ends on its line.
+    private static func quotedString(_ scalars: inout Substring.UnicodeScalarView) -> Token? {
+        let quote = scalars.removeFirst()
+        var body = String.UnicodeScalarView()
+        while let scalar = scalars.first {
+            guard scalar != "\n" else { return nil }
+            scalars.removeFirst()
+            if scalar == quote {
+                return quote == "`" ? .backquoted : .quoted(unquoted(body))
+            }
+            body.append(scalar)
+            if scalar == "\\", quote != "`" {
+                guard let escaped = scalars.first, escaped != "\n" else { return nil }
+                body.append(escaped)
+                scalars.removeFirst()
+            }
+        }
+        return nil
+    }
+
+    /// The text of a double-quoted Go string's `body`, with its escapes
+    /// decoded as `strconv.Unquote` decodes them, or nil when one is invalid.
+    private static func unquoted(_ body: String.UnicodeScalarView) -> String? {
+        let single: [Unicode.Scalar: UInt8] = ["a": 7, "b": 8, "f": 12, "n": 10, "r": 13, "t": 9, "v": 11, "\\": 92, "\"": 34]
+        var bytes: [UInt8] = []
+        var scalars = Substring(String(body)).unicodeScalars
+        while let scalar = scalars.popFirst() {
+            // The lexer keeps a backslash only with the character it escapes.
+            guard scalar == "\\", let escape = scalars.first else {
+                bytes += Array(String(scalar).utf8)
+                continue
+            }
+            if let byte = single[escape] {
+                scalars.removeFirst()
+                bytes.append(byte)
+                continue
+            }
+            // \xHH and \OOO name a byte, \uHHHH and \UHHHHHHHH a character.
+            let (skip, count, radix) = switch escape {
+            case "x": (1, 2, 16)
+            case "0" ... "7": (0, 3, 8)
+            case "u": (1, 4, 16)
+            case "U": (1, 8, 16)
+            default: (0, 0, 0)
+            }
+            scalars.removeFirst(skip)
+            guard count > 0, scalars.count >= count,
+                  let value = UInt32(String(String.UnicodeScalarView(scalars.prefix(count))), radix: radix)
+            else { return nil }
+            scalars.removeFirst(count)
+            if count <= 3 {
+                guard value <= 0xFF else { return nil }
+                bytes.append(UInt8(value))
+            } else {
+                guard let character = Unicode.Scalar(value) else { return nil }
+                bytes += Array(String(character).utf8)
+            }
+        }
+        return String(bytes: bytes, encoding: .utf8)
     }
 }

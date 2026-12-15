@@ -22,11 +22,75 @@ final class HistoryFlowGoModulesTests: XCTestCase {
     func testTheModuleLineNamesTheModule() {
         XCTAssertEqual(HistoryFlowGoModules.moduleName(in: "// comment\nmodule example.com/m\n\ngo 1.22\n"), "example.com/m")
         XCTAssertEqual(HistoryFlowGoModules.moduleName(in: "module \"example.com/quoted\"\n"), "example.com/quoted")
-        XCTAssertEqual(HistoryFlowGoModules.moduleName(in: "module `example.com/raw`\r\n"), "example.com/raw")
-        XCTAssertEqual(HistoryFlowGoModules.moduleName(in: "module\nmodule example.com/late\n"), "example.com/late")
+        XCTAssertEqual(HistoryFlowGoModules.moduleName(in: "module example.com/crlf\r\n"), "example.com/crlf")
         XCTAssertNil(HistoryFlowGoModules.moduleName(in: "go 1.22\nrequire example.com/x v1.0.0\n"))
         XCTAssertNil(HistoryFlowGoModules.moduleName(in: "module \"\"\n"))
         XCTAssertNil(HistoryFlowGoModules.moduleName(in: ""))
+    }
+
+    /// The Go command reads go.mod with its own lexer, and these forms all
+    /// declare a module it accepts.
+    func testTheModuleDirectiveIsReadAsGoReadsIt() {
+        XCTAssertEqual(HistoryFlowGoModules.moduleName(in: "module (\n\texample.com/block\n)\n"), "example.com/block")
+        XCTAssertEqual(HistoryFlowGoModules.moduleName(in: "module(\n\t\"example.com/block\" // the module\n)\n"), "example.com/block")
+        XCTAssertEqual(HistoryFlowGoModules.moduleName(in: "module (\n\n// first\n\texample.com/later\n)\n"), "example.com/later")
+        XCTAssertEqual(HistoryFlowGoModules.moduleName(in: "module example.com/m// trailing\n"), "example.com/m")
+        XCTAssertEqual(HistoryFlowGoModules.moduleName(in: "module \"example.com/m\"//trailing\n"), "example.com/m")
+        XCTAssertEqual(HistoryFlowGoModules.moduleName(in: "module \"example.com/\\u006d\\x2f\\\"q\\\"\"\n"), "example.com/m/\"q\"")
+        XCTAssertEqual(HistoryFlowGoModules.moduleName(in: "go 1.22 // module example.com/no\nmodule example.com/yes\n"), "example.com/yes")
+        XCTAssertNil(HistoryFlowGoModules.moduleName(in: "// module example.com/commented\n"))
+        XCTAssertNil(HistoryFlowGoModules.moduleName(in: "module (\n)\n"))
+        XCTAssertNil(HistoryFlowGoModules.moduleName(in: "module \"example.com/unterminated\n"))
+        XCTAssertNil(HistoryFlowGoModules.moduleName(in: "module \"bad\\qescape\"\n"))
+        XCTAssertNil(HistoryFlowGoModules.moduleName(in: "module example.com/a example.com/b\n"))
+        XCTAssertNil(HistoryFlowGoModules.moduleName(in: "modulex example.com/m\n"))
+    }
+
+    /// The Go command refuses these go.mod files, so they declare no module.
+    func testAModuleDirectiveGoRefusesDeclaresNoModule() {
+        XCTAssertNil(HistoryFlowGoModules.moduleName(in: "module `example.com/raw`\n"), "Go reserves backquotes")
+        XCTAssertNil(HistoryFlowGoModules.moduleName(in: "module exa'mple\n"), "Only a double-quoted path may hold a quote")
+        XCTAssertNil(HistoryFlowGoModules.moduleName(in: "module\nmodule example.com/late\n"), "A module directive needs a path")
+        XCTAssertNil(HistoryFlowGoModules.moduleName(in: "module example.com/m\nmodule example.com/n\n"), "Repeated")
+        XCTAssertNil(HistoryFlowGoModules.moduleName(in: "module (\n\texample.com/a\n\texample.com/b\n)\n"), "Repeated in a block")
+        XCTAssertNil(HistoryFlowGoModules.moduleName(in: "module /*c*/ x\n"), "go.mod has only // comments")
+        XCTAssertNil(HistoryFlowGoModules.moduleName(in: "module (\n\texample.com/m\n"), "An unclosed block")
+    }
+
+    /// A double-quoted path is unquoted as Go's `strconv.Unquote` does, and
+    /// one it cannot unquote declares no module. Other directives, blocks and
+    /// punctuation around the module directive are read past.
+    func testGoStringEscapesAndOtherDirectivesAreReadAsGoReadsThem() {
+        XCTAssertEqual(HistoryFlowGoModules.moduleName(in: #"module "a\101\U0001F600\tb""#), "aA😀\tb")
+        XCTAssertNil(HistoryFlowGoModules.moduleName(in: #"module "\777""#), "An octal escape is one byte")
+        XCTAssertNil(HistoryFlowGoModules.moduleName(in: #"module "\uD800""#), "A surrogate is not a character")
+        XCTAssertNil(HistoryFlowGoModules.moduleName(in: #"module "\x4""#), "A short hex escape")
+        XCTAssertNil(HistoryFlowGoModules.moduleName(in: #"module "\'""#), "Go has no \\' in double quotes")
+        XCTAssertNil(HistoryFlowGoModules.moduleName(in: "module \"no end"))
+        XCTAssertNil(HistoryFlowGoModules.moduleName(in: "module \"trailing\\"))
+        XCTAssertNil(HistoryFlowGoModules.moduleName(in: "module \u{7}bell\n"), "Go's lexer refuses an unprintable character")
+        XCTAssertEqual(
+            HistoryFlowGoModules.moduleName(in: "require (\n\tmodule v1.0.0\n)\nmodule example.com/m\nretract [v1.0.0, v1.0.5]\n"),
+            "example.com/m"
+        )
+    }
+
+    /// The manifest lookup runs `git ls-tree` with every candidate as an
+    /// argument; batches keep each command's arguments within `maximumBytes`,
+    /// counting each argument's terminating NUL, and keep the order.
+    func testManifestCandidatesAreBatchedByArgumentBytes() {
+        XCTAssertEqual(HistoryFlowGoModules.batches(of: ["a/go.mod", "b/go.mod", "c/go.mod"], maximumBytes: 18), [
+            ["a/go.mod", "b/go.mod"], ["c/go.mod"],
+        ])
+        XCTAssertEqual(HistoryFlowGoModules.batches(of: ["long/path/go.mod", "go.mod"], maximumBytes: 8), [
+            ["long/path/go.mod"], ["go.mod"],
+        ], "An argument longer than the limit goes alone")
+        XCTAssertEqual(HistoryFlowGoModules.batches(of: [], maximumBytes: 8), [])
+        let many = (0 ..< 1000).map { "folder\($0)/" + String(repeating: "x", count: 200) + "/go.mod" }
+        let batches = HistoryFlowGoModules.batches(of: many, maximumBytes: HistoryFlowGoModules.maximumArgumentBytes)
+        XCTAssertEqual(batches.flatMap(\.self), many)
+        XCTAssertTrue(batches.allSatisfy { $0.reduce(0) { $0 + $1.utf8.count + 1 } <= HistoryFlowGoModules.maximumArgumentBytes })
+        XCTAssertGreaterThan(batches.count, 1)
     }
 
     func testAPackagesImportPathIsItsFolderBelowTheModule() {

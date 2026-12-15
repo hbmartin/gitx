@@ -5,6 +5,21 @@ import Synchronization
 import XCTest
 
 final class GitBinaryReliabilityTests: XCTestCase {
+    /// Counts selection deliveries. Swift 6.2 rejects a local `Mutex` captured
+    /// by the `@MainActor` `selectionDidChange` closure as sending it into
+    /// another region; a shared reference is not sent.
+    private final class DeliveryCounter: Sendable {
+        private let count = Mutex(0)
+
+        var value: Int {
+            count.withLock { $0 }
+        }
+
+        func record() {
+            count.withLock { $0 += 1 }
+        }
+    }
+
     func testAvailabilityErrorSnapshotDoesNotStartDiscoveryAndPreservesASettledFailure() {
         let fixture = Fixture()
         let discovery = fixture.discovery()
@@ -37,6 +52,65 @@ final class GitBinaryReliabilityTests: XCTestCase {
         wait(for: [ready], timeout: 3)
         XCTAssertNil(discovery.currentAvailabilityError)
     }
+
+    #if DEBUG
+        /// Records each clock read and whether discovery held its lock for it.
+        /// A shared reference, not a local `Mutex`, so the `@MainActor`
+        /// completion can capture it under Swift 6.2.
+        private final class LockedClockReads: Sendable {
+            /// Whether the discovery lock was held when the clock was read.
+            struct Read { let locked: Bool }
+            private struct State { var owner: GitBinaryDiscovery?; var reads: [Read] = []; var atPublication: [Read] = [] }
+            private let state = Mutex(State())
+
+            var timing: GitDiscoveryTiming {
+                GitDiscoveryTiming(now: { [self] in
+                    let locked = state.withLock { $0.owner }?.isStateLockedForTesting ?? false
+                    // Time stands still, so only the order of reads and locks is under test.
+                    state.withLock { $0.reads.append(Read(locked: locked)) }
+                    return 0
+                }, schedule: { _, _ in })
+            }
+
+            var settlement: Read? {
+                state.withLock { $0.atPublication.last }
+            }
+
+            func observe(_ discovery: GitBinaryDiscovery) {
+                state.withLock { $0.owner = discovery }
+            }
+
+            func notePublication() {
+                state.withLock { $0.atPublication = $0.reads }
+            }
+        }
+
+        /// Discovery settles at the time it reads while holding its lock, so
+        /// time that passes before the lock is taken still counts toward the
+        /// deadline. A completion that read the clock first could pause across
+        /// the deadline, win the lock from the timeout, and publish a success
+        /// stamped before the deadline passed.
+        func testSettlingReadsTheClockWhileHoldingTheDiscoveryLock() {
+            let clock = LockedClockReads()
+            // The probe answers only once the waiter has read its own deadline.
+            let probeMayAnswer = DispatchSemaphore(value: 0)
+            let discovery = GitBinaryDiscovery(preference: { "/valid/git" }, environment: [:], output: { _, _ in
+                _ = probeMayAnswer.wait(timeout: .now() + 5)
+                return "git version 2.50.1"
+            }, locations: [], timing: clock.timing)
+            clock.observe(discovery)
+            let ready = expectation(description: "The preference is validated")
+            discovery.whenAvailable { path, error in
+                XCTAssertEqual(path, "/valid/git")
+                XCTAssertNil(error)
+                clock.notePublication()
+                ready.fulfill()
+            }
+            probeMayAnswer.signal()
+            wait(for: [ready], timeout: 5)
+            XCTAssertEqual(clock.settlement?.locked, true, "The read that settles validation must be made under the discovery lock")
+        }
+    #endif
 
     private final nonisolated class Clock: Sendable {
         struct Job: Sendable { let deadline: TimeInterval; let action: @Sendable () -> Void }
@@ -432,10 +506,14 @@ final class GitBinaryReliabilityTests: XCTestCase {
     }
 
     func testExecutedPreferenceRejectionSurvivesLaterBusyAdmission() {
+        // Both workers and every waiting slot: validation no longer holds a
+        // worker, so the fallback probe finds no room whichever comes first,
+        // the preference's worker freeing or the queue filling.
+        let occupiedProbes = 2 + GitDiscoveryProbeRunner.pendingCapacity
         let release = DispatchSemaphore(value: 0)
-        let drained = expectation(description: "All accepted occupied probes finish")
-        drained.expectedFulfillmentCount = 17
-        defer { for _ in 0 ..< 17 {
+        let drained = expectation(description: "Every occupied probe finishes")
+        drained.expectedFulfillmentCount = occupiedProbes
+        defer { for _ in 0 ..< occupiedProbes {
             release.signal()
         } }
         let runner = GitDiscoveryProbeRunner(factory: { path, _, _ in
@@ -449,7 +527,7 @@ final class GitBinaryReliabilityTests: XCTestCase {
         let discovery = GitBinaryDiscovery(preference: { "/configured" }, environment: [:], locations: [], runner: runner,
                                            log: { message in
                                                if message.contains("Attempt /usr/bin/which"), filled.withLock({ let first = !$0; $0 = true; return first }) {
-                                                   for index in 0 ..< 17 {
+                                                   for index in 0 ..< occupiedProbes {
                                                        runner.run(path: "/occupied\(index)", arguments: [], timeout: 100) { _ in drained.fulfill() }
                                                    }
                                                }
@@ -466,7 +544,7 @@ final class GitBinaryReliabilityTests: XCTestCase {
         }
         wait(for: [finished], timeout: 3)
         XCTAssertEqual(warnings.withLock { $0 }, ["/configured"])
-        for _ in 0 ..< 17 {
+        for _ in 0 ..< occupiedProbes {
             release.signal()
         }
         wait(for: [drained], timeout: 3)
@@ -1033,12 +1111,12 @@ final class GitBinaryReliabilityTests: XCTestCase {
             return .init(output: { output }, cancel: {})
         })
         let preference = Mutex<String?>("/old")
-        let deliveries = Mutex(0)
+        let deliveries = DeliveryCounter()
         let refused = expectation(description: "An open repository refuses the switch")
         let switched = expectation(description: "Closing the repository switches once the slots are free")
         let discovery = GitBinaryDiscovery(
             preference: { preference.withLock { $0 } }, environment: [:], locations: [], timing: clock.timing, runner: runner,
-            selectionDidChange: { _ in deliveries.withLock { $0 += 1 } },
+            selectionDidChange: { _ in deliveries.record() },
             compatibility: GitSwitchCompatibility(problem: { _ in blocked.withLock { $0 } ? "Git 2.39.5 can’t operate on the open repository “widgets”" : nil }),
             notify: { selection, rejected, reason in
                 if rejected == "/older", reason != nil {
@@ -1058,12 +1136,12 @@ final class GitBinaryReliabilityTests: XCTestCase {
             runner.run(path: "/occupied\(index)", arguments: [], timeout: 100) { _ in }
         }
         wait(for: [occupied], timeout: 3)
-        let before = deliveries.withLock { $0 }
+        let before = deliveries.value
 
         // A repository closes; the retry waits in the queue until it expires.
         discovery.retryRefusedSwitch()
         clock.advance(5)
-        let expired = expectation(for: NSPredicate { _, _ in deliveries.withLock { $0 } > before }, evaluatedWith: nil)
+        let expired = expectation(for: NSPredicate { _, _ in deliveries.value > before }, evaluatedWith: nil)
         wait(for: [expired], timeout: 3)
 
         XCTAssertEqual(discovery.refusedPreference, "/older", "The refusal stands")
@@ -1122,7 +1200,7 @@ final class GitBinaryReliabilityTests: XCTestCase {
         let checks = Mutex(0)
         let commits = Mutex(0)
         let budgets = Mutex<[TimeInterval]>([])
-        let deliveries = Mutex(0)
+        let deliveries = DeliveryCounter()
         let compatibility = GitSwitchCompatibility(check: { _, remaining in
             checks.withLock { $0 += 1 }
             budgets.withLock { $0.append(remaining()) }
@@ -1141,14 +1219,14 @@ final class GitBinaryReliabilityTests: XCTestCase {
         let discovery = GitBinaryDiscovery(preference: { preference.withLock { $0 } }, environment: [:],
                                            output: { path, _ in ["/old": "git version 2.54.0", "/older": "git version 2.39.5"][path] },
                                            locations: [], timing: clock.timing,
-                                           selectionDidChange: { _ in deliveries.withLock { $0 += 1 } },
+                                           selectionDidChange: { _ in deliveries.record() },
                                            compatibility: compatibility)
         XCTAssertTrue(discovery.accept("/old"))
         preference.withLock { $0 = "/older" }
 
         discovery.start()
 
-        let settled = expectation(for: NSPredicate { _, _ in deliveries.withLock { $0 } >= 2 }, evaluatedWith: nil)
+        let settled = expectation(for: NSPredicate { _, _ in deliveries.value >= 2 }, evaluatedWith: nil)
         wait(for: [settled], timeout: 5)
         XCTAssertEqual(checks.withLock { $0 }, 1)
         XCTAssertEqual(commits.withLock { $0 }, 0, "A validation past its deadline publishes no switch")
@@ -1253,7 +1331,7 @@ final class GitBinaryReliabilityTests: XCTestCase {
                     preference.withLock { $0 = "/newer" }
                     owner.withLock { $0 }?.start()
                 }
-                return path == "/older" ? "fatal: unknown repository extension found" : nil
+                return .init(problem: path == "/older" ? "fatal: unknown repository extension found" : nil)
             }
             return (problem, 1)
         }, commit: { _, publish in
@@ -1274,6 +1352,46 @@ final class GitBinaryReliabilityTests: XCTestCase {
         let switched = expectation(for: NSPredicate { _, _ in discovery.path == "/newer" }, evaluatedWith: nil)
         wait(for: [switched], timeout: 5)
         XCTAssertEqual(probed.withLock { $0.filter { $0.hasPrefix("/older ") } }, ["/older alpha"])
+    }
+
+    /// Checking a switch probes the open repositories, for up to ten seconds
+    /// each, and that check must not hold one of the probe runner's two
+    /// workers: two switches that a newer choice replaced while their checks
+    /// still ran would otherwise leave the newest choice's `--version` probe
+    /// waiting until it expired, and the newest choice would never be made.
+    func testSupersededSwitchChecksLeaveTheProbeWorkersToTheNewestChoice() {
+        let preference = Mutex<String?>("/old")
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal(); release.signal() }
+        let compatibility = GitSwitchCompatibility(check: { selection, _ in
+            if selection.path != "/newer" {
+                // A repository's probe that takes a while, as a slow disk can.
+                entered.signal()
+                _ = release.wait(timeout: .now() + 15)
+            }
+            return (nil, 1)
+        }, commit: { _, publish in
+            publish()
+            return true
+        })
+        let discovery = GitBinaryDiscovery(preference: { preference.withLock { $0 } }, environment: [:],
+                                           output: { path, _ in
+                                               ["/old": "git version 2.54.0", "/first": "git version 2.50.0",
+                                                "/second": "git version 2.51.0", "/newer": "git version 2.53.0"][path]
+                                           }, locations: [], compatibility: compatibility)
+        XCTAssertTrue(discovery.accept("/old"))
+        for held in ["/first", "/second"] {
+            preference.withLock { $0 = held }
+            discovery.start()
+            XCTAssertEqual(entered.wait(timeout: .now() + 5), .success, "\(held)'s check began")
+        }
+        preference.withLock { $0 = "/newer" }
+
+        discovery.start()
+
+        let switched = expectation(for: NSPredicate { _, _ in discovery.path == "/newer" }, evaluatedWith: nil)
+        wait(for: [switched], timeout: 4)
     }
 
     func testLiveProbeCancellationReapsItsOwnedProcess() throws {

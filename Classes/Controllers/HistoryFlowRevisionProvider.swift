@@ -44,20 +44,56 @@ nonisolated enum HistoryFlowRevisionProviderError: Error, Equatable, Sendable, C
     }
 }
 
-/// Loads the changed source files of one revision pair through GitX's
-/// configured git binary.
+/// Loads the changed source files of one comparison through GitX's
+/// configured git binary: two commits, or a commit or the index against
+/// the index or the working tree.
 ///
 /// Since 0.3.0, FlowDelta's own `GitCLIRevisionProvider` runs a caller-chosen
 /// git, skips the unsupported side of a rename and terminates git when its task
 /// is cancelled. GitX keeps this provider because it also bounds every git read:
 /// it checks a blob's size before reading it and terminates git once its output
-/// or error output passes a fixed limit. It reuses FlowDelta's error type so
-/// failures read the same either way.
+/// or error output passes a fixed limit. It reuses FlowDelta's error type and
+/// revision identities so failures and reports read the same either way.
 nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
+    /// A comparison, with the files it left out and why.
+    struct LoadedComparison: Sendable {
+        let comparison: RevisionComparison
+        let diagnostics: [HistoryFlowDiagnosticInput]
+    }
+
+    /// One side of a comparison, resolved for git.
+    private enum Side: Equatable, Sendable {
+        /// A commit, or the empty tree for an unborn HEAD, by object name.
+        case object(String)
+        case index
+        case workingTree
+
+        var identity: RevisionIdentity {
+            switch self {
+            case let .object(id): RevisionIdentity(id)
+            case .index: .index
+            case .workingTree: .workingTree
+            }
+        }
+
+        /// How `git cat-file` names `path` on this side; the working tree has no object.
+        func objectName(for path: String) -> String? {
+            switch self {
+            case let .object(id): "\(id):\(path)"
+            // Stage 0 names the merged entry; ":path" would read a leading "/" or "!" as search syntax.
+            case .index: ":0:\(path)"
+            case .workingTree: nil
+            }
+        }
+    }
+
     private static let logger = Logger(subsystem: "com.gitx.gitx", category: "FlowDelta")
     private static let maximumRevisionOutputBytes = 4 * 1024
     private static let maximumNameStatusOutputBytes = 8 * 1024 * 1024
     private static let maximumErrorOutputBytes = 64 * 1024
+    /// Room a unified diff needs beyond both sides' text, for its headers and line prefixes.
+    private static let unifiedDiffOverheadBytes = 64 * 1024
+    static let unmergedPathMessage = "Resolve this file’s merge conflict to review its flow."
 
     let gitExecutableURL: URL
 
@@ -76,34 +112,43 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         target: String,
         limits: AnalysisLimits = .default
     ) async throws -> (comparison: RevisionComparison, diagnostics: [HistoryFlowDiagnosticInput]) {
-        let repositoryURL = repositoryURL.standardizedFileURL
+        let loaded = try await load(repositoryURL: repositoryURL, base: .commit(base), target: .commit(target), limits: limits)
+        return (loaded.comparison, loaded.diagnostics)
+    }
+
+    func load(
+        repositoryURL: URL,
+        base: HistoryFlowEndpoint,
+        target: HistoryFlowEndpoint,
+        limits: AnalysisLimits = .default
+    ) async throws -> LoadedComparison {
+        var repositoryURL = repositoryURL.standardizedFileURL
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: repositoryURL.path, isDirectory: &isDirectory),
               isDirectory.boolValue
         else {
             throw GitRevisionProviderError.repositoryNotFound(repositoryURL.path)
         }
+        if base.isUncommitted || target.isUncommitted {
+            // Git lists working tree paths from the top level, and they are read from there.
+            repositoryURL = try await topLevel(of: repositoryURL)
+        }
 
-        let canonicalBase = try await canonicalRevision(base, context: "base revision", in: repositoryURL)
-        let canonicalTarget = try await canonicalRevision(target, context: "target revision", in: repositoryURL)
-        let nameStatus = try await runGit(
-            [
-                "diff", "--name-status", "-z", "--find-renames", "--diff-filter=ACDMR",
-                canonicalBase, canonicalTarget, "--",
-            ],
-            in: repositoryURL,
-            context: "changed-file list",
-            maximumOutputBytes: Self.maximumNameStatusOutputBytes
-        )
-        let changedFiles: [HistoryFlowChangedFile]
-        do {
-            changedFiles = try HistoryFlowChangeSet.changedFiles(nameStatus: nameStatus) { path in
-                SourceLanguage(path: path) != nil
-            }
-        } catch HistoryFlowChangeSetError.invalidUTF8 {
-            throw GitRevisionProviderError.invalidUTF8(context: "name status")
-        } catch {
-            throw GitRevisionProviderError.malformedNameStatus
+        let baseSide = try await side(for: base, context: "base revision", in: repositoryURL)
+        let targetSide = try await side(for: target, context: "target revision", in: repositoryURL)
+        var diagnostics: [HistoryFlowDiagnosticInput] = []
+        let comparesUncommittedTarget = targetSide == .index || targetSide == .workingTree
+        let unmerged = comparesUncommittedTarget ? try await unmergedPaths(in: repositoryURL) : []
+        for path in unmerged.sorted() where SourceLanguage(path: path) != nil {
+            Self.logger.notice("Leaving out \(path, privacy: .private): it has unresolved merge conflicts")
+            diagnostics.append(.init(severity: .warning, path: path, message: Self.unmergedPathMessage))
+        }
+        var changedFiles = try await changedFiles(from: baseSide, to: targetSide, in: repositoryURL)
+            .filter { file in ![file.oldPath, file.newPath].contains { $0.map(unmerged.contains) ?? false } }
+        var untracked: Set<String> = []
+        if targetSide == .workingTree, case .object = baseSide {
+            untracked = try await untrackedPaths(in: repositoryURL).subtracting(unmerged)
+            changedFiles = Self.adding(untracked: untracked, to: changedFiles)
         }
         guard changedFiles.count <= limits.maximumChangedFiles else {
             throw GitRevisionProviderError.changedFileLimitExceeded(
@@ -112,34 +157,36 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             )
         }
 
-        // FlowDelta 0.2.2 stores `FileComparison.unifiedDiff` but nothing reads
-        // it, so the per-file `git diff` its own provider runs is skipped here.
         let baseGoPackages = try await goImportPaths(
-            for: changedFiles.compactMap(\.oldPath), revision: canonicalBase, in: repositoryURL, limits: limits
+            for: changedFiles.compactMap(\.oldPath), side: baseSide, in: repositoryURL, limits: limits
         )
         let targetGoPackages = try await goImportPaths(
-            for: changedFiles.compactMap(\.newPath), revision: canonicalTarget, in: repositoryURL, limits: limits
+            for: changedFiles.compactMap(\.newPath), side: targetSide, in: repositoryURL, limits: limits
         )
         var files: [FileComparison] = []
         files.reserveCapacity(changedFiles.count)
-        var diagnostics: [HistoryFlowDiagnosticInput] = []
         for file in changedFiles {
             do {
-                var oldSnapshot: SourceSnapshot?
+                var oldRead: SnapshotRead?
                 if let path = file.oldPath {
-                    oldSnapshot = try await snapshot(
-                        path: path, revision: canonicalBase, goPackageImportPath: baseGoPackages[path],
+                    oldRead = try await snapshot(
+                        path: path, side: baseSide, goPackageImportPath: baseGoPackages[path],
                         in: repositoryURL, limits: limits
                     )
                 }
-                var newSnapshot: SourceSnapshot?
+                var newRead: SnapshotRead?
                 if let path = file.newPath {
-                    newSnapshot = try await snapshot(
-                        path: path, revision: canonicalTarget, goPackageImportPath: targetGoPackages[path],
+                    newRead = try await snapshot(
+                        path: path, side: targetSide, goPackageImportPath: targetGoPackages[path],
                         in: repositoryURL, limits: limits
                     )
                 }
-                files.append(FileComparison(old: oldSnapshot, new: newSnapshot))
+                // A diff of LFS pointers says nothing about the source analyzed in their place.
+                let readsStoredObject = oldRead?.isStoredLFSObject == true || newRead?.isStoredLFSObject == true
+                let diff = readsStoredObject ? nil : try await unifiedDiff(
+                    for: file, from: baseSide, to: targetSide, untracked: untracked, in: repositoryURL, limits: limits
+                )
+                files.append(FileComparison(old: oldRead?.snapshot, new: newRead?.snapshot, unifiedDiff: diff))
             } catch let HistoryFlowRevisionProviderError.lfsObjectNotDownloaded(path) {
                 // Pointer text is not source; analyzing it would report a meaningless change.
                 Self.logger.notice("Skipping \(path, privacy: .private): \(LFSPresentation.flowSkipReason, privacy: .public)")
@@ -151,18 +198,78 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
                     message: HistoryFlowRevisionProviderError.lfsBlobLimitMessage(limit: limit, size: size),
                     code: .resourceLimit
                 ))
+            } catch let GitRevisionProviderError.workingTreeFileUnreadable(path, reason) {
+                // A file can change between git's listing and the read; the next index refresh reloads.
+                Self.logger.notice("Skipping \(path, privacy: .private): unreadable in the working tree: \(reason, privacy: .private)")
+                diagnostics.append(.init(severity: .warning, path: path, message: "Could not read it from the working tree: \(reason)"))
             }
         }
 
         Self.logger.notice(
-            "Loaded \(files.count) changed source files from \(canonicalBase, privacy: .public) to \(canonicalTarget, privacy: .public)"
+            "Loaded \(files.count) changed source files from \(baseSide.identity.value, privacy: .public) to \(targetSide.identity.value, privacy: .public)"
         )
-        let comparison = RevisionComparison(
-            base: RevisionIdentity(canonicalBase),
-            target: RevisionIdentity(canonicalTarget),
-            files: files
+        let comparison = RevisionComparison(base: baseSide.identity, target: targetSide.identity, files: files)
+        return LoadedComparison(comparison: comparison, diagnostics: diagnostics)
+    }
+
+    /// The commit HEAD names, or nil while HEAD is unborn.
+    func headCommit(in repositoryURL: URL) async throws -> String? {
+        do {
+            let data = try await runGit(
+                ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+                in: repositoryURL,
+                context: "HEAD",
+                maximumOutputBytes: Self.maximumRevisionOutputBytes
+            )
+            guard let text = String(data: data, encoding: .utf8) else {
+                throw GitRevisionProviderError.invalidUTF8(context: "HEAD")
+            }
+            return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        } catch let GitRevisionProviderError.gitFailed(_, status, message) where status == 1 && message.isEmpty {
+            // --quiet fails silently, with status 1, only when HEAD names no commit.
+            Self.logger.info("HEAD names no commit yet")
+            return nil
+        }
+    }
+
+    private func topLevel(of repositoryURL: URL) async throws -> URL {
+        let data = try await runGit(
+            ["rev-parse", "--show-toplevel"],
+            in: repositoryURL,
+            context: "working tree",
+            maximumOutputBytes: Self.maximumNameStatusOutputBytes
         )
-        return (comparison, diagnostics)
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw GitRevisionProviderError.invalidUTF8(context: "working tree")
+        }
+        return URL(fileURLWithPath: text.trimmingCharacters(in: .newlines), isDirectory: true).standardizedFileURL
+    }
+
+    private func side(for endpoint: HistoryFlowEndpoint, context: String, in repositoryURL: URL) async throws -> Side {
+        switch endpoint {
+        case let .commit(revision):
+            return try await .object(canonicalRevision(revision, context: context, in: repositoryURL))
+        case .head:
+            if let head = try await headCommit(in: repositoryURL) {
+                return .object(head)
+            }
+            // Before the first commit, everything staged or on disk is new.
+            let tree = try await runGit(
+                ["hash-object", "-t", "tree", "/dev/null"],
+                in: repositoryURL,
+                context: "empty tree",
+                maximumOutputBytes: Self.maximumRevisionOutputBytes
+            )
+            guard let text = String(data: tree, encoding: .utf8) else {
+                throw GitRevisionProviderError.invalidUTF8(context: "empty tree")
+            }
+            Self.logger.notice("Comparing with the empty tree, since HEAD is unborn")
+            return .object(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        case .index:
+            return .index
+        case .workingTree:
+            return .workingTree
+        }
     }
 
     private func canonicalRevision(_ revision: String, context: String, in repositoryURL: URL) async throws -> String {
@@ -178,40 +285,212 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// The import path of each Go file's package at `revision`, read from the
+    /// The `git diff` options and revisions that compare `base` with `target`: `--cached` compares a commit with
+    /// the index, a commit alone compares it with the working tree, and no revision compares the index with it.
+    private static func diffSelection(from base: Side, to target: Side) -> [String] {
+        switch (base, target) {
+        case let (.object(base), .object(target)): [base, target]
+        case let (.object(base), .index): ["--cached", base]
+        case let (.object(base), .workingTree): [base]
+        default: []
+        }
+    }
+
+    private func changedFiles(from base: Side, to target: Side, in repositoryURL: URL) async throws -> [HistoryFlowChangedFile] {
+        let nameStatus = try await runGit(
+            ["diff", "--name-status", "-z", "--find-renames", "--diff-filter=ACDMR"]
+                + Self.diffSelection(from: base, to: target) + ["--"],
+            in: repositoryURL,
+            context: "changed-file list",
+            maximumOutputBytes: Self.maximumNameStatusOutputBytes
+        )
+        do {
+            return try HistoryFlowChangeSet.changedFiles(nameStatus: nameStatus) { path in
+                SourceLanguage(path: path) != nil
+            }
+        } catch HistoryFlowChangeSetError.invalidUTF8 {
+            throw GitRevisionProviderError.invalidUTF8(context: "name status")
+        } catch {
+            throw GitRevisionProviderError.malformedNameStatus
+        }
+    }
+
+    /// Paths with unresolved conflicts, which have no single side to compare.
+    private func unmergedPaths(in repositoryURL: URL) async throws -> Set<String> {
+        let data = try await runGit(
+            ["diff", "--name-only", "-z", "--diff-filter=U"],
+            in: repositoryURL,
+            context: "unmerged-file list",
+            maximumOutputBytes: Self.maximumNameStatusOutputBytes
+        )
+        return try Self.paths(in: data, context: "unmerged-file list")
+    }
+
+    /// Untracked files that are not ignored, which a comparison with the working tree adds.
+    private func untrackedPaths(in repositoryURL: URL) async throws -> Set<String> {
+        let data = try await runGit(
+            ["ls-files", "--others", "--exclude-standard", "-z"],
+            in: repositoryURL,
+            context: "untracked-file list",
+            maximumOutputBytes: Self.maximumNameStatusOutputBytes
+        )
+        let paths = try Self.paths(in: data, context: "untracked-file list")
+        Self.logger.debug("Found \(paths.count) untracked files")
+        return paths
+    }
+
+    private static func paths(in data: Data, context: String) throws -> Set<String> {
+        var paths: Set<String> = []
+        for field in data.split(separator: 0) {
+            guard let path = String(data: field, encoding: .utf8) else {
+                throw GitRevisionProviderError.invalidUTF8(context: context)
+            }
+            paths.insert(path)
+        }
+        return paths
+    }
+
+    /// `files` with each analyzable untracked file added. One the index no longer tracks, which `git diff`
+    /// reports deleted, is compared with its file on disk instead.
+    private static func adding(untracked: Set<String>, to files: [HistoryFlowChangedFile]) -> [HistoryFlowChangedFile] {
+        var files = files
+        for path in untracked.sorted() where SourceLanguage(path: path) != nil {
+            if let deletion = files.firstIndex(where: { $0.oldPath == path && $0.newPath == nil }) {
+                files[deletion] = HistoryFlowChangedFile(oldPath: path, newPath: path)
+            } else {
+                files.append(HistoryFlowChangedFile(oldPath: nil, newPath: path))
+            }
+        }
+        return files
+    }
+
+    /// One file's `git diff -U0`, as FlowDelta's own provider runs it, for the source gutter's marks of changes
+    /// outside functions and of deleted lines. Nil when git cannot produce it within bounds: the gutter then marks
+    /// only what the function deltas show.
+    private func unifiedDiff(
+        for file: HistoryFlowChangedFile,
+        from base: Side,
+        to target: Side,
+        untracked: Set<String>,
+        in repositoryURL: URL,
+        limits: AnalysisLimits
+    ) async throws -> String? {
+        let options = ["-U0", "--no-color", "--no-ext-diff", "--no-textconv"]
+        let arguments: [String]
+        var acceptedStatuses: Set<Int32> = [0]
+        if let path = file.newPath, untracked.contains(path) {
+            guard file.oldPath == nil else {
+                // Git can diff the index's deletion or the file on disk, not the blob against the file.
+                Self.logger.debug("No unified diff for \(path, privacy: .private): the index no longer tracks it")
+                return nil
+            }
+            // An untracked file compares with nothing; --no-index exits 1 when the sides differ.
+            arguments = ["diff", "--no-index"] + options + ["--", "/dev/null", path]
+            acceptedStatuses = [0, 1]
+        } else {
+            let paths = [file.oldPath, file.newPath].compactMap(\.self)
+            arguments = ["--literal-pathspecs", "diff"] + options + ["--find-renames"]
+                + Self.diffSelection(from: base, to: target) + ["--"] + (paths.first == paths.last ? [paths[0]] : paths)
+        }
+        let path = file.newPath ?? file.oldPath ?? ""
+        do {
+            let data = try await runGit(
+                arguments,
+                in: repositoryURL,
+                context: "unified diff for \(path)",
+                maximumOutputBytes: 2 * limits.maximumBlobBytes + Self.unifiedDiffOverheadBytes,
+                acceptedStatuses: acceptedStatuses
+            )
+            guard let text = String(data: data, encoding: .utf8) else {
+                Self.logger.notice("No unified diff for \(path, privacy: .private): git returned non-UTF-8 text")
+                return nil
+            }
+            return text
+        } catch let error where !(error is CancellationError) {
+            Self.logger.notice(
+                "No unified diff for \(path, privacy: .private); the gutter marks only function changes: \(String(describing: error), privacy: .private)"
+            )
+            return nil
+        }
+    }
+
+    /// The import path of each Go file's package on `side`, read from the
     /// nearest go.mod as FlowDelta's own provider does, so calls between
     /// packages resolve. A file with no readable module gets none.
     private func goImportPaths(
         for paths: [String],
-        revision: String,
+        side: Side,
         in repositoryURL: URL,
         limits: AnalysisLimits
     ) async throws -> [String: String] {
         let goPaths = paths.filter { SourceLanguage(path: $0) == .go }
         guard !goPaths.isEmpty else { return [:] }
-        let listing = try await runGit(
-            ["--literal-pathspecs", "ls-tree", "-z", revision, "--"]
-                + HistoryFlowGoModules.manifestCandidates(for: goPaths),
-            in: repositoryURL,
-            context: "Go module list",
-            maximumOutputBytes: Self.maximumNameStatusOutputBytes
-        )
-        let present = Set(listing.split(separator: 0).compactMap(Self.blobPath))
+        let present: Set<String>
+        do {
+            present = try await presentManifests(
+                among: HistoryFlowGoModules.manifestCandidates(for: goPaths), side: side, in: repositoryURL
+            )
+        } catch let error where !(error is CancellationError) {
+            // Package metadata only helps calls between packages resolve;
+            // the source comparison stands without it.
+            Self.logger.error(
+                "Could not list Go modules on \(side.identity.value, privacy: .public); comparing without import paths: \(String(describing: error), privacy: .private)"
+            )
+            return [:]
+        }
         var modules: [String: String?] = [:]
         var importPaths: [String: String] = [:]
         for path in goPaths {
             guard let manifest = HistoryFlowGoModules.nearestManifest(for: path, among: present) else { continue }
             if modules[manifest] == nil {
-                modules[manifest] = try await goModuleName(at: manifest, revision: revision, in: repositoryURL, limits: limits)
+                modules[manifest] = try await goModuleName(at: manifest, side: side, in: repositoryURL, limits: limits)
             }
             if let module = modules[manifest].flatMap(\.self) {
                 importPaths[path] = HistoryFlowGoModules.importPath(of: path, manifest: manifest, module: module)
             }
         }
         Self.logger.debug(
-            "Found Go import paths for \(importPaths.count) of \(goPaths.count) Go files at \(revision, privacy: .public)"
+            "Found Go import paths for \(importPaths.count) of \(goPaths.count) Go files on \(side.identity.value, privacy: .public)"
         )
         return importPaths
+    }
+
+    /// Which of `candidates` are go.mod files on `side`.
+    private func presentManifests(among candidates: [String], side: Side, in repositoryURL: URL) async throws -> Set<String> {
+        if side == .workingTree {
+            return Set(candidates.filter { candidate in
+                let values = try? repositoryURL.appendingPathComponent(candidate, isDirectory: false)
+                    .resourceValues(forKeys: [.isRegularFileKey])
+                return values?.isRegularFile == true
+            })
+        }
+        // Every changed file's folders can name hundreds of thousands of
+        // bytes of candidates, past what one command line may hold.
+        let batches = HistoryFlowGoModules.batches(of: candidates, maximumBytes: HistoryFlowGoModules.maximumArgumentBytes)
+        var present: Set<String> = []
+        for batch in batches {
+            if case let .object(id) = side {
+                let listing = try await runGit(
+                    ["--literal-pathspecs", "ls-tree", "-z", id, "--"] + batch,
+                    in: repositoryURL,
+                    context: "Go module list",
+                    maximumOutputBytes: Self.maximumNameStatusOutputBytes
+                )
+                present.formUnion(listing.split(separator: 0).compactMap(Self.blobPath))
+            } else {
+                let listing = try await runGit(
+                    ["--literal-pathspecs", "ls-files", "-z", "--cached", "--"] + batch,
+                    in: repositoryURL,
+                    context: "Go module list",
+                    maximumOutputBytes: Self.maximumNameStatusOutputBytes
+                )
+                try present.formUnion(Self.paths(in: listing, context: "Go module list"))
+            }
+        }
+        Self.logger.debug(
+            "Listed \(present.count) go.mod files on \(side.identity.value, privacy: .public) in \(batches.count) batches"
+        )
+        return present
     }
 
     /// The path of an `ls-tree -z` entry, `<mode> <type> <object>\t<path>`,
@@ -224,42 +503,76 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         return String(line[line.index(after: tab)...])
     }
 
-    /// The module a go.mod at `revision` declares, or nil when it declares
-    /// none or is larger than a source file may be.
+    /// The module a go.mod on `side` declares, or nil when it declares
+    /// none, cannot be read or is larger than a source file may be.
     private func goModuleName(
         at manifest: String,
-        revision: String,
+        side: Side,
         in repositoryURL: URL,
         limits: AnalysisLimits
     ) async throws -> String? {
         let text: Data
         do {
-            text = try await runGit(
-                ["cat-file", "blob", "\(revision):\(manifest)"],
-                in: repositoryURL,
-                context: "Go module \(manifest)",
-                maximumOutputBytes: limits.maximumBlobBytes
-            )
-        } catch HistoryFlowRevisionProviderError.outputLimitExceeded {
+            if let object = side.objectName(for: manifest) {
+                text = try await runGit(
+                    ["cat-file", "blob", object],
+                    in: repositoryURL,
+                    context: "Go module \(manifest)",
+                    maximumOutputBytes: limits.maximumBlobBytes
+                )
+            } else {
+                text = try Self.workingTreeData(path: manifest, in: repositoryURL, limit: limits.maximumBlobBytes)
+            }
+        } catch HistoryFlowRevisionProviderError.outputLimitExceeded, GitRevisionProviderError.blobLimitExceeded {
             Self.logger.notice("Skipped \(manifest, privacy: .private): larger than the Flow blob limit")
+            return nil
+        } catch let error where !(error is CancellationError) {
+            // A partial clone may list a go.mod whose blob it cannot fetch;
+            // its packages then have no import path, as without a module.
+            Self.logger.error(
+                "Could not read \(manifest, privacy: .private) on \(side.identity.value, privacy: .public); its files get no import path: \(String(describing: error), privacy: .private)"
+            )
             return nil
         }
         return String(data: text, encoding: .utf8).flatMap(HistoryFlowGoModules.moduleName(in:))
     }
 
+    /// A snapshot, and whether a stored Git LFS object stands in for its blob.
+    private struct SnapshotRead {
+        let snapshot: SourceSnapshot
+        let isStoredLFSObject: Bool
+    }
+
     private func snapshot(
         path: String,
-        revision: String,
+        side: Side,
         goPackageImportPath: String?,
         in repositoryURL: URL,
         limits: AnalysisLimits
-    ) async throws -> SourceSnapshot {
+    ) async throws -> SnapshotRead {
         // HistoryFlowChangeSet only keeps analyzable sides; failing softly here
         // keeps a future filter change from becoming a trap.
         guard let language = SourceLanguage(path: path) else {
             throw HistoryFlowRevisionProviderError.unsupportedSourcePath(path)
         }
-        let object = "\(revision):\(path)"
+        let data: Data
+        if let object = side.objectName(for: path) {
+            data = try await blob(object, path: path, in: repositoryURL, limits: limits)
+        } else {
+            data = try Self.workingTreeData(path: path, in: repositoryURL, limit: limits.maximumBlobBytes)
+        }
+        let (source, isStoredObject) = try lfsSource(data, path: path, in: repositoryURL, limits: limits)
+        guard let text = String(data: source, encoding: .utf8) else {
+            throw GitRevisionProviderError.invalidUTF8(context: path)
+        }
+        let snapshot = SourceSnapshot(
+            path: path, revision: side.identity, language: language, text: text,
+            goPackageImportPath: goPackageImportPath
+        )
+        return SnapshotRead(snapshot: snapshot, isStoredLFSObject: isStoredObject)
+    }
+
+    private func blob(_ object: String, path: String, in repositoryURL: URL, limits: AnalysisLimits) async throws -> Data {
         let sizeData = try await runGit(
             ["cat-file", "-s", object],
             in: repositoryURL,
@@ -283,9 +596,8 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
                 actual: blobSize
             )
         }
-        let data: Data
         do {
-            data = try await runGit(
+            return try await runGit(
                 ["show", object],
                 in: repositoryURL,
                 context: "blob \(path)",
@@ -298,19 +610,48 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
                 actual: max(blobSize, limits.maximumBlobBytes + 1)
             )
         }
-        let source = try lfsSource(data, path: path, in: repositoryURL, limits: limits)
-        guard let text = String(data: source, encoding: .utf8) else {
-            throw GitRevisionProviderError.invalidUTF8(context: path)
-        }
-        return SourceSnapshot(
-            path: path, revision: RevisionIdentity(revision), language: language, text: text,
-            goPackageImportPath: goPackageImportPath
-        )
     }
 
-    /// The source a blob stands for: itself, or its stored Git LFS object within the blob limit.
-    private func lfsSource(_ data: Data, path: String, in repositoryURL: URL, limits: AnalysisLimits) throws -> Data {
-        guard data.count < LFSPointer.maximumSize, LFSPointer.parse(data) != nil else { return data }
+    /// A working tree file as it is on disk, as FlowDelta's own reader reads it: no clean filter or end-of-line
+    /// conversion, and a symbolic link as its target path, which is what Git stores for it. Its size is checked
+    /// before it is read, and again after, in case it grew.
+    private static func workingTreeData(path: String, in repositoryURL: URL, limit: Int) throws -> Data {
+        let url = repositoryURL.appendingPathComponent(path, isDirectory: false)
+        let data: Data
+        do {
+            let values = try url.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey])
+            if values.isSymbolicLink == true {
+                data = try Data(FileManager.default.destinationOfSymbolicLink(atPath: url.path).utf8)
+            } else {
+                guard values.isRegularFile == true else {
+                    throw GitRevisionProviderError.workingTreeFileUnreadable(
+                        path: path, reason: "Expected a regular file or symbolic link."
+                    )
+                }
+                try checkSize(values.fileSize ?? 0, path: path, limit: limit)
+                data = try Data(contentsOf: url)
+            }
+        } catch let error as GitRevisionProviderError {
+            throw error
+        } catch {
+            throw GitRevisionProviderError.workingTreeFileUnreadable(path: path, reason: error.localizedDescription)
+        }
+        try checkSize(data.count, path: path, limit: limit)
+        return data
+    }
+
+    private static func checkSize(_ size: Int, path: String, limit: Int) throws {
+        guard size <= limit else {
+            logger.error("Refused \(path, privacy: .private) at \(size) bytes; Flow limit is \(limit)")
+            throw GitRevisionProviderError.blobLimitExceeded(path: path, limit: limit, actual: size)
+        }
+    }
+
+    /// The source a blob stands for: itself, or its stored Git LFS object within the blob limit, and which.
+    private func lfsSource(
+        _ data: Data, path: String, in repositoryURL: URL, limits: AnalysisLimits
+    ) throws -> (source: Data, isStoredObject: Bool) {
+        guard data.count < LFSPointer.maximumSize, LFSPointer.parse(data) != nil else { return (data, false) }
         let inspector = LFSPointerInspector(
             executablePath: gitExecutableURL.path,
             gitDirectoryPath: nil,
@@ -318,10 +659,10 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         )
         switch inspector.resolve(data, path: path, maximumObjectBytes: Int64(limits.maximumBlobBytes)) {
         case .ordinary:
-            return data
+            return (data, false)
         case let .stored(_, url):
             Self.logger.info("Analyzing the stored Git LFS object for \(path, privacy: .private)")
-            return try Data(contentsOf: url)
+            return try (Data(contentsOf: url), true)
         case let .pointer(pointer, .tooLargeToPreview):
             throw HistoryFlowRevisionProviderError.lfsObjectExceedsBlobLimit(path: path, limit: limits.maximumBlobBytes, size: pointer.size)
         case .pointer:
@@ -329,12 +670,14 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         }
     }
 
-    /// Runs one git command, terminating it if the surrounding task is cancelled.
+    /// Runs one git command, terminating it if the surrounding task is cancelled. Any exit status outside
+    /// `acceptedStatuses` is a failure.
     private func runGit(
         _ arguments: [String],
         in repositoryURL: URL,
         context: String,
-        maximumOutputBytes: Int
+        maximumOutputBytes: Int,
+        acceptedStatuses: Set<Int32> = [0]
     ) async throws -> Data {
         try Task.checkCancellation()
         let run = HistoryFlowGitProcessRun(
@@ -369,7 +712,7 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
                 limit: maximumOutputBytes
             )
         }
-        guard result.status == 0 else {
+        guard acceptedStatuses.contains(result.status) else {
             throw GitRevisionProviderError.gitFailed(
                 arguments: arguments,
                 status: result.status,
@@ -439,6 +782,65 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             }
             operation.install(task)
             return operation
+        }
+
+        /// Compares endpoints named "INDEX", "WORKTREE" or "HEAD", or else a commit, returning the comparison as
+        /// JSON and each diagnostic as "path: message".
+        @objc(
+            compareRepositoryAtURL:gitExecutableURL:baseEndpoint:targetEndpoint:maximumChangedFiles:maximumBlobBytes:completionHandler:
+        )
+        // swiftlint:disable:next unused_declaration -- The manual XCTest compatibility declaration invokes this selector.
+        static func compare(
+            repositoryURL: URL,
+            gitExecutableURL: URL,
+            baseEndpoint: String,
+            targetEndpoint: String,
+            maximumChangedFiles: Int,
+            maximumBlobBytes: Int,
+            completionHandler: @escaping @Sendable (Data?, [String], String?) -> Void
+        ) -> HistoryFlowRevisionProviderTestOperation {
+            func endpoint(_ name: String) -> HistoryFlowEndpoint {
+                switch name {
+                case "INDEX": .index
+                case "WORKTREE": .workingTree
+                case "HEAD": .head
+                default: .commit(name)
+                }
+            }
+            let operation = HistoryFlowRevisionProviderTestOperation()
+            let task = Task.detached {
+                do {
+                    let loaded = try await HistoryFlowRevisionProvider(gitExecutableURL: gitExecutableURL).load(
+                        repositoryURL: repositoryURL,
+                        base: endpoint(baseEndpoint),
+                        target: endpoint(targetEndpoint),
+                        limits: AnalysisLimits(maximumChangedFiles: maximumChangedFiles, maximumBlobBytes: maximumBlobBytes)
+                    )
+                    let data = try JSONEncoder().encode(loaded.comparison)
+                    completionHandler(data, loaded.diagnostics.map { "\($0.path ?? ""): \($0.message)" }, nil)
+                } catch {
+                    completionHandler(nil, [], String(describing: error))
+                }
+            }
+            operation.install(task)
+            return operation
+        }
+
+        @objc(headCommitInRepositoryAtURL:gitExecutableURL:completionHandler:)
+        // swiftlint:disable:next unused_declaration -- The manual XCTest compatibility declaration invokes this selector.
+        static func headCommit(
+            repositoryURL: URL,
+            gitExecutableURL: URL,
+            completionHandler: @escaping @Sendable (String?, String?) -> Void
+        ) {
+            Task.detached {
+                do {
+                    let head = try await HistoryFlowRevisionProvider(gitExecutableURL: gitExecutableURL).headCommit(in: repositoryURL)
+                    completionHandler(head, nil)
+                } catch {
+                    completionHandler(nil, String(describing: error))
+                }
+            }
         }
 
         @objc(cancelledBeforeLaunchWithGitExecutableURL:completionHandler:)

@@ -23,6 +23,7 @@ final class HistoryFlowReviewTests: XCTestCase {
         XCTAssertEqual(ApplicationPreferenceKey.historyFlowExportFormat.rawValue, "PBHistoryFlowExportFormat")
         XCTAssertEqual(ApplicationPreferenceKey.historyFlowCollapsesUnchanged.rawValue, "PBHistoryFlowCollapsesUnchanged")
         XCTAssertEqual(ApplicationPreferenceKey.historyFlowShowsCoverage.rawValue, "PBHistoryFlowShowsCoverage")
+        XCTAssertEqual(ApplicationPreferenceKey.historyFlowUncommittedScope.rawValue, "PBHistoryFlowUncommittedScope")
     }
 
     func testMissingPreferencesHideCosmeticNoiseAndShowTheDeltaWithoutASlice() {
@@ -35,6 +36,7 @@ final class HistoryFlowReviewTests: XCTestCase {
         XCTAssertEqual(preferences.exportFormat, .markdown)
         XCTAssertFalse(preferences.collapsesUnchanged)
         XCTAssertFalse(preferences.showsCoverage)
+        XCTAssertEqual(preferences.uncommittedScope, .all, "The Uncommitted Changes row reviews what it counts")
     }
 
     func testStoredPreferencesRoundTrip() {
@@ -45,7 +47,8 @@ final class HistoryFlowReviewTests: XCTestCase {
             groupsByConcern: true,
             exportFormat: .mermaid,
             collapsesUnchanged: true,
-            showsCoverage: true
+            showsCoverage: true,
+            uncommittedScope: .staged
         )
         var store: [String: Any] = [:]
         for (key, value) in chosen.storedValues {
@@ -61,6 +64,7 @@ final class HistoryFlowReviewTests: XCTestCase {
         XCTAssertEqual(store["PBHistoryFlowExportFormat"] as? String, "mermaid")
         XCTAssertEqual(store["PBHistoryFlowCollapsesUnchanged"] as? Bool, true)
         XCTAssertEqual(store["PBHistoryFlowShowsCoverage"] as? Bool, true)
+        XCTAssertEqual(store["PBHistoryFlowUncommittedScope"] as? String, "staged")
         XCTAssertEqual(HistoryFlowReviewPreferences(reading: { store[$0.rawValue] }), chosen)
 
         var cleared = chosen
@@ -78,6 +82,7 @@ final class HistoryFlowReviewTests: XCTestCase {
             "PBHistoryFlowGroupsByConcern": "yes",
             "PBHistoryFlowExportFormat": "xml",
             "PBHistoryFlowCollapsesUnchanged": "yes",
+            "PBHistoryFlowUncommittedScope": "everything",
         ]
         let preferences = HistoryFlowReviewPreferences(reading: { store[$0.rawValue] })
         XCTAssertEqual(preferences.presentation, .delta)
@@ -86,6 +91,7 @@ final class HistoryFlowReviewTests: XCTestCase {
         XCTAssertFalse(preferences.groupsByConcern)
         XCTAssertEqual(preferences.exportFormat, .markdown)
         XCTAssertFalse(preferences.collapsesUnchanged)
+        XCTAssertEqual(preferences.uncommittedScope, .all)
 
         let unknownSlice = HistoryFlowReviewPreferences(reading: { $0 == .historyFlowSliceDirection ? "sideways" : nil })
         XCTAssertNil(unknownSlice.slice)
@@ -101,6 +107,7 @@ final class HistoryFlowReviewTests: XCTestCase {
             (.exportFormat(.mermaid), .historyFlowExportFormat, .string("mermaid")),
             (.collapseUnchanged(true), .historyFlowCollapsesUnchanged, .bool(true)),
             (.showCoverage(false), .historyFlowShowsCoverage, .bool(false)),
+            (.uncommittedScope(.unstaged), .historyFlowUncommittedScope, .string("unstaged")),
         ]
         for (choice, key, value) in cases {
             XCTAssertEqual(choice.storedValue.key, key)
@@ -134,14 +141,17 @@ final class HistoryFlowReviewTests: XCTestCase {
             HistoryFlowNoiseLevel.allCases.map(\.menuTitle),
             ["Show All Changes", "Hide Formatting", "Hide Cosmetic Changes"]
         )
-        XCTAssertEqual(HistoryFlowExportFormat.allCases.map(\.displayName), ["Markdown", "JSON", "Mermaid"])
-        XCTAssertEqual(HistoryFlowExportFormat.allCases.map(\.fileExtension), ["md", "json", "mmd"])
+        XCTAssertEqual(
+            HistoryFlowExportFormat.allCases.map(\.displayName),
+            ["Markdown", "JSON", "Mermaid", "Pull Request Comment"]
+        )
+        XCTAssertEqual(HistoryFlowExportFormat.allCases.map(\.fileExtension), ["md", "json", "mmd", "md"])
     }
 
     func testEveryCommandHasAUniqueTagThatRoundTrips() {
         let tags = HistoryFlowCommand.all.map(\.tag)
         XCTAssertEqual(Set(tags).count, tags.count)
-        XCTAssertEqual(HistoryFlowCommand.all.count, 16)
+        XCTAssertEqual(HistoryFlowCommand.all.count, 29)
         for command in HistoryFlowCommand.all {
             XCTAssertEqual(HistoryFlowCommand(tag: command.tag), command)
         }
@@ -241,6 +251,86 @@ final class HistoryFlowReviewTests: XCTestCase {
         XCTAssertTrue(enabled(.previousWalkthroughStep, step: 1))
         XCTAssertFalse(enabled(.nextWalkthroughStep, step: 2))
         XCTAssertTrue(enabled(.previousWalkthroughStep, step: 2))
+    }
+
+    func testOverlayTogglesReflectTheReviewAndCoverageNeedsCoverageForThisComparison() {
+        var context = reviewing
+        context.collapsesUnchanged = true
+        context.showsCoverage = true
+        XCTAssertEqual(
+            HistoryFlowCommandPolicy.state(for: .toggleCollapseUnchanged, in: context),
+            HistoryFlowCommandState(isEnabled: true, isChecked: true)
+        )
+        XCTAssertEqual(
+            HistoryFlowCommandPolicy.state(for: .toggleShowCoverage, in: context),
+            HistoryFlowCommandState(isEnabled: false, isChecked: true),
+            "The saved choice shows while this comparison has no coverage"
+        )
+        context.hasCoverage = true
+        XCTAssertEqual(
+            HistoryFlowCommandPolicy.state(for: .toggleShowCoverage, in: context),
+            HistoryFlowCommandState(isEnabled: true, isChecked: true)
+        )
+        XCTAssertEqual(
+            HistoryFlowCommandPolicy.state(for: .toggleCollapseUnchanged, in: reviewing),
+            HistoryFlowCommandState(isEnabled: true, isChecked: false)
+        )
+    }
+
+    func testCoverageCanAlwaysBeLoadedAndClearedOnlyOnceLoaded() {
+        XCTAssertEqual(
+            HistoryFlowCommandPolicy.state(for: .loadCoverage, in: reviewing),
+            HistoryFlowCommandState(isEnabled: true, isChecked: false)
+        )
+        XCTAssertFalse(HistoryFlowCommandPolicy.state(for: .clearCoverage, in: reviewing).isEnabled)
+        var loaded = reviewing
+        loaded.hasLoadedCoverage = true
+        XCTAssertTrue(HistoryFlowCommandPolicy.state(for: .clearCoverage, in: loaded).isEnabled)
+    }
+
+    func testZoomNeedsAGraphAndEndWalkthroughNeedsAWalkthrough() {
+        for command in [HistoryFlowCommand.zoomIn, .zoomOut, .zoomToActualSize, .zoomToFit] {
+            XCTAssertEqual(
+                HistoryFlowCommandPolicy.state(for: command, in: reviewing),
+                HistoryFlowCommandState(isEnabled: true, isChecked: false),
+                "\(command)"
+            )
+            var entity = reviewing
+            entity.hasFunction = false
+            XCTAssertFalse(HistoryFlowCommandPolicy.state(for: command, in: entity).isEnabled, "\(command) needs a function")
+        }
+        XCTAssertFalse(HistoryFlowCommandPolicy.state(for: .endWalkthrough, in: reviewing).isEnabled)
+        var walking = reviewing
+        walking.walkthroughStep = 0
+        walking.walkthroughStepCount = 2
+        XCTAssertTrue(HistoryFlowCommandPolicy.state(for: .endWalkthrough, in: walking).isEnabled)
+    }
+
+    /// The scope applies to the Uncommitted Changes row even while it shows a message rather than a report, as
+    /// when nothing in the chosen scope changed.
+    func testTheUncommittedScopeAppliesWhileTheUncommittedRowIsReviewed() {
+        var context = HistoryFlowCommandContext.unavailable
+        context.uncommittedScope = .staged
+        XCTAssertEqual(
+            HistoryFlowUncommittedScope.allCases.map { HistoryFlowCommandPolicy.state(for: .uncommittedScope($0), in: context) },
+            [
+                HistoryFlowCommandState(isEnabled: true, isChecked: false),
+                HistoryFlowCommandState(isEnabled: true, isChecked: true),
+                HistoryFlowCommandState(isEnabled: true, isChecked: false),
+            ]
+        )
+        XCTAssertFalse(HistoryFlowCommandPolicy.state(for: .zoomIn, in: context).isEnabled, "Other commands need a report")
+        XCTAssertFalse(HistoryFlowCommandPolicy.state(for: .uncommittedScope(.all), in: reviewing).isEnabled,
+                       "A commit has no uncommitted scope")
+    }
+
+    func testThePullRequestCommentIsMarkdownForGitHub() {
+        XCTAssertEqual(HistoryFlowExportFormat.pullRequestComment.rawValue, "pull-request-comment")
+        XCTAssertEqual(HistoryFlowCommand.copyReport(.pullRequestComment).tag, 153)
+        XCTAssertEqual(
+            HistoryFlowPreferenceChange.exportFormat(.pullRequestComment).storedValue.value,
+            .string("pull-request-comment")
+        )
     }
 
     func testExportFileNamesAbbreviateRevisionsAndDropUnsafeCharacters() {
