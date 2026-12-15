@@ -73,13 +73,13 @@
 	NSProgressIndicator *bar = self.progressIndicator;
 	if (fraction >= 0) {
 		if (bar.isIndeterminate) {
-			NSLog(@"[Progress] Showing a percentage: %@", text);
+			NSLog(@"[Progress] Showing a percentage");
 			[bar stopAnimation:nil];
 			bar.indeterminate = NO;
 		}
 		bar.doubleValue = MIN(fraction, 1.0) * bar.maxValue;
 	} else if (!bar.isIndeterminate) {
-		NSLog(@"[Progress] Waiting for a percentage: %@", text);
+		NSLog(@"[Progress] Waiting for a percentage");
 		bar.indeterminate = YES;
 		[bar startAnimation:nil];
 	}

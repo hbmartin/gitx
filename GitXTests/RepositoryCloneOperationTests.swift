@@ -99,6 +99,22 @@ final class RepositoryCloneOperationTests: XCTestCase {
         XCTAssertNil(GitCloneProgressParser.progress(forLine: "remote: "))
     }
 
+    func testProgressNeverShowsCredentials() {
+        XCTAssertEqual(
+            GitCloneProgressParser.progress(forLine: "remote: Mirroring https://user:secret@example.com/r.git")?.text,
+            "Mirroring https://[redacted]@example.com/r.git"
+        )
+        var parser = GitCloneProgressParser()
+        _ = parser.consume(Data("fatal: unable to access 'https://user:secret@example.com/r.git/'\n".utf8))
+        XCTAssertEqual(parser.diagnostics, ["fatal: unable to access 'https://[redacted]@example.com/r.git/'"])
+    }
+
+    func testOnlyGitsOwnPhaseNamesAreLogged() {
+        XCTAssertEqual(GitCloneProgressParser.loggablePhase(of: "Receiving objects:  45% (45/100)"), "Receiving objects")
+        XCTAssertNil(GitCloneProgressParser.loggablePhase(of: "Cloning into '/Users/someone/secret-project'..."))
+        XCTAssertNil(GitCloneProgressParser.loggablePhase(of: "Mirroring https://[redacted]@example.com/r.git"))
+    }
+
     // MARK: - Request
 
     func testTheSourceStaysBehindTheOptionSeparatorExactlyAsTyped() {
@@ -193,7 +209,7 @@ final class RepositoryCloneOperationTests: XCTestCase {
 
     func testAFailedCloneExplainsWithGitsOwnMessage() throws {
         let git = try fakeGit("""
-        printf "fatal: could not read Username for 'https://example.com': terminal prompts disabled\\n" >&2
+        printf "fatal: repository 'https://example.com/r.git/' not found\\n" >&2
         exit 128
         """)
         let operation = RepositoryCloneOperation(
@@ -206,10 +222,35 @@ final class RepositoryCloneOperationTests: XCTestCase {
             XCTAssertEqual(error.localizedDescription, "Couldn’t clone https://example.com/r.git")
             XCTAssertEqual(
                 error.localizedRecoverySuggestion,
-                "fatal: could not read Username for 'https://example.com': terminal prompts disabled"
+                "fatal: repository 'https://example.com/r.git/' not found"
             )
             XCTAssertEqual(error.localizedFailureReason, error.localizedRecoverySuggestion)
             XCTAssertNotNil(error.userInfo[NSUnderlyingErrorKey])
+        }
+    }
+
+    func testAFailedCloneNeverShowsCredentials() throws {
+        let git = try fakeGit("""
+        printf "fatal: unable to access 'https://user:secret@example.com/r.git/': Could not resolve host: example.com\\n" >&2
+        exit 128
+        """)
+        let operation = RepositoryCloneOperation(
+            request: RepositoryCloneRequest(
+                source: "https://user:secret@example.com/r.git",
+                destinationPath: scratch.appendingPathComponent("y").path,
+                bare: false
+            ),
+            gitPath: { git.path }
+        )
+
+        XCTAssertThrowsError(try operation.run(progress: { _ in })) { error in
+            let error = error as NSError
+            XCTAssertEqual(error.localizedDescription, "Couldn’t clone https://[redacted]@example.com/r.git")
+            XCTAssertEqual(
+                error.localizedRecoverySuggestion,
+                "fatal: unable to access 'https://[redacted]@example.com/r.git/': Could not resolve host: example.com"
+            )
+            XCTAssertEqual(error.localizedFailureReason, error.localizedRecoverySuggestion)
         }
     }
 

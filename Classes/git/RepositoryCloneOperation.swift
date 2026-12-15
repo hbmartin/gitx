@@ -84,7 +84,8 @@ nonisolated struct GitCloneProgressParser: Sendable {
     }
 
     private mutating func handle(_ rawLine: String) -> GitCloneProgress? {
-        let line = rawLine.trimmingCharacters(in: .whitespaces)
+        // An address Git repeats can carry a user name and password.
+        let line = PBTaskDiagnosticRedactor.redacted(rawLine).trimmingCharacters(in: .whitespaces)
         guard !line.isEmpty else { return nil }
         if Self.isDiagnostic(line) {
             diagnostics.append(line)
@@ -104,12 +105,25 @@ nonisolated struct GitCloneProgressParser: Sendable {
     /// fraction; "Cloning into 'x'..." does not. A remote's own lines lose
     /// their "remote: " prefix. Hints and warnings are not progress.
     static func progress(forLine line: String) -> GitCloneProgress? {
-        var text = line
+        var text = PBTaskDiagnosticRedactor.redacted(line)
         if text.hasPrefix("remote: ") {
             text = String(text.dropFirst("remote: ".count)).trimmingCharacters(in: .whitespaces)
         }
         guard !text.isEmpty, !text.hasPrefix("hint:"), !text.hasPrefix("warning:") else { return nil }
         return GitCloneProgress(text: text, fraction: percentage(in: text).map { Double($0) / 100 })
+    }
+
+    /// Git's own names for the phases of a clone. They carry nothing private,
+    /// so the log shows them; any other line is logged privately.
+    static let knownPhases: Set<String> = [
+        "Enumerating objects", "Counting objects", "Compressing objects", "Receiving objects",
+        "Resolving deltas", "Unpacking objects", "Checking connectivity", "Updating files", "Filtering content",
+    ]
+
+    /// The phase of a progress line, when it is one of Git's own.
+    static func loggablePhase(of text: String) -> String? {
+        let phase = text.split(separator: ":", maxSplits: 1).first.map(String.init) ?? text
+        return knownPhases.contains(phase) ? phase : nil
     }
 
     /// The percentage in "<phase>: NN% (a/b)", the shape Git uses for every
@@ -177,7 +191,7 @@ final nonisolated class RepositoryCloneOperation: NSObject, Sendable {
             )
         }
         let bare = request.bare
-        let source = request.source
+        let source = PBTaskDiagnosticRedactor.redacted(request.source)
         Self.logger.notice("Clone started bare=\(bare, privacy: .public) source=\(source, privacy: .private(mask: .hash))")
         let inherited = GitRepositoryEnvironment.selectorKeys.filter { ProcessInfo.processInfo.environment[$0] != nil }
         if !inherited.isEmpty {
@@ -189,8 +203,10 @@ final nonisolated class RepositoryCloneOperation: NSObject, Sendable {
         } catch {
             output.finish()
             let reason = output.diagnostics.joined(separator: "\n")
+            let taskError = error as NSError
+            let status = (taskError.userInfo[PBTaskTerminationStatusKey] as? NSNumber)?.intValue ?? -1
             Self.logger.error(
-                "Clone failed: \((error as NSError).domain, privacy: .public) \((error as NSError).code, privacy: .public) \(reason, privacy: .public)"
+                "Clone failed domain=\(taskError.domain, privacy: .public) code=\(taskError.code, privacy: .public) status=\(status, privacy: .public) reason=\(reason, privacy: .private)"
             )
             throw failure(
                 reason: reason.isEmpty
@@ -218,7 +234,7 @@ final nonisolated class RepositoryCloneOperation: NSObject, Sendable {
     private func failure(reason: String, underlyingError: NSError?) -> NSError {
         let description = String(
             format: NSLocalizedString("Couldn’t clone %@", comment: "Clone failure title; the argument is the repository's address"),
-            request.source
+            PBTaskDiagnosticRedactor.redacted(request.source)
         )
         return NSError.pb_error(
             withDescription: description,
@@ -264,9 +280,12 @@ private final nonisolated class CloneOutput: Sendable {
     private func latest(_ updates: [GitCloneProgress], in state: inout State) -> GitCloneProgress? {
         for update in updates {
             let phase = update.text.split(separator: ":", maxSplits: 1).first.map(String.init) ?? update.text
-            if phase != state.lastLoggedPhase {
-                state.lastLoggedPhase = phase
-                Self.logger.info("Clone phase \(phase, privacy: .public)")
+            guard phase != state.lastLoggedPhase else { continue }
+            state.lastLoggedPhase = phase
+            if let known = GitCloneProgressParser.loggablePhase(of: update.text) {
+                Self.logger.info("Clone phase \(known, privacy: .public)")
+            } else {
+                Self.logger.info("Clone phase other text=\(update.text, privacy: .private)")
             }
         }
         guard let newest = updates.last, newest != state.lastDelivered else { return nil }

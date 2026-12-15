@@ -9,6 +9,7 @@
 #import "PBCloneRepositoryPanel.h"
 #import "PBRemoteProgressSheet.h"
 #import "PBGitDefaults.h"
+#import "PBTask.h"
 #import "GitX-Swift.h"
 
 
@@ -117,7 +118,8 @@
 	NSLog(@"[Clone] Cloning into %@ with the selected Git (bare=%@)", documentURL.path, self.isBare ? @"YES" : @"NO");
 
 	NSString *title = NSLocalizedString(@"Cloning Repository", @"Title of clone dialogue while clone is running");
-	NSString *description = [NSString stringWithFormat:NSLocalizedString(@"Cloning repository at: %@", @"Message in clone dialogue while clone is running."), url];
+	// An address can carry a user name and password; the window never shows them.
+	NSString *description = [NSString stringWithFormat:NSLocalizedString(@"Cloning repository at: %@", @"Message in clone dialogue while clone is running."), [PBTaskDiagnostics redacted:url]];
 
 
 	PBRemoteProgressSheet *sheet = [PBRemoteProgressSheet progressSheetWithTitle:title description:description];
@@ -134,7 +136,9 @@
 		}
 		completionHandler:^(NSError *error) {
 			if (error) {
-				NSLog(@"[Clone] Clone into %@ failed: %@", documentURL.path, error.localizedRecoverySuggestion ?: error.localizedDescription);
+				// Git's explanation can repeat the address, so the log keeps only the error's identity.
+				NSError *underlying = error.userInfo[NSUnderlyingErrorKey];
+				NSLog(@"[Clone] Clone into %@ failed: domain=%@ code=%ld status=%@", documentURL.path, underlying.domain ?: error.domain, (long)(underlying ?: error).code, underlying.userInfo[PBTaskTerminationStatusKey] ?: @"none");
 				[self close];
 				[self showErrorSheet:error];
 				return;
