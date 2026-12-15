@@ -191,6 +191,14 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
         state.withLock { $0.selection }
     }
 
+    #if DEBUG
+        /// Whether some thread, this one included, holds the state lock: tests
+        /// check which clock reads discovery makes under it.
+        var isStateLockedForTesting: Bool {
+            state.withLockIfAvailable { _ in true } == nil
+        }
+    #endif
+
     /// One ownership snapshot covers queued work, in-flight probes and the published selection.
     var referencedExecutablePaths: [String] {
         state.withLock { $0.referencedExecutablePaths }
@@ -279,8 +287,7 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
 
     private func advance(_ generation: UInt) {
         let current = preference()
-        let now = timing.now()
-        let next = state.withLock { $0.nextProbe(generation: generation, preference: current, now: now, probeBudget: probeBudget, id: UUID()) }
+        let next = state.withLock { $0.nextProbe(generation: generation, preference: current, now: timing.now(), probeBudget: probeBudget, id: UUID()) }
         switch next {
         case let .end(outcome):
             finish(outcome, generation: generation)
@@ -400,11 +407,15 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
     @discardableResult
     private func finish(_ outcome: GitBinaryDiscoveryOutcome, generation: UInt, compatibilityGeneration: UInt64? = nil) -> Bool {
         let requested = preference()
-        let finishedAt = timing.now()
         var publication: Machine.Publication?
         let update = {
-            let now = self.timing.now()
-            publication = self.state.withLock { $0.settle(outcome, generation: generation, preference: requested, now: now, finishedAt: finishedAt) }
+            // The clock is read under the lock, so a completion that paused
+            // across the deadline before taking it settles as timed out
+            // rather than publish a success stamped before the deadline.
+            publication = self.state.withLock { state in
+                let now = self.timing.now()
+                return state.settle(outcome, generation: generation, preference: requested, now: now, finishedAt: now)
+            }
         }
         if let compatibilityGeneration {
             guard compatibility.commit(compatibilityGeneration, update) else { return false }

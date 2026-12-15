@@ -53,6 +53,65 @@ final class GitBinaryReliabilityTests: XCTestCase {
         XCTAssertNil(discovery.currentAvailabilityError)
     }
 
+    #if DEBUG
+        /// Records each clock read and whether discovery held its lock for it.
+        /// A shared reference, not a local `Mutex`, so the `@MainActor`
+        /// completion can capture it under Swift 6.2.
+        private final class LockedClockReads: Sendable {
+            /// Whether the discovery lock was held when the clock was read.
+            struct Read { let locked: Bool }
+            private struct State { var owner: GitBinaryDiscovery?; var reads: [Read] = []; var atPublication: [Read] = [] }
+            private let state = Mutex(State())
+
+            var timing: GitDiscoveryTiming {
+                GitDiscoveryTiming(now: { [self] in
+                    let locked = state.withLock { $0.owner }?.isStateLockedForTesting ?? false
+                    // Time stands still, so only the order of reads and locks is under test.
+                    state.withLock { $0.reads.append(Read(locked: locked)) }
+                    return 0
+                }, schedule: { _, _ in })
+            }
+
+            var settlement: Read? {
+                state.withLock { $0.atPublication.last }
+            }
+
+            func observe(_ discovery: GitBinaryDiscovery) {
+                state.withLock { $0.owner = discovery }
+            }
+
+            func notePublication() {
+                state.withLock { $0.atPublication = $0.reads }
+            }
+        }
+
+        /// Discovery settles at the time it reads while holding its lock, so
+        /// time that passes before the lock is taken still counts toward the
+        /// deadline. A completion that read the clock first could pause across
+        /// the deadline, win the lock from the timeout, and publish a success
+        /// stamped before the deadline passed.
+        func testSettlingReadsTheClockWhileHoldingTheDiscoveryLock() {
+            let clock = LockedClockReads()
+            // The probe answers only once the waiter has read its own deadline.
+            let probeMayAnswer = DispatchSemaphore(value: 0)
+            let discovery = GitBinaryDiscovery(preference: { "/valid/git" }, environment: [:], output: { _, _ in
+                _ = probeMayAnswer.wait(timeout: .now() + 5)
+                return "git version 2.50.1"
+            }, locations: [], timing: clock.timing)
+            clock.observe(discovery)
+            let ready = expectation(description: "The preference is validated")
+            discovery.whenAvailable { path, error in
+                XCTAssertEqual(path, "/valid/git")
+                XCTAssertNil(error)
+                clock.notePublication()
+                ready.fulfill()
+            }
+            probeMayAnswer.signal()
+            wait(for: [ready], timeout: 5)
+            XCTAssertEqual(clock.settlement?.locked, true, "The read that settles validation must be made under the discovery lock")
+        }
+    #endif
+
     private final nonisolated class Clock: Sendable {
         struct Job: Sendable { let deadline: TimeInterval; let action: @Sendable () -> Void }
         struct State { var now: TimeInterval = 0; var jobs: [Job] = [] }
