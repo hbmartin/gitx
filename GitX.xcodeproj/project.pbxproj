@@ -3639,7 +3639,7 @@
 			repositoryURL = "https://github.com/hbmartin/FlowDelta.git";
 			requirement = {
 				kind = revision;
-				revision = 91e74e6cb4ecc7872c66a4720932ba81067a2b57;
+				revision = e743184be28138c87a7873345927c920ffa2c984;
 			};
 		};
 		C0DE10000000000000000017 /* XCRemoteSwiftPackageReference "HighlightKit" */ = {
