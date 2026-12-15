@@ -70,13 +70,14 @@ nonisolated enum GitBinaryDiscoveryOutcome: Sendable {
 /// no repository opened after the check looked.
 nonisolated struct GitSwitchCompatibility: Sendable {
     /// Why `selection` cannot replace the active Git, or nil, with the
-    /// generation of the open repositories it checked.
-    let check: @Sendable (GitBinarySelection) -> (problem: String?, generation: UInt64)
+    /// generation of the open repositories it checked. `remaining` gives the
+    /// time validation has left; no repository's probe may run longer.
+    let check: @Sendable (_ selection: GitBinarySelection, _ remaining: @escaping @Sendable () -> TimeInterval) -> (problem: String?, generation: UInt64)
     /// Runs `publish` while no repository can open, if none has since
     /// `generation`; otherwise returns false without running it.
     let commit: @Sendable (_ generation: UInt64, _ publish: () -> Void) -> Bool
 
-    init(check: @escaping @Sendable (GitBinarySelection) -> (problem: String?, generation: UInt64),
+    init(check: @escaping @Sendable (_ selection: GitBinarySelection, _ remaining: @escaping @Sendable () -> TimeInterval) -> (problem: String?, generation: UInt64),
          commit: @escaping @Sendable (_ generation: UInt64, _ publish: () -> Void) -> Bool)
     {
         self.check = check
@@ -85,7 +86,7 @@ nonisolated struct GitSwitchCompatibility: Sendable {
 
     /// A check with no open repositories to keep track of.
     init(problem: @escaping @Sendable (GitBinarySelection) -> String? = { _ in nil }) {
-        self.init(check: { (problem($0), 0) }, commit: { _, publish in
+        self.init(check: { selection, _ in (problem(selection), 0) }, commit: { _, publish in
             publish()
             return true
         })
@@ -168,7 +169,7 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
             environment: ProcessInfo.processInfo.environment,
             validationStarted: { GitBinaryDiscoveryPresenter.shared.invalidateWarning() },
             selectionDidChange: { GitBinaryDiscoveryPresenter.shared.publishSelection($0) },
-            compatibility: RepositoryGitCompatibility.switchCompatibility(probe: RepositoryGitCompatibility.switchProbe),
+            compatibility: RepositoryGitCompatibility.switchCompatibility(budgetedProbe: RepositoryGitCompatibility.switchProbe),
             notify: { selection, rejected, reason in
                 GitBinaryDiscoveryPresenter.shared.publish(selection: selection, rejected: rejected, reason: reason)
             }
@@ -498,11 +499,26 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
             return nil
         }
         while true {
-            let verdict = compatibility.check(selection)
+            // Each pass belongs to this validation. One that a newer validation
+            // replaced, or that ran out of time, ends here rather than checking
+            // the open repositories again.
+            guard let deadline = state.withLock({ $0.search?.generation == generation ? $0.search?.deadline : nil }) else {
+                log("[GitDiscovery] Validation generation \(generation) was superseded while \(selection.path) was checked")
+                return nil
+            }
+            guard timing.now() < deadline else {
+                log("[GitDiscovery] Validation generation \(generation) ran out of time while \(selection.path) was checked")
+                finish(.timedOut, generation: generation)
+                return nil
+            }
+            let timing = timing
+            let verdict = compatibility.check(selection) { deadline - timing.now() }
             if let problem = verdict.problem {
                 log("[GitDiscovery] \(selection.path) cannot operate on an open repository; keeping \(active.path)")
                 return problem
             }
+            // A check that ended past the deadline publishes nothing; the next pass times out.
+            guard timing.now() < deadline else { continue }
             if finish(.success(selection), generation: generation, compatibilityGeneration: verdict.generation) {
                 return nil
             }

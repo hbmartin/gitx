@@ -18,6 +18,8 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
     /// Runs the Git at `gitPath` in `gitDirectory`, returning nil when it can
     /// operate on the repository, or else what it reported.
     typealias Probe = @Sendable (_ gitPath: String, _ gitDirectory: URL) -> String?
+    /// A probe that may run for at most `timeout` seconds.
+    typealias BudgetedProbe = @Sendable (_ gitPath: String, _ gitDirectory: URL, _ timeout: TimeInterval) -> String?
 
     private static let logger = Logger(subsystem: "com.gitx.gitx", category: "RepositoryGitCompatibility")
     /// Open repositories that use format extensions, by git directory path,
@@ -30,6 +32,8 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
     }
 
     private static let registry = Mutex(Registry())
+    /// The longest one repository's probe may run.
+    static let probeTimeout: TimeInterval = 10
     /// How many times an open probes again because the selected Git changed
     /// while it was probing, before it gives up.
     static let openAttempts = 3
@@ -41,7 +45,7 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
     }
 
     /// `environment` adds to the inherited one, as a test would.
-    static func probe(gitPath: String, gitDirectory: URL, environment: [String: String]) -> String? {
+    static func probe(gitPath: String, gitDirectory: URL, environment: [String: String], timeout: TimeInterval = probeTimeout) -> String? {
         // Repository setup reads the format extensions, so any command that
         // needs a repository fails in one that this Git does not understand.
         // Name the repository as GitX's own commands do
@@ -50,7 +54,7 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
         // inherited GIT_DIR.
         let task = PBTask(launchPath: gitPath, arguments: ["--git-dir=" + gitDirectory.path, "rev-parse", "--git-dir"], inDirectory: gitDirectory.path)
         task.separatesStandardError = true
-        task.timeout = 10
+        task.timeout = timeout
         task.additionalEnvironment = environment.merging(["GIT_OPTIONAL_LOCKS": "0"]) { _, ours in ours }
         do {
             try task.launch()
@@ -68,6 +72,11 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
     /// repository that is out of reach for now, as when a folder above it
     /// loses its permissions, is probed and so still holds the switch back.
     static func switchProbe(gitPath: String, gitDirectory: URL) -> String? {
+        switchProbe(gitPath: gitPath, gitDirectory: gitDirectory, timeout: probeTimeout)
+    }
+
+    /// `switchProbe(gitPath:gitDirectory:)` within `timeout` seconds.
+    static func switchProbe(gitPath: String, gitDirectory: URL, timeout: TimeInterval) -> String? {
         var status = stat()
         if stat(gitDirectory.path, &status) != 0 {
             let code = errno
@@ -77,7 +86,7 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
             }
             logger.notice("Probing a git directory that cannot be examined errno=\(code, privacy: .public)")
         }
-        return probe(gitPath: gitPath, gitDirectory: gitDirectory)
+        return probe(gitPath: gitPath, gitDirectory: gitDirectory, environment: [:], timeout: timeout)
     }
 
     /// Whether the repository's format version allows extensions.
@@ -183,8 +192,31 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
     /// Why `selection` cannot replace the current Git, or nil when it can
     /// operate on every open repository that uses format extensions.
     static func switchProblem(for selection: GitBinarySelection, gitDirectories: [URL], probe: Probe) -> String? {
+        switchProblem(for: selection, gitDirectories: gitDirectories, remaining: { .infinity }) { path, gitDirectory, _ in
+            probe(path, gitDirectory)
+        }
+    }
+
+    /// `switchProblem(for:gitDirectories:probe:)` within the time
+    /// `remaining` reports: each probe gets what is left, up to
+    /// `probeTimeout`. A repository left unchecked when time runs out
+    /// refuses the switch, which must not go through unchecked.
+    static func switchProblem(for selection: GitBinarySelection, gitDirectories: [URL], remaining: () -> TimeInterval,
+                              probe: BudgetedProbe) -> String?
+    {
         for gitDirectory in gitDirectories {
-            guard let problem = probe(selection.path, gitDirectory) else { continue }
+            let budget = min(probeTimeout, remaining())
+            guard budget > 0 else {
+                logger.error("Ran out of time checking the open repositories version=\(selection.version, privacy: .public)")
+                return String(
+                    format: NSLocalizedString(
+                        "Half Dark ran out of time checking whether Git %@ can operate on the open repository “%@”.",
+                        comment: "Why a Git chosen in Settings was refused when checking it took too long"
+                    ),
+                    selection.version, displayName(for: gitDirectory)
+                )
+            }
+            guard let problem = probe(selection.path, gitDirectory, budget) else { continue }
             logger.error(
                 "Refusing a Git that cannot operate on an open repository version=\(selection.version, privacy: .public) problem=\(problem, privacy: .public)"
             )
@@ -203,12 +235,17 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
     /// open repository that uses format extensions, then publication only if
     /// no repository registered since, with the registry locked so none can.
     static func switchCompatibility(probe: @escaping Probe) -> GitSwitchCompatibility {
+        switchCompatibility(budgetedProbe: { path, gitDirectory, _ in probe(path, gitDirectory) })
+    }
+
+    /// `switchCompatibility(probe:)` whose probes get the time validation has left.
+    static func switchCompatibility(budgetedProbe probe: @escaping BudgetedProbe) -> GitSwitchCompatibility {
         GitSwitchCompatibility(
-            check: { selection in
+            check: { selection, remaining in
                 let (generation, gitDirectories) = registry.withLock { registry in
                     (registry.generation, registry.open.keys.sorted().map { URL(fileURLWithPath: $0, isDirectory: true) })
                 }
-                return (switchProblem(for: selection, gitDirectories: gitDirectories, probe: probe), generation)
+                return (switchProblem(for: selection, gitDirectories: gitDirectories, remaining: remaining, probe: probe), generation)
             },
             commit: { generation, publish in
                 registry.withLock { registry in

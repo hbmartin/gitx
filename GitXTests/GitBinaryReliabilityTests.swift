@@ -1013,6 +1013,91 @@ final class GitBinaryReliabilityTests: XCTestCase {
                        "Cancellation must match the priority of the probe worker that owns and drains it")
     }
 
+    /// A switch whose check outlasts validation's budget ends there, timed
+    /// out, rather than checking the open repositories again because one
+    /// opened meanwhile.
+    func testASwitchCheckThatOutlastsTheBudgetIsNotRepeated() {
+        let clock = Clock()
+        let checks = Mutex(0)
+        let commits = Mutex(0)
+        let budgets = Mutex<[TimeInterval]>([])
+        let deliveries = Mutex(0)
+        let compatibility = GitSwitchCompatibility(check: { _, remaining in
+            checks.withLock { $0 += 1 }
+            budgets.withLock { $0.append(remaining()) }
+            clock.elapse(31)
+            budgets.withLock { $0.append(remaining()) }
+            return (nil, 1)
+        }, commit: { _, publish in
+            // A repository opens before the first publication.
+            if commits.withLock({ $0 += 1; return $0 }) == 1 {
+                return false
+            }
+            publish()
+            return true
+        })
+        let preference = Mutex<String?>("/old")
+        let discovery = GitBinaryDiscovery(preference: { preference.withLock { $0 } }, environment: [:],
+                                           output: { path, _ in ["/old": "git version 2.54.0", "/older": "git version 2.39.5"][path] },
+                                           locations: [], timing: clock.timing,
+                                           selectionDidChange: { _ in deliveries.withLock { $0 += 1 } },
+                                           compatibility: compatibility)
+        XCTAssertTrue(discovery.accept("/old"))
+        preference.withLock { $0 = "/older" }
+
+        discovery.start()
+
+        let settled = expectation(for: NSPredicate { _, _ in deliveries.withLock { $0 } >= 2 }, evaluatedWith: nil)
+        wait(for: [settled], timeout: 5)
+        XCTAssertEqual(checks.withLock { $0 }, 1)
+        XCTAssertEqual(commits.withLock { $0 }, 0, "A validation past its deadline publishes no switch")
+        XCTAssertEqual(budgets.withLock { $0 }, [30, -1])
+        XCTAssertEqual(discovery.path, "/old")
+    }
+
+    /// A switch whose validation a newer one replaced while the open
+    /// repositories were checked stops there, leaving the newer one to decide.
+    func testASupersededSwitchCheckIsNotRepeated() {
+        let checked = Mutex<[String]>([])
+        let messages = Mutex<[String]>([])
+        let preference = Mutex<String?>("/old")
+        let owner = Mutex<GitBinaryDiscovery?>(nil)
+        let compatibility = GitSwitchCompatibility(check: { selection, _ in
+            checked.withLock { $0.append(selection.path) }
+            if selection.path == "/older" {
+                // Settings changes while /older is checked.
+                preference.withLock { $0 = "/newer" }
+                owner.withLock { $0 }?.start()
+            }
+            return (nil, 1)
+        }, commit: { _, publish in
+            // A repository opens before /older can be published.
+            if checked.withLock({ $0 }) == ["/older"] {
+                return false
+            }
+            publish()
+            return true
+        })
+        let discovery = GitBinaryDiscovery(preference: { preference.withLock { $0 } }, environment: [:],
+                                           output: { path, _ in ["/old": "git version 2.54.0", "/older": "git version 2.39.5"][path] },
+                                           locations: [], log: { message in messages.withLock { $0.append(message) } },
+                                           compatibility: compatibility)
+        owner.withLock { $0 = discovery }
+        defer { owner.withLock { $0 = nil } }
+        XCTAssertTrue(discovery.accept("/old"))
+        preference.withLock { $0 = "/older" }
+
+        discovery.start()
+
+        let settled = expectation(for: NSPredicate { _, _ in
+            checked.withLock { $0.count(where: { $0 == "/older" }) } > 1
+                || messages.withLock { $0.contains { $0.contains("superseded while /older was checked") } }
+        }, evaluatedWith: nil)
+        wait(for: [settled], timeout: 5)
+        XCTAssertEqual(checked.withLock { $0.count(where: { $0 == "/older" }) }, 1)
+        XCTAssertNotEqual(discovery.path, "/older")
+    }
+
     func testLiveProbeCancellationReapsItsOwnedProcess() throws {
         let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

@@ -164,6 +164,29 @@ final class RepositoryGitCompatibilityTests: XCTestCase {
         XCTAssertEqual(RepositoryGitCompatibility.displayName(for: bare), "mirror.git")
     }
 
+    /// Each repository's probe gets the time validation has left, up to the
+    /// usual 10 seconds. With no time left, the switch is refused rather
+    /// than published unchecked.
+    func testEachRepositoryProbeGetsAtMostTheTimeLeft() {
+        let directories = ["alpha", "beta"].map { URL(fileURLWithPath: "/tmp/\($0)/.git", isDirectory: true) }
+        let selection = GitBinarySelection(path: "/usr/local/bin/git", version: "2.39.5")
+        let timeouts = Mutex<[TimeInterval]>([])
+        let left = Mutex<[TimeInterval]>([30, 4])
+        let probe: RepositoryGitCompatibility.BudgetedProbe = { _, _, timeout in
+            timeouts.withLock { $0.append(timeout) }
+            return nil
+        }
+
+        XCTAssertNil(RepositoryGitCompatibility.switchProblem(for: selection, gitDirectories: directories,
+                                                              remaining: { left.withLock { $0.removeFirst() } }, probe: probe))
+        XCTAssertEqual(timeouts.withLock { $0 }, [10, 4])
+
+        let problem = RepositoryGitCompatibility.switchProblem(for: selection, gitDirectories: directories, remaining: { 0 }, probe: probe)
+
+        XCTAssertEqual(problem, "Half Dark ran out of time checking whether Git 2.39.5 can operate on the open repository “alpha”.")
+        XCTAssertEqual(timeouts.withLock { $0 }.count, 2, "Nothing is probed without time left")
+    }
+
     /// Opening a document checks the Git selected in Settings the same way,
     /// and refuses the repository with that explanation.
     func testADocumentIsNotOpenedWithAGitThatCannotReadItsFormat() throws {
@@ -204,8 +227,8 @@ final class RepositoryGitCompatibilityTests: XCTestCase {
         let paused = DispatchSemaphore(value: 0)
         let resume = DispatchSemaphore(value: 0)
         let checks = Mutex(0)
-        let compatibility = GitSwitchCompatibility(check: { selection in
-            let verdict = real.check(selection)
+        let compatibility = GitSwitchCompatibility(check: { selection, remaining in
+            let verdict = real.check(selection, remaining)
             if checks.withLock({ $0 += 1; return $0 }) == 1 {
                 paused.signal()
                 _ = resume.wait(timeout: .now() + 10)
