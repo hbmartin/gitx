@@ -27,6 +27,14 @@ final nonisolated class GitBinaryDiscoveryPolicy: NSObject {
         String(format: NSLocalizedString("Could not find a git binary version %@ or higher.\nPlease make sure there is a git binary in one of the following locations:\n\n\t%@", comment: "Git discovery failure"),
                PBGitMinimumVersion, paths.joined(separator: "\n\t"))
     }
+
+    /// Why no Git is available while discovery has yet to finish.
+    static var pendingError: NSError {
+        NSError(domain: "PBGitBinaryErrorDomain", code: 3, userInfo: [
+            NSLocalizedDescriptionKey: NSLocalizedString("Git is not ready", comment: "Pending Git discovery"),
+            NSLocalizedFailureReasonErrorKey: NSLocalizedString("Git executable discovery has not completed.", comment: "Pending Git discovery"),
+        ])
+    }
 }
 
 nonisolated struct GitBinarySelection: Equatable, Sendable {
@@ -34,7 +42,7 @@ nonisolated struct GitBinarySelection: Equatable, Sendable {
     let version: String
 }
 
-nonisolated enum GitBinaryDiscoveryOutcome: Sendable {
+nonisolated enum GitBinaryDiscoveryOutcome: Equatable, Sendable {
     case success(GitBinarySelection)
     case exhausted
     case timedOut
@@ -108,82 +116,16 @@ nonisolated struct GitSwitchCompatibility: Sendable {
 }
 
 /// The active selection outlives preference validation. Only successful validation replaces it.
+///
+/// `GitDiscoveryMachine` holds the state and decides each change to it; this
+/// class runs the probes, timers, compatibility checks and callbacks it asks
+/// for, never while holding its lock.
 @objc(PBGitBinaryDiscovery)
 final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
     typealias Completion = @MainActor @Sendable (String?, NSError?) -> Void
     typealias SelectionCompletion = @MainActor @Sendable (GitBinarySelection?, NSError?) -> Void
     typealias Output = @Sendable (String, [String]) -> String?
-
-    private enum Candidate: Sendable {
-        case executable(String)
-        case lookup(String, [String])
-        var path: String {
-            switch self { case let .executable(path): GitOutputFormatting.normalizedExecutableCandidate(path); case let .lookup(path, _): path }
-        }
-
-        var arguments: [String] {
-            switch self { case .executable: ["--version"]; case let .lookup(_, arguments): arguments }
-        }
-    }
-
-    private struct Search {
-        let generation: UInt
-        let preference: String?
-        let deadline: TimeInterval
-        var candidates: [Candidate]
-        var paths: [String] = []
-        var rejected: String?
-        /// Why `rejected` was refused, when it was a valid Git that an open
-        /// repository cannot use.
-        var rejectionReason: String?
-        /// The candidate whose refusal `rejectionReason` gives.
-        var refusedCandidate: String?
-        var probeTimedOut = false
-        var probeID: UUID?
-        var probe: GitDiscoveryProbeRunner.Request?
-        var executedPaths: Set<String> = []
-        var executionBegan = false
-    }
-
-    private struct Waiter: Sendable {
-        let id: UUID
-        let deadline: TimeInterval
-        let completion: SelectionCompletion
-    }
-
-    private struct Publication: Sendable {
-        let generation: UInt
-        let preference: String?
-        let selection: GitBinarySelection?
-        let rejected: String?
-        let rejectionReason: String?
-        let waiters: [Waiter]
-        let error: NSError?
-        let timeoutError: NSError
-        let finishedAt: TimeInterval
-        let probe: GitDiscoveryProbeRunner.Request?
-        let shouldNotify: Bool
-        /// A repository closed during the validation that this refusal ends.
-        var retryAfterClose = false
-    }
-
-    private struct State {
-        var generation: UInt = 0
-        var started = false
-        var preference: String?
-        var selection: GitBinarySelection?
-        var search: Search?
-        var outcome: GitBinaryDiscoveryOutcome = .exhausted
-        var attemptedPaths: [String] = []
-        var waiters: [Waiter] = []
-        /// The preference last refused because an open repository cannot
-        /// use it, until a validation ends without refusing it.
-        var refusedPreference: String?
-        /// A tracked repository closed while a validation was running. Its
-        /// check may have seen that repository, so a refusal it reaches is
-        /// retried at once.
-        var closeRetryPending = false
-    }
+    private typealias Machine = GitDiscoveryMachine<GitDiscoveryProbeRunner.Request, SelectionCompletion>
 
     @objc static let shared: GitBinaryDiscovery = {
         let discovery = GitBinaryDiscovery(
@@ -200,10 +142,8 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
         return discovery
     }()
 
-    private let state = Mutex(State())
+    private let state: Mutex<Machine>
     private let preference: @Sendable () -> String?
-    private let environment: [String: String]
-    private let locations: [String]
     private let timing: GitDiscoveryTiming
     private let runner: GitDiscoveryProbeRunner
     /// Publishes the selection, the rejected preference if any, and why it was rejected when known.
@@ -225,9 +165,8 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
          compatibility: GitSwitchCompatibility = GitSwitchCompatibility(),
          notify: @escaping @MainActor @Sendable (GitBinarySelection?, String?, String?) -> Void = { _, _, _ in })
     {
+        state = Mutex(Machine(gitPathVariable: environment["GIT_PATH"], locations: locations))
         self.preference = preference
-        self.environment = environment
-        self.locations = locations
         self.timing = timing
         self.totalBudget = totalBudget
         self.probeBudget = probeBudget
@@ -254,11 +193,7 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
 
     /// One ownership snapshot covers queued work, in-flight probes and the published selection.
     var referencedExecutablePaths: [String] {
-        state.withLock { state in
-            [state.selection?.path, state.search?.preference].compactMap { $0 }
-                + (state.search?.paths ?? [])
-                + (state.search?.candidates.map(\.path) ?? [])
-        }
+        state.withLock { $0.referencedExecutablePaths }
     }
 
     @objc var path: String? {
@@ -279,12 +214,6 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
         state.withLock { $0.refusedPreference }
     }
 
-    /// How `refusedPreference` names `preference`: normalized, or empty for
-    /// automatic discovery.
-    private static func refusalKey(_ preference: String?) -> String {
-        preference.map(GitOutputFormatting.normalizedExecutableCandidate) ?? ""
-    }
-
     @objc private func defaultsChanged(_: Notification) {
         start(retryingFailure: false, retryingTemporary: false)
     }
@@ -303,30 +232,16 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
     /// Explicit user opens can retry a failed cold discovery; background consumers cannot self-loop.
     func start(retryingFailure: Bool, retryingTemporary: Bool = true, retryingRefusal: Bool = false) {
         let requested = preference()
-        var deferredRetry = false
-        let launch = state.withLock { state -> (UInt, GitDiscoveryProbeRunner.Request?)? in
-            if retryingRefusal, state.search != nil {
-                state.closeRetryPending = true
-                deferredRetry = true
-            }
-            let refused = retryingRefusal && state.refusedPreference != nil && state.refusedPreference == Self.refusalKey(requested)
-            let retry = state.search == nil
-                && ((retryingTemporary && state.outcome.isTemporary) || (retryingFailure && state.selection == nil) || refused)
-            guard !state.started || state.preference != requested || retry else { return nil }
-            let previous = state.search?.probe
-            state.generation &+= 1
-            state.started = true
-            state.preference = requested
-            state.search = Search(generation: state.generation, preference: requested,
-                                  deadline: timing.now() + totalBudget,
-                                  candidates: candidates(preference: requested, hasSelection: state.selection != nil))
-            return (state.generation, previous)
+        let deadline = timing.now() + totalBudget
+        let start = state.withLock {
+            $0.start(preference: requested, retryingFailure: retryingFailure, retryingTemporary: retryingTemporary,
+                     retryingRefusal: retryingRefusal, deadline: deadline)
         }
-        if deferredRetry {
+        if start.closeNoted {
             log("[GitDiscovery] A repository closed during validation; a refusal it reaches will be retried")
         }
-        guard let (generation, previous) = launch else { return }
-        previous?.cancel()
+        guard let (generation, superseded) = start.launched else { return }
+        superseded?.cancel()
         DispatchQueue.main.async { [self] in
             if state.withLock({ $0.generation == generation }) {
                 validationStarted()
@@ -344,201 +259,91 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
 
     /// A synchronous diagnostic snapshot; never starts or waits for discovery.
     var currentAvailabilityError: NSError? {
-        state.withLock { state in
-            guard state.selection == nil else { return nil }
-            guard state.started, state.search == nil else {
-                return NSError(domain: "PBGitBinaryErrorDomain", code: 3, userInfo: [
-                    NSLocalizedDescriptionKey: NSLocalizedString("Git is not ready", comment: "Pending Git discovery"),
-                    NSLocalizedFailureReasonErrorKey: NSLocalizedString("Git executable discovery has not completed.", comment: "Pending Git discovery"),
-                ])
-            }
-            return unavailableError(outcome: state.outcome, paths: state.attemptedPaths)
-        }
+        state.withLock { $0.availabilityError }
     }
 
     func whenSelectionAvailable(_ completion: @escaping SelectionCompletion) {
         start()
         let id = UUID()
-        let ready = state.withLock { state -> (GitBinarySelection?, NSError?)? in
-            if let selection = state.selection {
-                return (selection, nil)
-            }
-            if state.search != nil {
-                state.waiters.append(Waiter(id: id, deadline: timing.now() + totalBudget, completion: completion))
-                return nil
-            }
-            return (nil, unavailableError(outcome: state.outcome, paths: state.attemptedPaths))
-        }
-        if let ready {
-            DispatchQueue.main.async { completion(ready.0, ready.1) }
-        } else {
+        let deadline = timing.now() + totalBudget
+        guard let ready = state.withLock({ $0.wait(id: id, deadline: deadline, reply: completion) }) else {
             timing.schedule(totalBudget) { [self] in
-                let expired = state.withLock { state -> Waiter? in
-                    guard let index = state.waiters.firstIndex(where: { $0.id == id }) else { return nil }
-                    return state.waiters.remove(at: index)
-                }
-                if let expired {
-                    let error = unavailableError(outcome: .timedOut, paths: state.withLock { $0.search?.paths ?? $0.attemptedPaths })
-                    DispatchQueue.main.async { expired.completion(nil, error) }
+                if let expired = state.withLock({ $0.expireWaiter(id) }) {
+                    DispatchQueue.main.async { expired.reply(nil, expired.error) }
                 }
             }
+            return
         }
-    }
-
-    private func candidates(preference requested: String?, hasSelection: Bool) -> [Candidate] {
-        var result: [Candidate] = []
-        if let requested, !GitOutputFormatting.normalizedExecutableCandidate(requested).isEmpty {
-            result.append(.executable(requested))
-            if hasSelection {
-                return result
-            }
-        }
-        if let path = environment["GIT_PATH"] {
-            result.append(.executable(path))
-        }
-        result.append(.lookup("/usr/bin/which", ["git"]))
-        result += locations.map(Candidate.executable)
-        result.append(.lookup("/usr/bin/xcrun", ["-f", "git"]))
-        return result.filter { !$0.path.isEmpty }
+        DispatchQueue.main.async { completion(ready.selection, ready.error) }
     }
 
     private func advance(_ generation: UInt) {
-        let currentPreference = preference()
-        let next = state.withLock { state -> (Candidate, UUID, TimeInterval)? in
-            guard var search = state.search, search.generation == generation, search.preference == currentPreference,
-                  timing.now() < search.deadline else { return nil }
-            while let first = search.candidates.first, search.executedPaths.contains(first.path) {
-                if case .executable = first {
-                    search.candidates.removeFirst()
-                } else {
-                    break
-                }
+        let current = preference()
+        let now = timing.now()
+        let next = state.withLock { $0.nextProbe(generation: generation, preference: current, now: now, probeBudget: probeBudget, id: UUID()) }
+        switch next {
+        case let .end(outcome):
+            finish(outcome, generation: generation)
+        case let .run(candidate, id, deadline):
+            log("[GitDiscovery] Attempt \(candidate.path) arguments=\(candidate.arguments)")
+            let request = runner.run(path: candidate.path, arguments: candidate.arguments, timeout: max(0, deadline - timing.now()), deadline: deadline) { [self] result in
+                handle(result, candidate: candidate, generation: generation, probeID: id)
             }
-            guard !search.candidates.isEmpty else { return nil }
-            let candidate = search.candidates.removeFirst()
-            let deadline = min(search.deadline, timing.now() + probeBudget)
-            let id = UUID()
-            search.probeID = id
-            search.probe = nil
-            if case .executable = candidate, !search.paths.contains(candidate.path) {
-                search.paths.append(candidate.path)
+            if !state.withLock({ $0.attach(request, id: id, generation: generation) }) {
+                request.cancel()
             }
-            state.search = search
-            return (candidate, id, deadline)
-        }
-        guard let (candidate, id, deadline) = next else {
-            let timedOut = state.withLock { $0.search?.probeTimedOut == true }
-            finish(timedOut ? .timedOut : .exhausted, generation: generation)
-            return
-        }
-        log("[GitDiscovery] Attempt \(candidate.path) arguments=\(candidate.arguments)")
-        let request = runner.run(path: candidate.path, arguments: candidate.arguments, timeout: max(0, deadline - timing.now()), deadline: deadline) { [self] result in
-            handle(result, candidate: candidate, generation: generation, probeID: id)
-        }
-        let accepted = state.withLock { state in
-            guard state.search?.generation == generation, state.search?.probeID == id else { return false }
-            state.search?.probe = request
-            return true
-        }
-        if !accepted {
-            request.cancel()
         }
     }
 
-    private func handle(_ result: GitDiscoveryProbeResult, candidate: Candidate, generation: UInt, probeID: UUID) {
-        guard state.withLock({ $0.search?.generation == generation && $0.search?.probeID == probeID }) else {
+    private func handle(_ result: GitDiscoveryProbeResult, candidate: GitDiscoveryCandidate, generation: UInt, probeID: UUID) {
+        let current = preference()
+        let step = state.withLock { $0.probeFinished(result, of: candidate, generation: generation, id: probeID, preference: current) }
+        switch step {
+        case .superseded:
             log("[GitDiscovery] Ignoring superseded probe for \(candidate.path), generation \(generation)")
-            return
+        case .preferenceChanged:
+            start()
+        case let .end(outcome):
+            logProbe(result, of: candidate)
+            finish(outcome, generation: generation)
+        case let .validate(path, output, deadline):
+            validate(path, output: output, deadline: deadline, generation: generation)
+        case .advance:
+            logProbe(result, of: candidate)
+            advance(generation)
         }
-        if preference() != state.withLock({ $0.search?.preference }) {
-            start(); return
-        }
-        if case .busy = result {
+    }
+
+    private func logProbe(_ result: GitDiscoveryProbeResult, of candidate: GitDiscoveryCandidate) {
+        switch result {
+        case .busy:
             log("[GitDiscovery] Probe queue is busy for \(candidate.path); preserving preference and active selection")
-            finish(.temporarilyUnavailable, generation: generation)
-            return
-        }
-        if case let .cancelled(started) = result {
+        case let .cancelled(started):
             log("[GitDiscovery] Current probe cancelled for \(candidate.path), execution began: \(started)")
-            finish(.temporarilyUnavailable, generation: generation)
-            return
-        }
-        if case .timedOut = result {
+        case let .timedOut(started):
             log("[GitDiscovery] Probe timed out for \(candidate.path)")
-            state.withLock { state in
-                if state.search?.generation == generation {
-                    state.search?.probeTimedOut = true
-                }
-            }
-            if !result.executionBegan {
+            if !started {
                 log("[GitDiscovery] Queue expiry is temporary; executable validation never began")
-                finish(.temporarilyUnavailable, generation: generation)
+            }
+        case .output:
+            break
+        }
+    }
+
+    /// Adopts the executable at `path` if its `output` names a Git new
+    /// enough that the open repositories can use; otherwise notes the
+    /// refusal and probes the next candidate.
+    private func validate(_ path: String, output: String?, deadline: TimeInterval, generation: UInt) {
+        var incompatibility: String?
+        if let selection = validatedSelection(path: path, output: output) {
+            incompatibility = adopt(selection, deadline: deadline, generation: generation)
+            if incompatibility == nil {
                 return
             }
         }
-        if result.executionBegan {
-            state.withLock { state in
-                guard state.search?.generation == generation else { return }
-                state.search?.executionBegan = true
-                if case .executable = candidate {
-                    state.search?.executedPaths.insert(candidate.path)
-                }
-            }
-        }
-        let output: String?
-        if case let .output(value) = result {
-            output = value
-        } else {
-            output = nil
-        }
-        switch candidate {
-        case .lookup:
-            if let output {
-                let path = GitOutputFormatting.normalizedExecutableCandidate(output)
-                if !path.isEmpty {
-                    state.withLock { state in
-                        if state.search?.generation == generation {
-                            state.search?.candidates.insert(.executable(path), at: 0)
-                        }
-                    }
-                }
-            }
-        case let .executable(path):
-            var incompatibility: String?
-            if case .output = result, let selection = validatedSelection(path: path, output: output) {
-                incompatibility = adopt(selection, generation: generation)
-                if incompatibility == nil {
-                    return
-                }
-            }
-            noteRefusal(of: candidate.path, incompatibility: incompatibility, generation: generation)
-        }
+        let refused = GitOutputFormatting.normalizedExecutableCandidate(path)
+        state.withLock { $0.noteRefusal(of: refused, incompatibility: incompatibility, generation: generation) }
         advance(generation)
-    }
-
-    /// Notes that validation `generation` refused the candidate at `path`,
-    /// because of `incompatibility` when an open repository cannot use it.
-    /// A refusal noted before the validation times out still stands then, so
-    /// closing the repository retries the switch.
-    private func noteRefusal(of path: String, incompatibility: String?, generation: UInt) {
-        state.withLock { state in
-            guard var search = state.search, search.generation == generation else { return }
-            if search.preference.map(GitOutputFormatting.normalizedExecutableCandidate) == path {
-                search.rejected = path
-                search.rejectionReason = incompatibility
-                search.refusedCandidate = path
-            } else if let incompatibility, Self.refusalKey(search.preference).isEmpty,
-                      search.rejected == nil || search.refusedCandidate == path
-            {
-                // Automatic discovery found a Git that an open repository
-                // cannot use. Its refusal, under the automatic marker "",
-                // lets closing the repository retry automatic discovery.
-                search.rejected = ""
-                search.rejectionReason = incompatibility
-                search.refusedCandidate = path
-            }
-            state.search = search
-        }
     }
 
     /// Publishes a valid `selection`, or returns why it cannot replace the
@@ -546,19 +351,12 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
     /// first selection is never refused, since no repository can be open
     /// without one. A repository that opens between the check and the
     /// publication makes the check run again.
-    private func adopt(_ selection: GitBinarySelection, generation: UInt) -> String? {
+    private func adopt(_ selection: GitBinarySelection, deadline: TimeInterval, generation: UInt) -> String? {
         guard let active = currentSelection, active.path != selection.path else {
             finish(.success(selection), generation: generation)
             return nil
         }
         while true {
-            // Each pass belongs to this validation. One that a newer validation
-            // replaced, or that ran out of time, ends here rather than checking
-            // the open repositories again.
-            guard let deadline = state.withLock({ $0.search?.generation == generation ? $0.search?.deadline : nil }) else {
-                log("[GitDiscovery] Validation generation \(generation) was superseded while \(selection.path) was checked")
-                return nil
-            }
             guard timing.now() < deadline else {
                 log("[GitDiscovery] Validation generation \(generation) ran out of time while \(selection.path) was checked")
                 finish(.timedOut, generation: generation)
@@ -571,12 +369,14 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
             // once: validation can time out while the check goes on to name
             // the other repositories.
             let verdict = compatibility.check(selection, { [self] in
-                state.withLock { $0.search?.generation == generation } ? deadline - timing.now() : 0
+                state.withLock { $0.isValidating(generation) } ? deadline - timing.now() : 0
             }, { [self] refusal in
                 log("[GitDiscovery] An open repository refuses \(selection.path); noting it before the others are named")
-                noteRefusal(of: selection.path, incompatibility: refusal, generation: generation)
+                state.withLock { $0.noteRefusal(of: selection.path, incompatibility: refusal, generation: generation) }
             })
-            guard state.withLock({ $0.search?.generation == generation }) else {
+            // Each pass belongs to this validation: one that a newer
+            // validation replaced ends here rather than check again.
+            guard state.withLock({ $0.isValidating(generation) }) else {
                 log("[GitDiscovery] Validation generation \(generation) ended or was superseded while \(selection.path) was checked")
                 return nil
             }
@@ -601,8 +401,11 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
     private func finish(_ outcome: GitBinaryDiscoveryOutcome, generation: UInt, compatibilityGeneration: UInt64? = nil) -> Bool {
         let requested = preference()
         let finishedAt = timing.now()
-        var publication: Publication?
-        let update = { publication = self.publication(for: outcome, generation: generation, requested: requested, finishedAt: finishedAt) }
+        var publication: Machine.Publication?
+        let update = {
+            let now = self.timing.now()
+            publication = self.state.withLock { $0.settle(outcome, generation: generation, preference: requested, now: now, finishedAt: finishedAt) }
+        }
         if let compatibilityGeneration {
             guard compatibility.commit(compatibilityGeneration, update) else { return false }
         } else {
@@ -622,64 +425,13 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
         return true
     }
 
-    private func publication(for outcome: GitBinaryDiscoveryOutcome, generation: UInt, requested: String?, finishedAt: TimeInterval) -> Publication? {
-        state.withLock { state -> Publication? in
-            guard let search = state.search, search.generation == generation, search.preference == requested else { return nil }
-            var final = outcome
-            if timing.now() >= search.deadline {
-                final = .timedOut
-            }
-            let rejected: String?
-            switch final {
-            case let .success(selection):
-                state.selection = selection
-                // Another automatic candidate replaced the one refused.
-                rejected = search.rejected?.isEmpty == true ? nil : search.rejected
-            case .exhausted, .timedOut:
-                if let failed = search.rejected {
-                    rejected = failed
-                } else if search.executionBegan, state.selection != nil,
-                          search.preference.map(GitOutputFormatting.normalizedExecutableCandidate)?.isEmpty ?? true
-                {
-                    rejected = ""
-                } else {
-                    rejected = nil
-                }
-            case .temporarilyUnavailable:
-                rejected = search.rejected
-            }
-            state.outcome = final
-            state.attemptedPaths = search.paths
-            state.search = nil
-            let rejectionReason = rejected != nil && rejected == search.rejected ? search.rejectionReason : nil
-            // A validation that could not run to the end says nothing about
-            // the open repositories, so a refusal of the same preference stands.
-            let undecided = search.rejected == nil && rejectionReason == nil && (final.isTemporary || final.isTimeout)
-                && state.refusedPreference == Self.refusalKey(search.preference)
-            if !undecided {
-                state.refusedPreference = rejectionReason == nil ? nil : rejected
-            }
-            let waiters = state.waiters
-            state.waiters.removeAll()
-            // A repository that closed during this validation may be what its
-            // refusal names: try again at once, and show only that outcome.
-            let retryAfterClose = state.closeRetryPending && state.refusedPreference != nil
-            state.closeRetryPending = false
-            return Publication(generation: generation, preference: requested, selection: state.selection, rejected: rejected,
-                               rejectionReason: rejectionReason, waiters: waiters,
-                               error: state.selection == nil ? unavailableError(outcome: final, paths: search.paths) : nil,
-                               timeoutError: unavailableError(outcome: .timedOut, paths: search.paths), finishedAt: finishedAt, probe: search.probe,
-                               shouldNotify: (rejected != nil || final.isSuccess) && !retryAfterClose, retryAfterClose: retryAfterClose)
-        }
-    }
-
-    private func deliver(_ publication: Publication) {
+    private func deliver(_ publication: Machine.Publication) {
         publication.probe?.cancel()
         DispatchQueue.main.async { [self] in
             selectionDidChange(currentSelection)
             for waiter in publication.waiters {
                 let expired = publication.finishedAt >= waiter.deadline
-                waiter.completion(expired ? nil : publication.selection, expired ? publication.timeoutError : publication.error)
+                waiter.reply(expired ? nil : publication.selection, expired ? publication.timeoutError : publication.error)
             }
             // Presentation is independent of readiness delivery and must never run a modal loop.
             if publication.shouldNotify, state.withLock({ $0.generation == publication.generation }), preference() == publication.preference {
@@ -730,34 +482,7 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
         guard !path.isEmpty, let selection = validatedSelection(path: path, output: synchronousOutput(path: path)) else { return false }
         let requested = preference()
         let finishedAt = timing.now()
-        let publication = state.withLock { state -> Publication in
-            let probe = state.search?.probe
-            state.generation &+= 1
-            state.started = true
-            state.preference = requested
-            state.selection = selection
-            state.search = nil
-            state.outcome = .success(selection)
-            state.refusedPreference = nil
-            let waiters = state.waiters
-            state.waiters.removeAll()
-            return Publication(generation: state.generation, preference: requested, selection: selection, rejected: nil, rejectionReason: nil, waiters: waiters,
-                               error: nil, timeoutError: unavailableError(outcome: .timedOut, paths: [selection.path]), finishedAt: finishedAt, probe: probe, shouldNotify: true)
-        }
-        deliver(publication)
+        deliver(state.withLock { $0.accept(selection, preference: requested, finishedAt: finishedAt) })
         return true
-    }
-
-    private func unavailableError(outcome: GitBinaryDiscoveryOutcome, paths: [String]) -> NSError {
-        if outcome.isTemporary {
-            return NSError(domain: "PBGitBinaryErrorDomain", code: 3, userInfo: [
-                NSLocalizedDescriptionKey: NSLocalizedString("Git executable validation is temporarily unavailable", comment: "Git probe congestion"),
-                NSLocalizedFailureReasonErrorKey: NSLocalizedString("Validation was cancelled or all probe slots are busy. Try again when pending work finishes.", comment: "Git probe congestion"),
-            ])
-        }
-        return NSError(domain: "PBGitBinaryErrorDomain", code: outcome.isTimeout ? 2 : 1, userInfo: [
-            NSLocalizedDescriptionKey: GitBinaryDiscoveryPolicy.failureDescription,
-            NSLocalizedFailureReasonErrorKey: (outcome.isTimeout ? "Git executable validation timed out.\n" : "") + GitBinaryDiscoveryPolicy.failureReason(paths),
-        ])
     }
 }

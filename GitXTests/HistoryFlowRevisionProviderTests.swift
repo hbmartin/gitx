@@ -185,6 +185,63 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(files["Modified.swift"]?.new?.text, "let modified = 2\n")
     }
 
+    /// Go files carry their package's import path, from the nearest go.mod at
+    /// each side's revision, so FlowDelta can resolve calls between packages.
+    func testGoFilesCarryTheImportPathOfTheirPackageAtEachRevision() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("module example.com/old\n", to: "go.mod")
+        try fixture.write("package util\nfunc A() int { return 1 }\n", to: "pkg/util/a.go")
+        try fixture.write("package main\nfunc main() {}\n", to: "main.go")
+        try fixture.write("go 1.22\n", to: "nomodule/go.mod")
+        try fixture.write("module example.com/folder\n", to: "folder/go.mod/README")
+        try fixture.write("package folder\nfunc F() {}\n", to: "folder/f.go")
+        try fixture.write("package x\nfunc X() {}\n", to: "nomodule/x.go")
+        try fixture.write("package swift\n", to: "App.swift")
+        let base = try fixture.commit("base")
+        try fixture.write("// comment\nmodule \"example.com/new\"\n", to: "go.mod")
+        try fixture.write("package util\nfunc A() int { return 2 }\n", to: "pkg/util/a.go")
+        try fixture.write("package main\nfunc main() { _ = 1 }\n", to: "main.go")
+        try fixture.write("package x\nfunc X() { _ = 1 }\n", to: "nomodule/x.go")
+        try fixture.write("package folder\nfunc F() { _ = 1 }\n", to: "folder/f.go")
+        try fixture.write("module tools\n", to: "tools/go.mod")
+        try fixture.write("package gen\nfunc Gen() {}\n", to: "tools/gen/gen.go")
+        try fixture.write("package swift // changed\n", to: "App.swift")
+        let target = try fixture.commit("target")
+
+        let comparison = try await successfulComparison(repositoryURL: fixture.url, base: base, target: target)
+        let files = Dictionary(uniqueKeysWithValues: comparison.files.map { ($0.path, $0) })
+
+        XCTAssertEqual(files["pkg/util/a.go"]?.old?.goPackageImportPath, "example.com/old/pkg/util")
+        XCTAssertEqual(files["pkg/util/a.go"]?.new?.goPackageImportPath, "example.com/new/pkg/util")
+        XCTAssertEqual(files["main.go"]?.old?.goPackageImportPath, "example.com/old")
+        XCTAssertEqual(files["main.go"]?.new?.goPackageImportPath, "example.com/new")
+        XCTAssertNil(files["nomodule/x.go"]?.new?.goPackageImportPath, "The nearest go.mod declares no module")
+        XCTAssertEqual(files["tools/gen/gen.go"]?.new?.goPackageImportPath, "tools/gen")
+        XCTAssertEqual(
+            files["folder/f.go"]?.new?.goPackageImportPath,
+            "example.com/new/folder",
+            "A folder named go.mod declares no module"
+        )
+        XCTAssertNil(files["App.swift"]?.new?.goPackageImportPath)
+    }
+
+    /// A go.mod over the blob limit is skipped like an oversized source file.
+    func testAnOversizedGoModuleGivesItsFilesNoImportPath() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("module example.com/m\n" + String(repeating: "// padding\n", count: 20), to: "go.mod")
+        try fixture.write("package main\n", to: "main.go")
+        try fixture.commit("base")
+        try fixture.write("package main\nfunc main() {}\n", to: "main.go")
+        try fixture.commit("target")
+
+        let comparison = try await successfulComparison(repositoryURL: fixture.url, maximumBlobBytes: 64)
+
+        XCTAssertEqual(comparison.files.map(\.path), ["main.go"])
+        XCTAssertNil(comparison.files.first?.new?.goPackageImportPath)
+    }
+
     func testLFSTrackedSourceIsAnalyzedFromItsStoredObjectAndSkippedWithoutOne() async throws {
         let fixture = try RepositoryFixture()
         defer { fixture.remove() }

@@ -21,6 +21,8 @@ final class HistoryFlowReviewTests: XCTestCase {
         XCTAssertEqual(ApplicationPreferenceKey.historyFlowNoiseLevel.rawValue, "PBHistoryFlowNoiseLevel")
         XCTAssertEqual(ApplicationPreferenceKey.historyFlowGroupsByConcern.rawValue, "PBHistoryFlowGroupsByConcern")
         XCTAssertEqual(ApplicationPreferenceKey.historyFlowExportFormat.rawValue, "PBHistoryFlowExportFormat")
+        XCTAssertEqual(ApplicationPreferenceKey.historyFlowCollapsesUnchanged.rawValue, "PBHistoryFlowCollapsesUnchanged")
+        XCTAssertEqual(ApplicationPreferenceKey.historyFlowShowsCoverage.rawValue, "PBHistoryFlowShowsCoverage")
     }
 
     func testMissingPreferencesHideCosmeticNoiseAndShowTheDeltaWithoutASlice() {
@@ -31,6 +33,8 @@ final class HistoryFlowReviewTests: XCTestCase {
         XCTAssertEqual(preferences.noise, .hideCosmetic)
         XCTAssertFalse(preferences.groupsByConcern)
         XCTAssertEqual(preferences.exportFormat, .markdown)
+        XCTAssertFalse(preferences.collapsesUnchanged)
+        XCTAssertFalse(preferences.showsCoverage)
     }
 
     func testStoredPreferencesRoundTrip() {
@@ -39,7 +43,9 @@ final class HistoryFlowReviewTests: XCTestCase {
             slice: .backward,
             noise: .showAll,
             groupsByConcern: true,
-            exportFormat: .mermaid
+            exportFormat: .mermaid,
+            collapsesUnchanged: true,
+            showsCoverage: true
         )
         var store: [String: Any] = [:]
         for (key, value) in chosen.storedValues {
@@ -53,6 +59,8 @@ final class HistoryFlowReviewTests: XCTestCase {
         XCTAssertEqual(store["PBHistoryFlowNoiseLevel"] as? String, "show-all")
         XCTAssertEqual(store["PBHistoryFlowGroupsByConcern"] as? Bool, true)
         XCTAssertEqual(store["PBHistoryFlowExportFormat"] as? String, "mermaid")
+        XCTAssertEqual(store["PBHistoryFlowCollapsesUnchanged"] as? Bool, true)
+        XCTAssertEqual(store["PBHistoryFlowShowsCoverage"] as? Bool, true)
         XCTAssertEqual(HistoryFlowReviewPreferences(reading: { store[$0.rawValue] }), chosen)
 
         var cleared = chosen
@@ -69,6 +77,7 @@ final class HistoryFlowReviewTests: XCTestCase {
             "PBHistoryFlowNoiseLevel": "hide-formatting",
             "PBHistoryFlowGroupsByConcern": "yes",
             "PBHistoryFlowExportFormat": "xml",
+            "PBHistoryFlowCollapsesUnchanged": "yes",
         ]
         let preferences = HistoryFlowReviewPreferences(reading: { store[$0.rawValue] })
         XCTAssertEqual(preferences.presentation, .delta)
@@ -76,6 +85,7 @@ final class HistoryFlowReviewTests: XCTestCase {
         XCTAssertEqual(preferences.noise, .hideFormatting, "A valid value survives beside invalid ones")
         XCTAssertFalse(preferences.groupsByConcern)
         XCTAssertEqual(preferences.exportFormat, .markdown)
+        XCTAssertFalse(preferences.collapsesUnchanged)
 
         let unknownSlice = HistoryFlowReviewPreferences(reading: { $0 == .historyFlowSliceDirection ? "sideways" : nil })
         XCTAssertNil(unknownSlice.slice)
@@ -89,6 +99,8 @@ final class HistoryFlowReviewTests: XCTestCase {
             (.noise(.showAll), .historyFlowNoiseLevel, .string("show-all")),
             (.groupByConcern(true), .historyFlowGroupsByConcern, .bool(true)),
             (.exportFormat(.mermaid), .historyFlowExportFormat, .string("mermaid")),
+            (.collapseUnchanged(true), .historyFlowCollapsesUnchanged, .bool(true)),
+            (.showCoverage(false), .historyFlowShowsCoverage, .bool(false)),
         ]
         for (choice, key, value) in cases {
             XCTAssertEqual(choice.storedValue.key, key)

@@ -18,6 +18,8 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         .historyFlowNoiseLevel,
         .historyFlowGroupsByConcern,
         .historyFlowExportFormat,
+        .historyFlowCollapsesUnchanged,
+        .historyFlowShowsCoverage,
     ].map(\.rawValue)
 
     private var savedPreferences: [String: Any] = [:]
@@ -80,7 +82,9 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
             slice: nil,
             noise: .hideFormatting,
             groupsByConcern: true,
-            exportFormat: .json
+            exportFormat: .json,
+            collapsesUnchanged: true,
+            showsCoverage: true
         )
         let adapter = try makeAdapter()
 
@@ -91,9 +95,33 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(state.slice)
         XCTAssertEqual(state.noise, .hideFormatting)
         XCTAssertTrue(state.groupsByConcern)
+        XCTAssertEqual(state.collapsesUnchanged, true)
+        XCTAssertEqual(state.showsCoverage, true, "The coverage choice holds though this review has no coverage")
         XCTAssertEqual(defaults.string(forKey: "PBHistoryFlowPresentation"), "calls")
         XCTAssertEqual(defaults.string(forKey: "PBHistoryFlowExportFormat"), "json", "Applying preferences never rewrites them")
         try attachScreenshot(of: adapter, named: "Flow review with saved preferences (Calls, grouped)")
+    }
+
+    func testCollapsingAndCoverageChoicesAreSavedForTheNextReview() throws {
+        let adapter = try makeAdapter()
+        try adapter.display(Self.report())
+        XCTAssertNil(adapter.reviewView.state.collapsesUnchanged, "Nothing is collapsed by default")
+        XCTAssertNil(adapter.reviewView.state.showsCoverage, "Coverage marks are off by default")
+
+        adapter.flowDeltaReviewView(adapter.reviewView, didChoose: .collapseUnchanged(true))
+        adapter.flowDeltaReviewView(adapter.reviewView, didChoose: .showCoverage(true))
+
+        XCTAssertEqual(defaults.object(forKey: "PBHistoryFlowCollapsesUnchanged") as? Bool, true)
+        XCTAssertEqual(defaults.object(forKey: "PBHistoryFlowShowsCoverage") as? Bool, true)
+        let firstWindow = window
+        defer { firstWindow?.close() }
+        let next = try makeAdapter()
+        try next.display(Self.report())
+        XCTAssertEqual(next.reviewView.state.collapsesUnchanged, true)
+        XCTAssertEqual(next.reviewView.state.showsCoverage, true)
+
+        adapter.flowDeltaReviewView(adapter.reviewView, didChoose: .collapseUnchanged(false))
+        XCTAssertEqual(defaults.object(forKey: "PBHistoryFlowCollapsesUnchanged") as? Bool, false)
     }
 
     func testASavedSliceIsDrawnFromTheNextSelectedNodeAndKeptUntilThen() throws {

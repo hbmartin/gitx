@@ -284,6 +284,10 @@ final class RepositoryStatusBarTests: XCTestCase {
             XCTAssertEqual(detected, expected, "files=\(files) refs=\(refs)")
             XCTAssertEqual(queries, expectedQueries, "files=\(files) refs=\(refs)")
         }
+        XCTAssertNil(
+            RepositoryGitOperationDetector.detect(gitDirectory: root) { $0 == root.appendingPathComponent("reftable").path },
+            "Without a way to read refs, a reftable repository's root refs count as absent"
+        )
     }
 
     func testLocalPresenterPreservesBranchAndOperationWhileFormattingLowerPriorityCounts() {

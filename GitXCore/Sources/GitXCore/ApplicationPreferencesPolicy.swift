@@ -36,6 +36,8 @@ public enum ApplicationPreferenceKey: String, CaseIterable, Sendable {
     case historyFlowNoiseLevel = "PBHistoryFlowNoiseLevel"
     case historyFlowGroupsByConcern = "PBHistoryFlowGroupsByConcern"
     case historyFlowExportFormat = "PBHistoryFlowExportFormat"
+    case historyFlowCollapsesUnchanged = "PBHistoryFlowCollapsesUnchanged"
+    case historyFlowShowsCoverage = "PBHistoryFlowShowsCoverage"
 }
 
 public enum ApplicationPreferencePolicy {

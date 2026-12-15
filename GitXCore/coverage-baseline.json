@@ -1,12 +1,13 @@
 {
   "version": 1,
   "target": "GitXCore",
-  "minimumLineCoverage": 0.9996,
+  "minimumLineCoverage": 0.9997,
   "files": {
     "ApplicationPreferencesPolicy.swift": 1.0,
     "CommitPolicy.swift": 1.0,
     "HistoryFlowChangeSet.swift": 0.9857,
     "HistoryFlowDiagnosticsSummary.swift": 1.0,
+    "HistoryFlowGoModules.swift": 1.0,
     "HistoryFlowReview.swift": 1.0,
     "HistoryFlowSelectionPolicy.swift": 1.0,
     "HistorySearchArgumentSyntax.swift": 1.0,

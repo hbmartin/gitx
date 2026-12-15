@@ -154,7 +154,7 @@
     "Classes/Views/NativeContentTypography.swift": 1.0,
     "Classes/Views/NativeDiffSectionSettings.swift": 1.0,
     "Classes/Views/PBAddRemoteSheet.m": 0.0,
-    "Classes/Views/PBCloneRepositoryPanel.m": 0.0167,
+    "Classes/Views/PBCloneRepositoryPanel.swift": 0.0167,
     "Classes/Views/PBCommitHookFailedSheet.m": 0.0,
     "Classes/Views/PBCommitMessageView.m": 1.0,
     "Classes/Views/PBCreateBranchSheet.m": 0.0,

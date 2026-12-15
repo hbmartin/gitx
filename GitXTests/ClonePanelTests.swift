@@ -101,6 +101,102 @@ final class ClonePanelTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: scratch.path), [])
     }
 
+    /// The panel suggests the folder the last clone went into.
+    func testThePanelStartsInTheLastClonesFolder() throws {
+        PBGitDefaults.setRecentCloneDestination(scratch.path)
+
+        let panel = try makePanel()
+        defer { panel.close() }
+
+        XCTAssertEqual(panel.destinationPath?.stringValue, scratch.path)
+        XCTAssertEqual(panel.errorMessage?.stringValue, "")
+    }
+
+    /// Browse… beside the address opens a sheet for choosing one folder
+    /// that holds a repository, with "Show hidden files" beneath it; Cancel
+    /// leaves the address alone.
+    func testBrowsingForTheRepositoryChoosesOneFolder() throws {
+        let panel = try makePanel()
+        defer { panel.close() }
+        panel.showWindow(nil)
+        let window = try XCTUnwrap(panel.window)
+        let field = try XCTUnwrap(panel.repositoryURL)
+        field.stringValue = source.url.path
+
+        panel.browseRepository(nil)
+
+        let sheet = try XCTUnwrap(window.attachedSheet as? NSOpenPanel)
+        XCTAssertEqual(sheet.title, "Browse for git repository")
+        XCTAssertEqual(sheet.message, "Select a folder with a git repository")
+        XCTAssertEqual(sheet.prompt, "Select")
+        XCTAssertFalse(sheet.canChooseFiles)
+        XCTAssertTrue(sheet.canChooseDirectories)
+        XCTAssertFalse(sheet.allowsMultipleSelection)
+        XCTAssertFalse(sheet.canCreateDirectories)
+        XCTAssertTrue(sheet.accessoryView === panel.repositoryAccessoryView, "Show hidden files sits under the browser")
+        try attachScreenshot(of: sheet, named: "Clone-Browse-Repository-Sheet")
+        end(sheet, on: window)
+        XCTAssertEqual(field.stringValue, source.url.path, "Cancel keeps the address")
+    }
+
+    /// "Show hidden files" under the repository browser shows them there and
+    /// hides them again when cleared.
+    func testShowHiddenFilesShowsThemInTheRepositoryBrowser() throws {
+        let panel = try makePanel()
+        defer { panel.close() }
+        panel.showWindow(nil)
+        let window = try XCTUnwrap(panel.window)
+        let checkbox = try XCTUnwrap(Self.buttons(in: panel.repositoryAccessoryView).first { $0.title == "Show hidden files" })
+        panel.browseRepository(nil)
+        let sheet = try XCTUnwrap(window.attachedSheet as? NSOpenPanel)
+        defer { end(sheet, on: window) }
+        XCTAssertFalse(sheet.showsHiddenFiles)
+
+        checkbox.performClick(nil)
+        XCTAssertTrue(sheet.showsHiddenFiles, "Ticking it shows hidden files")
+        checkbox.performClick(nil)
+        XCTAssertFalse(sheet.showsHiddenFiles, "Clearing it hides them again")
+    }
+
+    /// Browse… beside the destination opens a sheet for choosing, or making,
+    /// the one folder to clone into; Cancel leaves the destination alone.
+    func testBrowsingForTheDestinationChoosesOrMakesOneFolder() throws {
+        let panel = try makePanel()
+        defer { panel.close() }
+        panel.showWindow(nil)
+        let window = try XCTUnwrap(panel.window)
+        let field = try XCTUnwrap(panel.destinationPath)
+        field.stringValue = scratch.path
+
+        panel.browseDestination(nil)
+
+        let sheet = try XCTUnwrap(window.attachedSheet as? NSOpenPanel)
+        XCTAssertEqual(sheet.title, "Browse clone destination")
+        XCTAssertEqual(sheet.message, "Select a folder to clone the git repository into")
+        XCTAssertEqual(sheet.prompt, "Select")
+        XCTAssertFalse(sheet.canChooseFiles)
+        XCTAssertTrue(sheet.canChooseDirectories)
+        XCTAssertFalse(sheet.allowsMultipleSelection)
+        XCTAssertTrue(sheet.canCreateDirectories)
+        XCTAssertNil(sheet.accessoryView)
+        end(sheet, on: window)
+        XCTAssertEqual(field.stringValue, scratch.path, "Cancel keeps the destination")
+    }
+
+    /// AppleScript and `gitx --clone` without an address or a destination
+    /// show no panel and clone nothing.
+    func testAScriptedCloneNeedsAnAddressAndADestination() {
+        let destination = scratch.appendingPathComponent("clone")
+
+        PBCloneRepositoryPanel.beginCloneRepository(nil, to: destination, isBare: false)
+        PBCloneRepositoryPanel.beginCloneRepository("", to: destination, isBare: false)
+        PBCloneRepositoryPanel.beginCloneRepository(source.url.path, to: nil, isBare: false)
+        PBCloneRepositoryPanel.beginCloneRepository(source.url.path, to: URL(string: "file://"), isBare: false)
+
+        XCTAssertFalse(NSApp.windows.contains { $0.isVisible && $0.title == "Clone Git Repository" })
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+    }
+
     func testCloningALocalRepositoryOpensItAndRemembersItsFolder() async throws {
         let destination = scratch.appendingPathComponent("clone")
 
@@ -241,20 +337,10 @@ final class ClonePanelTests: XCTestCase {
     /// starts. The panel waits for it rather than failing for want of a Git,
     /// then clones with the Git it found.
     func testACloneWaitsForGitDiscoveryToFinish() async throws {
-        let realGit = try XCTUnwrap(PBGitBinary.path())
-        let release = DispatchSemaphore(value: 0)
-        let discovery = GitBinaryDiscovery(preference: { realGit }, environment: [:], output: { _, _ in
-            _ = release.wait(timeout: .now() + 30)
-            return "git version 2.54.0"
-        }, locations: [])
-        defer { release.signal() }
-        let destination = scratch.appendingPathComponent("clone")
-        let panel = try makePanel()
-        defer { panel.close() }
-        panel.gitDiscovery = discovery
-        panel.showWindow(nil)
-        try XCTUnwrap(panel.repositoryURL).stringValue = source.url.path
-        try XCTUnwrap(panel.destinationPath).stringValue = destination.path
+        let held = try makeHeldClone(recording: false)
+        defer { held.release.signal() }
+        defer { held.panel.close() }
+        let (panel, destination) = (held.panel, held.destination)
         let clonedAtOnce = Flag()
 
         try await runAppModal("the clone action returns") {
@@ -264,10 +350,10 @@ final class ClonePanelTests: XCTestCase {
 
         XCTAssertFalse(clonedAtOnce.value, "The clone waits for Git discovery")
         XCTAssertNil(panel.window?.attachedSheet, "Nothing is reported while discovery runs")
-        release.signal()
+        held.release.signal()
         let document = try await openedDocument(under: destination)
         defer { close(document) }
-        XCTAssertEqual(discovery.path, realGit)
+        XCTAssertEqual(held.discovery.path, held.git.path)
         XCTAssertEqual(try git(["rev-parse", "HEAD"], in: destination), try source.git(["rev-parse", "HEAD"]))
         try await waitUntil("the progress window closes") {
             !NSApp.windows.contains { $0.windowController is PBRemoteProgressSheet && $0.isVisible }
@@ -277,13 +363,8 @@ final class ClonePanelTests: XCTestCase {
     /// When discovery finds no Git at all, the panel says so instead of cloning.
     func testACloneWithoutAnyGitSaysWhy() async throws {
         let discovery = GitBinaryDiscovery(preference: { "/nonexistent/git" }, environment: [:], output: { _, _ in nil }, locations: [])
-        let destination = scratch.appendingPathComponent("clone")
-        let panel = try makePanel()
+        let (panel, destination) = try makeShownPanel(discovery: discovery)
         defer { panel.close() }
-        panel.gitDiscovery = discovery
-        panel.showWindow(nil)
-        try XCTUnwrap(panel.repositoryURL).stringValue = source.url.path
-        try XCTUnwrap(panel.destinationPath).stringValue = destination.path
 
         try await runAppModal("the clone action returns") { panel.clone(nil) }
 
@@ -300,55 +381,41 @@ final class ClonePanelTests: XCTestCase {
     /// Cancel drops a clone that is still waiting for Git discovery: the
     /// app keeps its panel, so a forgotten request would still start Git.
     func testCancellingACloneThatWaitsForGitDiscoveryClonesNothing() async throws {
-        let git = try makeRecordingGit(realGit: XCTUnwrap(PBGitBinary.path()))
-        let release = DispatchSemaphore(value: 0)
-        let discovery = heldDiscovery(of: git, until: release)
-        defer { release.signal() }
-        let destination = scratch.appendingPathComponent("clone")
-        let panel = try makePanel()
-        defer { panel.close() }
-        panel.gitDiscovery = discovery
-        panel.showWindow(nil)
-        try XCTUnwrap(panel.repositoryURL).stringValue = source.url.path
-        try XCTUnwrap(panel.destinationPath).stringValue = destination.path
+        let held = try makeHeldClone(recording: true)
+        defer { held.release.signal() }
+        defer { held.panel.close() }
+        let panel = held.panel
 
         try await runAppModal("the clone action returns") { panel.clone(nil) }
         XCTAssertEqual(panel.cloneButton?.isEnabled, false, "Clone is off while its clone waits")
-        try await runAppModal("Cancel returns") { panel.close(nil) }
+        try await runAppModal("Cancel returns") { panel.closeCloneRepositoryPanel(nil) }
         XCTAssertEqual(panel.cloneButton?.isEnabled, true, "Cancel drops the waiting clone")
-        release.signal()
-        try await waitForDiscoveryCallbacks(of: discovery)
+        held.release.signal()
+        try await waitForDiscoveryCallbacks(of: held.discovery)
 
-        XCTAssertEqual(try cloneRuns(of: git), 0)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
-        XCTAssertTrue(documents(under: destination).isEmpty)
+        XCTAssertEqual(try cloneRuns(of: held.git), 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: held.destination.path))
+        XCTAssertTrue(documents(under: held.destination).isEmpty)
     }
 
     /// A second click while the first clone waits for Git discovery adds no
     /// second clone into the same folder.
     func testCloningTwiceWhileGitDiscoveryRunsClonesOnce() async throws {
-        let git = try makeRecordingGit(realGit: XCTUnwrap(PBGitBinary.path()))
-        let release = DispatchSemaphore(value: 0)
-        let discovery = heldDiscovery(of: git, until: release)
-        defer { release.signal() }
-        let destination = scratch.appendingPathComponent("clone")
-        let panel = try makePanel()
-        defer { panel.close() }
-        panel.gitDiscovery = discovery
-        panel.showWindow(nil)
-        try XCTUnwrap(panel.repositoryURL).stringValue = source.url.path
-        try XCTUnwrap(panel.destinationPath).stringValue = destination.path
+        let held = try makeHeldClone(recording: true)
+        defer { held.release.signal() }
+        defer { held.panel.close() }
+        let panel = held.panel
 
         try await runAppModal("both clone actions return") {
             panel.clone(nil)
             panel.clone(nil)
         }
-        release.signal()
-        let document = try await openedDocument(under: destination)
+        held.release.signal()
+        let document = try await openedDocument(under: held.destination)
         defer { close(document) }
-        try await waitForDiscoveryCallbacks(of: discovery)
+        try await waitForDiscoveryCallbacks(of: held.discovery)
 
-        XCTAssertEqual(try cloneRuns(of: git), 1)
+        XCTAssertEqual(try cloneRuns(of: held.git), 1)
         XCTAssertNil(panel.window?.attachedSheet, "No second clone fails into the first one's folder")
         XCTAssertEqual(panel.cloneButton?.isEnabled, true)
     }
@@ -454,6 +521,38 @@ final class ClonePanelTests: XCTestCase {
         return ((view as? NSProgressIndicator).map { [$0] } ?? []) + view.subviews.flatMap { progressIndicators(in: $0) }
     }
 
+    /// A clone of the source into `scratch/clone`, filled in on a shown
+    /// panel whose Git discovery waits for `release`. Its Git notes each
+    /// command it runs when `recording`; otherwise it is the real Git.
+    private struct HeldClone {
+        let panel: PBCloneRepositoryPanel
+        let discovery: GitBinaryDiscovery
+        let release: DispatchSemaphore
+        let git: URL
+        let destination: URL
+    }
+
+    private func makeHeldClone(recording: Bool) throws -> HeldClone {
+        let realGit = try XCTUnwrap(PBGitBinary.path())
+        let git = try recording ? makeRecordingGit(realGit: realGit) : URL(fileURLWithPath: realGit)
+        let release = DispatchSemaphore(value: 0)
+        let discovery = heldDiscovery(of: git, until: release)
+        let (panel, destination) = try makeShownPanel(discovery: discovery)
+        return HeldClone(panel: panel, discovery: discovery, release: release, git: git, destination: destination)
+    }
+
+    /// A shown panel that waits for `discovery`, filled in to clone the
+    /// source into `scratch/clone`. The caller closes it.
+    private func makeShownPanel(discovery: GitBinaryDiscovery) throws -> (panel: PBCloneRepositoryPanel, destination: URL) {
+        let destination = scratch.appendingPathComponent("clone")
+        let panel = try makePanel()
+        panel.gitDiscovery = discovery
+        panel.showWindow(nil)
+        try XCTUnwrap(panel.repositoryURL).stringValue = source.url.path
+        try XCTUnwrap(panel.destinationPath).stringValue = destination.path
+        return (panel, destination)
+    }
+
     /// A discovery of `git` whose version probe waits for `release`, as
     /// discovery right after launch can.
     private func heldDiscovery(of git: URL, until release: DispatchSemaphore) -> GitBinaryDiscovery {
@@ -537,6 +636,13 @@ final class ClonePanelTests: XCTestCase {
     /// holds closed, escaped and reopened.
     private static func shellQuoted(_ text: String) -> String {
         "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    /// Cancels a Browse… sheet and waits until it has gone.
+    private func end(_ sheet: NSOpenPanel, on window: NSWindow) {
+        window.endSheet(sheet, returnCode: .cancel)
+        let gone = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in window.attachedSheet == nil }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [gone], timeout: 10), .completed, "The Browse… sheet closes")
     }
 
     private func makePanel() throws -> PBCloneRepositoryPanel {
