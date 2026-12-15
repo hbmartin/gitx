@@ -20,6 +20,7 @@ final class IndexReferenceTransactionTests: XCTestCase {
         let invalid: [(String, Any)] = [
             ("arguments", [NSNumber(value: 7)]),
             ("additionalEnvironment", ["KEY": NSNumber(value: 7)]),
+            ("removedEnvironmentKeys", [NSNumber(value: 7)]),
             ("environment", [NSNumber(value: 7): "value"]),
             ("environment", ["KEY": NSNumber(value: 7)]),
             ("launchPath", NSNumber(value: 7)),
