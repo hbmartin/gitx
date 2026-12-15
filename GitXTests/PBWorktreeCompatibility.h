@@ -115,4 +115,15 @@ NS_SWIFT_UI_ACTOR
 - (void)windowDidBecomeMain:(NSNotification *)notification;
 @end
 
+#if DEBUG
+/// Names the Git a Worktrees service runs.
+typedef NSString *_Nonnull (^PBWorktreeExecutableProvider)(void);
+
+@interface PBRepositoryWorktreeService (GitSelectionTesting)
+/// Replaces the Git services run, for tests that name a fake Git in
+/// Settings; nil restores the Git discovery selected.
+@property (class, copy, nullable) PBWorktreeExecutableProvider selectedExecutableProviderForTesting;
+@end
+#endif
+
 NS_ASSUME_NONNULL_END

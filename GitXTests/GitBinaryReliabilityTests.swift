@@ -1013,6 +1013,192 @@ final class GitBinaryReliabilityTests: XCTestCase {
                        "Cancellation must match the priority of the probe worker that owns and drains it")
     }
 
+    /// A refusal outlasts a retry that could not run: queue congestion says
+    /// nothing about whether the open repositories can use the refused Git,
+    /// so closing one still retries the switch.
+    func testARefusalSurvivesARetryThatCouldNotRun() {
+        let clock = Clock()
+        let blocked = Mutex(true)
+        let occupied = expectation(description: "Both probe slots are taken")
+        occupied.expectedFulfillmentCount = 2
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal(); release.signal() }
+        let runner = GitDiscoveryProbeRunner(timing: clock.timing, factory: { path, _, _ in
+            if path.hasPrefix("/occupied") {
+                occupied.fulfill()
+                _ = release.wait(timeout: .now() + 10)
+                return .init(output: { nil }, cancel: {})
+            }
+            let output = ["/old": "git version 2.54.0", "/older": "git version 2.39.5"][path]
+            return .init(output: { output }, cancel: {})
+        })
+        let preference = Mutex<String?>("/old")
+        let deliveries = Mutex(0)
+        let refused = expectation(description: "An open repository refuses the switch")
+        let switched = expectation(description: "Closing the repository switches once the slots are free")
+        let discovery = GitBinaryDiscovery(
+            preference: { preference.withLock { $0 } }, environment: [:], locations: [], timing: clock.timing, runner: runner,
+            selectionDidChange: { _ in deliveries.withLock { $0 += 1 } },
+            compatibility: GitSwitchCompatibility(problem: { _ in blocked.withLock { $0 } ? "Git 2.39.5 can’t operate on the open repository “widgets”" : nil }),
+            notify: { selection, rejected, reason in
+                if rejected == "/older", reason != nil {
+                    refused.fulfill()
+                }
+                if selection?.path == "/older" {
+                    switched.fulfill()
+                }
+            }
+        )
+        XCTAssertTrue(discovery.accept("/old"))
+        preference.withLock { $0 = "/older" }
+        discovery.start()
+        wait(for: [refused], timeout: 5)
+        XCTAssertEqual(discovery.refusedPreference, "/older")
+        for index in 0 ..< 2 {
+            runner.run(path: "/occupied\(index)", arguments: [], timeout: 100) { _ in }
+        }
+        wait(for: [occupied], timeout: 3)
+        let before = deliveries.withLock { $0 }
+
+        // A repository closes; the retry waits in the queue until it expires.
+        discovery.retryRefusedSwitch()
+        clock.advance(5)
+        let expired = expectation(for: NSPredicate { _, _ in deliveries.withLock { $0 } > before }, evaluatedWith: nil)
+        wait(for: [expired], timeout: 3)
+
+        XCTAssertEqual(discovery.refusedPreference, "/older", "The refusal stands")
+        XCTAssertEqual(discovery.path, "/old")
+        release.signal()
+        release.signal()
+        blocked.withLock { $0 = false }
+        discovery.retryRefusedSwitch()
+        wait(for: [switched], timeout: 3)
+    }
+
+    /// Settings can return to automatic discovery while an open repository
+    /// needs the current Git. The Git discovery finds is refused with the
+    /// reason, and closing the repository retries automatic discovery.
+    func testAnAutomaticGitAnOpenRepositoryCannotUseIsRefusedAndRetriedOnClose() {
+        let blocked = Mutex(true)
+        let preference = Mutex<String?>("/custom")
+        let refused = expectation(description: "The automatic Git is refused with a reason")
+        let switched = expectation(description: "Retrying after the close switches to the automatic Git")
+        let discovery = GitBinaryDiscovery(
+            preference: { preference.withLock { $0 } }, environment: [:],
+            output: { path, _ in ["/custom": "git version 2.54.0", "/auto": "git version 2.39.5"][path] },
+            locations: ["/auto"],
+            compatibility: GitSwitchCompatibility(problem: { selection in
+                selection.path == "/auto" && blocked.withLock { $0 } ? "Git 2.39.5 can’t operate on the open repository “widgets”" : nil
+            }),
+            notify: { selection, rejected, reason in
+                if rejected?.isEmpty == true, reason != nil {
+                    XCTAssertEqual(selection?.path, "/custom")
+                    refused.fulfill()
+                }
+                if selection?.path == "/auto" {
+                    XCTAssertNil(rejected)
+                    switched.fulfill()
+                }
+            }
+        )
+        XCTAssertTrue(discovery.accept("/custom"))
+        preference.withLock { $0 = nil }
+
+        discovery.start()
+        wait(for: [refused], timeout: 5)
+
+        XCTAssertEqual(discovery.refusedPreference, "")
+        XCTAssertEqual(discovery.path, "/custom")
+        blocked.withLock { $0 = false }
+        discovery.retryRefusedSwitch()
+        wait(for: [switched], timeout: 5)
+    }
+
+    /// A switch whose check outlasts validation's budget ends there, timed
+    /// out, rather than checking the open repositories again because one
+    /// opened meanwhile.
+    func testASwitchCheckThatOutlastsTheBudgetIsNotRepeated() {
+        let clock = Clock()
+        let checks = Mutex(0)
+        let commits = Mutex(0)
+        let budgets = Mutex<[TimeInterval]>([])
+        let deliveries = Mutex(0)
+        let compatibility = GitSwitchCompatibility(check: { _, remaining in
+            checks.withLock { $0 += 1 }
+            budgets.withLock { $0.append(remaining()) }
+            clock.elapse(31)
+            budgets.withLock { $0.append(remaining()) }
+            return (nil, 1)
+        }, commit: { _, publish in
+            // A repository opens before the first publication.
+            if commits.withLock({ $0 += 1; return $0 }) == 1 {
+                return false
+            }
+            publish()
+            return true
+        })
+        let preference = Mutex<String?>("/old")
+        let discovery = GitBinaryDiscovery(preference: { preference.withLock { $0 } }, environment: [:],
+                                           output: { path, _ in ["/old": "git version 2.54.0", "/older": "git version 2.39.5"][path] },
+                                           locations: [], timing: clock.timing,
+                                           selectionDidChange: { _ in deliveries.withLock { $0 += 1 } },
+                                           compatibility: compatibility)
+        XCTAssertTrue(discovery.accept("/old"))
+        preference.withLock { $0 = "/older" }
+
+        discovery.start()
+
+        let settled = expectation(for: NSPredicate { _, _ in deliveries.withLock { $0 } >= 2 }, evaluatedWith: nil)
+        wait(for: [settled], timeout: 5)
+        XCTAssertEqual(checks.withLock { $0 }, 1)
+        XCTAssertEqual(commits.withLock { $0 }, 0, "A validation past its deadline publishes no switch")
+        XCTAssertEqual(budgets.withLock { $0 }, [30, -1])
+        XCTAssertEqual(discovery.path, "/old")
+    }
+
+    /// A switch whose validation a newer one replaced while the open
+    /// repositories were checked stops there, leaving the newer one to decide.
+    func testASupersededSwitchCheckIsNotRepeated() {
+        let checked = Mutex<[String]>([])
+        let messages = Mutex<[String]>([])
+        let preference = Mutex<String?>("/old")
+        let owner = Mutex<GitBinaryDiscovery?>(nil)
+        let compatibility = GitSwitchCompatibility(check: { selection, _ in
+            checked.withLock { $0.append(selection.path) }
+            if selection.path == "/older" {
+                // Settings changes while /older is checked.
+                preference.withLock { $0 = "/newer" }
+                owner.withLock { $0 }?.start()
+            }
+            return (nil, 1)
+        }, commit: { _, publish in
+            // A repository opens before /older can be published.
+            if checked.withLock({ $0 }) == ["/older"] {
+                return false
+            }
+            publish()
+            return true
+        })
+        let discovery = GitBinaryDiscovery(preference: { preference.withLock { $0 } }, environment: [:],
+                                           output: { path, _ in ["/old": "git version 2.54.0", "/older": "git version 2.39.5"][path] },
+                                           locations: [], log: { message in messages.withLock { $0.append(message) } },
+                                           compatibility: compatibility)
+        owner.withLock { $0 = discovery }
+        defer { owner.withLock { $0 = nil } }
+        XCTAssertTrue(discovery.accept("/old"))
+        preference.withLock { $0 = "/older" }
+
+        discovery.start()
+
+        let settled = expectation(for: NSPredicate { _, _ in
+            checked.withLock { $0.count(where: { $0 == "/older" }) } > 1
+                || messages.withLock { $0.contains { $0.contains("superseded while /older was checked") } }
+        }, evaluatedWith: nil)
+        wait(for: [settled], timeout: 5)
+        XCTAssertEqual(checked.withLock { $0.count(where: { $0 == "/older" }) }, 1)
+        XCTAssertNotEqual(discovery.path, "/older")
+    }
+
     func testLiveProbeCancellationReapsItsOwnedProcess() throws {
         let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -1117,7 +1303,7 @@ final class GitDiscoveryPresentationTests: XCTestCase {
         XCTAssertTrue(text.hasPrefix("“/usr/local/bin/git” can’t replace the current Git. Git 2.39.5 can’t operate on the open repository “widgets”: "), text)
         XCTAssertTrue(text.contains("unknown repository extension found:"), text)
         XCTAssertTrue(text.contains("refstorage"), text)
-        XCTAssertTrue(text.hasSuffix("\n\nStill using /usr/bin/git. Half Dark switches to it once the repository closes, or you can choose a newer Git."), text)
+        XCTAssertTrue(text.hasSuffix("\n\nStill using /usr/bin/git. Half Dark tries the switch again whenever an open repository closes, or you can choose a newer Git."), text)
         alert.layout()
         try attachScreenshot(of: alert.window, named: "Git switch refused for an open reftable repository")
     }

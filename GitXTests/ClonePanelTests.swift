@@ -10,23 +10,21 @@ import XCTest
 /// panel learns that Git finished.
 @MainActor
 final class ClonePanelTests: XCTestCase {
-    private static let recentDestinationKey = "PBRecentCloneDestination"
-
-    private var savedRecentDestination: String?
-    private var savedRecentDocuments: [URL] = []
+    private var recentLists: RecentListsSnapshot?
     private var scratch: URL!
     private var source: ReflogGitFixture!
 
     override func setUp() async throws {
         try await super.setUp()
-        // Opening a clone waits for Git discovery, so finish it first.
-        let gitPath = try await PBGitBinary.whenAvailable()
-        XCTAssertFalse(gitPath.isEmpty)
-        savedRecentDestination = PBGitDefaults.recentCloneDestination()
-        savedRecentDocuments = NSDocumentController.shared.recentDocumentURLs
+        // First, before anything that can throw: tearDown restores the
+        // user's recent lists only from a snapshot taken here.
+        recentLists = RecentListsSnapshot()
         scratch = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXClone-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
         source = try ReflogGitFixture()
+        // Opening a clone waits for Git discovery, so finish it first.
+        let gitPath = try await PBGitBinary.whenAvailable()
+        XCTAssertFalse(gitPath.isEmpty)
     }
 
     override func tearDown() async throws {
@@ -34,29 +32,56 @@ final class ClonePanelTests: XCTestCase {
             for document in documents(under: scratch) {
                 close(document)
             }
+        }
+        // App-hosted tests share the real defaults domain and recent lists
+        // with the user's copy of the app, so take out what the clones added.
+        recentLists?.restore(removingEntriesUnder: [scratch, source?.url].compactMap(\.self))
+        if let scratch {
             try? FileManager.default.removeItem(at: scratch)
         }
         source?.remove()
-        // App-hosted tests share the real defaults domain and recent documents,
-        // so put the user's values back.
-        PBApplicationComposition.shared().applicationPreferences.setObject(savedRecentDestination, forKey: Self.recentDestinationKey)
-        restoreRecentDocuments()
         try await super.tearDown()
+    }
+
+    func testRestoringRecentListsKeepsOthersEntriesAndPutsBackWhatATestPushedOut() {
+        let restored = RecentListsSnapshot.restored(
+            current: ["/fixture/clone", "/user/new", "/user/a"],
+            saved: ["/user/a", "/user/b", "/fixture/old"],
+            isFixture: { $0.hasPrefix("/fixture/") },
+            same: ==
+        )
+
+        XCTAssertEqual(restored, ["/user/new", "/user/a", "/user/b"])
+    }
+
+    /// The wrapper Git runs the real Git by its path, which may hold any
+    /// character, a quote included.
+    func testTheWrappersGitPathIsOneShellWord() throws {
+        for path in ["/usr/bin/git", "/Users/o'brien/My Git/bin/git", "'", "$HOME/`id`/git"] {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.arguments = ["-c", "printf '%s' " + Self.shellQuoted(path)]
+            let output = Pipe()
+            process.standardOutput = output
+            try process.run()
+            process.waitUntilExit()
+            XCTAssertEqual(String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self), path)
+        }
     }
 
     func testCloneRequiresASourceAndADestination() throws {
         let panel = try makePanel()
         defer { panel.close() }
 
-        panel.repositoryURL.stringValue = ""
-        panel.destinationPath.stringValue = scratch.appendingPathComponent("clone").path
+        try XCTUnwrap(panel.repositoryURL).stringValue = ""
+        try XCTUnwrap(panel.destinationPath).stringValue = scratch.appendingPathComponent("clone").path
         panel.clone(nil)
-        XCTAssertEqual(panel.errorMessage.stringValue, "Repository URL is required")
+        XCTAssertEqual(panel.errorMessage?.stringValue, "Repository URL is required")
 
-        panel.repositoryURL.stringValue = source.url.path
-        panel.destinationPath.stringValue = ""
+        try XCTUnwrap(panel.repositoryURL).stringValue = source.url.path
+        try XCTUnwrap(panel.destinationPath).stringValue = ""
         panel.clone(nil)
-        XCTAssertEqual(panel.errorMessage.stringValue, "Destination path is required")
+        XCTAssertEqual(panel.errorMessage?.stringValue, "Destination path is required")
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: scratch.path), [])
     }
 
@@ -106,8 +131,8 @@ final class ClonePanelTests: XCTestCase {
         XCTAssertEqual(checkbox.state, .off, "The checkbox follows the bare option")
         checkbox.performClick(nil)
 
-        panel.repositoryURL.stringValue = source.url.path
-        panel.destinationPath.stringValue = destination.path
+        try XCTUnwrap(panel.repositoryURL).stringValue = source.url.path
+        try XCTUnwrap(panel.destinationPath).stringValue = destination.path
         try await runClone { panel.clone(nil) }
 
         let document = try await openedDocument(under: destination)
@@ -122,8 +147,8 @@ final class ClonePanelTests: XCTestCase {
         let panel = try makePanel()
         defer { panel.close() }
         panel.showWindow(nil)
-        panel.repositoryURL.stringValue = source.url.path
-        panel.destinationPath.stringValue = destination.path
+        try XCTUnwrap(panel.repositoryURL).stringValue = source.url.path
+        try XCTUnwrap(panel.destinationPath).stringValue = destination.path
 
         try await runClone { panel.clone(nil) }
 
@@ -144,8 +169,8 @@ final class ClonePanelTests: XCTestCase {
         let panel = try makePanel()
         defer { panel.close() }
         panel.showWindow(nil)
-        panel.repositoryURL.stringValue = spaced.path
-        panel.destinationPath.stringValue = destination.path
+        try XCTUnwrap(panel.repositoryURL).stringValue = spaced.path
+        try XCTUnwrap(panel.destinationPath).stringValue = destination.path
 
         try await runClone { panel.clone(nil) }
 
@@ -169,8 +194,8 @@ final class ClonePanelTests: XCTestCase {
         let panel = try makePanel()
         defer { panel.close() }
         panel.showWindow(nil)
-        panel.repositoryURL.stringValue = source.url.path
-        panel.destinationPath.stringValue = destination.path
+        try XCTUnwrap(panel.repositoryURL).stringValue = source.url.path
+        try XCTUnwrap(panel.destinationPath).stringValue = destination.path
         let observation = SheetObservation()
         let release = wrapper.path + ".release"
         // The progress window runs app-modal; a common-mode timer still fires.
@@ -196,6 +221,66 @@ final class ClonePanelTests: XCTestCase {
         XCTAssertEqual(try git(["rev-parse", "HEAD"], in: destination), try source.git(["rev-parse", "HEAD"]))
     }
 
+    /// Right after launch, Git discovery can still be running when a clone
+    /// starts. The panel waits for it rather than failing for want of a Git,
+    /// then clones with the Git it found.
+    func testACloneWaitsForGitDiscoveryToFinish() async throws {
+        let realGit = try XCTUnwrap(PBGitBinary.path())
+        let release = DispatchSemaphore(value: 0)
+        let discovery = GitBinaryDiscovery(preference: { realGit }, environment: [:], output: { _, _ in
+            _ = release.wait(timeout: .now() + 30)
+            return "git version 2.54.0"
+        }, locations: [])
+        defer { release.signal() }
+        let destination = scratch.appendingPathComponent("clone")
+        let panel = try makePanel()
+        defer { panel.close() }
+        panel.gitDiscovery = discovery
+        panel.showWindow(nil)
+        try XCTUnwrap(panel.repositoryURL).stringValue = source.url.path
+        try XCTUnwrap(panel.destinationPath).stringValue = destination.path
+        let clonedAtOnce = Flag()
+
+        try await runAppModal("the clone action returns") {
+            panel.clone(nil)
+            clonedAtOnce.value = FileManager.default.fileExists(atPath: destination.path)
+        }
+
+        XCTAssertFalse(clonedAtOnce.value, "The clone waits for Git discovery")
+        XCTAssertNil(panel.window?.attachedSheet, "Nothing is reported while discovery runs")
+        release.signal()
+        let document = try await openedDocument(under: destination)
+        defer { close(document) }
+        XCTAssertEqual(discovery.path, realGit)
+        XCTAssertEqual(try git(["rev-parse", "HEAD"], in: destination), try source.git(["rev-parse", "HEAD"]))
+        try await waitUntil("the progress window closes") {
+            !NSApp.windows.contains { $0.windowController is PBRemoteProgressSheet && $0.isVisible }
+        }
+    }
+
+    /// When discovery finds no Git at all, the panel says so instead of cloning.
+    func testACloneWithoutAnyGitSaysWhy() async throws {
+        let discovery = GitBinaryDiscovery(preference: { "/nonexistent/git" }, environment: [:], output: { _, _ in nil }, locations: [])
+        let destination = scratch.appendingPathComponent("clone")
+        let panel = try makePanel()
+        defer { panel.close() }
+        panel.gitDiscovery = discovery
+        panel.showWindow(nil)
+        try XCTUnwrap(panel.repositoryURL).stringValue = source.url.path
+        try XCTUnwrap(panel.destinationPath).stringValue = destination.path
+
+        try await runAppModal("the clone action returns") { panel.clone(nil) }
+
+        let window = try XCTUnwrap(panel.window)
+        try await waitUntil("the missing Git is reported") { window.attachedSheet != nil }
+        let alert = try XCTUnwrap(window.attachedSheet)
+        let text = Self.texts(in: alert.contentView).joined(separator: "\n")
+        window.endSheet(alert)
+        XCTAssertTrue(text.contains(GitBinaryDiscoveryPolicy.failureDescription), text)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+        XCTAssertTrue(documents(under: destination).isEmpty)
+    }
+
     /// Half Dark can't open SHA-256 repositories, but Git can clone them; the
     /// clone stays for Terminal and the open explains why it failed.
     func testASha256RepositoryIsClonedAndItsFormatExplained() async throws {
@@ -208,8 +293,8 @@ final class ClonePanelTests: XCTestCase {
         let panel = try makePanel()
         defer { panel.close() }
         panel.showWindow(nil)
-        panel.repositoryURL.stringValue = sha256.path
-        panel.destinationPath.stringValue = destination.path
+        try XCTUnwrap(panel.repositoryURL).stringValue = sha256.path
+        try XCTUnwrap(panel.destinationPath).stringValue = destination.path
 
         try await runClone { panel.clone(nil) }
 
@@ -224,6 +309,11 @@ final class ClonePanelTests: XCTestCase {
     }
 
     // MARK: - Progress helpers
+
+    @MainActor
+    private final class Flag {
+        var value = false
+    }
 
     @MainActor
     private final class SheetObservation {
@@ -280,7 +370,7 @@ final class ClonePanelTests: XCTestCase {
           i=0
           while [ ! -e "$0.release" ] && [ "$i" -lt 600 ]; do sleep 0.05; i=$((i + 1)); done
         fi
-        exec '\(realGit)' "$@"
+        exec \(Self.shellQuoted(realGit)) "$@"
 
         """
         try script.write(to: wrapper, atomically: true, encoding: .utf8)
@@ -290,8 +380,14 @@ final class ClonePanelTests: XCTestCase {
 
     // MARK: - Helpers
 
+    /// `text` as one POSIX shell word: single-quoted, with each quote it
+    /// holds closed, escaped and reopened.
+    private static func shellQuoted(_ text: String) -> String {
+        "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
     private func makePanel() throws -> PBCloneRepositoryPanel {
-        let panel = try XCTUnwrap(PBCloneRepositoryPanel.panel() as? PBCloneRepositoryPanel)
+        let panel = PBCloneRepositoryPanel.panel()
         _ = panel.window
         return panel
     }
@@ -304,18 +400,6 @@ final class ClonePanelTests: XCTestCase {
             NSApp.windows.contains { $0.windowController is PBRemoteProgressSheet && $0.isVisible },
             "The progress window closes with the clone"
         )
-    }
-
-    /// Opening a clone adds it to the app's recent documents, which the test
-    /// host shares with the user's copy of the app.
-    private func restoreRecentDocuments() {
-        let controller = NSDocumentController.shared
-        guard controller.recentDocumentURLs != savedRecentDocuments else { return }
-        controller.clearRecentDocuments(nil)
-        for url in savedRecentDocuments.reversed() {
-            controller.noteNewRecentDocumentURL(url)
-        }
-        XCTAssertEqual(controller.recentDocumentURLs, savedRecentDocuments, "The user's recent documents are restored")
     }
 
     private func git(_ arguments: [String], in directory: URL) throws -> String {
@@ -364,5 +448,84 @@ final class ClonePanelTests: XCTestCase {
         guard let view else { return [] }
         let own = (view as? NSTextField).map { [$0.stringValue] } ?? []
         return own + view.subviews.flatMap { texts(in: $0) }
+    }
+}
+
+/// The recent lists a Clone panel test changes, which the test host shares
+/// with the user's own copy of the app: the recent clone folder, AppKit's
+/// recent documents and Half Dark's recent repositories, which keeps 20.
+/// Restoring takes out only what a test added under its own folders and puts
+/// back what a test pushed out of a full list, so an entry the user's app
+/// adds meanwhile stays.
+@MainActor
+private struct RecentListsSnapshot {
+    private static let recentDestinationKey = "PBRecentCloneDestination"
+    private static let recentRepositoriesKey = "PBRecentRepositories"
+
+    private let recentDestination: String?
+    private let recentDocuments: [URL]
+    private let recentRepositories: [[String: Any]]?
+
+    init() {
+        recentDestination = PBGitDefaults.recentCloneDestination()
+        recentDocuments = NSDocumentController.shared.recentDocumentURLs
+        recentRepositories = UserDefaults.standard.array(forKey: Self.recentRepositoriesKey) as? [[String: Any]]
+    }
+
+    /// `current` without what `isFixture` claims, then each saved entry it
+    /// lacks, in saved order.
+    static func restored<Entry>(
+        current: [Entry],
+        saved: [Entry],
+        isFixture: (Entry) -> Bool,
+        same: (Entry, Entry) -> Bool
+    ) -> [Entry] {
+        var result = current.filter { !isFixture($0) }
+        for entry in saved where !isFixture(entry) && !result.contains(where: { same($0, entry) }) {
+            result.append(entry)
+        }
+        return result
+    }
+
+    func restore(removingEntriesUnder roots: [URL]) {
+        let rootPaths = roots.map(\.standardizedFileURL.path)
+        func isFixture(_ path: String) -> Bool {
+            let path = URL(fileURLWithPath: path).standardizedFileURL.path
+            return rootPaths.contains { path == $0 || path.hasPrefix($0 + "/") }
+        }
+
+        if let current = PBGitDefaults.recentCloneDestination(), isFixture(current) {
+            PBApplicationComposition.shared().applicationPreferences.setObject(recentDestination, forKey: Self.recentDestinationKey)
+        }
+
+        let controller = NSDocumentController.shared
+        let currentDocuments = controller.recentDocumentURLs
+        let documents = Self.restored(current: currentDocuments, saved: recentDocuments, isFixture: { isFixture($0.path) }, same: ==)
+        if documents != currentDocuments {
+            NSLog("[ClonePanelTests] Restoring %ld recent documents", documents.count)
+            controller.clearRecentDocuments(nil)
+            for url in documents.reversed() {
+                controller.noteNewRecentDocumentURL(url)
+            }
+        }
+
+        let defaults = UserDefaults.standard
+        let currentRepositories = defaults.array(forKey: Self.recentRepositoriesKey) as? [[String: Any]]
+        func path(_ entry: [String: Any]) -> String {
+            entry["path"] as? String ?? ""
+        }
+        let repositories = Self.restored(
+            current: currentRepositories ?? [],
+            saved: recentRepositories ?? [],
+            isFixture: { isFixture(path($0)) },
+            same: { path($0) == path($1) }
+        )
+        guard repositories.map(path) != (currentRepositories ?? []).map(path) else { return }
+        NSLog("[ClonePanelTests] Restoring %ld recent repositories", repositories.count)
+        if repositories.isEmpty, recentRepositories == nil {
+            defaults.removeObject(forKey: Self.recentRepositoriesKey)
+        } else {
+            defaults.set(repositories, forKey: Self.recentRepositoriesKey)
+        }
     }
 }

@@ -365,7 +365,9 @@ final class GitXTestGitCapabilitiesTests: XCTestCase {
             try? FileManager.default.removeItem(at: directory)
         }
 
-        for options in [["--ref-format=reftable"], ["--object-format=sha256"]] {
+        // Plain init needs no capability, so this holds for every Git the
+        // tests support; Git before 2.45 refuses --ref-format outright.
+        for options in [[], ["--object-format=sha256"]] {
             XCTAssertThrowsError(try GitXTestGitCapabilities.probe(options, in: directory), "\(options)") { error in
                 XCTAssertTrue(String(describing: error).contains("Permission denied"), String(describing: error))
             }

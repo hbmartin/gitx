@@ -164,6 +164,16 @@ private final class SidebarMenuActionRecorder: NSResponder {
 
 @MainActor
 final class WorktreeAppKitTests: XCTestCase {
+    override func setUp() async throws {
+        try await super.setUp()
+        PBRepositoryWorktreeService.selectedExecutableProviderForTesting = WorktreeSettingsGit.executable
+    }
+
+    override func tearDown() async throws {
+        PBRepositoryWorktreeService.selectedExecutableProviderForTesting = nil
+        try await super.tearDown()
+    }
+
     func testMainMenuRefreshReachesWindowWithHistoryFirstResponder() async throws {
         let fixture = try Fixture()
         defer { fixture.cleanup() }
@@ -2672,7 +2682,7 @@ final class WorktreeAppKitTests: XCTestCase {
         await waitUntil { window.attachedSheet is NSSavePanel }
         let newPanel = try XCTUnwrap(window.attachedSheet as? NSSavePanel)
         XCTAssertEqual(newPanel.nameFieldStringValue, "main-new-topic")
-        XCTAssertEqual(newPanel.directoryURL?.resolvingSymlinksInPath(), fixture.root.resolvingSymlinksInPath())
+        XCTAssertEqual(newPanel.directoryURL?.resolvingSymlinksInPath().path, fixture.root.resolvingSymlinksInPath().path)
         try attachScreenshot(of: newPanel, named: "Worktrees-New-Folder-Sheet")
         window.endSheet(newPanel, returnCode: .cancel)
         await waitUntil { window.attachedSheet == nil }
@@ -2705,7 +2715,7 @@ final class WorktreeAppKitTests: XCTestCase {
         let locate = try XCTUnwrap(window.attachedSheet as? NSOpenPanel)
         XCTAssertTrue(locate.canChooseDirectories)
         XCTAssertFalse(locate.canChooseFiles)
-        XCTAssertEqual(locate.directoryURL?.resolvingSymlinksInPath(), fixture.root.resolvingSymlinksInPath())
+        XCTAssertEqual(locate.directoryURL?.resolvingSymlinksInPath().path, fixture.root.resolvingSymlinksInPath().path)
         try attachScreenshot(of: locate, named: "Worktrees-Locate-Folder-Sheet")
         window.endSheet(locate, returnCode: .cancel)
         await waitUntil { window.attachedSheet == nil }
@@ -2738,10 +2748,12 @@ final class WorktreeAppKitTests: XCTestCase {
         table.testRow = row; table.revisionCell.referenceIndex = Int32(referenceIndex)
         let interactions = try XCTUnwrap(history.commitList.delegate as? PBHistoryTableInteractionCoordinator)
         interactions.didDoubleClickCommitList(table)
-        let linkedURL = fixture.linked.resolvingSymlinksInPath()
+        // Compared by path: a URL made before its folder existed keeps no
+        // trailing slash when resolved, so it differs from the folder's own.
+        let linkedPath = fixture.linked.resolvingSymlinksInPath().path
         await waitUntil {
             opened = NSDocumentController.shared.documents.compactMap { $0 as? PBGitRepositoryDocument }.first {
-                $0.repository.workingDirectoryURL()?.resolvingSymlinksInPath() == linkedURL
+                $0.repository.workingDirectoryURL()?.resolvingSymlinksInPath().path == linkedPath
             }
             return opened?.windowController()?.window?.isVisible == true
         }

@@ -107,6 +107,15 @@ final class GitXInteropContractTests: XCTestCase {
         }
     }
 
+    func testWorktreeGitOverrideIsAvailableOnlyInDebug() {
+        let selector = NSSelectorFromString("selectedExecutableProviderForTesting")
+        #if DEBUG
+            XCTAssertNotNil(class_getClassMethod(PBRepositoryWorktreeService.self, selector))
+        #else
+            XCTAssertNil(class_getClassMethod(PBRepositoryWorktreeService.self, selector))
+        #endif
+    }
+
     func testDirectRepairSelectorsAreAbsentInEveryConfiguration() {
         for name in ["repairWorktree:movedTo:completion:", "repairLinksWithRelativePaths:completion:",
                      "beginRepairForTestingWithWorktree:movedTo:relativePaths:ownerIsCurrent:completion:"]

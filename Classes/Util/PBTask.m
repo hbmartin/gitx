@@ -599,6 +599,12 @@ static const NSUInteger PBTaskStandardErrorLimit = 64 * 1024;
 - (NSDictionary<NSString *, NSString *> *)environmentForLaunch
 {
 	NSMutableDictionary<NSString *, NSString *> *environment = [self.environment mutableCopy];
+	for (id key in self.removedEnvironmentKeys) {
+		if (![key isKindOfClass:[NSString class]]) {
+			[NSException raise:NSInvalidArgumentException format:@"PBTask environment keys and values must be strings"];
+		}
+		[environment removeObjectForKey:key];
+	}
 	[self.additionalEnvironment enumerateKeysAndObjectsUsingBlock:^(id key, id value, BOOL *stop) {
 		if (![key isKindOfClass:[NSString class]] || ![value isKindOfClass:[NSString class]]) {
 			[NSException raise:NSInvalidArgumentException format:@"PBTask environment keys and values must be strings"];

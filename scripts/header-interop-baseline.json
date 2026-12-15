@@ -26,7 +26,6 @@
     "Classes/Util/PBEasyFS.h",
     "Classes/Views/GLFileView.h",
     "Classes/Views/GitXTextView.h",
-    "Classes/Views/PBCloneRepositoryPanel.h",
     "Classes/Views/PBGitGradientBarView.h",
     "Classes/Views/PBQLTextView.h",
     "Classes/git/PBGitGraphLine.h",

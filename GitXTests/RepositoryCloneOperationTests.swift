@@ -64,7 +64,7 @@ final class RepositoryCloneOperationTests: XCTestCase {
         XCTAssertEqual(parser.finish(), [])
     }
 
-    func testErrorsAreKeptForTheFailureAndHintsAndWarningsAreNotShown() {
+    func testHintsAndWarningsAreNotShownButAreKeptForTheFailure() {
         var parser = GitCloneProgressParser()
 
         let updates = parser.consume(Data("""
@@ -80,15 +80,59 @@ final class RepositoryCloneOperationTests: XCTestCase {
         XCTAssertEqual(parser.diagnostics, [
             "fatal: destination path 'x' already exists and is not an empty directory.",
             "remote: error: denied",
+            "hint: try again",
+            "warning: careful",
+            "remote: warning: careful too",
         ])
     }
 
     func testOnlyTheLastFewDiagnosticsAreKept() {
         var parser = GitCloneProgressParser()
 
-        _ = parser.consume(Data((1 ... 7).map { "error: \($0)\n" }.joined().utf8))
+        _ = parser.consume(Data((1 ... 10).map { "error: \($0)\n" }.joined().utf8))
 
-        XCTAssertEqual(parser.diagnostics, (3 ... 7).map { "error: \($0)" })
+        XCTAssertEqual(parser.diagnostics, (3 ... 10).map { "error: \($0)" })
+    }
+
+    /// Git translates "fatal:", and a failed checkout explains itself in
+    /// lines with no prefix at all, so every line Git ends with a newline
+    /// counts, whatever its language.
+    func testGitsLastLinesAreKeptInAnyLanguage() {
+        var parser = GitCloneProgressParser()
+
+        _ = parser.consume(Data("Klone nach '/tmp/x' ...\nSchwerwiegend: Repository 'https://example.com/r.git/' nicht gefunden\n".utf8))
+
+        XCTAssertEqual(parser.diagnostics, [
+            "Klone nach '/tmp/x' ...",
+            "Schwerwiegend: Repository 'https://example.com/r.git/' nicht gefunden",
+        ])
+    }
+
+    func testProgressLinesAreNotPartOfTheExplanation() {
+        var parser = GitCloneProgressParser()
+
+        _ = parser.consume(Data("Receiving objects:  45% (45/100)\rReceiving objects: 100% (100/100), done.\nfatal: early EOF\n".utf8))
+
+        XCTAssertEqual(parser.diagnostics, ["fatal: early EOF"])
+    }
+
+    /// Past 80 columns Git ends a phase's title with a newline and prints only
+    /// the counters after it, both for its own phases and behind "remote: ".
+    func testAPhaseGitSplitsOverTwoLinesIsReadAsOne() {
+        var parser = GitCloneProgressParser()
+        let stream = "remote: Compressing objects:" + String(repeating: " ", count: 20) + "\n"
+            + "remote:   50% (1/2)" + String(repeating: " ", count: 10) + "\r"
+            + "remote:  100% (2/2), done.     \n"
+            + "Receiving objects:     \n  45% (45/100), 1.00 MiB | 2.00 MiB/s   \r"
+            + "  100% (100/100), 2.00 MiB | 2.00 MiB/s, done.\n"
+
+        XCTAssertEqual(parser.consume(Data(stream.utf8)), [
+            GitCloneProgress(text: "Compressing objects: 50% (1/2)", fraction: 0.5),
+            GitCloneProgress(text: "Compressing objects: 100% (2/2), done.", fraction: 1),
+            GitCloneProgress(text: "Receiving objects: 45% (45/100), 1.00 MiB | 2.00 MiB/s", fraction: 0.45),
+            GitCloneProgress(text: "Receiving objects: 100% (100/100), 2.00 MiB | 2.00 MiB/s, done.", fraction: 1),
+        ])
+        XCTAssertEqual(parser.diagnostics, [], "A title waiting for its counters is not Git explaining a failure")
     }
 
     func testAPercentageCountsOnlyInGitsPhaseShape() {
@@ -99,12 +143,72 @@ final class RepositoryCloneOperationTests: XCTestCase {
         XCTAssertNil(GitCloneProgressParser.progress(forLine: "remote: "))
     }
 
+    func testProgressNeverShowsCredentials() {
+        XCTAssertEqual(
+            GitCloneProgressParser.progress(forLine: "remote: Mirroring https://user:secret@example.com/r.git")?.text,
+            "Mirroring https://[redacted]@example.com/r.git"
+        )
+        var parser = GitCloneProgressParser()
+        _ = parser.consume(Data("fatal: unable to access 'https://user:secret@example.com/r.git/'\n".utf8))
+        XCTAssertEqual(parser.diagnostics, ["fatal: unable to access 'https://[redacted]@example.com/r.git/'"])
+    }
+
+    func testOnlyGitsOwnPhaseNamesAreLogged() {
+        XCTAssertEqual(GitCloneProgressParser.loggablePhase(of: "Receiving objects:  45% (45/100)"), "Receiving objects")
+        XCTAssertNil(GitCloneProgressParser.loggablePhase(of: "Cloning into '/Users/someone/secret-project'..."))
+        XCTAssertNil(GitCloneProgressParser.loggablePhase(of: "Mirroring https://[redacted]@example.com/r.git"))
+    }
+
     // MARK: - Request
 
-    func testTheSourceStaysBehindTheOptionSeparatorExactlyAsTyped() {
+    func testATypedAddressLosesSurroundingWhitespaceAndStaysBehindTheOptionSeparator() {
+        let request = RepositoryCloneRequest(source: "  https://example.com/r.git \n", destinationPath: "/tmp/a b/c", bare: false)
+
+        XCTAssertEqual(request.arguments, ["clone", "--progress", "--", "https://example.com/r.git", "/tmp/a b/c"])
+    }
+
+    /// Something that looks like an option is a folder name to Git after
+    /// "--", and like any relative path it names a folder in the home folder.
+    func testASourceThatLooksLikeAnOptionIsAPathBehindTheOptionSeparator() {
         let request = RepositoryCloneRequest(source: "  -uploadpack=evil \n", destinationPath: "/tmp/a b/c", bare: false)
 
-        XCTAssertEqual(request.arguments, ["clone", "--progress", "--", "-uploadpack=evil", "/tmp/a b/c"])
+        XCTAssertEqual(request.arguments, ["clone", "--progress", "--", NSHomeDirectory() + "/-uploadpack=evil", "/tmp/a b/c"])
+    }
+
+    /// A browsed folder whose name ends in a space is cloned, not a sibling
+    /// that lacks the space.
+    func testAnExistingSourceFolderIsKeptExactlyAsNamed() throws {
+        let spaced = scratch.appendingPathComponent("repo ")
+        try FileManager.default.createDirectory(at: spaced, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: scratch.appendingPathComponent("repo"), withIntermediateDirectories: true)
+
+        let request = RepositoryCloneRequest(source: spaced.path, destinationPath: "/tmp/x", bare: false)
+
+        XCTAssertEqual(request.source, spaced.path)
+    }
+
+    /// Git would read a relative path from the folder it runs in, the
+    /// destination's closest existing folder, so the same text could name
+    /// different repositories. It names one in the home folder instead.
+    func testALocalSourceResolvesAgainstTheHomeFolder() {
+        let home = NSHomeDirectory()
+        for (typed, expected) in [
+            ("Projects/repo", home + "/Projects/repo"),
+            ("~/Projects/repo", home + "/Projects/repo"),
+            ("./repo", home + "/repo"),
+            ("/srv/../srv/repo", "/srv/repo"),
+        ] {
+            XCTAssertEqual(RepositoryCloneRequest(source: typed, destinationPath: "/tmp/x", bare: false).source, expected, typed)
+        }
+    }
+
+    func testAddressesReachGitAsTyped() {
+        for address in [
+            "git@example.com:owner/repo.git", "host:repo", "https://example.com/r.git",
+            "file:///tmp/r", "ssh://git@example.com/r.git",
+        ] {
+            XCTAssertEqual(RepositoryCloneRequest(source: address, destinationPath: "/tmp/x", bare: false).source, address)
+        }
     }
 
     func testAnScpStyleSourceReachesGitUnchangedForABareClone() {
@@ -120,6 +224,12 @@ final class RepositoryCloneOperationTests: XCTestCase {
         let request = RepositoryCloneRequest(source: "x", destinationPath: "~/Projects/../Code/x", bare: false)
 
         XCTAssertEqual(request.destination.path, NSHomeDirectory() + "/Code/x")
+    }
+
+    func testARelativeDestinationResolvesAgainstTheHomeFolder() {
+        let request = RepositoryCloneRequest(source: "x", destinationPath: "Clones/r", bare: false)
+
+        XCTAssertEqual(request.destination.path, NSHomeDirectory() + "/Clones/r")
     }
 
     func testGitRunsInTheClosestFolderThatExists() {
@@ -145,6 +255,10 @@ final class RepositoryCloneOperationTests: XCTestCase {
         XCTAssertEqual(task.timeout, 0, "A clone may take as long as it needs; a timeout would kill it")
         XCTAssertFalse(task.capturesStandardOutput)
         XCTAssertEqual(task.additionalEnvironment?["GIT_TERMINAL_PROMPT"] as? String, "0")
+        XCTAssertEqual(Set(task.removedEnvironmentKeys ?? []), [
+            "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_QUARANTINE_PATH", "GIT_NAMESPACE",
+        ])
     }
 
     func testWithoutASelectedGitTheCloneFailsBeforeRunning() {
@@ -189,7 +303,7 @@ final class RepositoryCloneOperationTests: XCTestCase {
 
     func testAFailedCloneExplainsWithGitsOwnMessage() throws {
         let git = try fakeGit("""
-        printf "fatal: could not read Username for 'https://example.com': terminal prompts disabled\\n" >&2
+        printf "fatal: repository 'https://example.com/r.git/' not found\\n" >&2
         exit 128
         """)
         let operation = RepositoryCloneOperation(
@@ -202,14 +316,118 @@ final class RepositoryCloneOperationTests: XCTestCase {
             XCTAssertEqual(error.localizedDescription, "Couldn’t clone https://example.com/r.git")
             XCTAssertEqual(
                 error.localizedRecoverySuggestion,
-                "fatal: could not read Username for 'https://example.com': terminal prompts disabled"
+                "fatal: repository 'https://example.com/r.git/' not found"
             )
             XCTAssertEqual(error.localizedFailureReason, error.localizedRecoverySuggestion)
             XCTAssertNotNil(error.userInfo[NSUnderlyingErrorKey])
         }
     }
 
+    func testAFailedCloneNeverShowsCredentials() throws {
+        let git = try fakeGit("""
+        printf "fatal: unable to access 'https://user:secret@example.com/r.git/': Could not resolve host: example.com\\n" >&2
+        exit 128
+        """)
+        let operation = RepositoryCloneOperation(
+            request: RepositoryCloneRequest(
+                source: "https://user:secret@example.com/r.git",
+                destinationPath: scratch.appendingPathComponent("y").path,
+                bare: false
+            ),
+            gitPath: { git.path }
+        )
+
+        XCTAssertThrowsError(try operation.run(progress: { _ in })) { error in
+            let error = error as NSError
+            XCTAssertEqual(error.localizedDescription, "Couldn’t clone https://[redacted]@example.com/r.git")
+            XCTAssertEqual(
+                error.localizedRecoverySuggestion,
+                "fatal: unable to access 'https://[redacted]@example.com/r.git/': Could not resolve host: example.com"
+            )
+            XCTAssertEqual(error.localizedFailureReason, error.localizedRecoverySuggestion)
+        }
+    }
+
+    func testAGitThatCannotRunIsNamedInTheFailure() {
+        let missing = scratch.appendingPathComponent("no-such-git").path
+        let operation = RepositoryCloneOperation(
+            request: RepositoryCloneRequest(source: "x", destinationPath: scratch.appendingPathComponent("y").path, bare: false),
+            gitPath: { missing }
+        )
+
+        XCTAssertThrowsError(try operation.run(progress: { _ in })) { error in
+            let reason = (error as NSError).localizedRecoverySuggestion ?? ""
+            XCTAssertTrue(reason.contains("couldn’t run Git at \(missing)"), reason)
+        }
+    }
+
+    func testAGitThatExitsSilentlyIsReportedWithItsStatus() throws {
+        let git = try fakeGit("exit 3")
+        let operation = RepositoryCloneOperation(
+            request: RepositoryCloneRequest(source: "x", destinationPath: scratch.appendingPathComponent("y").path, bare: false),
+            gitPath: { git.path }
+        )
+
+        XCTAssertThrowsError(try operation.run(progress: { _ in })) { error in
+            XCTAssertEqual((error as NSError).localizedRecoverySuggestion, "Git exited with status 3 without explaining why.")
+        }
+    }
+
+    func testAGitStoppedByASignalSaysSo() throws {
+        let git = try fakeGit("kill -KILL $$")
+        let operation = RepositoryCloneOperation(
+            request: RepositoryCloneRequest(source: "x", destinationPath: scratch.appendingPathComponent("y").path, bare: false),
+            gitPath: { git.path }
+        )
+
+        XCTAssertThrowsError(try operation.run(progress: { _ in })) { error in
+            XCTAssertEqual((error as NSError).localizedRecoverySuggestion, "Git was stopped before it finished.")
+        }
+    }
+
     // MARK: - Real Git
+
+    /// GitX can inherit GIT_DIR or GIT_WORK_TREE, as when it is started from
+    /// a shell inside a repository. The clone must still land where the
+    /// panel says.
+    func testInheritedRepositorySelectorsDoNotRedirectTheClone() throws {
+        let source = try makeSource()
+        defer { source.remove() }
+        let decoy = scratch.appendingPathComponent("decoy")
+        try FileManager.default.createDirectory(at: decoy, withIntermediateDirectories: true)
+        let destination = scratch.appendingPathComponent("clone")
+
+        try withEnvironment(["GIT_DIR": decoy.appendingPathComponent(".git").path, "GIT_WORK_TREE": decoy.path]) {
+            try realOperation(source: source.url.path, destination: destination, bare: false).run(progress: { _ in })
+        }
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: destination.appendingPathComponent(".git").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: destination.appendingPathComponent("file-1.txt").path))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: decoy.path), [])
+    }
+
+    /// A clone whose checkout fails ends Git's explanation with advice in
+    /// lines that have no "fatal:" prefix.
+    func testAFailedCheckoutKeepsGitsAdvice() throws {
+        let source = try makeSource()
+        defer { source.remove() }
+        try source.write(".gitattributes", "* filter=gitxfail\n")
+        try source.git(["add", "."])
+        try source.git(["commit", "--quiet", "-m", "filtered"])
+        let destination = scratch.appendingPathComponent("clone")
+
+        try withEnvironment([
+            "GIT_CONFIG_COUNT": "2",
+            "GIT_CONFIG_KEY_0": "filter.gitxfail.smudge", "GIT_CONFIG_VALUE_0": "false",
+            "GIT_CONFIG_KEY_1": "filter.gitxfail.required", "GIT_CONFIG_VALUE_1": "true",
+        ]) {
+            XCTAssertThrowsError(try realOperation(source: source.url.path, destination: destination, bare: false).run(progress: { _ in })) { error in
+                let reason = (error as NSError).localizedRecoverySuggestion ?? ""
+                XCTAssertTrue(reason.contains("Clone succeeded, but checkout failed."), reason)
+                XCTAssertTrue(reason.contains("git restore --source=HEAD :/"), reason)
+            }
+        }
+    }
 
     func testCloningOverTheFileTransportReportsGitsProgress() throws {
         let source = try makeSource()
@@ -301,6 +519,24 @@ final class RepositoryCloneOperationTests: XCTestCase {
             gitPath: { "/usr/bin/git" },
             deliveryQueue: queue
         )
+    }
+
+    /// Sets process environment variables around `body`, restoring them after.
+    private func withEnvironment(_ values: [String: String], _ body: () throws -> Void) throws {
+        let saved = values.keys.map { ($0, getenv($0).map { String(cString: $0) }) }
+        defer {
+            for (name, value) in saved {
+                if let value {
+                    setenv(name, value, 1)
+                } else {
+                    unsetenv(name)
+                }
+            }
+        }
+        for (name, value) in values {
+            setenv(name, value, 1)
+        }
+        try body()
     }
 
     private func fakeGit(_ body: String) throws -> URL {

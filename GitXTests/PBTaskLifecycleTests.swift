@@ -167,6 +167,39 @@ final class PBTaskLifecycleTests: XCTestCase {
         return returnedSize <= 0 || information.pbi_status == SZOMB
     }
 
+    /// A caller can keep a variable the app inherited away from the child,
+    /// while one it sets itself still arrives.
+    func testRemovedEnvironmentKeysNeverReachTheChild() throws {
+        let names = ["GITX_PBTASK_REMOVED_PROBE", "GITX_PBTASK_KEPT_PROBE", "GITX_PBTASK_READDED_PROBE"]
+        let saved = names.map { getenv($0).map { String(cString: $0) } }
+        defer {
+            for (name, value) in zip(names, saved) {
+                if let value {
+                    setenv(name, value, 1)
+                } else {
+                    unsetenv(name)
+                }
+            }
+        }
+        for name in names {
+            setenv(name, "inherited", 1)
+        }
+        let task = PBTask(
+            launchPath: "/bin/sh",
+            arguments: [
+                "-c",
+                "printf '%s|%s|%s' \"${GITX_PBTASK_REMOVED_PROBE-unset}\" \"${GITX_PBTASK_KEPT_PROBE-unset}\" \"${GITX_PBTASK_READDED_PROBE-unset}\"",
+            ],
+            inDirectory: nil
+        )
+        task.removedEnvironmentKeys = ["GITX_PBTASK_REMOVED_PROBE", "GITX_PBTASK_READDED_PROBE"]
+        task.additionalEnvironment = ["GITX_PBTASK_READDED_PROBE": "added"]
+
+        try task.launch()
+
+        XCTAssertEqual(String(decoding: task.standardOutputData, as: UTF8.self), "unset|inherited|added")
+    }
+
     func testSeparateStreamsAndCurrentTaskDiagnostics() throws {
         let credential = "dummy-user:dummy-password"
         let task = PBTask(launchPath: "/bin/sh", arguments: ["-c", "printf status; printf diagnostic >&2; exit 1", "https://\(credential)@example.invalid/repo"], inDirectory: nil)

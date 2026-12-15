@@ -1,6 +1,7 @@
 import Foundation
 import GitXCore
 import OSLog // swiftlint:disable:this unused_import
+import Synchronization
 
 // These selectors are consumed through the repository's Objective-C facade.
 // swiftlint:disable unused_declaration
@@ -480,7 +481,6 @@ private nonisolated struct WorktreeEvidenceOrigin: Equatable, Sendable {
 
 private nonisolated struct WorktreePreferenceSelection: Equatable, Sendable {
     let executable: String
-    let preference: String?
     let generation: Int
 }
 
@@ -545,7 +545,6 @@ final class PBRepositoryWorktreeService: NSObject {
     private var prunePreviews: Set<UUID> = []
     private var repairPreviews: Set<UUID> = []
     private var legacyPrunePreview: PBWorktreePrunePreview?
-    private var configuredPreference: String?
     private var started = false
     private var preferenceCheckInFlight = false
     private var preferenceCheckPending = false
@@ -740,9 +739,7 @@ final class PBRepositoryWorktreeService: NSObject {
                 return
             }
             let fingerprint = try? result.get()
-            if !selection.executable.utf8.elementsEqual(self.executable.utf8)
-                || selection.preference != self.configuredPreference || fingerprint != self.lastProbeExecutable
-            {
+            if !selection.executable.utf8.elementsEqual(self.executable.utf8) || fingerprint != self.lastProbeExecutable {
                 self.checkVersion()
             }
             if self.preferenceCheckPending {
@@ -752,7 +749,7 @@ final class PBRepositoryWorktreeService: NSObject {
     }
 
     private func preferenceSelection() -> WorktreePreferenceSelection {
-        WorktreePreferenceSelection(executable: Self.selectedExecutable(), preference: UserDefaults.standard.string(forKey: "gitExecutable"), generation: versionGeneration)
+        WorktreePreferenceSelection(executable: Self.selectedExecutable(), generation: versionGeneration)
     }
 
     @objc private nonisolated func repositoryChanged(_: Notification) {
@@ -764,7 +761,6 @@ final class PBRepositoryWorktreeService: NSObject {
         guard !state.isClosed else { return false }
         let selected = Self.selectedExecutable()
         let changed = !selected.utf8.elementsEqual(executable.utf8)
-            || configuredPreference != UserDefaults.standard.string(forKey: "gitExecutable")
             || (try? WorktreeFileFingerprint.capture(path: selected)) != lastProbeExecutable
         if changed {
             checkVersion()
@@ -780,7 +776,7 @@ final class PBRepositoryWorktreeService: NSObject {
         // Cancellation and availability observers may synchronously enter this
         // service again. Publish the attempted selection before either callback.
         executable = Self.selectedExecutable()
-        configuredPreference = UserDefaults.standard.string(forKey: "gitExecutable")
+        NSLog("[Worktree] Checking the selected Git %@", executable)
         let checking = try? WorktreeFileFingerprint.capture(path: executable)
         lastProbeExecutable = checking
         checkedExecutable = nil
@@ -1865,7 +1861,6 @@ final class PBRepositoryWorktreeService: NSObject {
         guard !state.isClosed else { throw Self.cancelledError() }
         guard isSupported, let gitDirectory = repository?.gitURL()?.path, let checkedExecutable else { throw WorktreeCapabilityError(message: "The repository or selected Git is unavailable or changed. Review it after Git is checked.") }
         guard Self.selectedExecutable().utf8.elementsEqual(executable.utf8),
-              configuredPreference == UserDefaults.standard.string(forKey: "gitExecutable"),
               try WorktreeFileFingerprint.capture(path: executable) == checkedExecutable
         else { throw WorktreeCapabilityError(message: "The selected Git executable changed. Review the operation again after Git is checked.") }
         let common = Self.commonDirectory(gitDirectory: gitDirectory)
@@ -2018,17 +2013,27 @@ final class PBRepositoryWorktreeService: NSObject {
         }
     }
 
-    /// The Git named in Settings, else the one discovery selected. A Settings
-    /// path that discovery refused because an open repository cannot use it
-    /// is skipped too: GitX keeps running the active Git, and so do worktrees.
-    nonisolated static func selectedExecutable() -> String {
-        if let configured = UserDefaults.standard.string(forKey: "gitExecutable"), !configured.isEmpty {
-            guard let refused = GitBinaryDiscovery.shared.refusedPreference,
-                  refused == GitOutputFormatting.normalizedExecutableCandidate(configured)
-            else { return configured }
-            NSLog("[Worktree] Settings names a Git refused for an open repository; using the active Git")
-            return PBGitBinary.path() ?? ""
+    #if DEBUG
+        private nonisolated static let executableProvider = Mutex<(@Sendable () -> String)?>(nil)
+        /// Replaces the Git the service runs, for tests that name a fake
+        /// Git in Settings and expect the service to run it; nil restores
+        /// the Git discovery selected.
+        @objc nonisolated static var selectedExecutableProviderForTesting: (@Sendable () -> String)? {
+            get { executableProvider.withLock { $0 } }
+            set { executableProvider.withLock { $0 = newValue } }
         }
+    #endif
+
+    /// The Git discovery selected. Settings may name another that discovery
+    /// has not accepted yet, or refused because an open repository cannot
+    /// use it; worktrees keep the active Git, as the rest of Half Dark does,
+    /// until discovery switches and posts PBGitBinaryDidChange.
+    nonisolated static func selectedExecutable() -> String {
+        #if DEBUG
+            if let provider = selectedExecutableProviderForTesting {
+                return provider()
+            }
+        #endif
         return PBGitBinary.path() ?? ""
     }
 
