@@ -251,6 +251,54 @@ final class ReftableReflogServiceTests: XCTestCase {
         let fixture = try makeFixture()
         defer { fixture.remove() }
         try fixture.git(["commit", "--allow-empty", "-m", "second"])
+        try damageFirstLogBlock(of: fixture)
+        XCTAssertFalse(try fixture.git(["rev-parse", "HEAD"]).isEmpty, "References still read")
+        XCTAssertThrowsError(try fixture.git(["reflog", "exists", "HEAD"]))
+        XCTAssertEqual(try fixture.git(["reflog", "show", "--format=%H", "HEAD", "--"]), "")
+        let service = try RepositoryReflogService(repository: GitXTestGitRepository(url: fixture.url))
+
+        XCTAssertThrowsError(try service.page()) { error in
+            guard case let RepositoryReflogError.unavailable(reason) = error else {
+                return XCTFail("Expected an unreadable reflog, got \(error)")
+            }
+            XCTAssertTrue(reason.contains("could not read the reflog"), reason)
+        }
+    }
+
+    /// Git lists no reflogs while any log in the stack is unreadable, so it
+    /// cannot tell a reference without a reflog from one whose own log is
+    /// damaged. A reset in a linked checkout that keeps no HEAD reflog is
+    /// still verified by ORIG_HEAD when another reference's log is damaged.
+    /// Its HEAD page stays unavailable, since Git cannot say which it is.
+    func testAResetIsVerifiedByOrigHeadWhenAnotherReflogIsDamaged() throws {
+        let fixture = try makeFixture()
+        defer { fixture.remove() }
+        try fixture.git(["commit", "--allow-empty", "-m", "second"])
+        try fixture.git(["config", "core.logAllRefUpdates", "false"])
+        let linkedURL = fixture.url.appendingPathComponent("linked")
+        try fixture.git(["worktree", "add", "--detach", linkedURL.path])
+        let target = try fixture.git(["-C", linkedURL.path, "rev-parse", "HEAD"])
+        try fixture.git(["-C", linkedURL.path, "commit", "--allow-empty", "-m", "linked-only"])
+        let previous = try fixture.git(["-C", linkedURL.path, "rev-parse", "HEAD"])
+        try damageFirstLogBlock(of: fixture)
+        XCTAssertThrowsError(try fixture.git(["-C", linkedURL.path, "reflog", "exists", "HEAD"]))
+        XCTAssertThrowsError(try fixture.git(["-C", linkedURL.path, "reflog", "list"]), "The damaged log hides every reflog")
+        let linked = try RepositoryReflogService(repository: GitXTestGitRepository(url: linkedURL))
+
+        let backup = try linked.reset(confirmed: linked.preview(target: target, mode: .soft), discardConfirmed: false)
+
+        XCTAssertEqual(try fixture.git(["-C", linkedURL.path, "rev-parse", "HEAD"]), target)
+        XCTAssertEqual(try fixture.git(["rev-parse", backup]), previous)
+        XCTAssertThrowsError(try linked.page()) { error in
+            guard case let RepositoryReflogError.unavailable(reason) = error else {
+                return XCTFail("Expected an unreadable reflog, got \(error)")
+            }
+            XCTAssertTrue(reason.contains("could not read the reflog"), reason)
+        }
+    }
+
+    /// Packs the common stack into one table and damages its first log block.
+    private func damageFirstLogBlock(of fixture: ReflogGitFixture) throws {
         try fixture.git(["pack-refs", "--all"])
         let stack = fixture.url.appendingPathComponent(".git/reftable")
         let tables = try String(contentsOf: stack.appendingPathComponent("tables.list"), encoding: .utf8).split(separator: "\n")
@@ -264,17 +312,6 @@ final class ReftableReflogServiceTests: XCTestCase {
             bytes[index] ^= 0xFF
         }
         try bytes.write(to: table)
-        XCTAssertFalse(try fixture.git(["rev-parse", "HEAD"]).isEmpty, "References still read")
-        XCTAssertThrowsError(try fixture.git(["reflog", "exists", "HEAD"]))
-        XCTAssertEqual(try fixture.git(["reflog", "show", "--format=%H", "HEAD", "--"]), "")
-        let service = try RepositoryReflogService(repository: GitXTestGitRepository(url: fixture.url))
-
-        XCTAssertThrowsError(try service.page()) { error in
-            guard case let RepositoryReflogError.unavailable(reason) = error else {
-                return XCTFail("Expected an unreadable reflog, got \(error)")
-            }
-            XCTAssertTrue(reason.contains("could not read the reflog"), reason)
-        }
     }
 
     /// A table's footer repeats its header (24 bytes in version 1, 28 in

@@ -199,12 +199,23 @@ final nonisolated class RepositoryReflogService: @unchecked Sendable {
     /// The file whose identity proves a reference's reflog did not change while
     /// it was read, or nil when the reference keeps no reflog. For reftable this
     /// is the whole stack, so any reference update in it counts as a change.
-    private func reflogEvidencePath(for reference: String) throws -> String? {
+    ///
+    /// Git lists no reftable reflogs while any log in the stack is unreadable,
+    /// so it cannot tell a reference without a reflog from one whose own log
+    /// is damaged. A page reports that as unreadable. With
+    /// `undeterminedIsAbsent`, evidence that is only corroborating counts it
+    /// as no reflog instead.
+    private func reflogEvidencePath(for reference: String, undeterminedIsAbsent: Bool = false) throws -> String? {
         guard try usesReftable() else {
             return try text(["rev-parse", "--path-format=absolute", "--git-path", "logs/" + reference])
         }
         guard try succeeds(["reflog", "exists", reference]) else {
-            try confirmReftableReflogAbsent(reference)
+            do {
+                try confirmReftableReflogAbsent(reference)
+            } catch RepositoryReflogError.unavailable where undeterminedIsAbsent {
+                Self.logger.notice("Reftable reflogs unlisted; no reflog evidence reference=\(reference == "HEAD" ? "HEAD" : "branch", privacy: .public)")
+                return nil
+            }
             Self.logger.debug("Reftable reflog absent reference=\(reference == "HEAD" ? "HEAD" : "branch", privacy: .public)")
             return nil
         }
@@ -575,8 +586,13 @@ final nonisolated class RepositoryReflogService: @unchecked Sendable {
         return original
     }
 
+    /// The commit HEAD's reflog names before the reset, or nil when HEAD keeps
+    /// no reflog, or Git cannot tell whether it keeps one. ORIG_HEAD then
+    /// verifies the reset alone.
     private func headPredecessorEvidence() throws -> String? {
-        guard let path = try reflogEvidencePath(for: "HEAD"), let before = try fingerprintIfPresent(path) else { return nil }
+        guard let path = try reflogEvidencePath(for: "HEAD", undeterminedIsAbsent: true), let before = try fingerprintIfPresent(path) else {
+            return nil
+        }
         // Git can recover the old value from a single retained reflog record.
         // A present but unreadable or invalid log must not masquerade as absent.
         let predecessor = try text(["rev-parse", "--verify", "HEAD@{1}^{commit}"])
