@@ -248,10 +248,12 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             context: "working tree",
             maximumOutputBytes: Self.maximumNameStatusOutputBytes
         )
-        guard let text = String(data: data, encoding: .utf8) else {
+        // Git ends the path with one LF; the path itself may end in a newline or a CR.
+        let path = data.last == UInt8(ascii: "\n") ? data.dropLast() : data[...]
+        guard let text = String(data: path, encoding: .utf8) else {
             throw GitRevisionProviderError.invalidUTF8(context: "working tree")
         }
-        return URL(fileURLWithPath: text.trimmingCharacters(in: .newlines), isDirectory: true).standardizedFileURL
+        return URL(fileURLWithPath: text, isDirectory: true).standardizedFileURL
     }
 
     private func side(for endpoint: HistoryFlowEndpoint, context: String, in repositoryURL: URL) async throws -> Side {
@@ -609,23 +611,17 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
     }
 
     /// A working tree file as it is on disk, as FlowDelta's own reader reads it: no clean filter or end-of-line
-    /// conversion, and a symbolic link as its target path, which is what Git stores for it. Its size is checked
-    /// before it is read, and again after, in case it grew.
+    /// conversion, and a symbolic link as its target path, which is what Git stores for it. The file opened is
+    /// checked to be a regular file within the limit, and at most one byte past the limit is read, in case it grew.
     private static func workingTreeData(path: String, in repositoryURL: URL, limit: Int) throws -> Data {
         let url = repositoryURL.appendingPathComponent(path, isDirectory: false)
         let data: Data
         do {
-            let values = try url.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey])
+            let values = try url.resourceValues(forKeys: [.isSymbolicLinkKey])
             if values.isSymbolicLink == true {
                 data = try Data(FileManager.default.destinationOfSymbolicLink(atPath: url.path).utf8)
             } else {
-                guard values.isRegularFile == true else {
-                    throw GitRevisionProviderError.workingTreeFileUnreadable(
-                        path: path, reason: "Expected a regular file or symbolic link."
-                    )
-                }
-                try checkSize(values.fileSize ?? 0, path: path, limit: limit)
-                data = try Data(contentsOf: url)
+                data = try regularFileData(at: url, path: path, limit: limit)
             }
         } catch let error as GitRevisionProviderError {
             throw error
@@ -634,6 +630,26 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         }
         try checkSize(data.count, path: path, limit: limit)
         return data
+    }
+
+    /// The bytes of the regular file at `url`, up to one past `limit`. It is opened without following a link or
+    /// waiting for a writer, so a path replaced since Git listed it fails rather than blocks, and the file opened
+    /// is the one checked.
+    private static func regularFileData(at url: URL, path: String, limit: Int) throws -> Data {
+        let descriptor = open(url.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else {
+            throw GitRevisionProviderError.workingTreeFileUnreadable(path: path, reason: String(cString: strerror(errno)))
+        }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        var status = stat()
+        guard fstat(descriptor, &status) == 0 else {
+            throw GitRevisionProviderError.workingTreeFileUnreadable(path: path, reason: String(cString: strerror(errno)))
+        }
+        guard status.st_mode & S_IFMT == S_IFREG else {
+            throw GitRevisionProviderError.workingTreeFileUnreadable(path: path, reason: "Expected a regular file or symbolic link.")
+        }
+        try checkSize(Int(status.st_size), path: path, limit: limit)
+        return try handle.read(upToCount: limit + 1) ?? Data()
     }
 
     private static func checkSize(_ size: Int, path: String, limit: Int) throws {
@@ -706,6 +722,15 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             throw HistoryFlowRevisionProviderError.outputLimitExceeded(
                 context: context,
                 limit: maximumOutputBytes
+            )
+        }
+        if let signal = result.terminationSignal {
+            // A signal number can equal an accepted status, such as SIGHUP and the 1 of a differing --no-index diff.
+            Self.logger.error("Git was terminated by signal \(signal) for \(context, privacy: .private)")
+            throw GitRevisionProviderError.gitFailed(
+                arguments: arguments,
+                status: result.status,
+                message: "Git was terminated by signal \(signal)."
             )
         }
         guard acceptedStatuses.contains(result.status) else {
@@ -906,6 +931,8 @@ private final nonisolated class HistoryFlowGitProcessRun: Sendable {
         let output: Data
         let error: Data
         let status: Int32
+        /// The signal that terminated git, or nil when it exited.
+        let terminationSignal: Int32?
         let didExceedOutputLimit: Bool
         let didExceedErrorOutputLimit: Bool
     }
@@ -921,8 +948,12 @@ private final nonisolated class HistoryFlowGitProcessRun: Sendable {
         let error: NSError?
 
         var status: Int32 {
+            terminationSignal ?? (rawStatus >> 8) & 0xFF
+        }
+
+        var terminationSignal: Int32? {
             let signal = rawStatus & 0x7F
-            return signal == 0 ? (rawStatus >> 8) & 0xFF : signal
+            return signal == 0 ? nil : signal
         }
     }
 
@@ -1071,6 +1102,7 @@ private final nonisolated class HistoryFlowGitProcessRun: Sendable {
             output: outputReader.data,
             error: errorReader.data,
             status: completion.status,
+            terminationSignal: completion.terminationSignal,
             didExceedOutputLimit: outputReader.didExceedLimit,
             didExceedErrorOutputLimit: errorReader.didExceedLimit
         )

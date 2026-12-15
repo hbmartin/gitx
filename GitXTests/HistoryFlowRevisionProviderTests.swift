@@ -63,10 +63,12 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         let url: URL
         private let inheritedEnvironment: [String: String]
 
-        init(inheritedEnvironment: [String: String] = ProcessInfo.processInfo.environment) throws {
+        init(
+            name: String = "gitx-history-flow-provider-\(UUID().uuidString)",
+            inheritedEnvironment: [String: String] = ProcessInfo.processInfo.environment
+        ) throws {
             self.inheritedEnvironment = inheritedEnvironment
-            url = GitXTestGitEnvironment.temporaryDirectory
-                .appendingPathComponent("gitx-history-flow-provider-\(UUID().uuidString)", isDirectory: true)
+            url = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(name, isDirectory: true)
             try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
             _ = try git(["init", "-q"])
             _ = try git(["config", "user.name", "GitX Tests"])
@@ -395,6 +397,44 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         let staged = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "INDEX")
         XCTAssertEqual(staged.comparison.files.map(\.old?.path), ["Old.swift"], "The index still holds the rename")
         XCTAssertEqual(texts(staged.comparison), ["New.swift": ["let order = 1\n", "let order = 1\n"]])
+    }
+
+    /// Git ends --show-toplevel with one LF, and only that is removed: a
+    /// folder's own name may end in a newline.
+    func testATopLevelWhoseNameEndsInANewlineIsKept() async throws {
+        let fixture = try RepositoryFixture(name: "gitx-history-flow-provider-\(UUID().uuidString)\n")
+        defer { fixture.remove() }
+        try fixture.write("let a = 1\n", to: "A.swift")
+        try fixture.commit("base")
+        try fixture.write("let a = 2\n", to: "A.swift")
+
+        let loaded = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "WORKTREE")
+
+        XCTAssertEqual(texts(loaded.comparison), ["A.swift": ["let a = 1\n", "let a = 2\n"]])
+    }
+
+    /// A git killed by a signal fails, even when the signal's number is a
+    /// status the command accepts: SIGHUP is 1, which `--quiet` uses for an
+    /// unborn HEAD.
+    func testAGitTerminatedBySignalFailsRatherThanReadingAsAStatus() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("let a = 1\n", to: "A.swift")
+        try fixture.commit("base")
+        try fixture.write("let a = 2\n", to: "A.swift")
+        let shim = try makeExecutableScript(in: fixture, body: """
+        if [ "$3" = rev-parse ] && [ "$4" = --verify ]; then kill -HUP $$; fi
+        exec /usr/bin/git "$@"
+        """)
+        try fixture.write("git-shim\n", to: ".gitignore")
+
+        let (data, _, error) = await compareEndpoints(
+            repositoryURL: fixture.url, gitExecutableURL: shim, base: "HEAD", target: "WORKTREE",
+            maximumBlobBytes: 1024
+        )
+
+        XCTAssertNil(data, "HEAD is not unborn because git was killed while reading it")
+        XCTAssertTrue(error?.contains("terminated by signal 1") == true, error ?? "")
     }
 
     /// A working tree file over the blob limit fails the comparison as an
