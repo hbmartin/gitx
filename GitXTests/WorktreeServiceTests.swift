@@ -462,11 +462,15 @@ enum WorktreeSettingsGit {
 final class WorktreeServiceTests: XCTestCase {
     override func setUp() async throws {
         try await super.setUp()
-        PBRepositoryWorktreeService.selectedExecutableProviderForTesting = WorktreeSettingsGit.executable
+        #if DEBUG
+            PBRepositoryWorktreeService.selectedExecutableProviderForTesting = WorktreeSettingsGit.executable
+        #endif
     }
 
     override func tearDown() async throws {
-        PBRepositoryWorktreeService.selectedExecutableProviderForTesting = nil
+        #if DEBUG
+            PBRepositoryWorktreeService.selectedExecutableProviderForTesting = nil
+        #endif
         try await super.tearDown()
     }
 
@@ -2595,11 +2599,15 @@ final class WorktreeServiceTests: XCTestCase {
 final class WorktreeRepairSafetyTests: XCTestCase {
     override func setUp() async throws {
         try await super.setUp()
-        PBRepositoryWorktreeService.selectedExecutableProviderForTesting = WorktreeSettingsGit.executable
+        #if DEBUG
+            PBRepositoryWorktreeService.selectedExecutableProviderForTesting = WorktreeSettingsGit.executable
+        #endif
     }
 
     override func tearDown() async throws {
-        PBRepositoryWorktreeService.selectedExecutableProviderForTesting = nil
+        #if DEBUG
+            PBRepositoryWorktreeService.selectedExecutableProviderForTesting = nil
+        #endif
         try await super.tearDown()
     }
 
