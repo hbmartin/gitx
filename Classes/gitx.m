@@ -171,6 +171,13 @@ void handleDiffWithArguments(NSURL *repositoryURL, NSArray *arguments)
 
 void handleOpenRepository(NSURL *repositoryURL, NSArray *arguments)
 {
+#if DEBUG
+	// Tests run the tool without GitX answering Apple events.
+	if ([NSProcessInfo.processInfo.environment[@"GITX_COMMAND_LINE_DRY_RUN"] isEqualToString:@"1"]) {
+		printf("open %s\n", repositoryURL.path.fileSystemRepresentation);
+		exit(0);
+	}
+#endif
 	GitXApplication *gitXApp = gitXApplication();
 	[gitXApp setSendMode:kAENoReply];
 	[gitXApp open:repositoryURL withOptions:arguments];
@@ -410,9 +417,10 @@ int main(int argc, const char **argv)
 		NSMutableArray *arguments = [[[NSProcessInfo processInfo] arguments] mutableCopy];
 		[arguments removeObjectAtIndex:0]; // url to executable path is not needed
 
-		// A clone needs a working folder only as its default destination.
+		// A clone needs a working folder only as its default destination: the
+		// shell's own folder, as git clone uses, not a repository it is in.
 		if ([arguments.firstObject isEqualToString:@"--clone"]) {
-			NSURL *defaultDestination = arguments.count > 2 ? nil : workingDirectoryURL(arguments);
+			NSURL *defaultDestination = arguments.count > 2 ? nil : checkWorkingDirectoryPath(GitXCommandLineWorkingDirectoryPath());
 			if (arguments.count == 2 && !defaultDestination) {
 				printf("Could not find a git working directory.\n");
 				exit(1);
@@ -439,6 +447,13 @@ int main(int argc, const char **argv)
 			if ([firstArgument isEqualToString:@"--init"]) {
 				[arguments removeObjectAtIndex:0];
 				handleInit(wdURL);
+			}
+
+			// After a repository selector, as in `gitx --git-dir=<path> --clone
+			// <source>`, the selected repository is the default destination.
+			if ([firstArgument isEqualToString:@"--clone"]) {
+				[arguments removeObjectAtIndex:0];
+				handleClone(wdURL, arguments);
 			}
 
 			NSString *savedSearchName = GitXCommandLineSavedSearchName(arguments);
