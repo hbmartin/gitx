@@ -40,6 +40,10 @@ final class HistoryFlowCoverageBindingTests: XCTestCase {
             HistoryFlowCoverageBinding.UnknownReason.unverifiable.explanation,
             "GitX could not tell whether it changed after the coverage was written"
         )
+        XCTAssertEqual(
+            HistoryFlowCoverageBinding.UnknownReason.staleCoverage.explanation,
+            "its coverage does not fit its text, as when it records a line past the end"
+        )
         XCTAssertEqual(binding.unknownReason(forPath: "Sources/New.swift", fingerprint: "new"), .notInCoverage)
         XCTAssertEqual(binding.unknownReason(forPath: "sources/cart.swift", fingerprint: "cart-b"), .notInCoverage,
                        "Paths compare exactly")

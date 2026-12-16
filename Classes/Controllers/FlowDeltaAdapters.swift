@@ -8,7 +8,7 @@ import OSLog // swiftlint:disable:this unused_import -- Logger and privacy inter
 @MainActor
 @objc(PBFlowDeltaAdapterView)
 final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
-    private static let logger = Logger(subsystem: "com.gitx.gitx", category: "FlowDelta")
+    private nonisolated static let logger = Logger(subsystem: "com.gitx.gitx", category: "FlowDelta")
     /// Selection changes made while scrolling the commit list are coalesced so
     /// a held arrow key does not start one git chain per row.
     static let selectionDebounce: Duration = .milliseconds(150)
@@ -477,41 +477,47 @@ final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
         guard let coverage else { return (paths, nil, []) }
         var applied: [FileCoverage] = []
         var unknown: [(path: String, reason: HistoryFlowCoverageBinding.UnknownReason)] = []
-        // Coverage speaks only for a change the review shows on the target side, as FlowDelta's coverage report
-        // decides: a file whose changes the noise policy hides, or that only deletes functions, gets none, and no
-        // note.
-        for file in shown.files where Self.showsTargetChange(file) {
-            guard let target = file.comparison.new else { continue }
-            let fingerprint = HistoryFlowRevisionProvider.fingerprint(of: target.text)
-            if let reason = coverage.bound.binding.unknownReason(forPath: target.path, fingerprint: fingerprint) {
-                unknown.append((target.path, reason))
-            } else if let records = coverage.bound.files[target.path] {
+        // Coverage speaks only for a change FlowDelta's coverage report can give a status: one the review shows on
+        // the target side that holds a statement with a source range. A file whose changes the noise policy hides,
+        // that only deletes functions, or that only adds an empty one gets none, and no note.
+        let targets = Dictionary(
+            shown.files.compactMap { $0.comparison.new.map { ($0.path, $0.text) } },
+            uniquingKeysWith: { first, _ in first }
+        )
+        for path in FlowCoverageReport.coverablePaths(in: report, noise: noise) {
+            guard let text = targets[path] else { continue }
+            let fingerprint = HistoryFlowRevisionProvider.fingerprint(of: text)
+            if let reason = coverage.bound.binding.unknownReason(forPath: path, fingerprint: fingerprint) {
+                unknown.append((path, reason))
+            } else if let records = coverage.bound.files[path] {
                 applied.append(records)
             }
         }
         // Coverage of a file whose text differs would mark the wrong lines, so FlowDelta gets none for it and
         // shows its changes as unknown. GitX already bound each record to its repository path, so FlowDelta
         // matches paths exactly: by suffix it could give such a file another file's coverage.
-        let coverageReport = applied.isEmpty ? nil : FlowCoverageReport(
+        let built = applied.isEmpty ? nil : FlowCoverageReport(
             report: report,
             coverage: CoverageData(files: applied),
             options: FlowCoverageOptions(root: nil, noise: noise, matchesBySuffix: false)
         )
+        // FlowDelta leaves out coverage that does not fit its file's text, such as a record past the end, so that
+        // file's changes are unknown; without a file it took coverage for, Coverage stays off.
+        let accepted = Set(built?.files.map(\.path) ?? [])
+        let rejected = applied.map(\.path).filter { !accepted.contains($0) }
+        unknown += rejected.map { ($0, .staleCoverage) }
+        if !rejected.isEmpty {
+            Self.logger.notice("FlowDelta found the coverage of \(rejected.count) changed files stale for their text")
+        }
+        let coverageReport = accepted.isEmpty ? nil : built
         // Neither format GitX reads identifies the whole source its tests ran, so all applied coverage is unverified.
         let notes = HistoryFlowCoverageBinding.notes(
             fileName: coverage.fileName,
             unknown: unknown,
             unmatchedCoveragePathCount: coverage.bound.binding.unmatchedCoveragePathCount,
-            unverifiedFileCount: applied.count
+            unverifiedFileCount: accepted.count
         )
         return (paths, coverageReport, notes)
-    }
-
-    /// Whether a file has a node the review shows as added, modified or affected on its target side.
-    private nonisolated static func showsTargetChange(_ file: FileFlowDelta) -> Bool {
-        file.functionDeltas.contains { delta in
-            delta.nodes.contains { $0.new != nil && [.added, .modified, .affected].contains($0.state) }
-        }
     }
 
     private static func diagnosticsSummary(for report: RevisionFlowDeltaReport, omitting diagnostics: [HistoryFlowDiagnosticInput]) -> HistoryFlowDiagnosticsSummary? {

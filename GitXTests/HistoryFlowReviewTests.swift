@@ -767,6 +767,68 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(hidden.coverageNotes, [])
     }
 
+    /// Coverage applies only where FlowDelta can give a change a status. A file that only adds an empty function,
+    /// whose nodes are its entry and exit, gets none, so Coverage stays off and nothing is noted. A file whose
+    /// coverage FlowDelta finds stale, here because it records a line past the file's end, has unknown coverage and
+    /// is noted so, and only the files FlowDelta took coverage for are unverified.
+    func testCoverageAppliesOnlyWhereFlowDeltaCanGiveAChangeAStatus() async throws {
+        let old = "func total(_ a: Int) -> Int {\n    return a\n}\n"
+        let new = "func total(_ a: Int) -> Int {\n    let b = a + 1\n    return b\n}\n"
+        let texts = [
+            "src/empty.swift": ("let a = 1\n", "let a = 1\n\nfunc noop() {}\n"),
+            "src/past.swift": (old, new),
+            "src/fine.swift": (old, new),
+        ]
+        func report(_ paths: [String]) throws -> RevisionFlowDeltaReport {
+            try FlowDeltaAnalyzer().analyze(RevisionComparison(
+                base: Self.base,
+                target: Self.target,
+                files: paths.map { path in
+                    FileComparison(
+                        old: SourceSnapshot(path: path, revision: Self.base, language: .swift, text: texts[path]?.0 ?? ""),
+                        new: SourceSnapshot(path: path, revision: Self.target, language: .swift, text: texts[path]?.1 ?? "")
+                    )
+                }
+            ))
+        }
+        let fitting = (0 ..< 4).map { LineCoverage(line: $0, hits: 1) }
+        let records = [
+            "src/empty.swift": fitting,
+            "src/past.swift": fitting + [LineCoverage(line: 40, hits: 1)],
+            "src/fine.swift": fitting,
+        ]
+        let loaded = HistoryFlowLoadedCoverage(
+            bound: HistoryFlowBoundCoverage(
+                files: records.reduce(into: [:]) { files, record in
+                    files[record.key] = FileCoverage(path: record.key, lines: record.value)
+                },
+                binding: HistoryFlowCoverageBinding(
+                    states: texts.mapValues { .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: $0.1)) },
+                    unmatchedCoveragePathCount: 0
+                )
+            ),
+            fileName: "coverage.info"
+        )
+
+        let empty = try await FlowDeltaAdapterView.overlays(for: report(["src/empty.swift"]), noise: .showAll, coverage: loaded)
+        let changed = try await FlowDeltaAdapterView.overlays(
+            for: report(["src/empty.swift", "src/fine.swift", "src/past.swift"]), noise: .showAll, coverage: loaded
+        )
+
+        XCTAssertNil(empty.coverage, "An empty function's entry and exit need no test")
+        XCTAssertEqual(empty.coverageNotes, [])
+        XCTAssertEqual(changed.coverage?.files.map(\.path), ["src/fine.swift"])
+        XCTAssertEqual(
+            changed.coverageNotes,
+            HistoryFlowCoverageBinding.notes(
+                fileName: "coverage.info",
+                unknown: [("src/past.swift", .staleCoverage)],
+                unmatchedCoveragePathCount: 0,
+                unverifiedFileCount: 1
+            )
+        )
+    }
+
     /// A link to a tracefile, such as one naming a build's latest, gives the write time of the file it names, not
     /// its own: a file edited after that tracefile was written is modified after its coverage, though the link is
     /// newer than the edit.
@@ -833,6 +895,43 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
 
             XCTAssertEqual(changing.bound.binding.states, ["src/a.swift": .unverifiable])
         #endif
+    }
+
+    /// A coverage file whose modification time moves while it is read has no write time GitX trusts, even when it
+    /// moves by a nanosecond, which two `Date`s cannot tell apart.
+    func testACoverageFileWhoseTimeMovesByANanosecondWhileReadHasNoWriteTime() throws {
+        #if DEBUG
+            let directory = try XCTUnwrap(temporaryDirectory)
+            let tracefile = directory.appendingPathComponent("lcov.info")
+            try "SF:src/a.swift\nDA:1,1\nend_of_record\n".write(to: tracefile, atomically: true, encoding: .utf8)
+            XCTAssertEqual(Self.setModificationTime(of: tracefile.path, nanoseconds: 100), 0)
+            XCTAssertEqual(
+                Date(timeIntervalSince1970: 1_700_000_000 + 100e-9),
+                Date(timeIntervalSince1970: 1_700_000_000 + 101e-9),
+                "The times differ by less than a Date can hold"
+            )
+            HistoryFlowRevisionProvider.afterFileBytesReadForTesting.withLock {
+                $0 = { url in
+                    if url.lastPathComponent == "lcov.info" {
+                        _ = Self.setModificationTime(of: url.path, nanoseconds: 101)
+                    }
+                }
+            }
+            defer { HistoryFlowRevisionProvider.afterFileBytesReadForTesting.withLock { $0 = nil } }
+
+            let read = try HistoryFlowRevisionProvider.readCoverageFile(at: tracefile, limit: 1024)
+
+            var status = stat()
+            XCTAssertEqual(stat(tracefile.path, &status), 0)
+            XCTAssertEqual(status.st_mtimespec.tv_nsec, 101, "The time moved while the file was read")
+            XCTAssertNil(read.writtenAt)
+        #endif
+    }
+
+    /// Sets the modification time of the file at `path` to a fixed second and `nanoseconds` past it.
+    private nonisolated static func setModificationTime(of path: String, nanoseconds: Int) -> Int32 {
+        var times = [timespec(tv_sec: 0, tv_nsec: Int(UTIME_OMIT)), timespec(tv_sec: 1_700_000_000, tv_nsec: nanoseconds)]
+        return utimensat(AT_FDCWD, path, &times, 0)
     }
 
     /// Line checksums that all agree still do not say which source the tests ran, so a changed file whose stamped
@@ -986,24 +1085,53 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(bound.binding.unmatchedCoveragePathCount, 3)
     }
 
-    /// A go.mod whose presence cannot be checked, here a symbolic link to itself, may own the files below it, so a
-    /// go.mod farther up does not name their package, and another module's coverage for them is not theirs. A
-    /// go.mod nearer than such a one still owns its files.
+    /// A go.mod that is a symbolic link to itself is no go.mod, as for the Go command, which moves on to the folder
+    /// above whenever it cannot stat a go.mod: the go.mod above names the package of the files below it.
+    func testAGoModLinkThatLoopsIsNoGoMod() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        let app = "package app\n\nfunc App() int { return 1 }\n"
+        let checkout = try makeCheckout(in: directory, files: [
+            "outer/go.mod": "module example.com/outer\n",
+            "outer/inner/app.go": app,
+        ])
+        let link = checkout.appendingPathComponent("outer/inner/go.mod")
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "go.mod")
+        var status = stat()
+        XCTAssertEqual(stat(link.path, &status), -1)
+        XCTAssertEqual(errno, ELOOP, "outer/inner/go.mod loops")
+        let coverage = try CoverageFormat.parse(
+            detecting: "mode: set\nexample.com/outer/inner/app.go:3.18,3.30 1 1\n",
+            limits: CoverageParseLimits(maximumEntries: HistoryFlowCoveragePolicy.maximumEntries)
+        )
+
+        let bound = try await HistoryFlowRevisionProvider(gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git"))
+            .bindCoverage(coverage, isGoProfile: true, writtenAt: Date().addingTimeInterval(60), in: checkout)
+
+        XCTAssertEqual(bound.files.keys.sorted(), ["outer/inner/app.go"])
+        XCTAssertEqual(bound.binding.states["outer/inner/app.go"], .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: app)))
+        XCTAssertEqual(bound.binding.unmatchedCoveragePathCount, 0)
+    }
+
+    /// A go.mod whose presence cannot be checked, here a symbolic link into a folder that cannot be searched, may own
+    /// the files below it: the tools that wrote the coverage may have been let in where GitX is not. So a go.mod
+    /// farther up does not name their package, and another module's coverage for them is not theirs. A go.mod nearer
+    /// than such a one still owns its files.
     func testAGoModThatCannotBeCheckedHidesTheModulesAboveIt() async throws {
         let directory = try XCTUnwrap(temporaryDirectory)
         let app = "package app\n\nfunc App() int { return 1 }\n"
         let checkout = try makeCheckout(in: directory, files: [
             "outer/go.mod": "module example.com/outer\n",
             "outer/inner/app.go": app,
-            "loop/known/go.mod": "module example.com/known\n",
-            "loop/known/app.go": app,
+            "denied/known/go.mod": "module example.com/known\n",
+            "denied/known/app.go": app,
         ])
-        for folder in ["outer/inner", "loop"] {
+        let locked = try makeUnsearchableGoMod(in: directory)
+        for folder in ["outer/inner", "denied"] {
             let link = checkout.appendingPathComponent(folder).appendingPathComponent("go.mod")
-            try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "go.mod")
+            try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: locked.path)
             var status = stat()
             XCTAssertEqual(stat(link.path, &status), -1)
-            XCTAssertEqual(errno, ELOOP, "\(folder)/go.mod cannot be checked")
+            XCTAssertEqual(errno, EACCES, "\(folder)/go.mod cannot be checked")
         }
         let coverage = try CoverageFormat.parse(
             detecting: """
@@ -1018,9 +1146,66 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         let bound = try await HistoryFlowRevisionProvider(gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git"))
             .bindCoverage(coverage, isGoProfile: true, writtenAt: Date().addingTimeInterval(60), in: checkout)
 
-        XCTAssertEqual(bound.files.keys.sorted(), ["loop/known/app.go"], "outer/inner/go.mod may own outer/inner/app.go")
-        XCTAssertEqual(bound.binding.states["loop/known/app.go"], .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: app)))
+        XCTAssertEqual(bound.files.keys.sorted(), ["denied/known/app.go"], "outer/inner/go.mod may own outer/inner/app.go")
+        XCTAssertEqual(bound.binding.states["denied/known/app.go"], .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: app)))
         XCTAssertEqual(bound.binding.unmatchedCoveragePathCount, 1)
+    }
+
+    /// A Go file whose module GitX cannot name may own a profile path, which is then no other file's: the path the go.mod
+    /// above would give it, were a go.mod that cannot be checked not there, and a path that ends with more of its own
+    /// path than of any file outside every module. The profile paths no such file may own still fall back to GOPATH
+    /// matching.
+    func testCoverageAFileWhoseModuleIsUnknownMayOwnIsNoOtherFilesCoverage() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        let source = "package app\n\nfunc App() int { return 1 }\n"
+        let checkout = try makeCheckout(in: directory, files: [
+            "outer/go.mod": "module example.com/outer\n",
+            "outer/inner/app.go": source,
+            "inner/app.go": source,
+            "other/go.mod": "module foo.org/bar\n",
+            "other/inner/lib.go": source,
+            "bar/inner/lib.go": source,
+            "x/go.mod": "module\n",
+            "x/sub/util.go": source,
+            "sub/util.go": source,
+            "lone/cmd/main.go": source,
+        ])
+        let locked = try makeUnsearchableGoMod(in: directory)
+        for folder in ["outer/inner", "other/inner"] {
+            try FileManager.default.createSymbolicLink(
+                atPath: checkout.appendingPathComponent(folder).appendingPathComponent("go.mod").path,
+                withDestinationPath: locked.path
+            )
+        }
+        let coverage = try CoverageFormat.parse(
+            detecting: """
+            mode: set
+            example.com/outer/inner/app.go:3.18,3.30 1 1
+            foo.org/bar/inner/lib.go:3.18,3.30 1 1
+            example.com/x/sub/util.go:3.18,3.30 1 1
+            example.com/old/lone/cmd/main.go:3.18,3.30 1 1
+
+            """,
+            limits: CoverageParseLimits(maximumEntries: HistoryFlowCoveragePolicy.maximumEntries)
+        )
+
+        let bound = try await HistoryFlowRevisionProvider(gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git"))
+            .bindCoverage(coverage, isGoProfile: true, writtenAt: Date().addingTimeInterval(60), in: checkout)
+
+        XCTAssertEqual(bound.files.keys.sorted(), ["lone/cmd/main.go"])
+        XCTAssertEqual(bound.binding.unmatchedCoveragePathCount, 3)
+    }
+
+    /// A go.mod in a folder outside `directory`'s checkout that cannot be searched until the test ends, so a link
+    /// to it cannot be followed.
+    private func makeUnsearchableGoMod(in directory: URL) throws -> URL {
+        let folder = directory.appendingPathComponent("locked-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let goMod = folder.appendingPathComponent("go.mod")
+        try "module example.com/locked\n".write(to: goMod, atomically: false, encoding: .utf8)
+        XCTAssertEqual(chmod(folder.path, 0), 0)
+        addTeardownBlock { chmod(folder.path, 0o755) }
+        return goMod
     }
 
     /// A working tree go.mod that is not a regular file: one that links to another go.mod declares that file's
@@ -1229,7 +1414,8 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
     /// Git separates a repository path with `/` alone, so `src\foo.swift` names a file of its own, and a coverage path
     /// that spells it, relative or under the checkout, binds to that file and not to src/foo.swift; one that spells
     /// src/foo.swift binds to that file alone, as does a Windows path, which names no file as Git reads it. A CI path
-    /// ending `pkg/src\bar.swift` binds that file by suffix. FlowDelta takes no suffix match on a file name alone,
+    /// ending `pkg/src\bar.swift` binds that file by suffix, but one that starts with a drive, such as
+    /// `C:/ci/repo/pkg/src\bar.swift`, is a Windows path, whose `\` separates, and binds pkg/src/bar.swift. FlowDelta takes no suffix match on a file name alone,
     /// though, and read as Git reads it, a CI path ending `src\foo.swift` shares only that name with the file at the
     /// top of the repository, so it is read with `\` separating too, and binds src/foo.swift. A Windows
     /// tracefile's path, which names no file as Git reads it, still separates on backslashes, as
@@ -1250,6 +1436,7 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
             ("windows.info", "C:\\ci\\src\\foo.swift", "src/foo.swift", "let slash = 1\n"),
             ("ci.info", "/ci/work/pkg/src\\bar.swift", "pkg/src\\bar.swift", "let backslash = 2\n"),
             ("ci-top.info", "/ci/work/src\\foo.swift", "src/foo.swift", "let slash = 1\n"),
+            ("drive.info", "C:/ci/repo/pkg/src\\bar.swift", "pkg/src/bar.swift", "let slash = 2\n"),
         ]
         for (name, path, bound, text) in cases {
             let tracefile = directory.appendingPathComponent(name)
