@@ -814,6 +814,43 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(bound.binding.unmatchedCoveragePathCount, 3)
     }
 
+    /// A go.mod whose presence cannot be checked, here a symbolic link to itself, may own the files below it, so a
+    /// go.mod farther up does not name their package, and another module's coverage for them is not theirs. A
+    /// go.mod nearer than such a one still owns its files.
+    func testAGoModThatCannotBeCheckedHidesTheModulesAboveIt() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        let app = "package app\n\nfunc App() int { return 1 }\n"
+        let checkout = try makeCheckout(in: directory, files: [
+            "outer/go.mod": "module example.com/outer\n",
+            "outer/inner/app.go": app,
+            "loop/known/go.mod": "module example.com/known\n",
+            "loop/known/app.go": app,
+        ])
+        for folder in ["outer/inner", "loop"] {
+            let link = checkout.appendingPathComponent(folder).appendingPathComponent("go.mod")
+            try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "go.mod")
+            var status = stat()
+            XCTAssertEqual(stat(link.path, &status), -1)
+            XCTAssertEqual(errno, ELOOP, "\(folder)/go.mod cannot be checked")
+        }
+        let coverage = try CoverageFormat.parse(
+            detecting: """
+            mode: set
+            example.com/outer/inner/app.go:3.18,3.30 1 1
+            example.com/known/app.go:3.18,3.30 1 1
+
+            """,
+            limits: CoverageParseLimits(maximumEntries: HistoryFlowCoveragePolicy.maximumEntries)
+        )
+
+        let bound = try await HistoryFlowRevisionProvider(gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git"))
+            .bindCoverage(coverage, isGoProfile: true, writtenAt: Date().addingTimeInterval(60), in: checkout)
+
+        XCTAssertEqual(bound.files.keys.sorted(), ["loop/known/app.go"], "outer/inner/go.mod may own outer/inner/app.go")
+        XCTAssertEqual(bound.binding.states["loop/known/app.go"], .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: app)))
+        XCTAssertEqual(bound.binding.unmatchedCoveragePathCount, 1)
+    }
+
     /// Git lists a tracked file outside a sparse checkout though it is not on disk, and `ls-files --deleted` does
     /// not name it. It has no text for coverage to describe, so it does not make a coverage path that ends both its
     /// path and a present file's look ambiguous.
