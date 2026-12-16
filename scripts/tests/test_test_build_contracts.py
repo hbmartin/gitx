@@ -67,6 +67,29 @@ print("repository-released-on-main")
                     self.assertEqual(completed.returncode, 0, completed.stderr[-4096:])
                     self.assertEqual(completed.stdout.strip(), 'repository-released-on-main')
 
+    def test_ui_test_plans_capture_screenshots_not_video(self):
+        plans = sorted((ROOT / 'GitXTests').glob('*.xctestplan'))
+        ui_plans = [path.name for path in plans if 'GitXUITests' in path.read_text()]
+        self.assertEqual(ui_plans, ['GitXUI.xctestplan', 'GitXUIPreflight.xctestplan'])
+        for path in plans:
+            with self.subTest(plan=path.name):
+                contracts.validate_screen_capture(path.name, json.loads(path.read_text()))
+
+    def test_a_ui_plan_that_records_video_fails(self):
+        ui_target = {"target": {"name": "GitXUITests"}}
+        unit_target = {"target": {"name": "GitXTests"}}
+        screenshots = {"preferredScreenCaptureFormat": "screenshots"}
+        contracts.validate_screen_capture("Unit.xctestplan", {"testTargets": [unit_target]})
+        contracts.validate_screen_capture("UI.xctestplan", {"defaultOptions": screenshots, "testTargets": [ui_target]})
+        for payload in (
+            {"testTargets": [ui_target]},
+            {"defaultOptions": {"preferredScreenCaptureFormat": "screenRecording"}, "testTargets": [ui_target]},
+            {"defaultOptions": screenshots, "testTargets": [ui_target],
+             "configurations": [{"options": {"preferredScreenCaptureFormat": "screenRecording"}}]},
+        ):
+            with self.subTest(payload=payload), self.assertRaisesRegex(ValueError, "screen-capture"):
+                contracts.validate_screen_capture("UI.xctestplan", payload)
+
     def settings(self):
         return [{"target": name, "buildSettings": {"ENABLE_TESTABILITY": "YES", "HEADER_SEARCH_PATHS": "Classes"}}
                 for name in ("GitX", "GitXTests", "GitXUITests")]

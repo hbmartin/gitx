@@ -38,6 +38,19 @@ def validate_membership(root):
         for target in payload["testTargets"]:
             if target["target"]["name"] not in targets:
                 raise ValueError(f"Plan {path.name} references an unavailable target")
+        validate_screen_capture(path.name, payload)
+
+
+def validate_screen_capture(name, payload):
+    """A plan that runs UI tests captures screenshots, not video. A UI run that hangs leaves its recording
+    unfinished in testmanagerd's container, where one reached 19 GB."""
+    if not any(target["target"]["name"] == "GitXUITests" for target in payload["testTargets"]):
+        return
+    formats = [payload.get("defaultOptions", {}).get("preferredScreenCaptureFormat")]
+    formats += [configuration.get("options", {}).get("preferredScreenCaptureFormat", formats[0])
+                for configuration in payload.get("configurations", [])]
+    if any(capture != "screenshots" for capture in formats):
+        raise ValueError(f"screen-capture: {name} records UI tests as video; set preferredScreenCaptureFormat to screenshots")
 
 
 def validate_settings(settings, root):
