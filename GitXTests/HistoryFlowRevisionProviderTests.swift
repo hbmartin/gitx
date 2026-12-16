@@ -474,6 +474,29 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(texts(staged.comparison), ["New.swift": ["let order = 1\n", "let order = 1\n"]])
     }
 
+    /// Text that differs only in its Unicode normalization is still a change,
+    /// though Swift compares the two as equal: a restored source is left out
+    /// only when its bytes are identical.
+    func testARestoredRenameSourceThatDiffersOnlyInNormalizationIsCompared() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        let composed = "let name = \"caf\u{E9}\"\n"
+        let decomposed = "let name = \"cafe\u{301}\"\n"
+        XCTAssertEqual(composed, decomposed, "Swift's String equality")
+        try fixture.write(composed, to: "Old.swift")
+        try fixture.commit("base")
+        try fixture.git(["mv", "Old.swift", "New.swift"])
+        try fixture.write(decomposed, to: "Old.swift")
+
+        let loaded = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "WORKTREE")
+
+        let restored = try XCTUnwrap(
+            loaded.comparison.files.first { $0.new?.path == "Old.swift" }, "\(texts(loaded.comparison))"
+        )
+        XCTAssertEqual(restored.old.map { Array($0.text.utf8) }, Array(composed.utf8))
+        XCTAssertEqual(restored.new.map { Array($0.text.utf8) }, Array(decomposed.utf8))
+    }
+
     /// Git ends --show-toplevel with one LF, and only that is removed: a
     /// folder's own name may end in a newline.
     func testATopLevelWhoseNameEndsInANewlineIsKept() async throws {

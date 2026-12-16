@@ -428,6 +428,11 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
             "cart.go": cart,
             "tools/go.mod": "module example.com/tools\n",
             "tools/lint/lint.go": "package lint\n\nfunc Lint() int { return 2 }\n",
+            // Two modules that declare one path, so two files share the coverage path example.com/dup/pkg/a.go.
+            "dup/go.mod": "module example.com/dup\n",
+            "dup/pkg/a.go": "package pkg\n\nfunc A() int { return 1 }\n",
+            "dup/copy/go.mod": "module example.com/dup\n",
+            "dup/copy/pkg/a.go": "package pkg\n\nfunc A() int { return 2 }\n",
             "a.swift": "let a = 1\n",
             "b.swift": "let b = 1\n",
         ])
@@ -438,6 +443,7 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         example.com/shop/cart.go:3.18,3.30 1 1
         example.com/tools/lint/lint.go:3.18,3.30 1 0
         example.com/shop/gone.go:1.1,2.2 1 1
+        example.com/dup/pkg/a.go:3.16,3.28 1 1
 
         """.write(to: profile, atomically: true, encoding: .utf8)
         let tracefile = directory.appendingPathComponent("lcov.info")
@@ -462,10 +468,13 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         let go = try await FlowDeltaAdapterView.readCoverage(at: profile, workingDirectory: checkout, gitExecutableURL: git)
         let lcov = try await FlowDeltaAdapterView.readCoverage(at: tracefile, workingDirectory: checkout, gitExecutableURL: git)
 
-        XCTAssertEqual(go.bound.files.keys.sorted(), ["cart.go", "tools/lint/lint.go"], "Nested modules match too")
+        XCTAssertEqual(
+            go.bound.files.keys.sorted(), ["cart.go", "tools/lint/lint.go"],
+            "Nested modules match too, and a coverage path two files share matches neither"
+        )
         XCTAssertEqual(go.bound.files["tools/lint/lint.go"]?.lines.first?.hits, 0)
         XCTAssertEqual(go.bound.binding.states["cart.go"], .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: cart)))
-        XCTAssertEqual(go.bound.binding.unmatchedCoveragePathCount, 1, "gone.go is in no working tree")
+        XCTAssertEqual(go.bound.binding.unmatchedCoveragePathCount, 2, "gone.go is in no working tree, and dup's a.go is ambiguous")
         XCTAssertEqual(lcov.bound.files.keys.sorted(), ["a.swift", "b.swift"])
         XCTAssertEqual(lcov.bound.binding.states["a.swift"], .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: "let a = 1\n")))
         XCTAssertEqual(lcov.bound.binding.states["b.swift"], .modifiedAfterCoverage)
