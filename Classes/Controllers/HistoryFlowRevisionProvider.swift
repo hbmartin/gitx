@@ -356,7 +356,7 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             maximumOutputBytes: Self.maximumNameStatusOutputBytes
         )
         let paths = try Self.paths(in: data, context: "untracked-file list")
-        Self.logger.debug("Found \(paths.count) untracked files")
+        Self.logger.info("Found \(paths.count) untracked files")
         return paths
     }
 
@@ -639,7 +639,7 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
                 importPaths[path] = HistoryFlowGoModules.importPath(of: path, manifest: manifest, module: module)
             }
         }
-        Self.logger.debug(
+        Self.logger.info(
             "Found Go import paths for \(importPaths.count) of \(goPaths.count) Go files on \(side.identity.value, privacy: .public)"
         )
         return importPaths
@@ -677,7 +677,7 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
                 try present.formUnion(Self.paths(in: listing, context: "Go module list"))
             }
         }
-        Self.logger.debug(
+        Self.logger.info(
             "Listed \(present.count) go.mod files on \(side.identity.value, privacy: .public) in \(batches.count) batches"
         )
         return present

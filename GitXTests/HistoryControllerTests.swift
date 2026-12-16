@@ -1619,8 +1619,8 @@ final class HistoryControllerTests: XCTestCase, @unchecked Sendable {
     }
 
     /// A review of uncommitted changes that fails, as on a file that is not
-    /// UTF-8, stays represented: the index refresh after the file is fixed
-    /// loads it again, without leaving the row.
+    /// UTF-8, stays represented: once the file is fixed, choosing the review
+    /// again or the next index refresh loads it again, without leaving the row.
     func testHistoryFlowRetriesAFailedReviewOfUncommittedChangesAfterAnIndexRefresh() throws {
         let scopeKey = "PBHistoryFlowUncommittedScope"
         let savedScope = UserDefaults.standard.object(forKey: scopeKey)
@@ -1645,6 +1645,19 @@ final class HistoryControllerTests: XCTestCase, @unchecked Sendable {
         )
         try attachScreenshot(of: flowView, named: "History-Flow-Uncommitted-Failure")
 
+        try fixture.write(source, to: "FlowSample.swift")
+        historyController.selectedCommitDetailsIndex = 2
+        XCTAssertTrue(
+            waitForCondition(timeout: 10) { self.flowLabels(in: flowView).contains { $0.hasPrefix("1 file (Swift)") } },
+            "Choosing the failed review again retries it: \(flowLabels(in: flowView))"
+        )
+
+        try (Data(source.utf8) + Data([0xFF, 0xFE, 0x0A])).write(to: sample)
+        refreshIndex()
+        XCTAssertTrue(
+            waitForCondition(timeout: 10) { self.flowLabels(in: flowView).contains { $0.hasPrefix("Flow analysis failed.\n") } },
+            "The index refresh finds the file broken again: \(flowLabels(in: flowView))"
+        )
         try fixture.write(source, to: "FlowSample.swift")
         refreshIndex()
         XCTAssertTrue(

@@ -715,6 +715,69 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
 
     /// Clear Coverage stops a load in progress: what it reads afterwards, or
     /// fails with, is dropped.
+    /// A file Git lists that cannot be opened, such as one without read permission, is unreadable: its coverage
+    /// stays unknown, and the reason is kept for the banner.
+    func testCoverageOfAFileThatCannotBeOpenedIsUnreadable() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        let checkout = try makeCheckout(in: directory, files: ["open.swift": "let a = 1\n", "locked.swift": "let b = 1\n"])
+        let locked = checkout.appendingPathComponent("locked.swift")
+        XCTAssertEqual(chmod(locked.path, 0), 0)
+        defer { chmod(locked.path, 0o644) }
+        let tracefile = directory.appendingPathComponent("lcov.info")
+        try ["open.swift", "locked.swift"]
+            .map { "SF:\(checkout.path)/\($0)\nDA:1,1\nend_of_record\n" }.joined()
+            .write(to: tracefile, atomically: true, encoding: .utf8)
+
+        let lcov = try await FlowDeltaAdapterView.readCoverage(
+            at: tracefile, workingDirectory: checkout, gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git")
+        )
+
+        XCTAssertEqual(lcov.bound.files.keys.sorted(), ["locked.swift", "open.swift"])
+        guard case let .unreadable(reason) = lcov.bound.binding.states["locked.swift"] else {
+            return XCTFail("locked.swift: \(String(describing: lcov.bound.binding.states["locked.swift"]))")
+        }
+        XCTAssertTrue(reason.contains("Permission denied"), reason)
+    }
+
+    /// Without a test's chooser, Load Coverage… shows the open panel as a sheet on the window, and hands back the
+    /// file only when the user chooses one.
+    func testTheCoverageChooserHandsBackAFileOnlyWhenOneIsChosen() throws {
+        let chooser = try XCTUnwrap(savedCoverageChooser)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 480, height: 320), styleMask: [.titled], backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let file = URL(fileURLWithPath: "/coverage/lcov.info")
+
+        let cases: [(response: NSApplication.ModalResponse, expected: URL?)] = [(.OK, file), (.cancel, nil)]
+        for (response, expected) in cases {
+            let panel = AnsweringOpenPanel()
+            panel.response = response
+            panel.answer = file
+            var chosen: [URL?] = []
+            chooser(panel, window) { chosen.append($0) }
+
+            XCTAssertIdentical(panel.sheetWindow, window, "\(response.rawValue)")
+            XCTAssertEqual(chosen, [expected], "\(response.rawValue)")
+        }
+    }
+
+    /// A Flow view restored from an archive sets itself up as one made in code does.
+    func testAFlowViewRestoredFromAnArchiveSetsItselfUp() throws {
+        let archiver = NSKeyedArchiver(requiringSecureCoding: false)
+        NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 480)).encode(with: archiver)
+        archiver.finishEncoding()
+        let unarchiver = try NSKeyedUnarchiver(forReadingFrom: archiver.encodedData)
+        unarchiver.requiresSecureCoding = false
+        defer { unarchiver.finishDecoding() }
+
+        let adapter = try XCTUnwrap(FlowDeltaAdapterView(coder: unarchiver))
+
+        XCTAssertTrue(adapter.reviewView.isDescendant(of: adapter))
+        XCTAssertEqual(adapter.reviewView.accessibilityIdentifier(), "History.Flow.Review")
+    }
+
     func testClearCoverageDropsALoadStillInProgress() throws {
         let adapter = try makeAdapter()
         try adapter.display(Self.report())
@@ -1115,5 +1178,21 @@ private final class CoverageReadGate: @unchecked Sendable {
             ),
             fileName: name
         )
+    }
+}
+
+/// An open panel that answers at once, as the user would, without showing itself.
+private final class AnsweringOpenPanel: NSOpenPanel {
+    var response = NSApplication.ModalResponse.cancel
+    var answer: URL?
+    private(set) var sheetWindow: NSWindow?
+
+    override var url: URL? {
+        answer
+    }
+
+    override func beginSheetModal(for window: NSWindow, completionHandler handler: @escaping (NSApplication.ModalResponse) -> Void) {
+        sheetWindow = window
+        handler(response)
     }
 }

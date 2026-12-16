@@ -929,6 +929,161 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(sizeMessage, "Git returned non-UTF-8 data for blob size for File.swift.")
     }
 
+    /// HEAD, the top level, the empty tree and the untracked-file list are each read as UTF-8; a reply that is not
+    /// fails the comparison and names what Git was asked for.
+    func testNonUTF8RepliesForUncommittedSidesAreRejected() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("let a = 1\n", to: "A.swift")
+        try fixture.git(["add", "A.swift"])
+        func shim(_ name: String, replacing pattern: String) throws -> URL {
+            try makeExecutableScript(in: fixture, name: name, body: """
+            case " $* " in
+              \(pattern)) printf '\\377' ;;
+              *) exec /usr/bin/git "$@" ;;
+            esac
+            """)
+        }
+
+        let emptyTree = try await failedUncommittedComparison(
+            repositoryURL: fixture.url, gitExecutableURL: shim("git-bad-empty-tree", replacing: "*\" hash-object \"*"),
+            base: "HEAD", target: "INDEX"
+        )
+        try fixture.commit("base")
+        try fixture.write("let b = 1\n", to: "B.swift")
+        let head = try await failedUncommittedComparison(
+            repositoryURL: fixture.url, gitExecutableURL: shim("git-bad-head", replacing: "*\"HEAD^{commit}\"*"),
+            base: "HEAD", target: "INDEX"
+        )
+        let topLevel = try await failedUncommittedComparison(
+            repositoryURL: fixture.url, gitExecutableURL: shim("git-bad-top-level", replacing: "*\" --show-toplevel \"*"),
+            base: "INDEX", target: "WORKTREE"
+        )
+        let untracked = try await failedUncommittedComparison(
+            repositoryURL: fixture.url, gitExecutableURL: shim("git-bad-untracked", replacing: "*\" --others \"*"),
+            base: "HEAD", target: "WORKTREE"
+        )
+
+        XCTAssertTrue(emptyTree.contains("non-UTF-8 data for empty tree"), emptyTree)
+        XCTAssertTrue(head.contains("non-UTF-8 data for HEAD"), head)
+        XCTAssertTrue(topLevel.contains("non-UTF-8 data for working tree"), topLevel)
+        XCTAssertTrue(untracked.contains("non-UTF-8 data for untracked-file list"), untracked)
+    }
+
+    /// A failure whose message is not UTF-8 still fails, as an unknown error.
+    func testAGitFailureWithANonUTF8MessageIsAnUnknownError() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        let executable = try makeExecutableScript(in: fixture, body: "printf 'fatal: \\377\\n' >&2\nexit 128")
+
+        let message = await failedComparison(repositoryURL: fixture.url, gitExecutableURL: executable)
+
+        XCTAssertTrue(message.contains("unknown error"), message)
+    }
+
+    /// A patch Git writes in another encoding leaves the file compared without a gutter patch.
+    func testANonUTF8UnifiedDiffLeavesTheFileComparedWithoutOne() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("let value = 1\n", to: "Value.swift")
+        let base = try fixture.commit("base")
+        try fixture.write("let value = 2\n", to: "Value.swift")
+        let target = try fixture.commit("target")
+        let executable = try makeExecutableScript(in: fixture, name: "git-non-utf8-diff", body: """
+        case " $* " in
+          *" --no-index "*) printf '\\377'; exit 1 ;;
+        esac
+        exec /usr/bin/git "$@"
+        """)
+
+        let comparison = try await successfulComparison(
+            repositoryURL: fixture.url, gitExecutableURL: executable, base: base, target: target
+        )
+
+        XCTAssertEqual(comparison.files.map(\.path), ["Value.swift"])
+        XCTAssertEqual(comparison.files.first?.new?.text, "let value = 2\n")
+        XCTAssertNil(comparison.files.first?.unifiedDiff)
+    }
+
+    /// The gutter patch's Git ignores system attributes even when the environment GitX inherited allows them.
+    func testTheGutterPatchIgnoresSystemAttributesWhateverTheEnvironment() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("let value = 1\n", to: "Value.swift")
+        let base = try fixture.commit("base")
+        try fixture.write("let value = 2\n", to: "Value.swift")
+        let target = try fixture.commit("target")
+        let record = fixture.url.appendingPathComponent("attr-nosystem")
+        let executable = try makeExecutableScript(in: fixture, name: "git-record-attributes", body: """
+        case " $* " in
+          *" --no-index "*) printf '%s' "${GIT_ATTR_NOSYSTEM-unset}" > '\(record.path)' ;;
+        esac
+        exec /usr/bin/git "$@"
+        """)
+
+        let comparison = try await withEnvironment(["GIT_ATTR_NOSYSTEM": "0"]) {
+            try await successfulComparison(repositoryURL: fixture.url, gitExecutableURL: executable, base: base, target: target)
+        }
+
+        XCTAssertNotNil(comparison.files.first?.unifiedDiff)
+        XCTAssertEqual(try String(contentsOf: record, encoding: .utf8), "1")
+    }
+
+    /// Go files whose modules Git cannot list are still compared, without import paths.
+    func testGoFilesWhoseModulesCannotBeListedHaveNoImportPath() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("module example.com/m\n", to: "go.mod")
+        try fixture.write("package main\n", to: "main.go")
+        try fixture.commit("base")
+        try fixture.write("package main\nfunc main() {}\n", to: "main.go")
+        try fixture.commit("target")
+        let executable = try makeExecutableScript(in: fixture, name: "git-no-module-list", body: """
+        case " $* " in
+          *" ls-tree "*) echo "fatal: forced module list failure" >&2; exit 128 ;;
+        esac
+        exec /usr/bin/git "$@"
+        """)
+
+        let listed = try await successfulComparison(repositoryURL: fixture.url)
+        let unlisted = try await successfulComparison(repositoryURL: fixture.url, gitExecutableURL: executable)
+
+        XCTAssertEqual(listed.files.first?.new?.goPackageImportPath, "example.com/m")
+        XCTAssertEqual(unlisted.files.map(\.path), ["main.go"])
+        XCTAssertEqual(unlisted.files.first?.new?.text, "package main\nfunc main() {}\n")
+        XCTAssertNil(unlisted.files.first?.new?.goPackageImportPath)
+    }
+
+    /// HEAD Git cannot read, as in a folder whose .git names a missing directory, fails rather than reading as
+    /// unborn.
+    func testAHeadGitCannotReadFailsRatherThanReadingAsUnborn() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        let folder = fixture.url.appendingPathComponent("broken", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try "gitdir: \(folder.path)/missing\n".write(to: folder.appendingPathComponent(".git"), atomically: true, encoding: .utf8)
+
+        do {
+            let head = try await headCommit(in: folder)
+            XCTFail("Expected a failure, read \(String(describing: head))")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("not a git repository"), error.localizedDescription)
+        }
+    }
+
+    /// A file emptied on disk is compared as empty text.
+    func testAnEmptiedWorkingTreeFileIsComparedAsEmptyText() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("let a = 1\n", to: "A.swift")
+        try fixture.commit("base")
+        try fixture.write("", to: "A.swift")
+
+        let result = try await uncommittedComparison(repositoryURL: fixture.url, base: "INDEX", target: "WORKTREE")
+
+        XCTAssertEqual(texts(result.comparison), ["A.swift": ["let a = 1\n", ""]])
+    }
+
     // The private pipe-drain harness is compiled only into Debug app builds.
     #if DEBUG
         func testUnsupportedSourceErrorPreservesTheExactPath() {
@@ -1476,12 +1631,13 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
 
     private func failedUncommittedComparison(
         repositoryURL: URL,
+        gitExecutableURL: URL = URL(fileURLWithPath: "/usr/bin/git"),
         base: String,
         target: String,
-        maximumBlobBytes: Int
+        maximumBlobBytes: Int = 2 * 1024 * 1024
     ) async -> String {
         let (data, _, error) = await compareEndpoints(
-            repositoryURL: repositoryURL, gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git"), base: base, target: target,
+            repositoryURL: repositoryURL, gitExecutableURL: gitExecutableURL, base: base, target: target,
             maximumBlobBytes: maximumBlobBytes
         )
         XCTAssertNil(data, "Expected the comparison to fail")
