@@ -19,7 +19,7 @@ GitX moves from FlowDelta revision `9bde3f6e` to `main` at [`2f68c666`](https://
 A review of #198 and #199 found gaps in the Go metadata, and GitX then adopted more of FlowDelta `main`.
 
 - **Go metadata.** A `go.mod` Git lists but cannot read, as in a partial clone whose remote is unavailable, now gives its files no import path; it no longer fails the comparison. The `go.mod` lookups run in batches of at most 128 KiB of arguments, since 500 deeply nested files could pass macOS's 1 MiB limit. `HistoryFlowGoModules.moduleName(in:)` reads the `module` directive with a lexer that follows the Go command's own `modfile` package, checked against `go mod edit -json`. It handles block form, `//` comments with or without a space before them, and escaped quoted paths. FlowDelta's own `goModuleName` still reads by words.
-- **Source gutter.** Each file now carries its `git diff -U0`, run with FlowDelta's own options. The gutter marks changed lines outside functions, such as imports, and where lines were deleted. A failed or oversized diff, or one of Git LFS pointers that a stored object stands in for, leaves the gutter to the function deltas.
+- **Source gutter.** Each file now carries its `git diff -U0`, run with FlowDelta's own options. The gutter marks changed lines outside functions, such as imports, and where lines were deleted. A failed or oversized diff, or one of Git LFS pointers that a stored object stands in for, leaves the gutter to the function deltas. (After #200 the patch is made from the analyzed texts instead; see below.)
 - **Uncommitted changes.** Selecting the Uncommitted Changes row reviews it in the Flow tab, using FlowDelta's `RevisionIdentity.index` and `.workingTree`. View ▸ Flow Review ▸ Uncommitted Changes chooses what is compared, saved as `PBHistoryFlowUncommittedScope`:
   - All Changes, the default, compares HEAD with the working tree. Untracked files that are not ignored count as added.
   - Staged Changes compares HEAD with the index.
@@ -38,6 +38,7 @@ A review of #198 and #199 found gaps in the Go metadata, and GitX then adopted m
   - It applies only when the target under review is the working tree, the index or HEAD, the code the tests ran against. Elsewhere Show Coverage stays disabled.
   - LCOV paths are rooted in the working directory; Go profiles in the module that the root `go.mod` declares.
   - `HistoryFlowCoveragePolicy` holds both rules.
+  - After #200 coverage is bound to the text it describes instead; see below.
   - FlowDelta builds the report and enables its own Coverage toggle once the coverage matches the report on screen.
 - **Paths and analysis.** After each report and noise change, GitX gives FlowDelta the report's changed paths, built off the main actor. FlowDelta shows them in its Paths pop-up. Analysis uses `analyzeConcurrently`, which encodes the same report and stops when the selection moves.
 - **Menu.** View ▸ Flow Review gains:
@@ -55,7 +56,51 @@ A review of #198 and #199 found gaps in the Go metadata, and GitX then adopted m
   - conflict preview;
   - SCIP import;
   - the SARIF and review-comment exports.
-- **For FlowDelta.** [hbmartin/FlowDelta#85](https://github.com/hbmartin/FlowDelta/pull/85) records what this work found for FlowDelta to follow up: the Go grammar, coverage staleness and revision stamps, a public unified-diff producer, and the `package`-only snapshot context.
+- **For FlowDelta.** A note listing follow-ups for FlowDelta (hbmartin/FlowDelta#85) was closed unmerged. [hbmartin/FlowDelta#88](https://github.com/hbmartin/FlowDelta/pull/88) has since delivered most of them:
+  - `GoModFile`, which reads `go.mod` as the Go command does;
+  - coverage stamps, which name a revision and each file's source digest, so FlowDelta can tell stale coverage and say why coverage is unknown;
+  - the public `GitUnifiedDiffCommand`.
+
+  The snapshot context is still `package`-only. GitX uses `GitUnifiedDiffCommand.options` (see below), but not yet the others.
+
+## Follow-ups after #200
+
+A review of #200 found gaps in the source gutter, the uncommitted scopes, coverage and the `gitx` tool. Three of the causes were in FlowDelta.
+
+- **FlowDelta.** [hbmartin/FlowDelta#87](https://github.com/hbmartin/FlowDelta/pull/87) fixes them. Its review found that blank lines could skip the parsers' cancellation checks, and [hbmartin/FlowDelta#90](https://github.com/hbmartin/FlowDelta/pull/90) checks on every line read or expanded. GitX pins `main` at [`62023195`](https://github.com/hbmartin/FlowDelta/tree/620231951cae9b55324efb986ca82e8590019482), which also has #88 and #89's Rust fixes.
+  - `UnifiedDiffParser` keeps every hunk of a patch whose source uses CRLF.
+  - Coverage parsing takes `CoverageParseLimits`, which bound all Go blocks together, and stops when cancelled.
+  - The Coverage toggle counts changes whose coverage is unknown.
+- **Changed files.**
+  - Type changes, such as a file that became a symbolic link, are compared in every scope and between commits.
+  - In All Changes, an untracked file that is a staged rename's source splits the rename: the new path is an addition, and the source is compared with its file on disk.
+  - An unchanged restored source is left out.
+  - The rule is `HistoryFlowChangeSet.reconciling(untracked:with:isAnalyzable:)`.
+- **Source gutter.** Each file's patch is made from the two texts handed to FlowDelta, as FlowDelta's own `diffAgainstDisk` does.
+  - The texts are written to a private folder and compared with `git diff --no-index`, with no filters, conversions or attributes.
+  - The diff options are FlowDelta's `GitUnifiedDiffCommand.options`, and git's environment leaves out `GIT_DIFF_OPTS`. A patch therefore has no context lines, even when Git sets `diff.interHunkContext` or `GIT_DIFF_OPTS`.
+  - Clean filters and end-of-line conversion no longer move the marks.
+  - Stored Git LFS objects get marks, and so do untracked files over a staged deletion or rename source.
+- **Coverage.** Load Coverage… binds the coverage to the working tree as it is at that moment.
+  - Each file it describes gets a SHA-256 of its text, or is marked as modified after the coverage file was written.
+  - A review applies the coverage only to a changed file whose text matches. Other files read as unknown, and the diagnostics banner says why.
+  - A Go profile maps through each file's own import path, so nested modules match. Coverage paths that match no file are counted.
+  - `HistoryFlowCoverageBinding` holds the rules. It replaces the rule that coverage applies to the working tree, the index and HEAD.
+  - Clear Coverage stops a load in progress.
+- **Reviews.**
+  - A failed review stays represented, so the next index refresh retries it.
+  - Noise chosen from the menu refreshes Paths and Coverage.
+  - The Uncommitted Changes checkmark names the scope on screen.
+  - Choosing a scope updates every History window that reviews uncommitted changes.
+- **Git reads.**
+  - `--show-toplevel` loses only its final LF.
+  - Working tree files are read up to the limit plus one byte.
+  - A git killed by a signal fails, even when the signal's number is a status the command accepts.
+  - `moduleName` returns only module paths the go command accepts, and decodes escapes in one pass.
+- **`gitx --clone`.** It runs before the tool looks for a repository, so it works without `PWD`. Without `PWD`, the tool uses the folder it runs in. "Could not find a git working directory." now exits with status 1.
+- **Switching Git.**
+  - A stat of a git directory is waited for only within the probe's budget. While one is still blocked, another check of that directory does not start a new stat.
+  - A validation superseded before it gets a thread ends without checking. Validations are not capped at a number of threads, since a stuck check must not delay the newest choice. Each superseded check ends within one probe's budget.
 
 ## Validation
 
