@@ -99,8 +99,10 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         func git(_ arguments: [String], standardInput: URL? = nil) throws -> String {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-            if let standardInput {
-                process.standardInput = try FileHandle(forReadingFrom: standardInput)
+            let input = try standardInput.map { try FileHandle(forReadingFrom: $0) }
+            defer { try? input?.close() }
+            if let input {
+                process.standardInput = input
             }
             process.arguments = [
                 "-C", url.path,
@@ -455,14 +457,18 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(texts(commits.comparison), ["Config.swift": fileToLink, "Link.swift": linkToFile])
     }
 
-    /// The changed-file list is read in Git's raw format, which names both sides' objects. Abbreviated, they leave
-    /// room for a comparison with tens of thousands of changes outside the analyzed languages, which full object
-    /// names would push past the output limit before the one source file among them was reached.
+    /// The changed-file list is read in Git's raw format, which names both sides' objects. GitX asks for them
+    /// abbreviated whatever the repository's `core.abbrev` says, which leaves room for a comparison with tens of
+    /// thousands of changes outside the analyzed languages: here, full object names would push the list past its
+    /// limit before the one source file among them was reached.
     func testAComparisonWithManyChangesOutsideTheAnalyzedLanguagesReachesItsSourceFile() async throws {
         let fixture = try RepositoryFixture()
         defer { fixture.remove() }
-        let records = (0 ..< 60000).map {
-            String(format: "data/generated/fixtures/records/batch-%02d/record-%06d-with-a-longer-name.json", $0 % 100, $0)
+        try fixture.git(["config", "core.abbrev", "no"])
+        // Paths of 251 bytes, in a component short enough for any file system.
+        let records = (0 ..< 75000).map {
+            String(format: "data/generated/fixtures/records/batch-%02d/record-%06d-", $0 % 100, $0)
+                + String(repeating: "n", count: 189) + ".json"
         }
         func blob(_ mark: Int, _ text: String) -> String {
             "blob\nmark :\(mark)\ndata \(text.utf8.count)\n\(text)\n"
@@ -484,6 +490,9 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         try fixture.git(["fast-import", "--quiet"], standardInput: input)
         let base = try fixture.git(["rev-parse", "flow-many-files~1"]).trimmingCharacters(in: .whitespacesAndNewlines)
         let target = try fixture.git(["rev-parse", "flow-many-files"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let fullList = try fixture.git(["diff", "--raw", "-z", base, target])
+        // `HistoryFlowRevisionProvider.maximumRawDiffOutputBytes`: full object names do not fit.
+        XCTAssertGreaterThan(fullList.utf8.count, 24 * 1024 * 1024)
 
         let comparison = try await successfulComparison(repositoryURL: fixture.url, base: base, target: target)
 
