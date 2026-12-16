@@ -27,6 +27,9 @@ extension FlowDeltaAdapterView: NSMenuItemValidation {
     var commandContext: HistoryFlowCommandContext {
         guard window != nil, !isHiddenOrHasHiddenAncestor else { return .unavailable }
         var context = HistoryFlowCommandContext.unavailable
+        // Coverage belongs to the window, so Clear Coverage applies while a comparison loads too.
+        context.hasLoadedCoverage = loadedCoverage != nil
+        context.isLoadingCoverage = coverageTask != nil
         if reviewsUncommittedChanges {
             // The scope on screen, which another window's menu may have changed since; the saved one while loading.
             context.uncommittedScope = displayedUncommittedScope
@@ -47,7 +50,6 @@ extension FlowDeltaAdapterView: NSMenuItemValidation {
         context.collapsesUnchanged = state.collapsesUnchanged ?? false
         context.showsCoverage = state.showsCoverage ?? false
         context.hasCoverage = suppliesCoverage
-        context.hasLoadedCoverage = loadedCoverage != nil
         return context
     }
 
@@ -167,19 +169,24 @@ extension FlowDeltaAdapterView: NSMenuItemValidation {
                 let coverage = try await read(url, workingDirectory, gitExecutableURL)
                 try Task.checkCancellation()
                 guard let self, coverageGeneration == generation else { return }
+                coverageTask = nil
                 useCoverage(coverage)
             } catch {
                 guard let self, !Task.isCancelled, !(error is CancellationError), coverageGeneration == generation else {
                     Self.commandLogger.debug("Dropped a superseded or cleared coverage load")
                     return
                 }
+                coverageTask = nil
                 reportCoverageFailure(error)
             }
         }
     }
 
-    /// Forgets the loaded coverage and stops a load in progress.
+    /// Forgets the loaded coverage and stops a load in progress, which may be the window's first.
     private func clearCoverage() {
+        let hadCoverage = loadedCoverage != nil
+        let wasLoading = coverageTask != nil
+        Self.commandLogger.info("Clearing coverage loaded=\(hadCoverage, privacy: .public) loading=\(wasLoading, privacy: .public)")
         coverageTask?.cancel()
         coverageTask = nil
         coverageGeneration += 1

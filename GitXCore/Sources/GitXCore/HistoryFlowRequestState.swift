@@ -1,5 +1,3 @@
-import Foundation
-
 /// The comparison the Flow tab represents, and whether loading it failed.
 ///
 /// The tab loads a selection only when it differs from the one it shows, so

@@ -1,5 +1,3 @@
-import Foundation
-
 /// The bounds on a coverage file GitX loads into a History window.
 public enum HistoryFlowCoveragePolicy {
     /// The largest coverage file GitX reads.
@@ -24,6 +22,11 @@ public struct HistoryFlowCoverageBinding: Equatable, Sendable {
         case modifiedAfterCoverage
         /// The file could not be read when the coverage was loaded, for the reason given.
         case unreadable(String)
+        /// The file's text was read, but not when it was last modified, so it may not be what the tests ran.
+        case unverifiable
+        /// The coverage records each line's checksum, and the 0-based `line` of the file's text is not the line
+        /// its tests ran.
+        case differsFromCoverage(line: Int)
     }
 
     /// Why a changed file's coverage is unknown.
@@ -32,6 +35,8 @@ public struct HistoryFlowCoverageBinding: Equatable, Sendable {
         case differsFromLoadedText
         case modifiedAfterCoverage
         case unreadable(String)
+        case unverifiable
+        case differsFromCoverage(line: Int)
 
         /// A clause completing "path: ".
         public var explanation: String {
@@ -44,6 +49,10 @@ public struct HistoryFlowCoverageBinding: Equatable, Sendable {
                 "it was modified after the coverage was written"
             case let .unreadable(reason):
                 "it could not be read when the coverage was loaded: \(reason)"
+            case .unverifiable:
+                "GitX could not tell whether it changed after the coverage was written"
+            case let .differsFromCoverage(line):
+                "line \(line + 1) differs from the line the coverage was recorded for"
             }
         }
     }
@@ -52,10 +61,15 @@ public struct HistoryFlowCoverageBinding: Equatable, Sendable {
     public let states: [String: FileState]
     /// How many files the coverage names that match no file in the working tree.
     public let unmatchedCoveragePathCount: Int
+    /// The loaded files whose coverage records the source its tests ran, a checksum of every line, and agrees
+    /// with their text. The others are unverified: they are taken as what the tests ran because they were not
+    /// modified after the coverage was written.
+    public let verifiedPaths: Set<String>
 
-    public init(states: [String: FileState], unmatchedCoveragePathCount: Int) {
+    public init(states: [String: FileState], unmatchedCoveragePathCount: Int, verifiedPaths: Set<String> = []) {
         self.states = states
         self.unmatchedCoveragePathCount = unmatchedCoveragePathCount
+        self.verifiedPaths = verifiedPaths
     }
 
     /// Nil when the coverage describes `path` with the text whose fingerprint is `fingerprint`; otherwise why its
@@ -70,6 +84,10 @@ public struct HistoryFlowCoverageBinding: Equatable, Sendable {
             .modifiedAfterCoverage
         case let .unreadable(reason):
             .unreadable(reason)
+        case .unverifiable:
+            .unverifiable
+        case let .differsFromCoverage(line):
+            .differsFromCoverage(line: line)
         }
     }
 
@@ -80,15 +98,18 @@ public struct HistoryFlowCoverageBinding: Equatable, Sendable {
     }
 
     /// Lines for the Flow diagnostics banner naming the changed files whose coverage is unknown, sorted by path,
-    /// at most `maximumDetails` of them, and how many coverage files matched nothing. None when every changed
-    /// file has known coverage.
+    /// at most `maximumDetails` of them, and how many coverage files matched nothing; then, when coverage applies
+    /// to `unverifiedFileCount` changed files it does not record the source of, that it is unverified. None when
+    /// every changed file has known, verified coverage.
     public static func notes(
         fileName: String,
         unknown: [(path: String, reason: UnknownReason)],
         unmatchedCoveragePathCount: Int,
+        unverifiedFileCount: Int = 0,
         maximumDetails: Int = 3
     ) -> [String] {
-        guard !unknown.isEmpty else { return [] }
+        let unverified = unverifiedFileCount == 0 ? [] : [unverifiedNote(fileName: fileName, count: unverifiedFileCount)]
+        guard !unknown.isEmpty else { return unverified }
         let sorted = unknown.sorted { $0.path < $1.path }
         let files = sorted.count == 1 ? "1 changed file" : "\(sorted.count) changed files"
         var lines = ["Coverage from “\(fileName)” is unknown for \(files):"]
@@ -104,6 +125,14 @@ public struct HistoryFlowCoverageBinding: Equatable, Sendable {
             let verb = unmatchedCoveragePathCount == 1 ? "matches" : "match"
             lines.append("\(count) in the coverage \(verb) no file in this working tree.")
         }
-        return lines
+        return lines + unverified
+    }
+
+    /// Says that coverage from `fileName` applies to `count` changed files without recording the source its tests
+    /// ran, as a Go profile never does and an lcov tracefile written without checksums does not.
+    static func unverifiedNote(fileName: String, count: Int) -> String {
+        let files = count == 1 ? "1 changed file" : "\(count) changed files"
+        return "Coverage from “\(fileName)” is unverified for \(files): it does not record the source its tests ran, "
+            + "so GitX assumes files not modified since it was written are that source."
     }
 }

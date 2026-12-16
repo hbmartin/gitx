@@ -8,6 +8,12 @@ import GitXCore
 import OSLog // swiftlint:disable:this unused_import -- Logger and privacy interpolation require OSLog.
 import Synchronization
 
+/// A regular file's modification time as the descriptor that read it reported it, when opened and after the read.
+private nonisolated struct WorkingTreeFileTimes: Equatable, Sendable {
+    let beforeRead: Date
+    let afterRead: Date
+}
+
 nonisolated enum HistoryFlowRevisionProviderError: Error, Equatable, Sendable, CustomStringConvertible {
     case launchFailed(executable: String, reason: String)
     case readFailed(reason: String)
@@ -309,16 +315,18 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
     }
 
     private func changedFiles(from base: Side, to target: Side, in repositoryURL: URL) async throws -> [HistoryFlowChangedFile] {
-        let nameStatus = try await runGit(
-            // T is a type change, such as a file that became a symbolic link: the same path on both sides.
-            ["diff", "--name-status", "-z", "--find-renames", "--diff-filter=ACDMRT"]
+        let raw = try await runGit(
+            // T is a type change, such as a file that became a symbolic link: the same path on both sides. The raw
+            // format gives each side's mode, so a side that is a submodule, whose commit has no text here, is left
+            // out.
+            ["diff", "--raw", "-z", "--no-abbrev", "--find-renames", "--diff-filter=ACDMRT"]
                 + Self.diffSelection(from: base, to: target) + ["--"],
             in: repositoryURL,
             context: "changed-file list",
             maximumOutputBytes: Self.maximumNameStatusOutputBytes
         )
         do {
-            return try HistoryFlowChangeSet.changedFiles(nameStatus: nameStatus) { path in
+            return try HistoryFlowChangeSet.changedFiles(raw: raw) { path in
                 SourceLanguage(path: path) != nil
             }
         } catch HistoryFlowChangeSetError.invalidUTF8 {
@@ -348,7 +356,7 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             maximumOutputBytes: Self.maximumNameStatusOutputBytes
         )
         let paths = try Self.paths(in: data, context: "untracked-file list")
-        Self.logger.debug("Found \(paths.count) untracked files")
+        Self.logger.info("Found \(paths.count) untracked files")
         return paths
     }
 
@@ -388,7 +396,9 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             }
             let data = try await runGit(
                 ["-c", "core.attributesFile=/dev/null", "diff"] + GitUnifiedDiffCommand.options
-                    + ["--no-index", "--no-prefix", "--text", "--", oldArgument, newArgument],
+                    // A relative diff.orderFile names a file the temporary folder lacks, which ends the
+                    // command; -O/dev/null overrides it, and the patch has one file to order anyway.
+                    + ["--no-index", "--no-prefix", "--text", "-O/dev/null", "--", oldArgument, newArgument],
                 in: folder,
                 context: "unified diff for \(path)",
                 maximumOutputBytes: 2 * limits.maximumBlobBytes + Self.unifiedDiffOverheadBytes,
@@ -445,10 +455,24 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             context: "working tree file list",
             maximumOutputBytes: Self.maximumNameStatusOutputBytes
         )
+        // A tracked file deleted from the working tree, even without staging the deletion, is still listed. It has
+        // no text for coverage to describe, and counting it would make a coverage path look ambiguous.
+        let deletedListing = try await runGit(
+            ["ls-files", "-z", "--deleted"],
+            in: top,
+            context: "deleted working tree file list",
+            maximumOutputBytes: Self.maximumNameStatusOutputBytes
+        )
+        let deleted = try Set(Self.paths(in: deletedListing, context: "deleted working tree file list"))
         let coverageNames = Set(coverage.files.map { Self.fileName(of: $0.path) })
         let candidates = try Self.paths(in: listing, context: "working tree file list")
-            .filter { SourceLanguage(path: $0) != nil && coverageNames.contains(Self.fileName(of: $0)) }
+            .filter {
+                SourceLanguage(path: $0) != nil && coverageNames.contains(Self.fileName(of: $0)) && !deleted.contains($0)
+            }
             .sorted()
+        if !deleted.isEmpty {
+            Self.logger.info("Coverage ignores \(deleted.count) tracked files deleted from the working tree")
+        }
         try Task.checkCancellation()
         var files: [String: FileCoverage] = [:]
         var matchedCoveragePaths = Set<String>()
@@ -473,6 +497,22 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             for (path, matched) in records {
                 files[path] = FileCoverage(path: path, lines: matched.flatMap(\.lines), branches: matched.flatMap(\.branches))
             }
+            // A profile written in GOPATH mode names a file by its import path below GOPATH/src, which no go.mod
+            // gives. Its records that no module path explains resolve by a unique suffix among the Go files outside
+            // any module, by FlowDelta's rules, so two files that match equally get neither.
+            let unexplained = coverage.files.filter { pathsByCoveragePath[$0.path] == nil }
+            let moduleless = candidates.filter { SourceLanguage(path: $0) == .go && importPaths[$0] == nil }
+            if !unexplained.isEmpty, !moduleless.isEmpty {
+                try Task.checkCancellation()
+                let resolution = CoveragePathResolver().resolve(moduleless, in: CoverageData(files: unexplained))
+                for match in resolution.matches {
+                    files[match.path] = resolution.coverage(for: match.path)
+                    matchedCoveragePaths.formUnion(match.coveragePaths)
+                }
+                Self.logger.info(
+                    "Matched \(resolution.matches.count) Go files outside a module by suffix; \(resolution.diagnostics.count) did not match"
+                )
+            }
         } else {
             let resolution = CoveragePathResolver(root: top.path).resolve(candidates, in: coverage)
             for match in resolution.matches {
@@ -481,47 +521,90 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             }
         }
         var states: [String: HistoryFlowCoverageBinding.FileState] = [:]
-        for path in files.keys.sorted() {
+        var verifiedPaths = Set<String>()
+        for (path, file) in files.sorted(by: { $0.key < $1.key }) {
             try Task.checkCancellation()
-            states[path] = try await coverageState(of: path, in: top, writtenAt: writtenAt, limits: limits)
+            let state = try await coverageState(of: path, coverage: file, in: top, writtenAt: writtenAt, limits: limits)
+            states[path] = state.state
+            if state.isVerified {
+                verifiedPaths.insert(path)
+            }
         }
         let unmatched = Set(coverage.files.map(\.path)).subtracting(matchedCoveragePaths).count
         Self.logger.notice(
-            "Bound coverage to \(states.count) working tree files; \(unmatched) coverage files match none"
+            "Bound coverage to \(states.count) working tree files, \(verifiedPaths.count) verified by line checksums; \(unmatched) coverage files match none"
         )
         return HistoryFlowBoundCoverage(
             files: files,
-            binding: HistoryFlowCoverageBinding(states: states, unmatchedCoveragePathCount: unmatched)
+            binding: HistoryFlowCoverageBinding(
+                states: states, unmatchedCoveragePathCount: unmatched, verifiedPaths: verifiedPaths
+            )
         )
     }
 
-    /// What coverage written at `writtenAt` can say about the working tree file at `path`.
+    /// What `coverage`, written at `writtenAt`, can say about the working tree file at `path`, and whether it is
+    /// verified: recorded for exactly this text.
+    ///
+    /// Coverage that records a checksum of every line it describes, as `lcov --checksum` writes, is verified
+    /// when every checksum agrees with the text, and describes another text otherwise, whenever either was
+    /// written. Other coverage does not record the source its tests ran, so a file not modified after it was
+    /// written is taken as that source, unverified. The file's modification times come from the descriptor its
+    /// bytes were read through, before and after the read, so a file replaced or removed at its path meanwhile
+    /// cannot vouch for text it did not supply. Text whose times cannot be had, or coverage whose write time
+    /// cannot, is not taken as what the tests ran.
     private func coverageState(
         of path: String,
+        coverage: FileCoverage,
         in top: URL,
         writtenAt: Date?,
         limits: AnalysisLimits
-    ) async throws -> HistoryFlowCoverageBinding.FileState {
-        let url = top.appendingPathComponent(path, isDirectory: false)
+    ) async throws -> (state: HistoryFlowCoverageBinding.FileState, isVerified: Bool) {
         do {
-            let snapshot = try await snapshot(path: path, side: .workingTree, goPackageImportPath: nil, in: top, limits: limits)
-            // Checked after the read, so an edit that lands while the file is read is not fingerprinted as covered.
-            if let writtenAt,
-               let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
-               modified > writtenAt
-            {
-                Self.logger.info("\(path, privacy: .private) changed after its coverage was written")
-                return .modifiedAfterCoverage
+            let (snapshot, times) = try await readSnapshot(
+                path: path, side: .workingTree, goPackageImportPath: nil, in: top, limits: limits
+            )
+            #if DEBUG
+                Self.afterCoverageReadForTesting.withLock { $0 }?(top.appendingPathComponent(path, isDirectory: false))
+            #endif
+            let fingerprint = Self.fingerprint(of: snapshot.text)
+            if coverage.lines.contains(where: { $0.checksum != nil }) {
+                if let line = coverage.firstLineDifferingFromChecksums(in: snapshot.text) {
+                    Self.logger.info("\(path, privacy: .private) differs from its coverage's checksum of line \(line + 1)")
+                    return (.differsFromCoverage(line: line), false)
+                }
+                if coverage.lines.allSatisfy({ $0.checksum != nil }) {
+                    Self.logger.debug("\(path, privacy: .private) agrees with every line checksum of its coverage")
+                    return (.loaded(fingerprint: fingerprint), true)
+                }
             }
-            return .loaded(fingerprint: Self.fingerprint(of: snapshot.text))
+            guard let writtenAt else {
+                Self.logger.info("\(path, privacy: .private) cannot be checked against coverage whose write time is unknown")
+                return (.unverifiable, false)
+            }
+            guard let times else {
+                Self.logger.info("\(path, privacy: .private) has no modification time to check against its coverage")
+                return (.unverifiable, false)
+            }
+            if max(times.beforeRead, times.afterRead) > writtenAt {
+                Self.logger.info("\(path, privacy: .private) changed after its coverage was written")
+                return (.modifiedAfterCoverage, false)
+            }
+            return (.loaded(fingerprint: fingerprint), false)
         } catch let error where !(error is CancellationError) {
             Self.logger.notice("Could not read \(path, privacy: .private) for coverage: \(String(describing: error), privacy: .private)")
-            return .unreadable((error as? LocalizedError)?.errorDescription ?? String(describing: error))
+            return (.unreadable((error as? LocalizedError)?.errorDescription ?? String(describing: error)), false)
         }
     }
 
+    #if DEBUG
+        /// Called with a working tree file's URL after coverage read it and before its state is decided. Tests
+        /// replace or remove the file there, as an editor's save might.
+        static let afterCoverageReadForTesting = Mutex<(@Sendable (URL) -> Void)?>(nil)
+    #endif
+
+    /// The last component of `path`, which a coverage tool on Windows separates with backslashes.
     private static func fileName(of path: String) -> Substring {
-        path.split(separator: "/", omittingEmptySubsequences: false).last ?? Substring(path)
+        path.split(omittingEmptySubsequences: false) { $0 == "/" || $0 == "\\" }.last ?? Substring(path)
     }
 
     /// The import path of each Go file's package on `side`, read from the
@@ -559,7 +642,7 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
                 importPaths[path] = HistoryFlowGoModules.importPath(of: path, manifest: manifest, module: module)
             }
         }
-        Self.logger.debug(
+        Self.logger.info(
             "Found Go import paths for \(importPaths.count) of \(goPaths.count) Go files on \(side.identity.value, privacy: .public)"
         )
         return importPaths
@@ -597,7 +680,7 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
                 try present.formUnion(Self.paths(in: listing, context: "Go module list"))
             }
         }
-        Self.logger.debug(
+        Self.logger.info(
             "Listed \(present.count) go.mod files on \(side.identity.value, privacy: .public) in \(batches.count) batches"
         )
         return present
@@ -654,25 +737,41 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         in repositoryURL: URL,
         limits: AnalysisLimits
     ) async throws -> SourceSnapshot {
+        try await readSnapshot(
+            path: path, side: side, goPackageImportPath: goPackageImportPath, in: repositoryURL, limits: limits
+        ).snapshot
+    }
+
+    /// `snapshot(path:side:goPackageImportPath:in:limits:)`, with the modification times the descriptor that read
+    /// a regular working tree file reported. An object or a symbolic link has none.
+    private func readSnapshot(
+        path: String,
+        side: Side,
+        goPackageImportPath: String?,
+        in repositoryURL: URL,
+        limits: AnalysisLimits
+    ) async throws -> (snapshot: SourceSnapshot, times: WorkingTreeFileTimes?) {
         // HistoryFlowChangeSet only keeps analyzable sides; failing softly here
         // keeps a future filter change from becoming a trap.
         guard let language = SourceLanguage(path: path) else {
             throw HistoryFlowRevisionProviderError.unsupportedSourcePath(path)
         }
         let data: Data
+        var times: WorkingTreeFileTimes?
         if let object = side.objectName(for: path) {
             data = try await blob(object, path: path, in: repositoryURL, limits: limits)
         } else {
-            data = try Self.workingTreeData(path: path, in: repositoryURL, limit: limits.maximumBlobBytes)
+            (data, times) = try Self.workingTreeRead(path: path, in: repositoryURL, limit: limits.maximumBlobBytes)
         }
         let source = try lfsSource(data, path: path, in: repositoryURL, limits: limits)
         guard let text = String(data: source, encoding: .utf8) else {
             throw GitRevisionProviderError.invalidUTF8(context: path)
         }
-        return SourceSnapshot(
+        let snapshot = SourceSnapshot(
             path: path, revision: side.identity, language: language, text: text,
             goPackageImportPath: goPackageImportPath
         )
+        return (snapshot, times)
     }
 
     private func blob(_ object: String, path: String, in repositoryURL: URL, limits: AnalysisLimits) async throws -> Data {
@@ -719,14 +818,25 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
     /// conversion, and a symbolic link as its target path, which is what Git stores for it. The file opened is
     /// checked to be a regular file within the limit, and at most one byte past the limit is read, in case it grew.
     private static func workingTreeData(path: String, in repositoryURL: URL, limit: Int) throws -> Data {
+        try workingTreeRead(path: path, in: repositoryURL, limit: limit).data
+    }
+
+    /// The bytes of the working tree file at `path`, with the modification times of a regular file as the
+    /// descriptor that read it reported them. A symbolic link's text has none.
+    private static func workingTreeRead(
+        path: String,
+        in repositoryURL: URL,
+        limit: Int
+    ) throws -> (data: Data, times: WorkingTreeFileTimes?) {
         let url = repositoryURL.appendingPathComponent(path, isDirectory: false)
         let data: Data
+        var times: WorkingTreeFileTimes?
         do {
             let values = try url.resourceValues(forKeys: [.isSymbolicLinkKey])
             if values.isSymbolicLink == true {
                 data = try Data(FileManager.default.destinationOfSymbolicLink(atPath: url.path).utf8)
             } else {
-                data = try regularFileData(at: url, path: path, limit: limit)
+                (data, times) = try regularFileRead(at: url, path: path, limit: limit)
             }
         } catch let error as GitRevisionProviderError {
             throw error
@@ -734,13 +844,14 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             throw GitRevisionProviderError.workingTreeFileUnreadable(path: path, reason: error.localizedDescription)
         }
         try checkSize(data.count, path: path, limit: limit)
-        return data
+        return (data, times)
     }
 
-    /// The bytes of the regular file at `url`, up to one past `limit`. It is opened without following a link or
-    /// waiting for a writer, so a path replaced since Git listed it fails rather than blocks, and the file opened
-    /// is the one checked.
-    private static func regularFileData(at url: URL, path: String, limit: Int) throws -> Data {
+    /// The bytes of the regular file at `url`, up to one past `limit`, and its modification time before and after
+    /// they were read. It is opened without following a link or waiting for a writer, so a path replaced since
+    /// Git listed it fails rather than blocks, and the file opened is the one checked. The times come from the
+    /// same descriptor, so they describe the bytes even if the path is replaced or removed meanwhile.
+    private static func regularFileRead(at url: URL, path: String, limit: Int) throws -> (data: Data, times: WorkingTreeFileTimes) {
         let descriptor = open(url.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
         guard descriptor >= 0 else {
             throw GitRevisionProviderError.workingTreeFileUnreadable(path: path, reason: String(cString: strerror(errno)))
@@ -754,7 +865,17 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             throw GitRevisionProviderError.workingTreeFileUnreadable(path: path, reason: "Expected a regular file or symbolic link.")
         }
         try checkSize(Int(status.st_size), path: path, limit: limit)
-        return try handle.read(upToCount: limit + 1) ?? Data()
+        let data = try handle.read(upToCount: limit + 1) ?? Data()
+        var after = stat()
+        // The handle owns the descriptor, so it must outlive this last use.
+        guard withExtendedLifetime(handle, { fstat(descriptor, &after) }) == 0 else {
+            throw GitRevisionProviderError.workingTreeFileUnreadable(path: path, reason: String(cString: strerror(errno)))
+        }
+        return (data, WorkingTreeFileTimes(beforeRead: date(of: status.st_mtimespec), afterRead: date(of: after.st_mtimespec)))
+    }
+
+    private static func date(of time: timespec) -> Date {
+        Date(timeIntervalSince1970: TimeInterval(time.tv_sec) + TimeInterval(time.tv_nsec) / 1_000_000_000)
     }
 
     private static func checkSize(_ size: Int, path: String, limit: Int) throws {

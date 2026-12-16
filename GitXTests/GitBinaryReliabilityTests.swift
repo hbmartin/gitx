@@ -1274,7 +1274,7 @@ final class GitBinaryReliabilityTests: XCTestCase {
             let third = RepositoryGitCompatibility.switchProbe(gitPath: git.path, gitDirectory: gitDirectory, timeout: 0.3)
 
             XCTAssertEqual(first, .timedOut, "The stat took the whole budget")
-            XCTAssertEqual(second, .timedOut, "A directory whose stat is outstanding is not probed")
+            XCTAssertEqual(second, .timedOut, "A directory whose stat stays outstanding is not probed")
             XCTAssertEqual(third, .timedOut)
             XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path), "No Git was launched in the directory")
             XCTAssertLessThan(started.duration(to: .now), .seconds(3))
@@ -1287,6 +1287,61 @@ final class GitBinaryReliabilityTests: XCTestCase {
             }, evaluatedWith: nil)
             wait(for: [returned], timeout: 5)
             XCTAssertGreaterThanOrEqual(stats.withLock { $0 }, 2, "Once it returns, a check stats again, and ENOENT means no repository")
+        #else
+            throw XCTSkip("The stat seam exists only in Debug.")
+        #endif
+    }
+
+    /// A newer check of a directory whose stat an earlier check started waits for that stat within its own
+    /// budget, so it sees the directory answer instead of timing out at once and keeping the older Git.
+    func testANewerCheckSharesAnOutstandingStatWithinItsOwnBudget() throws {
+        #if DEBUG
+            let gitDirectory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: gitDirectory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: gitDirectory) }
+            let statStarted = DispatchSemaphore(value: 0)
+            let release = DispatchSemaphore(value: 0)
+            let stats = Mutex(0)
+            RepositoryGitCompatibility.statForTesting.withLock {
+                $0 = { _ in
+                    stats.withLock { $0 += 1 }
+                    statStarted.signal()
+                    _ = release.wait(timeout: .now() + 10)
+                    return 0
+                }
+            }
+            defer {
+                RepositoryGitCompatibility.statForTesting.withLock { $0 = nil }
+                release.signal()
+            }
+            let git = gitDirectory.appendingPathComponent("compatible-git")
+            try "#!/bin/sh\nexit 0\n".write(to: git, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: git.path)
+            let older = Mutex<RepositoryGitCompatibility.SwitchProbeOutcome?>(nil)
+            let olderFinished = expectation(description: "the older check finished")
+            DispatchQueue.global().async {
+                let outcome = RepositoryGitCompatibility.switchProbe(gitPath: git.path, gitDirectory: gitDirectory, timeout: 8)
+                older.withLock { $0 = outcome }
+                olderFinished.fulfill()
+            }
+            XCTAssertEqual(statStarted.wait(timeout: .now() + 5), .success, "The older check started a stat")
+            // The filesystem answers once the newer check waits for the older check's stat.
+            let joined = Mutex(0)
+            RepositoryGitCompatibility.joinedOutstandingStatForTesting.withLock {
+                $0 = {
+                    joined.withLock { $0 += 1 }
+                    release.signal()
+                }
+            }
+            defer { RepositoryGitCompatibility.joinedOutstandingStatForTesting.withLock { $0 = nil } }
+
+            let newer = RepositoryGitCompatibility.switchProbe(gitPath: git.path, gitDirectory: gitDirectory, timeout: 8)
+
+            XCTAssertEqual(joined.withLock { $0 }, 1, "The newer check waited for the older check's stat")
+            XCTAssertEqual(newer, .compatible, "The newer check sees the stat return within its own budget")
+            wait(for: [olderFinished], timeout: 10)
+            XCTAssertEqual(older.withLock { $0 }, .compatible)
+            XCTAssertEqual(stats.withLock { $0 }, 1, "Both checks shared one stat")
         #else
             throw XCTSkip("The stat seam exists only in Debug.")
         #endif

@@ -15,7 +15,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/hbmartin/FlowDelta.git",
       "state" : {
-        "revision" : "620231951cae9b55324efb986ca82e8590019482"
+        "revision" : "b51b384f7bad8e7934d66acecef4100ddbfec403"
       }
     },
     {

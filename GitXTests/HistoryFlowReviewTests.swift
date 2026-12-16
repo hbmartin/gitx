@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import FlowDeltaAnalysis
 import FlowDeltaCore
 import FlowDeltaUI
@@ -480,6 +481,12 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(go.bound.files["tools/lint/lint.go"]?.lines.first?.hits, 0)
         XCTAssertEqual(go.bound.binding.states["cart.go"], .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: cart)))
         XCTAssertEqual(go.bound.binding.unmatchedCoveragePathCount, 2, "gone.go is in no working tree, and dup's a.go is ambiguous")
+        // Once one of the two is deleted, even with the deletion unstaged, the coverage path names only the other.
+        try GitXTestGitFixture.run(["add", "dup"], in: checkout)
+        try FileManager.default.removeItem(at: checkout.appendingPathComponent("dup/copy/pkg/a.go"))
+        let afterDeletion = try await FlowDeltaAdapterView.readCoverage(at: profile, workingDirectory: checkout, gitExecutableURL: git)
+        XCTAssertEqual(afterDeletion.bound.files.keys.sorted(), ["cart.go", "dup/pkg/a.go", "tools/lint/lint.go"])
+        XCTAssertEqual(afterDeletion.bound.binding.unmatchedCoveragePathCount, 1, "Only gone.go is in no working tree")
         XCTAssertEqual(lcov.bound.files.keys.sorted(), ["a.swift", "b.swift"])
         XCTAssertEqual(lcov.bound.binding.states["a.swift"], .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: "let a = 1\n")))
         XCTAssertEqual(lcov.bound.binding.states["b.swift"], .modifiedAfterCoverage)
@@ -513,8 +520,294 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    /// Coverage judges the file it read, not whatever its path names afterwards: a file already newer than its
+    /// coverage stays so when an editor's save replaces it with an older one, or removes it, while GitX reads it.
+    /// A symbolic link has no time of its own to judge, so its coverage is unknown.
+    func testCoverageJudgesTheFileItReadNotWhatItsPathNamesLater() async throws {
+        #if DEBUG
+            let directory = try XCTUnwrap(temporaryDirectory)
+            let checkout = try makeCheckout(in: directory, files: ["a.swift": "let a = 1\n", "b.swift": "let b = 1\n"])
+            try FileManager.default.createSymbolicLink(
+                atPath: checkout.appendingPathComponent("link.swift").path, withDestinationPath: "a.swift"
+            )
+            let tracefile = directory.appendingPathComponent("lcov.info")
+            try ["a.swift", "b.swift", "link.swift"]
+                .map { "SF:\(checkout.path)/\($0)\nDA:1,1\nend_of_record\n" }.joined()
+                .write(to: tracefile, atomically: true, encoding: .utf8)
+            let written = try XCTUnwrap(tracefile.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+            for name in ["a.swift", "b.swift"] {
+                try FileManager.default.setAttributes(
+                    [.modificationDate: written.addingTimeInterval(60)],
+                    ofItemAtPath: checkout.appendingPathComponent(name).path
+                )
+            }
+            HistoryFlowRevisionProvider.afterCoverageReadForTesting.withLock {
+                $0 = { url in
+                    switch url.lastPathComponent {
+                    case "a.swift":
+                        // An atomic save puts a file older than the coverage at the path.
+                        let replacement = url.deletingLastPathComponent().appendingPathComponent(".a.swift.saving")
+                        try? "let a = 1\n".write(to: replacement, atomically: false, encoding: .utf8)
+                        try? FileManager.default.setAttributes(
+                            [.modificationDate: written.addingTimeInterval(-3600)], ofItemAtPath: replacement.path
+                        )
+                        _ = rename(replacement.path, url.path)
+                    case "b.swift":
+                        try? FileManager.default.removeItem(at: url)
+                    default:
+                        break
+                    }
+                }
+            }
+            defer { HistoryFlowRevisionProvider.afterCoverageReadForTesting.withLock { $0 = nil } }
+
+            let lcov = try await FlowDeltaAdapterView.readCoverage(
+                at: tracefile, workingDirectory: checkout, gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git")
+            )
+
+            XCTAssertEqual(lcov.bound.files.keys.sorted(), ["a.swift", "b.swift", "link.swift"])
+            XCTAssertEqual(
+                lcov.bound.binding.states["a.swift"], .modifiedAfterCoverage,
+                "The replacement's older time does not vouch for the newer bytes read"
+            )
+            XCTAssertEqual(lcov.bound.binding.states["b.swift"], .modifiedAfterCoverage, "Removing the file read changes nothing")
+            XCTAssertEqual(lcov.bound.binding.states["link.swift"], .unverifiable)
+        #else
+            throw XCTSkip("The coverage read seam exists only in Debug.")
+        #endif
+    }
+
+    /// GitX binds coverage to exact repository paths, so FlowDelta gives no file coverage by suffix that GitX
+    /// withheld: src/foo.swift's text is not the one its coverage was loaded for, and vendor/src/foo.swift's
+    /// coverage, though its only change is a deleted function, stays its own. Coverage that records no source is
+    /// noted as unverified.
+    func testCoverageWithheldFromAFileIsNotGivenToItBySuffix() async throws {
+        let vendorNew = "func kept() -> Int {\n    1\n}\n"
+        let fooOld = "func total(_ a: Int) -> Int {\n    return a\n}\n"
+        let fooNew = "func total(_ a: Int) -> Int {\n    let b = a + 1\n    return b\n}\n"
+        let report = try FlowDeltaAnalyzer().analyze(RevisionComparison(
+            base: Self.base,
+            target: Self.target,
+            files: [
+                FileComparison(
+                    old: SourceSnapshot(
+                        path: "vendor/src/foo.swift", revision: Self.base, language: .swift,
+                        text: vendorNew + "\nfunc gone() -> Int {\n    2\n}\n"
+                    ),
+                    new: SourceSnapshot(path: "vendor/src/foo.swift", revision: Self.target, language: .swift, text: vendorNew)
+                ),
+                FileComparison(
+                    old: SourceSnapshot(path: "src/foo.swift", revision: Self.base, language: .swift, text: fooOld),
+                    new: SourceSnapshot(path: "src/foo.swift", revision: Self.target, language: .swift, text: fooNew)
+                ),
+            ]
+        ))
+        let records = (0 ..< 4).map { LineCoverage(line: $0, hits: 1) }
+        let loaded = HistoryFlowLoadedCoverage(
+            bound: HistoryFlowBoundCoverage(
+                files: [
+                    "vendor/src/foo.swift": FileCoverage(path: "vendor/src/foo.swift", lines: records),
+                    "src/foo.swift": FileCoverage(path: "src/foo.swift", lines: records),
+                ],
+                binding: HistoryFlowCoverageBinding(
+                    states: [
+                        "vendor/src/foo.swift": .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: vendorNew)),
+                        "src/foo.swift": .loaded(fingerprint: "the text its tests ran"),
+                    ],
+                    unmatchedCoveragePathCount: 0
+                )
+            ),
+            fileName: "coverage.info"
+        )
+
+        let overlays = await FlowDeltaAdapterView.overlays(for: report, noise: .showAll, coverage: loaded)
+
+        let coverage = try XCTUnwrap(overlays.coverage, "vendor/src/foo.swift's coverage is supplied")
+        XCTAssertEqual(coverage.files.map(\.path), [], "No changed file takes vendor's coverage by suffix")
+        let fooNodes = coverage.functions.filter { $0.path == "src/foo.swift" }.flatMap(\.nodes)
+        XCTAssertFalse(fooNodes.isEmpty)
+        XCTAssertEqual(Set(fooNodes.map(\.status)).subtracting([.notApplicable]), [.unknown])
+        XCTAssertTrue(
+            overlays.coverageNotes.contains("src/foo.swift: its text differs from the file the coverage was loaded for."),
+            "\(overlays.coverageNotes)"
+        )
+        XCTAssertEqual(
+            overlays.coverageNotes.last?.hasPrefix("Coverage from “coverage.info” is unverified for 1 changed file"),
+            true,
+            "\(overlays.coverageNotes)"
+        )
+    }
+
+    /// Coverage that records a checksum of every line says which text its tests ran: a file whose lines agree
+    /// is verified; one with another line has unknown coverage, though it was edited before the coverage was
+    /// written, and the first line that differs is named; and coverage without checksums is unverified.
+    func testLineChecksumsDecideWhatCoverageDescribes() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        let checkout = try makeCheckout(in: directory, files: [
+            "Agrees.swift": "let a = 1\nlet b = 2\n",
+            "Edited.swift": "let e = 10\nlet f = 2\n",
+            "Unstamped.swift": "let u = 1\n",
+        ])
+        func checksum(_ line: String) -> String {
+            Data(Insecure.MD5.hash(data: Data(line.utf8))).base64EncodedString().replacingOccurrences(of: "=", with: "")
+        }
+        // The tests ran Edited.swift with `let e = 1`; it was edited before the coverage was written.
+        let tracefile = directory.appendingPathComponent("lcov.info")
+        try """
+        SF:\(checkout.path)/Agrees.swift
+        DA:1,1,\(checksum("let a = 1"))
+        DA:2,0,\(checksum("let b = 2"))
+        end_of_record
+        SF:\(checkout.path)/Edited.swift
+        DA:1,1,\(checksum("let e = 1"))
+        DA:2,1,\(checksum("let f = 2"))
+        end_of_record
+        SF:\(checkout.path)/Unstamped.swift
+        DA:1,1
+        end_of_record
+
+        """.write(to: tracefile, atomically: true, encoding: .utf8)
+
+        let lcov = try await FlowDeltaAdapterView.readCoverage(
+            at: tracefile, workingDirectory: checkout, gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git")
+        )
+
+        XCTAssertEqual(lcov.bound.binding.states, [
+            "Agrees.swift": .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: "let a = 1\nlet b = 2\n")),
+            "Edited.swift": .differsFromCoverage(line: 0),
+            "Unstamped.swift": .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: "let u = 1\n")),
+        ])
+        XCTAssertEqual(lcov.bound.binding.verifiedPaths, ["Agrees.swift"])
+    }
+
+    /// Coverage whose write time is unknown cannot vouch for a file by its modification time, so a file it
+    /// records no checksums for is unverifiable; line checksums still verify the file they describe.
+    func testCoverageWithNoWriteTimeVerifiesFilesOnlyByChecksums() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        let checkout = try makeCheckout(in: directory, files: ["Stamped.swift": "let a = 1\n", "Plain.swift": "let b = 1\n"])
+        let checksum = Data(Insecure.MD5.hash(data: Data("let a = 1".utf8))).base64EncodedString()
+            .replacingOccurrences(of: "=", with: "")
+        let coverage = try CoverageFormat.parse(
+            detecting: """
+            SF:\(checkout.path)/Stamped.swift
+            DA:1,1,\(checksum)
+            end_of_record
+            SF:\(checkout.path)/Plain.swift
+            DA:1,1
+            end_of_record
+
+            """,
+            limits: CoverageParseLimits(maximumEntries: HistoryFlowCoveragePolicy.maximumEntries)
+        )
+
+        let bound = try await HistoryFlowRevisionProvider(gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git"))
+            .bindCoverage(coverage, isGoProfile: false, writtenAt: nil, in: checkout)
+
+        XCTAssertEqual(bound.binding.states, [
+            "Stamped.swift": .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: "let a = 1\n")),
+            "Plain.swift": .unverifiable,
+        ])
+        XCTAssertEqual(bound.binding.verifiedPaths, ["Stamped.swift"])
+    }
+
+    /// Paths that used to match still do: a Go profile written in GOPATH mode names files by import paths no
+    /// go.mod gives, which match a unique suffix, and an lcov tracefile written on Windows separates its paths
+    /// with backslashes. Two profile paths that match one file equally leave it unmatched.
+    func testGOPATHProfilesAndWindowsTracefilesBindBySuffix() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        let checkout = try makeCheckout(in: directory, files: [
+            "sub/app.go": "package sub\n\nfunc App() int { return 1 }\n",
+            "lone/main.go": "package lone\n\nfunc Main() int { return 1 }\n",
+            "src/win.swift": "let windows = 1\n",
+        ])
+        let git = URL(fileURLWithPath: "/usr/bin/git")
+        let profile = directory.appendingPathComponent("cover.out")
+        try """
+        mode: set
+        example.com/legacy/sub/app.go:3.18,3.30 1 1
+        example.com/a/lone/main.go:3.19,3.31 1 1
+        example.com/b/lone/main.go:3.19,3.31 1 0
+
+        """.write(to: profile, atomically: true, encoding: .utf8)
+        let tracefile = directory.appendingPathComponent("windows.info")
+        try "SF:C:\\ci\\checkout\\src\\win.swift\r\nDA:1,1\r\nend_of_record\r\n".write(
+            to: tracefile, atomically: true, encoding: .utf8
+        )
+
+        let go = try await FlowDeltaAdapterView.readCoverage(at: profile, workingDirectory: checkout, gitExecutableURL: git)
+        let lcov = try await FlowDeltaAdapterView.readCoverage(at: tracefile, workingDirectory: checkout, gitExecutableURL: git)
+
+        XCTAssertEqual(go.bound.files.keys.sorted(), ["sub/app.go"], "lone/main.go matches two profile paths equally")
+        XCTAssertEqual(go.bound.binding.unmatchedCoveragePathCount, 2)
+        XCTAssertEqual(lcov.bound.files.keys.sorted(), ["src/win.swift"])
+        XCTAssertEqual(lcov.bound.files["src/win.swift"]?.lines, [LineCoverage(line: 0, hits: 1)])
+    }
+
     /// Clear Coverage stops a load in progress: what it reads afterwards, or
     /// fails with, is dropped.
+    /// A file Git lists that cannot be opened, such as one without read permission, is unreadable: its coverage
+    /// stays unknown, and the reason is kept for the banner.
+    func testCoverageOfAFileThatCannotBeOpenedIsUnreadable() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        let checkout = try makeCheckout(in: directory, files: ["open.swift": "let a = 1\n", "locked.swift": "let b = 1\n"])
+        let locked = checkout.appendingPathComponent("locked.swift")
+        XCTAssertEqual(chmod(locked.path, 0), 0)
+        defer { chmod(locked.path, 0o644) }
+        let tracefile = directory.appendingPathComponent("lcov.info")
+        try ["open.swift", "locked.swift"]
+            .map { "SF:\(checkout.path)/\($0)\nDA:1,1\nend_of_record\n" }.joined()
+            .write(to: tracefile, atomically: true, encoding: .utf8)
+
+        let lcov = try await FlowDeltaAdapterView.readCoverage(
+            at: tracefile, workingDirectory: checkout, gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git")
+        )
+
+        XCTAssertEqual(lcov.bound.files.keys.sorted(), ["locked.swift", "open.swift"])
+        guard case let .unreadable(reason) = lcov.bound.binding.states["locked.swift"] else {
+            return XCTFail("locked.swift: \(String(describing: lcov.bound.binding.states["locked.swift"]))")
+        }
+        XCTAssertTrue(reason.contains("Permission denied"), reason)
+    }
+
+    /// Without a test's chooser, Load Coverage… shows the open panel as a sheet on the window, and hands back the
+    /// file only when the user chooses one.
+    func testTheCoverageChooserHandsBackAFileOnlyWhenOneIsChosen() throws {
+        let chooser = try XCTUnwrap(savedCoverageChooser)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 480, height: 320), styleMask: [.titled], backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let file = URL(fileURLWithPath: "/coverage/lcov.info")
+
+        let cases: [(response: NSApplication.ModalResponse, expected: URL?)] = [(.OK, file), (.cancel, nil)]
+        for (response, expected) in cases {
+            let panel = AnsweringOpenPanel()
+            panel.response = response
+            panel.answer = file
+            var chosen: [URL?] = []
+            chooser(panel, window) { chosen.append($0) }
+
+            XCTAssertIdentical(panel.sheetWindow, window, "\(response.rawValue)")
+            XCTAssertEqual(chosen, [expected], "\(response.rawValue)")
+        }
+    }
+
+    /// A Flow view restored from an archive sets itself up as one made in code does.
+    func testAFlowViewRestoredFromAnArchiveSetsItselfUp() throws {
+        let archiver = NSKeyedArchiver(requiringSecureCoding: false)
+        NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 480)).encode(with: archiver)
+        archiver.finishEncoding()
+        let unarchiver = try NSKeyedUnarchiver(forReadingFrom: archiver.encodedData)
+        unarchiver.requiresSecureCoding = false
+        defer { unarchiver.finishDecoding() }
+
+        let adapter = try XCTUnwrap(FlowDeltaAdapterView(coder: unarchiver))
+
+        XCTAssertTrue(adapter.reviewView.isDescendant(of: adapter))
+        XCTAssertEqual(adapter.reviewView.accessibilityIdentifier(), "History.Flow.Review")
+    }
+
     func testClearCoverageDropsALoadStillInProgress() throws {
         let adapter = try makeAdapter()
         try adapter.display(Self.report())
@@ -545,6 +838,46 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
                 "The cleared load was dropped: \(String(describing: adapter.loadedCoverage?.fileName))"
             )
         }
+    }
+
+    /// Clear Coverage stops the window's first load too, before any coverage has finished loading, and while
+    /// the comparison on screen is still loading; coverage loaded then can be cleared as well.
+    func testClearCoverageStopsAFirstLoadWithOrWithoutAReport() throws {
+        #if DEBUG
+            let savedReader = FlowDeltaAdapterView.readCoverageFile
+            defer { FlowDeltaAdapterView.readCoverageFile = savedReader }
+            let gate = CoverageReadGate()
+            FlowDeltaAdapterView.readCoverageFile = { url, _, _ in
+                guard url.lastPathComponent == "slow.info" else { return CoverageReadGate.coverage(named: url.lastPathComponent) }
+                return try await gate.read(url)
+            }
+            for showsReport in [true, false] {
+                let adapter = try makeAdapter()
+                if showsReport {
+                    try adapter.display(Self.report())
+                }
+                XCTAssertFalse(validate(.clearCoverage, in: adapter, checked: false), "Nothing to clear yet")
+
+                adapter.loadCoverageForTesting(at: URL(fileURLWithPath: "/coverage/slow.info"))
+                XCTAssertTrue(waitUntil { gate.isWaiting }, "The first load started")
+                XCTAssertTrue(validate(.clearCoverage, in: adapter, checked: false), "Clear stops the first load")
+                adapter.performHistoryFlowCommand(menuItem(for: .clearCoverage))
+                XCTAssertFalse(validate(.clearCoverage, in: adapter, checked: false), "Nothing is left to clear")
+                gate.finish(.success(()))
+                XCTAssertFalse(
+                    waitUntil(timeout: 0.5) { adapter.loadedCoverage != nil },
+                    "The cleared first load was dropped (report shown: \(showsReport))"
+                )
+
+                adapter.loadCoverageForTesting(at: URL(fileURLWithPath: "/coverage/first.info"))
+                XCTAssertTrue(waitUntil { adapter.loadedCoverage?.fileName == "first.info" })
+                XCTAssertTrue(validate(.clearCoverage, in: adapter, checked: false), "Loaded coverage can be cleared")
+                adapter.performHistoryFlowCommand(menuItem(for: .clearCoverage))
+                XCTAssertNil(adapter.loadedCoverage)
+            }
+        #else
+            throw XCTSkip("Loading coverage without the open panel is Debug-only.")
+        #endif
     }
 
     func testACoverageFileThatFailsToLoadIsPresentedOnTheWindow() throws {
@@ -875,5 +1208,21 @@ private final class CoverageReadGate: @unchecked Sendable {
             ),
             fileName: name
         )
+    }
+}
+
+/// An open panel that answers at once, as the user would, without showing itself.
+private final class AnsweringOpenPanel: NSOpenPanel {
+    var response = NSApplication.ModalResponse.cancel
+    var answer: URL?
+    private(set) var sheetWindow: NSWindow?
+
+    override var url: URL? {
+        answer
+    }
+
+    override func beginSheetModal(for window: NSWindow, completionHandler handler: @escaping (NSApplication.ModalResponse) -> Void) {
+        sheetWindow = window
+        handler(response)
     }
 }

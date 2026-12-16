@@ -103,6 +103,28 @@ A review of #200 found gaps in the source gutter, the uncommitted scopes, covera
   - A directory whose stat has not answered is not probed, since launching Git there would block too. The probe times out instead, and a timed-out probe refuses the switch.
   - A validation superseded before it gets a thread ends without checking. Validations are not capped at a number of threads, since a stuck check must not delay the newest choice. Each superseded check ends within one probe's budget.
 
+## Follow-ups after #202
+
+#202 merged before review comments on it arrived. A second review of #201 had also listed findings that #202 had not already fixed.
+
+- **FlowDelta.** [hbmartin/FlowDelta#92](https://github.com/hbmartin/FlowDelta/pull/92), which GitX pins, makes four changes.
+  - Suffix matching walks a tree of path components, so its work grows with the paths rather than with how many share a file name. Before, 6,000 files named `src/index.ts` took 23 s in Debug, with no way to cancel.
+  - `FlowCoverageOptions.matchesBySuffix` turns suffix matching off.
+  - Coverage text is read line by line.
+  - `FileCoverage.firstLineDifferingFromChecksums(in:)` checks lcov line checksums against a text.
+- **Coverage binding.**
+  - GitX binds each record to its exact repository path, and the review's coverage report matches those paths exactly. FlowDelta can therefore no longer give a file whose coverage GitX withheld another file's coverage by suffix.
+  - Checksums decide what a tracefile written with `lcov --checksum` describes. A file whose checksums all agree is verified. One with a differing line has unknown coverage, whenever either was written, and the banner names the first line that differs (`differsFromCoverage`). The whole file is unknown, not only that line: an edit can change which lines run, and can move the lines after it.
+  - Coverage that records no source applies to files not modified since it was written, and the banner says it is unverified. This covers every Go profile, and lcov written without checksums. If the coverage file's own write time cannot be read, such files are `unverifiable`.
+  - Modification times come from the descriptor that read the bytes, before and after the read. A path replaced or removed meanwhile cannot vouch for them, and a symbolic link's text is `unverifiable`.
+  - Files `ls-files --deleted` names are not candidates.
+  - Paths split on `\` as well as `/`, for Windows tracefiles.
+  - Go records that no module path explains resolve by a unique suffix among Go files outside any module, as GOPATH-mode profiles need.
+- **Changed files.** The list is read with `git diff --raw`. A side that is a submodule is left out, so a file that became a submodule is a deletion.
+- **Source gutter.** The patch passes `-O/dev/null`, so a relative `diff.orderFile` cannot end it.
+- **Clear Coverage** stops a first import, and clears coverage, while no report is on screen.
+- **Switching Git.** A check that finds a stat of its git directory outstanding waits for that stat's result, within its own budget. A newer choice of Git therefore sees the directory answer.
+
 ## Validation
 
 Before this note was written:

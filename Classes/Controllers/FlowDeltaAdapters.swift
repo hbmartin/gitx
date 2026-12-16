@@ -467,7 +467,7 @@ final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
     /// The Paths overlay of `report` at `noise`, and the loaded coverage of each changed file whose text is the
     /// one the coverage was loaded for, with notes on the others.
     @concurrent
-    private nonisolated static func overlays(
+    nonisolated static func overlays(
         for report: RevisionFlowDeltaReport,
         noise: FlowNoisePolicy,
         coverage: HistoryFlowLoadedCoverage?
@@ -486,16 +486,19 @@ final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
             }
         }
         // Coverage of a file whose text differs would mark the wrong lines, so FlowDelta gets none for it and
-        // shows its changes as unknown.
+        // shows its changes as unknown. GitX already bound each record to its repository path, so FlowDelta
+        // matches paths exactly: by suffix it could give such a file another file's coverage.
         let coverageReport = verified.isEmpty ? nil : FlowCoverageReport(
             report: report,
             coverage: CoverageData(files: verified),
-            options: FlowCoverageOptions(root: nil, noise: noise)
+            options: FlowCoverageOptions(root: nil, noise: noise, matchesBySuffix: false)
         )
+        let unverified = verified.count { !coverage.bound.binding.verifiedPaths.contains($0.path) }
         let notes = HistoryFlowCoverageBinding.notes(
             fileName: coverage.fileName,
             unknown: unknown,
-            unmatchedCoveragePathCount: coverage.bound.binding.unmatchedCoveragePathCount
+            unmatchedCoveragePathCount: coverage.bound.binding.unmatchedCoveragePathCount,
+            unverifiedFileCount: unverified
         )
         return (paths, coverageReport, notes)
     }

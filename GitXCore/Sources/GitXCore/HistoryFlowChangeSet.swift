@@ -1,7 +1,7 @@
 import Foundation
 
-/// One changed path pair from `git diff --name-status -z`, reduced to the
-/// sides a flow analysis can actually load.
+/// One changed path pair from `git diff --raw -z`, reduced to the sides a
+/// flow analysis can actually load.
 public struct HistoryFlowChangedFile: Equatable, Sendable {
     /// The pre-image path; `nil` for an addition or a rename from an unsupported file.
     public let oldPath: String?
@@ -21,24 +21,32 @@ public enum HistoryFlowChangeSetError: Error, Equatable, Sendable, CustomStringC
 
     public var description: String {
         switch self {
-        case .invalidUTF8: "Git returned non-UTF-8 name-status data."
-        case .malformedNameStatus: "Git returned malformed NUL-delimited name-status data."
+        case .invalidUTF8: "Git returned non-UTF-8 changed-file data."
+        case .malformedNameStatus: "Git returned malformed NUL-delimited changed-file data."
         }
     }
 }
 
-/// Parses `git diff --name-status -z --find-renames` output into the files a
-/// flow analysis should load.
+/// Parses `git diff --raw -z --find-renames` output into the files a flow
+/// analysis should load.
 public enum HistoryFlowChangeSet {
-    /// Returns the changed files whose remaining sides all satisfy `isAnalyzable`.
+    /// The mode Git gives a submodule: a commit of another repository, which
+    /// has no text here.
+    static let submoduleMode = "160000"
+
+    /// Returns the changed files whose remaining sides all satisfy
+    /// `isAnalyzable`, leaving out every side that is a submodule.
     ///
     /// A rename or copy that straddles the supported-language boundary is
     /// reduced to the side that can be loaded: `Foo.swift -> Foo.swift.bak`
     /// becomes a deletion of `Foo.swift`, and `Foo.txt -> Foo.swift` an addition
-    /// of `Foo.swift`. Records with no analyzable side are dropped, so nothing
-    /// that is returned can point at a path the caller cannot load.
+    /// of `Foo.swift`. In the same way a file that became a submodule is a
+    /// deletion, and a submodule that became a file an addition: the
+    /// submodule's commit is not among this repository's objects. Records with
+    /// no analyzable side are dropped, so nothing that is returned can point at
+    /// a path the caller cannot load.
     public static func changedFiles(
-        nameStatus data: Data,
+        raw data: Data,
         isAnalyzable: (String) -> Bool
     ) throws -> [HistoryFlowChangedFile] {
         let fields = try data.split(separator: 0, omittingEmptySubsequences: true).map { field in
@@ -51,14 +59,14 @@ public enum HistoryFlowChangeSet {
         var index = 0
         var files: [HistoryFlowChangedFile] = []
         while index < fields.count {
-            let status = fields[index]
+            // `:<old mode> <new mode> <old object> <new object> <status>`
+            let header = fields[index].split(separator: " ", omittingEmptySubsequences: false)
+            guard header.count == 5, header[0].first == ":", let status = header[4].first else {
+                throw HistoryFlowChangeSetError.malformedNameStatus
+            }
             index += 1
             let record: (oldPath: String?, newPath: String?)
-            // Empty fields are omitted above, so every status has a first
-            // character. Keeping that invariant explicit avoids an
-            // unreachable parser branch and makes malformed records about
-            // missing paths, where the actual ambiguity lies.
-            switch status.first! {
+            switch status {
             case "R", "C":
                 // Renames and copies carry a similarity score and two paths.
                 guard index + 1 < fields.count else { throw HistoryFlowChangeSetError.malformedNameStatus }
@@ -80,8 +88,8 @@ public enum HistoryFlowChangeSet {
                 index += 1
             }
 
-            let oldPath = record.oldPath.flatMap { isAnalyzable($0) ? $0 : nil }
-            let newPath = record.newPath.flatMap { isAnalyzable($0) ? $0 : nil }
+            let oldPath = header[0].dropFirst() == submoduleMode ? nil : record.oldPath.flatMap { isAnalyzable($0) ? $0 : nil }
+            let newPath = header[1] == submoduleMode ? nil : record.newPath.flatMap { isAnalyzable($0) ? $0 : nil }
             guard oldPath != nil || newPath != nil else { continue }
             files.append(HistoryFlowChangedFile(oldPath: oldPath, newPath: newPath))
         }
