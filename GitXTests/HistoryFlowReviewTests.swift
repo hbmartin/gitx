@@ -986,24 +986,53 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(bound.binding.unmatchedCoveragePathCount, 3)
     }
 
-    /// A go.mod whose presence cannot be checked, here a symbolic link to itself, may own the files below it, so a
-    /// go.mod farther up does not name their package, and another module's coverage for them is not theirs. A
-    /// go.mod nearer than such a one still owns its files.
+    /// A go.mod that is a symbolic link to itself is no go.mod, as for the Go command, which moves on to the folder
+    /// above whenever it cannot stat a go.mod: the go.mod above names the package of the files below it.
+    func testAGoModLinkThatLoopsIsNoGoMod() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        let app = "package app\n\nfunc App() int { return 1 }\n"
+        let checkout = try makeCheckout(in: directory, files: [
+            "outer/go.mod": "module example.com/outer\n",
+            "outer/inner/app.go": app,
+        ])
+        let link = checkout.appendingPathComponent("outer/inner/go.mod")
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "go.mod")
+        var status = stat()
+        XCTAssertEqual(stat(link.path, &status), -1)
+        XCTAssertEqual(errno, ELOOP, "outer/inner/go.mod loops")
+        let coverage = try CoverageFormat.parse(
+            detecting: "mode: set\nexample.com/outer/inner/app.go:3.18,3.30 1 1\n",
+            limits: CoverageParseLimits(maximumEntries: HistoryFlowCoveragePolicy.maximumEntries)
+        )
+
+        let bound = try await HistoryFlowRevisionProvider(gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git"))
+            .bindCoverage(coverage, isGoProfile: true, writtenAt: Date().addingTimeInterval(60), in: checkout)
+
+        XCTAssertEqual(bound.files.keys.sorted(), ["outer/inner/app.go"])
+        XCTAssertEqual(bound.binding.states["outer/inner/app.go"], .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: app)))
+        XCTAssertEqual(bound.binding.unmatchedCoveragePathCount, 0)
+    }
+
+    /// A go.mod whose presence cannot be checked, here a symbolic link into a folder that cannot be searched, may own
+    /// the files below it: the tools that wrote the coverage may have been let in where GitX is not. So a go.mod
+    /// farther up does not name their package, and another module's coverage for them is not theirs. A go.mod nearer
+    /// than such a one still owns its files.
     func testAGoModThatCannotBeCheckedHidesTheModulesAboveIt() async throws {
         let directory = try XCTUnwrap(temporaryDirectory)
         let app = "package app\n\nfunc App() int { return 1 }\n"
         let checkout = try makeCheckout(in: directory, files: [
             "outer/go.mod": "module example.com/outer\n",
             "outer/inner/app.go": app,
-            "loop/known/go.mod": "module example.com/known\n",
-            "loop/known/app.go": app,
+            "denied/known/go.mod": "module example.com/known\n",
+            "denied/known/app.go": app,
         ])
-        for folder in ["outer/inner", "loop"] {
+        let locked = try makeUnsearchableGoMod(in: directory)
+        for folder in ["outer/inner", "denied"] {
             let link = checkout.appendingPathComponent(folder).appendingPathComponent("go.mod")
-            try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "go.mod")
+            try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: locked.path)
             var status = stat()
             XCTAssertEqual(stat(link.path, &status), -1)
-            XCTAssertEqual(errno, ELOOP, "\(folder)/go.mod cannot be checked")
+            XCTAssertEqual(errno, EACCES, "\(folder)/go.mod cannot be checked")
         }
         let coverage = try CoverageFormat.parse(
             detecting: """
@@ -1018,9 +1047,21 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         let bound = try await HistoryFlowRevisionProvider(gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git"))
             .bindCoverage(coverage, isGoProfile: true, writtenAt: Date().addingTimeInterval(60), in: checkout)
 
-        XCTAssertEqual(bound.files.keys.sorted(), ["loop/known/app.go"], "outer/inner/go.mod may own outer/inner/app.go")
-        XCTAssertEqual(bound.binding.states["loop/known/app.go"], .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: app)))
+        XCTAssertEqual(bound.files.keys.sorted(), ["denied/known/app.go"], "outer/inner/go.mod may own outer/inner/app.go")
+        XCTAssertEqual(bound.binding.states["denied/known/app.go"], .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: app)))
         XCTAssertEqual(bound.binding.unmatchedCoveragePathCount, 1)
+    }
+
+    /// A go.mod in a folder outside `directory`'s checkout that cannot be searched until the test ends, so a link
+    /// to it cannot be followed.
+    private func makeUnsearchableGoMod(in directory: URL) throws -> URL {
+        let folder = directory.appendingPathComponent("locked-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let goMod = folder.appendingPathComponent("go.mod")
+        try "module example.com/locked\n".write(to: goMod, atomically: false, encoding: .utf8)
+        XCTAssertEqual(chmod(folder.path, 0), 0)
+        addTeardownBlock { chmod(folder.path, 0o755) }
+        return goMod
     }
 
     /// A working tree go.mod that is not a regular file: one that links to another go.mod declares that file's

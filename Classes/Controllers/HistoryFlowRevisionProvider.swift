@@ -766,14 +766,15 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         return ManifestPresence(present: present)
     }
 
-    /// Whether a working tree go.mod is at `url`: true for a regular file, false when nothing or a folder is
-    /// there, as the Go command, which follows symbolic links, finds none, and nil for anything else, such as a
-    /// path whose status cannot be read.
+    /// Whether a working tree go.mod is at `url`: true for a regular file; false when nothing or a folder is
+    /// there, or a symbolic link that loops, as the Go command, which follows links and moves on to the folder above
+    /// whenever it cannot stat a go.mod, finds none there; and nil for anything else, such as a path GitX is not
+    /// allowed to check, which the tools that wrote a coverage file may have been.
     private static func workingTreeManifest(at url: URL) -> Bool? {
         var status = stat()
         guard stat(url.path, &status) == 0 else {
             let code = errno
-            return code == ENOENT || code == ENOTDIR ? false : nil
+            return code == ENOENT || code == ENOTDIR || code == ELOOP ? false : nil
         }
         switch status.st_mode & S_IFMT {
         case S_IFREG: return true

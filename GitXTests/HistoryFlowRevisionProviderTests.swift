@@ -736,6 +736,44 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(unstaged.comparison.files.first?.new?.goPackageImportPath, "example.com/disk/pkg")
     }
 
+    /// A working tree go.mod that is a symbolic link to itself is no go.mod, as
+    /// for the Go command, so the go.mod above names its folder's package. One
+    /// that links into a folder GitX cannot search may be one, so its folder's
+    /// package is unknown.
+    func testAWorkingTreeGoModLinkThatLoopsIsNoneButOneThatCannotBeFollowedHidesTheModule() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        let locked = GitXTestGitEnvironment.temporaryDirectory
+            .appendingPathComponent("gitx-locked-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true)
+        try "module example.com/locked\n".write(to: locked.appendingPathComponent("go.mod"), atomically: false, encoding: .utf8)
+        defer {
+            chmod(locked.path, 0o755)
+            try? FileManager.default.removeItem(at: locked)
+        }
+        try fixture.write("module example.com/outer\n", to: "go.mod")
+        try fixture.write("package loop\n", to: "loop/a.go")
+        try fixture.write("package denied\n", to: "denied/a.go")
+        try FileManager.default.createSymbolicLink(
+            atPath: fixture.url.appendingPathComponent("loop/go.mod").path, withDestinationPath: "go.mod"
+        )
+        try FileManager.default.createSymbolicLink(
+            atPath: fixture.url.appendingPathComponent("denied/go.mod").path,
+            withDestinationPath: locked.appendingPathComponent("go.mod").path
+        )
+        try fixture.commit("base")
+        XCTAssertEqual(chmod(locked.path, 0), 0)
+        try fixture.write("package loop\nfunc A() {}\n", to: "loop/a.go")
+        try fixture.write("package denied\nfunc A() {}\n", to: "denied/a.go")
+
+        let unstaged = try await uncommittedComparison(repositoryURL: fixture.url, base: "INDEX", target: "WORKTREE")
+        let files = Dictionary(uniqueKeysWithValues: unstaged.comparison.files.map { ($0.path, $0) })
+
+        XCTAssertEqual(files["loop/a.go"]?.new?.goPackageImportPath, "example.com/outer/loop")
+        XCTAssertEqual(files["denied/a.go"]?.new?.text, "package denied\nfunc A() {}\n")
+        XCTAssertNil(files["denied/a.go"]?.new?.goPackageImportPath, "denied/go.mod may declare another module")
+    }
+
     /// Go files carry their package's import path, from the nearest go.mod at
     /// each side's revision, so FlowDelta can resolve calls between packages.
     func testGoFilesCarryTheImportPathOfTheirPackageAtEachRevision() async throws {
