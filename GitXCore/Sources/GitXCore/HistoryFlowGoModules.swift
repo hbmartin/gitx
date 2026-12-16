@@ -43,6 +43,14 @@ public enum HistoryFlowGoModules {
         manifestsAbove(path).first(where: present.contains)
     }
 
+    /// Whether no folder above `path` holds a `go.mod`: none of its
+    /// candidates is among the `present` ones a revision has, or among the
+    /// `undetermined` ones whose presence could not be learned, which might
+    /// own the file.
+    public static func isOutsideEveryModule(_ path: String, present: Set<String>, undetermined: Set<String>) -> Bool {
+        manifestsAbove(path).allSatisfy { !present.contains($0) && !undetermined.contains($0) }
+    }
+
     /// The module path a `go.mod` declares, read as the Go command reads it:
     /// `//` comments end at the line's end, even right after a path; a
     /// `module ( … )` block holds the directive; a double-quoted path is

@@ -166,12 +166,12 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             )
         }
 
-        let baseGoPackages = try await goImportPaths(
+        let baseGoPackages = try await goPackages(
             for: changedFiles.compactMap(\.oldPath), side: baseSide, in: repositoryURL, limits: limits
-        )
-        let targetGoPackages = try await goImportPaths(
+        ).importPaths
+        let targetGoPackages = try await goPackages(
             for: changedFiles.compactMap(\.newPath), side: targetSide, in: repositoryURL, limits: limits
-        )
+        ).importPaths
         var files: [FileComparison] = []
         files.reserveCapacity(changedFiles.count)
         let patchFolder = FileManager.default.temporaryDirectory
@@ -477,10 +477,10 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         var files: [String: FileCoverage] = [:]
         var matchedCoveragePaths = Set<String>()
         if isGoProfile {
-            let importPaths = try await goImportPaths(for: candidates, side: .workingTree, in: top, limits: limits)
+            let packages = try await goPackages(for: candidates, side: .workingTree, in: top, limits: limits)
             // Two modules can declare one path, so a coverage path can name several files; it then matches none.
             var pathsByCoveragePath: [String: [String]] = [:]
-            for (path, importPath) in importPaths {
+            for (path, importPath) in packages.importPaths {
                 let coveragePath = HistoryFlowCoverageBinding.goCoveragePath(forRepositoryPath: path, packageImportPath: importPath)
                 pathsByCoveragePath[coveragePath, default: []].append(path)
             }
@@ -499,9 +499,10 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             }
             // A profile written in GOPATH mode names a file by its import path below GOPATH/src, which no go.mod
             // gives. Its records that no module path explains resolve by a unique suffix among the Go files outside
-            // any module, by FlowDelta's rules, so two files that match equally get neither.
+            // every module, by FlowDelta's rules, so two files that match equally get neither. A file under a go.mod
+            // whose module GitX could not name is in some module, so another module's path is not its coverage.
             let unexplained = coverage.files.filter { pathsByCoveragePath[$0.path] == nil }
-            let moduleless = candidates.filter { SourceLanguage(path: $0) == .go && importPaths[$0] == nil }
+            let moduleless = candidates.filter(packages.outsideModules.contains)
             if !unexplained.isEmpty, !moduleless.isEmpty {
                 try Task.checkCancellation()
                 let resolution = CoveragePathResolver().resolve(moduleless, in: CoverageData(files: unexplained))
@@ -597,55 +598,91 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         path.split(omittingEmptySubsequences: false) { $0 == "/" || $0 == "\\" }.last ?? Substring(path)
     }
 
+    /// What the go.mod files above some Go files on one side say about them.
+    private struct GoPackages {
+        /// The import path of each file's package, when its nearest go.mod declares a module GitX can read.
+        var importPaths: [String: String] = [:]
+        /// The files no folder above holds a go.mod for, as far as Git or the working tree can tell.
+        var outsideModules: Set<String> = []
+    }
+
+    /// Which go.mod candidates a side has, and which it may have: a working tree candidate whose status could not
+    /// be read.
+    private struct ManifestPresence {
+        var present: Set<String> = []
+        var undetermined: Set<String> = []
+    }
+
     /// The import path of each Go file's package on `side`, read from the
     /// nearest go.mod as FlowDelta's own provider does, so calls between
-    /// packages resolve. A file with no readable module gets none.
-    private func goImportPaths(
+    /// packages resolve, and the Go files outside every module. A file
+    /// whose nearest go.mod declares no module GitX can read, as when it is
+    /// invalid, unreadable or too large, gets no import path, and is not
+    /// outside every module either: its module is unknown. When the go.mod
+    /// files cannot be listed, no file is taken to be outside every module.
+    private func goPackages(
         for paths: [String],
         side: Side,
         in repositoryURL: URL,
         limits: AnalysisLimits
-    ) async throws -> [String: String] {
+    ) async throws -> GoPackages {
         let goPaths = paths.filter { SourceLanguage(path: $0) == .go }
-        guard !goPaths.isEmpty else { return [:] }
-        let present: Set<String>
+        guard !goPaths.isEmpty else { return GoPackages() }
+        let manifests: ManifestPresence
         do {
-            present = try await presentManifests(
+            manifests = try await presentManifests(
                 among: HistoryFlowGoModules.manifestCandidates(for: goPaths), side: side, in: repositoryURL
             )
         } catch let error where !(error is CancellationError) {
             // Package metadata only helps calls between packages resolve;
             // the source comparison stands without it.
             Self.logger.error(
-                "Could not list Go modules on \(side.identity.value, privacy: .public); comparing without import paths: \(String(describing: error), privacy: .private)"
+                "Could not list Go modules on \(side.identity.value, privacy: .public); comparing without import paths, and with no file outside every module: \(String(describing: error), privacy: .private)"
             )
-            return [:]
+            return GoPackages()
         }
         var modules: [String: String?] = [:]
-        var importPaths: [String: String] = [:]
+        var packages = GoPackages()
         for path in goPaths {
-            guard let manifest = HistoryFlowGoModules.nearestManifest(for: path, among: present) else { continue }
+            guard let manifest = HistoryFlowGoModules.nearestManifest(for: path, among: manifests.present) else {
+                if HistoryFlowGoModules.isOutsideEveryModule(
+                    path, present: manifests.present, undetermined: manifests.undetermined
+                ) {
+                    packages.outsideModules.insert(path)
+                }
+                continue
+            }
             if modules[manifest] == nil {
                 modules[manifest] = try await goModuleName(at: manifest, side: side, in: repositoryURL, limits: limits)
             }
             if let module = modules[manifest].flatMap(\.self) {
-                importPaths[path] = HistoryFlowGoModules.importPath(of: path, manifest: manifest, module: module)
+                packages.importPaths[path] = HistoryFlowGoModules.importPath(of: path, manifest: manifest, module: module)
             }
         }
+        let unknown = goPaths.count - packages.importPaths.count - packages.outsideModules.count
         Self.logger.info(
-            "Found Go import paths for \(importPaths.count) of \(goPaths.count) Go files on \(side.identity.value, privacy: .public)"
+            "Found Go import paths for \(packages.importPaths.count) of \(goPaths.count) Go files on \(side.identity.value, privacy: .public); \(packages.outsideModules.count) are outside every module, and \(unknown) are in a module GitX could not name"
         )
-        return importPaths
+        return packages
     }
 
-    /// Which of `candidates` are go.mod files on `side`.
-    private func presentManifests(among candidates: [String], side: Side, in repositoryURL: URL) async throws -> Set<String> {
+    /// Which of `candidates` are go.mod files on `side`, and which might be.
+    private func presentManifests(among candidates: [String], side: Side, in repositoryURL: URL) async throws -> ManifestPresence {
         if side == .workingTree {
-            return Set(candidates.filter { candidate in
-                let values = try? repositoryURL.appendingPathComponent(candidate, isDirectory: false)
-                    .resourceValues(forKeys: [.isRegularFileKey])
-                return values?.isRegularFile == true
-            })
+            var manifests = ManifestPresence()
+            for candidate in candidates {
+                switch Self.workingTreeManifest(at: repositoryURL.appendingPathComponent(candidate, isDirectory: false)) {
+                case .some(true): manifests.present.insert(candidate)
+                case .some(false): break
+                case .none: manifests.undetermined.insert(candidate)
+                }
+            }
+            if !manifests.undetermined.isEmpty {
+                Self.logger.notice(
+                    "Could not tell whether \(manifests.undetermined.count) folders of the working tree hold a go.mod"
+                )
+            }
+            return manifests
         }
         // Every changed file's folders can name hundreds of thousands of
         // bytes of candidates, past what one command line may hold.
@@ -673,7 +710,23 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         Self.logger.info(
             "Listed \(present.count) go.mod files on \(side.identity.value, privacy: .public) in \(batches.count) batches"
         )
-        return present
+        return ManifestPresence(present: present)
+    }
+
+    /// Whether a working tree go.mod is at `url`: true for a regular file, false when nothing or a folder is
+    /// there, as the Go command, which follows symbolic links, finds none, and nil for anything else, such as a
+    /// path whose status cannot be read.
+    private static func workingTreeManifest(at url: URL) -> Bool? {
+        var status = stat()
+        guard stat(url.path, &status) == 0 else {
+            let code = errno
+            return code == ENOENT || code == ENOTDIR ? false : nil
+        }
+        switch status.st_mode & S_IFMT {
+        case S_IFREG: return true
+        case S_IFDIR: return false
+        default: return nil
+        }
     }
 
     /// The path of an `ls-tree -z` entry, `<mode> <type> <object>\t<path>`,

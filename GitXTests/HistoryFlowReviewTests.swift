@@ -774,6 +774,46 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(lcov.bound.files["src/win.swift"]?.lines, [LineCoverage(line: 0, hits: 1)])
     }
 
+    /// Only a Go file no go.mod owns falls back to GOPATH suffix matching. A file under a go.mod that declares no
+    /// valid module, is larger than a blob may be, or cannot be read has a module GitX could not name, so a profile
+    /// path from another module that ends with the file's path is not its coverage.
+    func testOnlyGoFilesOutsideEveryModuleFallBackToGOPATHMatching() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        let app = "package sub\n\nfunc App() int { return 1 }\n"
+        let checkout = try makeCheckout(in: directory, files: [
+            "invalid/go.mod": "module\n",
+            "invalid/sub/app.go": app,
+            "oversized/go.mod": "module example.com/oversized\n// " + String(repeating: "x", count: 200) + "\n",
+            "oversized/sub/app.go": app,
+            "locked/go.mod": "module example.com/locked\n",
+            "locked/sub/app.go": app,
+            "lone/sub/app.go": app,
+        ])
+        let locked = checkout.appendingPathComponent("locked/go.mod")
+        XCTAssertEqual(chmod(locked.path, 0), 0)
+        defer { chmod(locked.path, 0o644) }
+        let coverage = try CoverageFormat.parse(
+            detecting: """
+            mode: set
+            example.com/other/invalid/sub/app.go:3.18,3.30 1 1
+            example.com/other/oversized/sub/app.go:3.18,3.30 1 1
+            example.com/other/locked/sub/app.go:3.18,3.30 1 1
+            example.com/legacy/lone/sub/app.go:3.18,3.30 1 1
+
+            """,
+            limits: CoverageParseLimits(maximumEntries: HistoryFlowCoveragePolicy.maximumEntries)
+        )
+
+        let bound = try await HistoryFlowRevisionProvider(gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git"))
+            .bindCoverage(
+                coverage, isGoProfile: true, writtenAt: Date().addingTimeInterval(60), in: checkout,
+                limits: AnalysisLimits(maximumBlobBytes: 128)
+            )
+
+        XCTAssertEqual(bound.files.keys.sorted(), ["lone/sub/app.go"], "Only the file no go.mod owns falls back")
+        XCTAssertEqual(bound.binding.unmatchedCoveragePathCount, 3)
+    }
+
     /// Clear Coverage stops a load in progress: what it reads afterwards, or
     /// fails with, is dropped.
     /// A file Git lists that cannot be opened, such as one without read permission, is unreadable: its coverage
