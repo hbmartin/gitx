@@ -1152,9 +1152,9 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
     }
 
     /// A Go file whose module GitX cannot name may own a profile path, which is then no other file's: the path the go.mod
-    /// above would give it, were a go.mod that cannot be checked not there, and a path that ends with more of its own
-    /// path than of any file outside every module. The profile paths no such file may own still fall back to GOPATH
-    /// matching.
+    /// above would give it, were a go.mod that cannot be checked not there, even when a file of another module has
+    /// that path; and a path that ends with more of its own path than of any file outside every module. The profile
+    /// paths no such file may own still fall back to GOPATH matching.
     func testCoverageAFileWhoseModuleIsUnknownMayOwnIsNoOtherFilesCoverage() async throws {
         let directory = try XCTUnwrap(temporaryDirectory)
         let source = "package app\n\nfunc App() int { return 1 }\n"
@@ -1162,6 +1162,8 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
             "outer/go.mod": "module example.com/outer\n",
             "outer/inner/app.go": source,
             "inner/app.go": source,
+            "copy/go.mod": "module example.com/outer/inner\n",
+            "copy/app.go": source,
             "other/go.mod": "module foo.org/bar\n",
             "other/inner/lib.go": source,
             "bar/inner/lib.go": source,
