@@ -9,9 +9,29 @@ import OSLog // swiftlint:disable:this unused_import -- Logger and privacy inter
 import Synchronization
 
 /// A regular file's modification time as the descriptor that read it reported it, when opened and after the read.
+/// A modification time as `stat` gives it, to the nanosecond. A `Date` holds about a tenth of a microsecond, so
+/// two times a `Date` cannot tell apart can still differ.
+private nonisolated struct FileTime: Comparable, Sendable {
+    let seconds: Int
+    let nanoseconds: Int
+
+    init(_ time: timespec) {
+        seconds = time.tv_sec
+        nanoseconds = time.tv_nsec
+    }
+
+    var date: Date {
+        Date(timeIntervalSince1970: TimeInterval(seconds) + TimeInterval(nanoseconds) / 1_000_000_000)
+    }
+
+    static func < (lhs: FileTime, rhs: FileTime) -> Bool {
+        (lhs.seconds, lhs.nanoseconds) < (rhs.seconds, rhs.nanoseconds)
+    }
+}
+
 private nonisolated struct WorkingTreeFileTimes: Equatable, Sendable {
-    let beforeRead: Date
-    let afterRead: Date
+    let beforeRead: FileTime
+    let afterRead: FileTime
 }
 
 nonisolated enum HistoryFlowRevisionProviderError: Error, Equatable, Sendable, CustomStringConvertible {
@@ -623,7 +643,7 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
                 Self.logger.info("\(path, privacy: .private) has no modification time to check against its coverage")
                 return .unverifiable
             }
-            if max(times.beforeRead, times.afterRead) > writtenAt {
+            if max(times.beforeRead, times.afterRead).date > writtenAt {
                 Self.logger.info("\(path, privacy: .private) changed after its coverage was written")
                 return .modifiedAfterCoverage
             }
@@ -1035,7 +1055,7 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         guard withExtendedLifetime(handle, { fstat(descriptor, &after) }) == 0 else {
             throw GitRevisionProviderError.workingTreeFileUnreadable(path: path, reason: String(cString: strerror(errno)))
         }
-        return (data, WorkingTreeFileTimes(beforeRead: date(of: status.st_mtimespec), afterRead: date(of: after.st_mtimespec)))
+        return (data, WorkingTreeFileTimes(beforeRead: FileTime(status.st_mtimespec), afterRead: FileTime(after.st_mtimespec)))
     }
 
     /// The bytes of the coverage file at `url`, at most `limit`, and when it was written: the modification time
@@ -1054,15 +1074,12 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         } catch {
             throw HistoryFlowCoverageLoadError(fileName: name, reason: error.localizedDescription)
         }
+        // The times compare as `stat` gave them: as `Date`s, two that differ by less than a `Date` holds are one.
         guard read.times.beforeRead == read.times.afterRead else {
             logger.notice("Coverage file \(url.path, privacy: .private) changed while it was read; its write time is unknown")
             return (read.data, nil)
         }
-        return (read.data, read.times.beforeRead)
-    }
-
-    private static func date(of time: timespec) -> Date {
-        Date(timeIntervalSince1970: TimeInterval(time.tv_sec) + TimeInterval(time.tv_nsec) / 1_000_000_000)
+        return (read.data, read.times.beforeRead.date)
     }
 
     private static func checkSize(_ size: Int, path: String, limit: Int) throws {

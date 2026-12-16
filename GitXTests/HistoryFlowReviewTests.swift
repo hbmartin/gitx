@@ -835,6 +835,43 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         #endif
     }
 
+    /// A coverage file whose modification time moves while it is read has no write time GitX trusts, even when it
+    /// moves by a nanosecond, which two `Date`s cannot tell apart.
+    func testACoverageFileWhoseTimeMovesByANanosecondWhileReadHasNoWriteTime() throws {
+        #if DEBUG
+            let directory = try XCTUnwrap(temporaryDirectory)
+            let tracefile = directory.appendingPathComponent("lcov.info")
+            try "SF:src/a.swift\nDA:1,1\nend_of_record\n".write(to: tracefile, atomically: true, encoding: .utf8)
+            XCTAssertEqual(Self.setModificationTime(of: tracefile.path, nanoseconds: 100), 0)
+            XCTAssertEqual(
+                Date(timeIntervalSince1970: 1_700_000_000 + 100e-9),
+                Date(timeIntervalSince1970: 1_700_000_000 + 101e-9),
+                "The times differ by less than a Date can hold"
+            )
+            HistoryFlowRevisionProvider.afterFileBytesReadForTesting.withLock {
+                $0 = { url in
+                    if url.lastPathComponent == "lcov.info" {
+                        _ = Self.setModificationTime(of: url.path, nanoseconds: 101)
+                    }
+                }
+            }
+            defer { HistoryFlowRevisionProvider.afterFileBytesReadForTesting.withLock { $0 = nil } }
+
+            let read = try HistoryFlowRevisionProvider.readCoverageFile(at: tracefile, limit: 1024)
+
+            var status = stat()
+            XCTAssertEqual(stat(tracefile.path, &status), 0)
+            XCTAssertEqual(status.st_mtimespec.tv_nsec, 101, "The time moved while the file was read")
+            XCTAssertNil(read.writtenAt)
+        #endif
+    }
+
+    /// Sets the modification time of the file at `path` to a fixed second and `nanoseconds` past it.
+    private nonisolated static func setModificationTime(of path: String, nanoseconds: Int) -> Int32 {
+        var times = [timespec(tv_sec: 0, tv_nsec: Int(UTIME_OMIT)), timespec(tv_sec: 1_700_000_000, tv_nsec: nanoseconds)]
+        return utimensat(AT_FDCWD, path, &times, 0)
+    }
+
     /// Line checksums that all agree still do not say which source the tests ran, so a changed file whose stamped
     /// coverage applies is noted as unverified in the review, as one without checksums is.
     func testAgreeingLineChecksumsStillLeaveCoverageUnverified() async throws {
