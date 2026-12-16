@@ -364,8 +364,10 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
     /// outside functions and of deleted lines. As FlowDelta's own `diffAgainstDisk` does, both texts are written
     /// below `folder` as `a/<old path>` and `b/<new path>` and compared there with `git diff --no-index`, which
     /// applies no clean filter, end-of-line conversion or attribute: a diff from the repository would describe the
-    /// filtered working tree, or Git LFS pointers, and mark the wrong lines of the text shown. Nil when git cannot
-    /// produce it within bounds: the gutter then marks only what the function deltas show.
+    /// filtered working tree, or Git LFS pointers, and mark the wrong lines of the text shown. The diff options are
+    /// FlowDelta's `GitUnifiedDiffCommand.options`, so no context lines appear, not even between hunks when Git
+    /// configures `diff.interHunkContext`; the git environment leaves out `GIT_DIFF_OPTS`, which would override
+    /// `-U0`. Nil when git cannot produce it within bounds: the gutter then marks only what the function deltas show.
     private func unifiedDiff(
         from old: SourceSnapshot?,
         to new: SourceSnapshot?,
@@ -382,8 +384,8 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
                 }
             }
             let data = try await runGit(
-                ["-c", "core.attributesFile=/dev/null", "diff", "--no-index", "--no-prefix", "-U0", "--no-color",
-                 "--no-ext-diff", "--no-textconv", "--text", "--", oldArgument, newArgument],
+                ["-c", "core.attributesFile=/dev/null", "diff"] + GitUnifiedDiffCommand.options
+                    + ["--no-index", "--no-prefix", "--text", "--", oldArgument, newArgument],
                 in: folder,
                 context: "unified diff for \(path)",
                 maximumOutputBytes: 2 * limits.maximumBlobBytes + Self.unifiedDiffOverheadBytes,
@@ -1116,6 +1118,9 @@ private final nonisolated class HistoryFlowGitProcessRun: Sendable {
         environment["LC_ALL"] = "C"
         environment["GIT_OPTIONAL_LOCKS"] = "0"
         environment["GIT_TERMINAL_PROMPT"] = "0"
+        // Git lets GIT_DIFF_OPTS override -U0, which would add context lines
+        // that the source gutter reads as changed.
+        environment["GIT_DIFF_OPTS"] = nil
         environment.merge(extraEnvironment) { _, extra in extra }
         let output = Pipe()
         let error = Pipe()

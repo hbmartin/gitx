@@ -257,6 +257,37 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(marks.contains(FlowSourceMark(kind: .modified, line: 5)), "The second hunk is kept: \(marks)")
     }
 
+    /// The gutter reads every line of a hunk as changed, so a file's patch has
+    /// no context lines whatever Git's settings: `diff.interHunkContext` would
+    /// join nearby hunks with the lines between them, and `GIT_DIFF_OPTS`
+    /// would override `-U0`.
+    func testTheGutterPatchHasNoContextWhateverGitsSettings() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("let a = 1\nlet b = 2\nlet c = 3\nlet d = 4\nlet e = 5\n", to: "Values.swift")
+        let base = try fixture.commit("base")
+        try fixture.write("let a = 10\nlet b = 2\nlet c = 30\nlet d = 4\nlet e = 5\n", to: "Values.swift")
+        let target = try fixture.commit("target")
+        let settings = [
+            ["GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "diff.interHunkContext", "GIT_CONFIG_VALUE_0": "10"],
+            ["GIT_DIFF_OPTS": "--unified=3"],
+        ]
+
+        for environment in settings {
+            let comparison = try await withEnvironment(environment) {
+                try await successfulComparison(repositoryURL: fixture.url, base: base, target: target)
+            }
+
+            let diff = try XCTUnwrap(comparison.files.first?.unifiedDiff, "\(environment)")
+            let lines = diff.split(separator: "\n")
+            let hunks = lines.filter { $0.hasPrefix("@@ ") }
+            XCTAssertEqual(hunks.count, 2, "\(environment): \(diff)")
+            XCTAssertTrue(hunks.first?.hasPrefix("@@ -1 +1 @@") == true, "\(environment): \(diff)")
+            XCTAssertTrue(hunks.last?.hasPrefix("@@ -3 +3 @@") == true, "\(environment): \(diff)")
+            XCTAssertFalse(lines.contains { $0.hasPrefix(" ") }, "\(environment): \(diff)")
+        }
+    }
+
     /// A file's diff only adds gutter marks: when Git cannot produce it, the
     /// file is still compared, and the gutter marks what the function deltas show.
     func testAFailedUnifiedDiffLeavesTheFileComparedWithoutOne() async throws {
@@ -1252,6 +1283,25 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
             }
             try await Task.sleep(for: .milliseconds(10))
         }
+    }
+
+    /// Runs `body` with `environment` set in this process, which the
+    /// provider's git inherits, and restores each variable afterwards.
+    private func withEnvironment<T>(_ environment: [String: String], _ body: () async throws -> T) async rethrows -> T {
+        let previous = environment.keys.map { key in (key, getenv(key).map { String(cString: $0) }) }
+        for (key, value) in environment {
+            setenv(key, value, 1)
+        }
+        defer {
+            for (key, value) in previous {
+                if let value {
+                    setenv(key, value, 1)
+                } else {
+                    unsetenv(key)
+                }
+            }
+        }
+        return try await body()
     }
 
     private func successfulComparison(
