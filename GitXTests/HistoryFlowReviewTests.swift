@@ -1017,6 +1017,41 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(bound.binding.unmatchedCoveragePathCount, 1)
     }
 
+    /// Coverage is matched against every file of the working tree, which in a large checkout lists more than the
+    /// changed-file limit allows: listing it does not fail.
+    func testAWorkingTreeListingPastTheChangedFileLimitStillBinds() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        let checkout = try makeCheckout(in: directory, files: ["src/a.swift": "let a = 1\n"])
+        // Git as the shim runs it lists 45,000 more files, about 10 MB, none of them source.
+        let git = directory.appendingPathComponent("git-with-many-files")
+        try """
+        #!/bin/sh
+        /usr/bin/git "$@" || exit
+        if [ "$3" = ls-files ]; then
+          /usr/bin/perl -e 'print "assets/" . ("x" x 200) . "/$_.dat\\0" for 1 .. 45000'
+        fi
+        """.write(to: git, atomically: false, encoding: .utf8)
+        XCTAssertEqual(chmod(git.path, 0o700), 0)
+        let coverage = try CoverageFormat.parse(
+            detecting: "SF:src/a.swift\nDA:1,1\nend_of_record\n",
+            limits: CoverageParseLimits(maximumEntries: HistoryFlowCoveragePolicy.maximumEntries)
+        )
+        let lister = Process()
+        lister.executableURL = git
+        lister.arguments = ["-C", checkout.path, "ls-files", "-z", "--cached", "--others", "--exclude-standard"]
+        let output = Pipe()
+        lister.standardOutput = output
+        try lister.run()
+        let listed = output.fileHandleForReading.readDataToEndOfFile()
+        lister.waitUntilExit()
+        XCTAssertGreaterThan(listed.count, HistoryFlowRevisionProvider.maximumNameStatusOutputBytes)
+
+        let bound = try await HistoryFlowRevisionProvider(gitExecutableURL: git)
+            .bindCoverage(coverage, isGoProfile: false, writtenAt: Date().addingTimeInterval(60), in: checkout)
+
+        XCTAssertEqual(bound.files.keys.sorted(), ["src/a.swift"])
+    }
+
     /// Git lists a tracked file outside a sparse checkout though it is not on disk, and `ls-files --deleted` does
     /// not name it. It has no text for coverage to describe, so it does not make a coverage path that ends both its
     /// path and a present file's look ambiguous.

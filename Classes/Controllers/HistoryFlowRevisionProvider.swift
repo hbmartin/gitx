@@ -96,11 +96,14 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
 
     private static let logger = Logger(subsystem: "com.gitx.gitx", category: "FlowDelta")
     private static let maximumRevisionOutputBytes = 4 * 1024
-    private static let maximumNameStatusOutputBytes = 8 * 1024 * 1024
+    static let maximumNameStatusOutputBytes = 8 * 1024 * 1024
     /// The most bytes `git diff --raw` may print for the changed-file list. A raw record adds 17 bytes of modes,
     /// separators and status, plus both sides' abbreviated objects, to the name-status record of a path, so three
     /// times the name-status limit holds as many changes as that limit did for paths of about 13 bytes and longer.
     static let maximumRawDiffOutputBytes = 3 * maximumNameStatusOutputBytes
+    /// The most bytes `git ls-files` may print listing every file of a working tree for coverage: about a million
+    /// paths, where the name-status limit failed in checkouts of about 140,000 files.
+    static let maximumWorkingTreeListingBytes = 64 * 1024 * 1024
     private static let maximumErrorOutputBytes = 64 * 1024
     /// Room a unified diff needs beyond both sides' text, for its headers and line prefixes.
     private static let unifiedDiffOverheadBytes = 64 * 1024
@@ -458,7 +461,7 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
             in: top,
             context: "working tree file list",
-            maximumOutputBytes: Self.maximumNameStatusOutputBytes
+            maximumOutputBytes: Self.maximumWorkingTreeListingBytes
         )
         let coverageNames = Set(coverage.files.map { Self.fileName(of: $0.path) })
         let listed = try Self.paths(in: listing, context: "working tree file list")
@@ -681,6 +684,7 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             switch HistoryFlowGoModules.placement(of: path, present: manifests.present, undetermined: manifests.undetermined) {
             case let .module(manifest):
                 if modules[manifest] == nil {
+                    try Task.checkCancellation()
                     modules[manifest] = try await goModuleName(at: manifest, side: side, in: repositoryURL, limits: limits)
                 }
                 if let module = modules[manifest].flatMap(\.self) {
@@ -706,7 +710,10 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
     private func presentManifests(among candidates: [String], side: Side, in repositoryURL: URL) async throws -> ManifestPresence {
         if side == .workingTree {
             var manifests = ManifestPresence()
-            for candidate in candidates {
+            for (index, candidate) in candidates.enumerated() {
+                if index.isMultiple(of: 1024) {
+                    try Task.checkCancellation()
+                }
                 switch Self.workingTreeManifest(at: repositoryURL.appendingPathComponent(candidate, isDirectory: false)) {
                 case .some(true): manifests.present.insert(candidate)
                 case .some(false): break
