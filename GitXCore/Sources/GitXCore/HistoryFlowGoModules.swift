@@ -142,6 +142,13 @@ public enum HistoryFlowGoModules {
         return relative.isEmpty ? module : module + "/" + relative
     }
 
+    /// `path` as named from the folder of the `go.mod` at `manifest`, which
+    /// is above it: a Go profile names the file by the module's path and then
+    /// this.
+    public static func path(of path: String, below manifest: String) -> String {
+        String(path.dropFirst(manifest.count - "go.mod".count))
+    }
+
     /// The `go.mod` paths from `path`'s own folder up to the repository root, nearest first.
     private static func manifestsAbove(_ path: String) -> [String] {
         var folders = path.split(separator: "/", omittingEmptySubsequences: false).dropLast()

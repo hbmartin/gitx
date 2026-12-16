@@ -553,27 +553,30 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             // gives. Its records that no module path explains resolve by a unique suffix among the Go files outside
             // every module, by FlowDelta's rules, so two files that match equally get neither. A file under a go.mod
             // whose module GitX could not name is in some module, so another module's path is not its coverage; but
-            // its own coverage may end with its path, so it competes for each record, and a record that ends with
-            // more of its path than of any file outside every module binds nothing.
+            // its own coverage may end with its path, or with its path below that go.mod after whatever module that
+            // go.mod declares. So it competes for each record with both, and a record that ends with more of either
+            // than of any file outside every module binds nothing, as does one whose best match is a file outside
+            // every module whose path is also such a tail.
             let unexplained = coverage.files.filter {
                 pathsByCoveragePath[$0.path] == nil && !mayBeUnknownModules.contains($0.path)
             }
             let moduleless = candidates.filter(packages.outsideModules.contains)
             if !unexplained.isEmpty, !moduleless.isEmpty {
                 try Task.checkCancellation()
-                let contenders = candidates.filter {
-                    packages.outsideModules.contains($0) || packages.unknownModules.contains($0)
-                }
+                let tails = Set(packages.unknownModules.map { path, manifest in
+                    HistoryFlowGoModules.path(of: path, below: manifest)
+                })
+                let contenders = Set(moduleless).union(packages.unknownModules.keys).union(tails).sorted()
                 let resolution = CoveragePathResolver().resolve(contenders, in: CoverageData(files: unexplained))
                 // The resolver cannot be interrupted, so a Clear Coverage during it takes effect here.
                 try Task.checkCancellation()
-                let bound = resolution.matches.filter { packages.outsideModules.contains($0.path) }
+                let bound = resolution.matches.filter { packages.outsideModules.contains($0.path) && !tails.contains($0.path) }
                 for match in bound {
                     files[match.path] = resolution.coverage(for: match.path)
                     matchedCoveragePaths.formUnion(match.coveragePaths)
                 }
                 Self.logger.info(
-                    "Matched \(bound.count) Go files outside a module by suffix, and left \(resolution.matches.count - bound.count) paths to files whose module is unknown; \(resolution.diagnostics.count) did not match"
+                    "Matched \(bound.count) Go files outside a module by suffix, and left \(resolution.matches.count - bound.count) paths that a file whose module is unknown may own; \(resolution.diagnostics.count) did not match"
                 )
             }
         } else {
@@ -681,9 +684,9 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         var importPaths: [String: String] = [:]
         /// The files no folder above holds a go.mod for, as far as Git or the working tree can tell.
         var outsideModules: Set<String> = []
-        /// The files whose module GitX could not name: their nearest go.mod declares none it can read, or a folder
-        /// nearer than any go.mod it found may hold one it could not check.
-        var unknownModules: Set<String> = []
+        /// The files whose module GitX could not name, each with the go.mod that may own it: their nearest go.mod,
+        /// when it declares none GitX can read, or the nearest whose presence GitX could not check.
+        var unknownModules: [String: String] = [:]
         /// For a file below a go.mod that could not be checked, the import path of its package were that go.mod not
         /// there: the one the nearest go.mod above gives, when it declares a module GitX can read.
         var alternativeImportPaths: [String: String] = [:]
@@ -744,12 +747,12 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
                 if let module = try await module(declaredBy: manifest) {
                     packages.importPaths[path] = HistoryFlowGoModules.importPath(of: path, manifest: manifest, module: module)
                 } else {
-                    packages.unknownModules.insert(path)
+                    packages.unknownModules[path] = manifest
                 }
             case let .undetermined(manifest):
                 // That go.mod may own the file, so neither a go.mod farther up nor GOPATH matching names its package.
                 // Coverage the go.mod above would give it may still be its own, so no other file takes that.
-                packages.unknownModules.insert(path)
+                packages.unknownModules[path] = manifest
                 if case let .module(above) = HistoryFlowGoModules.placement(of: path, present: manifests.present, undetermined: []),
                    let module = try await module(declaredBy: above)
                 {

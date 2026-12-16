@@ -173,4 +173,12 @@ final class HistoryFlowGoModulesTests: XCTestCase {
             "example.com/tools/gen"
         )
     }
+
+    func testAFilesPathBelowAGoModIsItsPathFromThatGoModsFolder() {
+        XCTAssertEqual(
+            HistoryFlowGoModules.path(of: "subproject/routes/http/app.go", below: "subproject/go.mod"), "routes/http/app.go"
+        )
+        XCTAssertEqual(HistoryFlowGoModules.path(of: "a/b.go", below: "a/go.mod"), "b.go")
+        XCTAssertEqual(HistoryFlowGoModules.path(of: "cmd/main.go", below: "go.mod"), "cmd/main.go")
+    }
 }
