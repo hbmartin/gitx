@@ -767,6 +767,68 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(hidden.coverageNotes, [])
     }
 
+    /// Coverage applies only where FlowDelta can give a change a status. A file that only adds an empty function,
+    /// whose nodes are its entry and exit, gets none, so Coverage stays off and nothing is noted. A file whose
+    /// coverage FlowDelta finds stale, here because it records a line past the file's end, has unknown coverage and
+    /// is noted so, and only the files FlowDelta took coverage for are unverified.
+    func testCoverageAppliesOnlyWhereFlowDeltaCanGiveAChangeAStatus() async throws {
+        let old = "func total(_ a: Int) -> Int {\n    return a\n}\n"
+        let new = "func total(_ a: Int) -> Int {\n    let b = a + 1\n    return b\n}\n"
+        let texts = [
+            "src/empty.swift": ("let a = 1\n", "let a = 1\n\nfunc noop() {}\n"),
+            "src/past.swift": (old, new),
+            "src/fine.swift": (old, new),
+        ]
+        func report(_ paths: [String]) throws -> RevisionFlowDeltaReport {
+            try FlowDeltaAnalyzer().analyze(RevisionComparison(
+                base: Self.base,
+                target: Self.target,
+                files: paths.map { path in
+                    FileComparison(
+                        old: SourceSnapshot(path: path, revision: Self.base, language: .swift, text: texts[path]?.0 ?? ""),
+                        new: SourceSnapshot(path: path, revision: Self.target, language: .swift, text: texts[path]?.1 ?? "")
+                    )
+                }
+            ))
+        }
+        let fitting = (0 ..< 4).map { LineCoverage(line: $0, hits: 1) }
+        let records = [
+            "src/empty.swift": fitting,
+            "src/past.swift": fitting + [LineCoverage(line: 40, hits: 1)],
+            "src/fine.swift": fitting,
+        ]
+        let loaded = HistoryFlowLoadedCoverage(
+            bound: HistoryFlowBoundCoverage(
+                files: records.reduce(into: [:]) { files, record in
+                    files[record.key] = FileCoverage(path: record.key, lines: record.value)
+                },
+                binding: HistoryFlowCoverageBinding(
+                    states: texts.mapValues { .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: $0.1)) },
+                    unmatchedCoveragePathCount: 0
+                )
+            ),
+            fileName: "coverage.info"
+        )
+
+        let empty = try await FlowDeltaAdapterView.overlays(for: report(["src/empty.swift"]), noise: .showAll, coverage: loaded)
+        let changed = try await FlowDeltaAdapterView.overlays(
+            for: report(["src/empty.swift", "src/fine.swift", "src/past.swift"]), noise: .showAll, coverage: loaded
+        )
+
+        XCTAssertNil(empty.coverage, "An empty function's entry and exit need no test")
+        XCTAssertEqual(empty.coverageNotes, [])
+        XCTAssertEqual(changed.coverage?.files.map(\.path), ["src/fine.swift"])
+        XCTAssertEqual(
+            changed.coverageNotes,
+            HistoryFlowCoverageBinding.notes(
+                fileName: "coverage.info",
+                unknown: [("src/past.swift", .staleCoverage)],
+                unmatchedCoveragePathCount: 0,
+                unverifiedFileCount: 1
+            )
+        )
+    }
+
     /// A link to a tracefile, such as one naming a build's latest, gives the write time of the file it names, not
     /// its own: a file edited after that tracefile was written is modified after its coverage, though the link is
     /// newer than the edit.

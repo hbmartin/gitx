@@ -39,6 +39,9 @@ public struct HistoryFlowCoverageBinding: Equatable, Sendable {
         case unreadable(String)
         case unverifiable
         case differsFromCoverage(line: Int)
+        /// FlowDelta found the coverage stale for the file's text, as when it records a line past the end, and
+        /// left it out.
+        case staleCoverage
 
         /// A clause completing "path: ".
         public var explanation: String {
@@ -55,6 +58,8 @@ public struct HistoryFlowCoverageBinding: Equatable, Sendable {
                 "GitX could not tell whether it changed after the coverage was written"
             case let .differsFromCoverage(line):
                 "line \(line + 1) differs from the line the coverage was recorded for"
+            case .staleCoverage:
+                "its coverage does not fit its text, as when it records a line past the end"
             }
         }
     }
