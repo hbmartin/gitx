@@ -474,7 +474,7 @@ final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
     ) async -> (paths: FlowPathDeltaReport, coverage: FlowCoverageReport?, coverageNotes: [String]) {
         let paths = FlowPathDeltaReport(report: FlowNoiseFilter.apply(noise, to: report))
         guard let coverage else { return (paths, nil, []) }
-        var verified: [FileCoverage] = []
+        var applied: [FileCoverage] = []
         var unknown: [(path: String, reason: HistoryFlowCoverageBinding.UnknownReason)] = []
         for file in report.files where !file.functionDeltas.isEmpty {
             guard let target = file.comparison.new else { continue }
@@ -482,23 +482,23 @@ final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
             if let reason = coverage.bound.binding.unknownReason(forPath: target.path, fingerprint: fingerprint) {
                 unknown.append((target.path, reason))
             } else if let records = coverage.bound.files[target.path] {
-                verified.append(records)
+                applied.append(records)
             }
         }
         // Coverage of a file whose text differs would mark the wrong lines, so FlowDelta gets none for it and
         // shows its changes as unknown. GitX already bound each record to its repository path, so FlowDelta
         // matches paths exactly: by suffix it could give such a file another file's coverage.
-        let coverageReport = verified.isEmpty ? nil : FlowCoverageReport(
+        let coverageReport = applied.isEmpty ? nil : FlowCoverageReport(
             report: report,
-            coverage: CoverageData(files: verified),
+            coverage: CoverageData(files: applied),
             options: FlowCoverageOptions(root: nil, noise: noise, matchesBySuffix: false)
         )
-        let unverified = verified.count { !coverage.bound.binding.verifiedPaths.contains($0.path) }
+        // Neither format GitX reads identifies the whole source its tests ran, so all applied coverage is unverified.
         let notes = HistoryFlowCoverageBinding.notes(
             fileName: coverage.fileName,
             unknown: unknown,
             unmatchedCoveragePathCount: coverage.bound.binding.unmatchedCoveragePathCount,
-            unverifiedFileCount: unverified
+            unverifiedFileCount: applied.count
         )
         return (paths, coverageReport, notes)
     }

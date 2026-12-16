@@ -97,6 +97,10 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
     private static let logger = Logger(subsystem: "com.gitx.gitx", category: "FlowDelta")
     private static let maximumRevisionOutputBytes = 4 * 1024
     private static let maximumNameStatusOutputBytes = 8 * 1024 * 1024
+    /// The most bytes `git diff --raw` may print for the changed-file list. A raw record adds 17 bytes of modes,
+    /// separators and status, plus both sides' abbreviated objects, to the name-status record of a path, so three
+    /// times the name-status limit holds as many changes as that limit did for paths of about 13 bytes and longer.
+    static let maximumRawDiffOutputBytes = 3 * maximumNameStatusOutputBytes
     private static let maximumErrorOutputBytes = 64 * 1024
     /// Room a unified diff needs beyond both sides' text, for its headers and line prefixes.
     private static let unifiedDiffOverheadBytes = 64 * 1024
@@ -166,12 +170,12 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             )
         }
 
-        let baseGoPackages = try await goImportPaths(
+        let baseGoPackages = try await goPackages(
             for: changedFiles.compactMap(\.oldPath), side: baseSide, in: repositoryURL, limits: limits
-        )
-        let targetGoPackages = try await goImportPaths(
+        ).importPaths
+        let targetGoPackages = try await goPackages(
             for: changedFiles.compactMap(\.newPath), side: targetSide, in: repositoryURL, limits: limits
-        )
+        ).importPaths
         var files: [FileComparison] = []
         files.reserveCapacity(changedFiles.count)
         let patchFolder = FileManager.default.temporaryDirectory
@@ -318,12 +322,13 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         let raw = try await runGit(
             // T is a type change, such as a file that became a symbolic link: the same path on both sides. The raw
             // format gives each side's mode, so a side that is a submodule, whose commit has no text here, is left
-            // out.
-            ["diff", "--raw", "-z", "--no-abbrev", "--find-renames", "--diff-filter=ACDMRT"]
+            // out. Its object names go unread, so they are abbreviated as far as Git allows, whatever core.abbrev
+            // says, to leave room for large comparisons.
+            ["diff", "--raw", "-z", "--abbrev=4", "--find-renames", "--diff-filter=ACDMRT"]
                 + Self.diffSelection(from: base, to: target) + ["--"],
             in: repositoryURL,
             context: "changed-file list",
-            maximumOutputBytes: Self.maximumNameStatusOutputBytes
+            maximumOutputBytes: Self.maximumRawDiffOutputBytes
         )
         do {
             return try HistoryFlowChangeSet.changedFiles(raw: raw) { path in
@@ -440,7 +445,7 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
     /// names, with the fingerprint of its text as the provider reads it, unless it was modified after
     /// `writtenAt`, when the coverage file was written. A Go profile names files by import path, which each
     /// file's nearest go.mod gives, so files of nested modules match; LCOV paths resolve under the top level, or
-    /// by a unique suffix. Only files whose name some coverage path ends with are considered.
+    /// by a unique suffix. Only files on disk whose name some coverage path ends with are considered.
     func bindCoverage(
         _ coverage: CoverageData,
         isGoProfile: Bool,
@@ -455,32 +460,36 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             context: "working tree file list",
             maximumOutputBytes: Self.maximumNameStatusOutputBytes
         )
-        // A tracked file deleted from the working tree, even without staging the deletion, is still listed. It has
-        // no text for coverage to describe, and counting it would make a coverage path look ambiguous.
-        let deletedListing = try await runGit(
-            ["ls-files", "-z", "--deleted"],
-            in: top,
-            context: "deleted working tree file list",
-            maximumOutputBytes: Self.maximumNameStatusOutputBytes
-        )
-        let deleted = try Set(Self.paths(in: deletedListing, context: "deleted working tree file list"))
         let coverageNames = Set(coverage.files.map { Self.fileName(of: $0.path) })
-        let candidates = try Self.paths(in: listing, context: "working tree file list")
-            .filter {
-                SourceLanguage(path: $0) != nil && coverageNames.contains(Self.fileName(of: $0)) && !deleted.contains($0)
-            }
+        let listed = try Self.paths(in: listing, context: "working tree file list")
+            .filter { SourceLanguage(path: $0) != nil && coverageNames.contains(Self.fileName(of: $0)) }
             .sorted()
-        if !deleted.isEmpty {
-            Self.logger.info("Coverage ignores \(deleted.count) tracked files deleted from the working tree")
+        // Git lists tracked files that are not on disk: one deleted, even without staging the deletion, and one
+        // outside a sparse checkout, which `ls-files --deleted` does not name. Such a file has no text for coverage
+        // to describe, and counting it would make a coverage path look ambiguous.
+        var candidates: [String] = []
+        candidates.reserveCapacity(listed.count)
+        for (index, path) in listed.enumerated() {
+            if index.isMultiple(of: 1024) {
+                try Task.checkCancellation()
+            }
+            if Self.isInWorkingTree(path, in: top) {
+                candidates.append(path)
+            }
+        }
+        if candidates.count < listed.count {
+            Self.logger.info(
+                "Coverage ignores \(listed.count - candidates.count) listed files not in the working tree: deleted, or outside the sparse checkout"
+            )
         }
         try Task.checkCancellation()
         var files: [String: FileCoverage] = [:]
         var matchedCoveragePaths = Set<String>()
         if isGoProfile {
-            let importPaths = try await goImportPaths(for: candidates, side: .workingTree, in: top, limits: limits)
+            let packages = try await goPackages(for: candidates, side: .workingTree, in: top, limits: limits)
             // Two modules can declare one path, so a coverage path can name several files; it then matches none.
             var pathsByCoveragePath: [String: [String]] = [:]
-            for (path, importPath) in importPaths {
+            for (path, importPath) in packages.importPaths {
                 let coveragePath = HistoryFlowCoverageBinding.goCoveragePath(forRepositoryPath: path, packageImportPath: importPath)
                 pathsByCoveragePath[coveragePath, default: []].append(path)
             }
@@ -499,12 +508,15 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             }
             // A profile written in GOPATH mode names a file by its import path below GOPATH/src, which no go.mod
             // gives. Its records that no module path explains resolve by a unique suffix among the Go files outside
-            // any module, by FlowDelta's rules, so two files that match equally get neither.
+            // every module, by FlowDelta's rules, so two files that match equally get neither. A file under a go.mod
+            // whose module GitX could not name is in some module, so another module's path is not its coverage.
             let unexplained = coverage.files.filter { pathsByCoveragePath[$0.path] == nil }
-            let moduleless = candidates.filter { SourceLanguage(path: $0) == .go && importPaths[$0] == nil }
+            let moduleless = candidates.filter(packages.outsideModules.contains)
             if !unexplained.isEmpty, !moduleless.isEmpty {
                 try Task.checkCancellation()
                 let resolution = CoveragePathResolver().resolve(moduleless, in: CoverageData(files: unexplained))
+                // The resolver cannot be interrupted, so a Clear Coverage during it takes effect here.
+                try Task.checkCancellation()
                 for match in resolution.matches {
                     files[match.path] = resolution.coverage(for: match.path)
                     matchedCoveragePaths.formUnion(match.coveragePaths)
@@ -514,51 +526,48 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
                 )
             }
         } else {
+            try Task.checkCancellation()
             let resolution = CoveragePathResolver(root: top.path).resolve(candidates, in: coverage)
+            try Task.checkCancellation()
+            Self.logger.info(
+                "Matched \(resolution.matches.count) changed-file candidates to coverage; \(resolution.diagnostics.count) diagnostics"
+            )
             for match in resolution.matches {
                 files[match.path] = resolution.coverage(for: match.path)
                 matchedCoveragePaths.formUnion(match.coveragePaths)
             }
         }
         var states: [String: HistoryFlowCoverageBinding.FileState] = [:]
-        var verifiedPaths = Set<String>()
         for (path, file) in files.sorted(by: { $0.key < $1.key }) {
             try Task.checkCancellation()
-            let state = try await coverageState(of: path, coverage: file, in: top, writtenAt: writtenAt, limits: limits)
-            states[path] = state.state
-            if state.isVerified {
-                verifiedPaths.insert(path)
-            }
+            states[path] = try await coverageState(of: path, coverage: file, in: top, writtenAt: writtenAt, limits: limits)
         }
         let unmatched = Set(coverage.files.map(\.path)).subtracting(matchedCoveragePaths).count
-        Self.logger.notice(
-            "Bound coverage to \(states.count) working tree files, \(verifiedPaths.count) verified by line checksums; \(unmatched) coverage files match none"
-        )
+        Self.logger.notice("Bound coverage to \(states.count) working tree files; \(unmatched) coverage files match none")
         return HistoryFlowBoundCoverage(
             files: files,
-            binding: HistoryFlowCoverageBinding(
-                states: states, unmatchedCoveragePathCount: unmatched, verifiedPaths: verifiedPaths
-            )
+            binding: HistoryFlowCoverageBinding(states: states, unmatchedCoveragePathCount: unmatched)
         )
     }
 
-    /// What `coverage`, written at `writtenAt`, can say about the working tree file at `path`, and whether it is
-    /// verified: recorded for exactly this text.
+    /// What `coverage`, written at `writtenAt`, can say about the working tree file at `path`.
     ///
-    /// Coverage that records a checksum of every line it describes, as `lcov --checksum` writes, is verified
-    /// when every checksum agrees with the text, and describes another text otherwise, whenever either was
-    /// written. Other coverage does not record the source its tests ran, so a file not modified after it was
-    /// written is taken as that source, unverified. The file's modification times come from the descriptor its
-    /// bytes were read through, before and after the read, so a file replaced or removed at its path meanwhile
-    /// cannot vouch for text it did not supply. Text whose times cannot be had, or coverage whose write time
-    /// cannot, is not taken as what the tests ran.
+    /// Line checksums, as `lcov --checksum` writes them, can say only that the tests ran another text: a file with
+    /// a line that differs from its checksum has unknown coverage, whenever either was written. They cannot say the
+    /// tests ran this text, since lcov records them only for instrumented lines, and an edit to another line, such
+    /// as a type alias, leaves them agreeing; nor can a record merged from a stamped and an unstamped run. So a file
+    /// whose checksums agree, like one without any, is taken as the source its tests ran only when it was not
+    /// modified after the coverage was written. The file's modification times come from the descriptor its bytes
+    /// were read through, before and after the read, so a file replaced or removed at its path meanwhile cannot
+    /// vouch for text it did not supply. Text whose times cannot be had, or coverage whose write time cannot, is not
+    /// taken as what the tests ran.
     private func coverageState(
         of path: String,
         coverage: FileCoverage,
         in top: URL,
         writtenAt: Date?,
         limits: AnalysisLimits
-    ) async throws -> (state: HistoryFlowCoverageBinding.FileState, isVerified: Bool) {
+    ) async throws -> HistoryFlowCoverageBinding.FileState {
         do {
             let (snapshot, times) = try await readSnapshot(
                 path: path, side: .workingTree, goPackageImportPath: nil, in: top, limits: limits
@@ -566,33 +575,31 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             #if DEBUG
                 Self.afterCoverageReadForTesting.withLock { $0 }?(top.appendingPathComponent(path, isDirectory: false))
             #endif
-            let fingerprint = Self.fingerprint(of: snapshot.text)
             if coverage.lines.contains(where: { $0.checksum != nil }) {
                 if let line = coverage.firstLineDifferingFromChecksums(in: snapshot.text) {
                     Self.logger.info("\(path, privacy: .private) differs from its coverage's checksum of line \(line + 1)")
-                    return (.differsFromCoverage(line: line), false)
+                    return .differsFromCoverage(line: line)
                 }
-                if coverage.lines.allSatisfy({ $0.checksum != nil }) {
-                    Self.logger.debug("\(path, privacy: .private) agrees with every line checksum of its coverage")
-                    return (.loaded(fingerprint: fingerprint), true)
-                }
+                Self.logger.debug(
+                    "\(path, privacy: .private) agrees with its coverage's line checksums; checking when it was modified"
+                )
             }
             guard let writtenAt else {
                 Self.logger.info("\(path, privacy: .private) cannot be checked against coverage whose write time is unknown")
-                return (.unverifiable, false)
+                return .unverifiable
             }
             guard let times else {
                 Self.logger.info("\(path, privacy: .private) has no modification time to check against its coverage")
-                return (.unverifiable, false)
+                return .unverifiable
             }
             if max(times.beforeRead, times.afterRead) > writtenAt {
                 Self.logger.info("\(path, privacy: .private) changed after its coverage was written")
-                return (.modifiedAfterCoverage, false)
+                return .modifiedAfterCoverage
             }
-            return (.loaded(fingerprint: fingerprint), false)
+            return .loaded(fingerprint: Self.fingerprint(of: snapshot.text))
         } catch let error where !(error is CancellationError) {
             Self.logger.notice("Could not read \(path, privacy: .private) for coverage: \(String(describing: error), privacy: .private)")
-            return (.unreadable((error as? LocalizedError)?.errorDescription ?? String(describing: error)), false)
+            return .unreadable((error as? LocalizedError)?.errorDescription ?? String(describing: error))
         }
     }
 
@@ -602,60 +609,107 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         static let afterCoverageReadForTesting = Mutex<(@Sendable (URL) -> Void)?>(nil)
     #endif
 
+    /// Whether a file Git lists is in the working tree at `top`: neither deleted nor left out by a sparse checkout,
+    /// and not a folder. A path whose status cannot be read is kept, so that reading it says why.
+    private static func isInWorkingTree(_ path: String, in top: URL) -> Bool {
+        var status = stat()
+        guard lstat(top.appendingPathComponent(path, isDirectory: false).path, &status) == 0 else {
+            let code = errno
+            return code != ENOENT && code != ENOTDIR
+        }
+        return status.st_mode & S_IFMT != S_IFDIR
+    }
+
     /// The last component of `path`, which a coverage tool on Windows separates with backslashes.
     private static func fileName(of path: String) -> Substring {
         path.split(omittingEmptySubsequences: false) { $0 == "/" || $0 == "\\" }.last ?? Substring(path)
     }
 
+    /// What the go.mod files above some Go files on one side say about them.
+    private struct GoPackages {
+        /// The import path of each file's package, when its nearest go.mod declares a module GitX can read.
+        var importPaths: [String: String] = [:]
+        /// The files no folder above holds a go.mod for, as far as Git or the working tree can tell.
+        var outsideModules: Set<String> = []
+    }
+
+    /// Which go.mod candidates a side has, and which it may have: a working tree candidate whose status could not
+    /// be read.
+    private struct ManifestPresence {
+        var present: Set<String> = []
+        var undetermined: Set<String> = []
+    }
+
     /// The import path of each Go file's package on `side`, read from the
     /// nearest go.mod as FlowDelta's own provider does, so calls between
-    /// packages resolve. A file with no readable module gets none.
-    private func goImportPaths(
+    /// packages resolve, and the Go files outside every module. A file
+    /// whose nearest go.mod declares no module GitX can read, as when it is
+    /// invalid, unreadable or too large, gets no import path, and is not
+    /// outside every module either: its module is unknown. When the go.mod
+    /// files cannot be listed, no file is taken to be outside every module.
+    private func goPackages(
         for paths: [String],
         side: Side,
         in repositoryURL: URL,
         limits: AnalysisLimits
-    ) async throws -> [String: String] {
+    ) async throws -> GoPackages {
         let goPaths = paths.filter { SourceLanguage(path: $0) == .go }
-        guard !goPaths.isEmpty else { return [:] }
-        let present: Set<String>
+        guard !goPaths.isEmpty else { return GoPackages() }
+        let manifests: ManifestPresence
         do {
-            present = try await presentManifests(
+            manifests = try await presentManifests(
                 among: HistoryFlowGoModules.manifestCandidates(for: goPaths), side: side, in: repositoryURL
             )
         } catch let error where !(error is CancellationError) {
             // Package metadata only helps calls between packages resolve;
             // the source comparison stands without it.
             Self.logger.error(
-                "Could not list Go modules on \(side.identity.value, privacy: .public); comparing without import paths: \(String(describing: error), privacy: .private)"
+                "Could not list Go modules on \(side.identity.value, privacy: .public); comparing without import paths, and with no file outside every module: \(String(describing: error), privacy: .private)"
             )
-            return [:]
+            return GoPackages()
         }
         var modules: [String: String?] = [:]
-        var importPaths: [String: String] = [:]
+        var packages = GoPackages()
         for path in goPaths {
-            guard let manifest = HistoryFlowGoModules.nearestManifest(for: path, among: present) else { continue }
+            guard let manifest = HistoryFlowGoModules.nearestManifest(for: path, among: manifests.present) else {
+                if HistoryFlowGoModules.isOutsideEveryModule(
+                    path, present: manifests.present, undetermined: manifests.undetermined
+                ) {
+                    packages.outsideModules.insert(path)
+                }
+                continue
+            }
             if modules[manifest] == nil {
                 modules[manifest] = try await goModuleName(at: manifest, side: side, in: repositoryURL, limits: limits)
             }
             if let module = modules[manifest].flatMap(\.self) {
-                importPaths[path] = HistoryFlowGoModules.importPath(of: path, manifest: manifest, module: module)
+                packages.importPaths[path] = HistoryFlowGoModules.importPath(of: path, manifest: manifest, module: module)
             }
         }
+        let unknown = goPaths.count - packages.importPaths.count - packages.outsideModules.count
         Self.logger.info(
-            "Found Go import paths for \(importPaths.count) of \(goPaths.count) Go files on \(side.identity.value, privacy: .public)"
+            "Found Go import paths for \(packages.importPaths.count) of \(goPaths.count) Go files on \(side.identity.value, privacy: .public); \(packages.outsideModules.count) are outside every module, and \(unknown) are in a module GitX could not name"
         )
-        return importPaths
+        return packages
     }
 
-    /// Which of `candidates` are go.mod files on `side`.
-    private func presentManifests(among candidates: [String], side: Side, in repositoryURL: URL) async throws -> Set<String> {
+    /// Which of `candidates` are go.mod files on `side`, and which might be.
+    private func presentManifests(among candidates: [String], side: Side, in repositoryURL: URL) async throws -> ManifestPresence {
         if side == .workingTree {
-            return Set(candidates.filter { candidate in
-                let values = try? repositoryURL.appendingPathComponent(candidate, isDirectory: false)
-                    .resourceValues(forKeys: [.isRegularFileKey])
-                return values?.isRegularFile == true
-            })
+            var manifests = ManifestPresence()
+            for candidate in candidates {
+                switch Self.workingTreeManifest(at: repositoryURL.appendingPathComponent(candidate, isDirectory: false)) {
+                case .some(true): manifests.present.insert(candidate)
+                case .some(false): break
+                case .none: manifests.undetermined.insert(candidate)
+                }
+            }
+            if !manifests.undetermined.isEmpty {
+                Self.logger.notice(
+                    "Could not tell whether \(manifests.undetermined.count) folders of the working tree hold a go.mod"
+                )
+            }
+            return manifests
         }
         // Every changed file's folders can name hundreds of thousands of
         // bytes of candidates, past what one command line may hold.
@@ -683,7 +737,23 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         Self.logger.info(
             "Listed \(present.count) go.mod files on \(side.identity.value, privacy: .public) in \(batches.count) batches"
         )
-        return present
+        return ManifestPresence(present: present)
+    }
+
+    /// Whether a working tree go.mod is at `url`: true for a regular file, false when nothing or a folder is
+    /// there, as the Go command, which follows symbolic links, finds none, and nil for anything else, such as a
+    /// path whose status cannot be read.
+    private static func workingTreeManifest(at url: URL) -> Bool? {
+        var status = stat()
+        guard stat(url.path, &status) == 0 else {
+            let code = errno
+            return code == ENOENT || code == ENOTDIR ? false : nil
+        }
+        switch status.st_mode & S_IFMT {
+        case S_IFREG: return true
+        case S_IFDIR: return false
+        default: return nil
+        }
     }
 
     /// The path of an `ls-tree -z` entry, `<mode> <type> <object>\t<path>`,

@@ -106,8 +106,8 @@ final class HistoryFlowCoverageBindingTests: XCTestCase {
     /// Coverage that does not record the source its tests ran says so once it applies to a changed file, after
     /// any unknown files, and also when every changed file has coverage.
     func testUnverifiedCoverageIsNoted() {
-        let note = "Coverage from “cover.out” is unverified for 2 changed files: it does not record the source its "
-            + "tests ran, so GitX assumes files not modified since it was written are that source."
+        let note = "Coverage from “cover.out” is unverified for 2 changed files: it does not identify the whole "
+            + "source its tests ran, so GitX assumes files not modified since it was written are that source."
         XCTAssertEqual(
             HistoryFlowCoverageBinding.notes(
                 fileName: "cover.out", unknown: [], unmatchedCoveragePathCount: 3, unverifiedFileCount: 2
@@ -127,6 +127,5 @@ final class HistoryFlowCoverageBindingTests: XCTestCase {
             HistoryFlowCoverageBinding.notes(fileName: "lcov.info", unknown: [], unmatchedCoveragePathCount: 0),
             []
         )
-        XCTAssertEqual(HistoryFlowCoverageBinding(states: [:], unmatchedCoveragePathCount: 0).verifiedPaths, [])
     }
 }

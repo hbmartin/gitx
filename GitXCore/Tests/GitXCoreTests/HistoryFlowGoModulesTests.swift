@@ -19,6 +19,17 @@ final class HistoryFlowGoModulesTests: XCTestCase {
         XCTAssertNil(HistoryFlowGoModules.nearestManifest(for: "pkg/a.go", among: ["tools/go.mod"]))
     }
 
+    /// A file is outside every module only when Git or the working tree says no folder above it holds a go.mod:
+    /// one whose presence could not be learned might own it.
+    func testAFileIsOutsideEveryModuleOnlyWhenNoFolderAboveItMayHoldAGoMod() {
+        XCTAssertTrue(HistoryFlowGoModules.isOutsideEveryModule("legacy/sub/app.go", present: ["tools/go.mod"], undetermined: []))
+        XCTAssertTrue(HistoryFlowGoModules.isOutsideEveryModule("app.go", present: [], undetermined: ["tools/go.mod"]))
+        XCTAssertFalse(HistoryFlowGoModules.isOutsideEveryModule("legacy/sub/app.go", present: ["go.mod"], undetermined: []))
+        XCTAssertFalse(HistoryFlowGoModules.isOutsideEveryModule("legacy/sub/app.go", present: ["legacy/sub/go.mod"], undetermined: []))
+        XCTAssertFalse(HistoryFlowGoModules.isOutsideEveryModule("legacy/sub/app.go", present: [], undetermined: ["legacy/go.mod"]))
+        XCTAssertFalse(HistoryFlowGoModules.isOutsideEveryModule("app.go", present: [], undetermined: ["go.mod"]))
+    }
+
     func testTheModuleLineNamesTheModule() {
         XCTAssertEqual(HistoryFlowGoModules.moduleName(in: "// comment\nmodule example.com/m\n\ngo 1.22\n"), "example.com/m")
         XCTAssertEqual(HistoryFlowGoModules.moduleName(in: "module \"example.com/quoted\"\n"), "example.com/quoted")
