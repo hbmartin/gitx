@@ -1052,6 +1052,51 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(bound.binding.unmatchedCoveragePathCount, 1)
     }
 
+    /// A Go file whose module GitX cannot name may own a profile path, which is then no other file's: the path the go.mod
+    /// above would give it, were a go.mod that cannot be checked not there, and a path that ends with more of its own
+    /// path than of any file outside every module. The profile paths no such file may own still fall back to GOPATH
+    /// matching.
+    func testCoverageAFileWhoseModuleIsUnknownMayOwnIsNoOtherFilesCoverage() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        let source = "package app\n\nfunc App() int { return 1 }\n"
+        let checkout = try makeCheckout(in: directory, files: [
+            "outer/go.mod": "module example.com/outer\n",
+            "outer/inner/app.go": source,
+            "inner/app.go": source,
+            "other/go.mod": "module foo.org/bar\n",
+            "other/inner/lib.go": source,
+            "bar/inner/lib.go": source,
+            "x/go.mod": "module\n",
+            "x/sub/util.go": source,
+            "sub/util.go": source,
+            "lone/cmd/main.go": source,
+        ])
+        let locked = try makeUnsearchableGoMod(in: directory)
+        for folder in ["outer/inner", "other/inner"] {
+            try FileManager.default.createSymbolicLink(
+                atPath: checkout.appendingPathComponent(folder).appendingPathComponent("go.mod").path,
+                withDestinationPath: locked.path
+            )
+        }
+        let coverage = try CoverageFormat.parse(
+            detecting: """
+            mode: set
+            example.com/outer/inner/app.go:3.18,3.30 1 1
+            foo.org/bar/inner/lib.go:3.18,3.30 1 1
+            example.com/x/sub/util.go:3.18,3.30 1 1
+            example.com/old/lone/cmd/main.go:3.18,3.30 1 1
+
+            """,
+            limits: CoverageParseLimits(maximumEntries: HistoryFlowCoveragePolicy.maximumEntries)
+        )
+
+        let bound = try await HistoryFlowRevisionProvider(gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git"))
+            .bindCoverage(coverage, isGoProfile: true, writtenAt: Date().addingTimeInterval(60), in: checkout)
+
+        XCTAssertEqual(bound.files.keys.sorted(), ["lone/cmd/main.go"])
+        XCTAssertEqual(bound.binding.unmatchedCoveragePathCount, 3)
+    }
+
     /// A go.mod in a folder outside `directory`'s checkout that cannot be searched until the test ends, so a link
     /// to it cannot be followed.
     private func makeUnsearchableGoMod(in directory: URL) throws -> URL {

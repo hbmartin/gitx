@@ -507,8 +507,13 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
                 let coveragePath = HistoryFlowCoverageBinding.goCoveragePath(forRepositoryPath: path, packageImportPath: importPath)
                 pathsByCoveragePath[coveragePath, default: []].append(path)
             }
+            // A file below a go.mod that could not be checked has the path the go.mod above would give it, were that
+            // go.mod not there, so coverage for that path may be its own, and is no other file's.
+            let mayBeUnknownModules = Set(packages.alternativeImportPaths.map { path, importPath in
+                HistoryFlowCoverageBinding.goCoveragePath(forRepositoryPath: path, packageImportPath: importPath)
+            })
             var records: [String: [FileCoverage]] = [:]
-            for record in coverage.files {
+            for record in coverage.files where !mayBeUnknownModules.contains(record.path) {
                 guard let paths = pathsByCoveragePath[record.path] else { continue }
                 guard paths.count == 1, let path = paths.first else {
                     Self.logger.notice("Leaving a Go coverage path unmatched: \(paths.count) working tree files share it")
@@ -520,23 +525,35 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             for (path, matched) in records {
                 files[path] = FileCoverage(path: path, lines: matched.flatMap(\.lines), branches: matched.flatMap(\.branches))
             }
+            let withheld = coverage.files.count { mayBeUnknownModules.contains($0.path) }
+            if withheld > 0 {
+                Self.logger.notice("Withheld \(withheld) Go coverage paths that a file whose module is unknown may own")
+            }
             // A profile written in GOPATH mode names a file by its import path below GOPATH/src, which no go.mod
             // gives. Its records that no module path explains resolve by a unique suffix among the Go files outside
             // every module, by FlowDelta's rules, so two files that match equally get neither. A file under a go.mod
-            // whose module GitX could not name is in some module, so another module's path is not its coverage.
-            let unexplained = coverage.files.filter { pathsByCoveragePath[$0.path] == nil }
+            // whose module GitX could not name is in some module, so another module's path is not its coverage; but
+            // its own coverage may end with its path, so it competes for each record, and a record that ends with
+            // more of its path than of any file outside every module binds nothing.
+            let unexplained = coverage.files.filter {
+                pathsByCoveragePath[$0.path] == nil && !mayBeUnknownModules.contains($0.path)
+            }
             let moduleless = candidates.filter(packages.outsideModules.contains)
             if !unexplained.isEmpty, !moduleless.isEmpty {
                 try Task.checkCancellation()
-                let resolution = CoveragePathResolver().resolve(moduleless, in: CoverageData(files: unexplained))
+                let contenders = candidates.filter {
+                    packages.outsideModules.contains($0) || packages.unknownModules.contains($0)
+                }
+                let resolution = CoveragePathResolver().resolve(contenders, in: CoverageData(files: unexplained))
                 // The resolver cannot be interrupted, so a Clear Coverage during it takes effect here.
                 try Task.checkCancellation()
-                for match in resolution.matches {
+                let bound = resolution.matches.filter { packages.outsideModules.contains($0.path) }
+                for match in bound {
                     files[match.path] = resolution.coverage(for: match.path)
                     matchedCoveragePaths.formUnion(match.coveragePaths)
                 }
                 Self.logger.info(
-                    "Matched \(resolution.matches.count) Go files outside a module by suffix; \(resolution.diagnostics.count) did not match"
+                    "Matched \(bound.count) Go files outside a module by suffix, and left \(resolution.matches.count - bound.count) paths to files whose module is unknown; \(resolution.diagnostics.count) did not match"
                 )
             }
         } else {
@@ -644,6 +661,12 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         var importPaths: [String: String] = [:]
         /// The files no folder above holds a go.mod for, as far as Git or the working tree can tell.
         var outsideModules: Set<String> = []
+        /// The files whose module GitX could not name: their nearest go.mod declares none it can read, or a folder
+        /// nearer than any go.mod it found may hold one it could not check.
+        var unknownModules: Set<String> = []
+        /// For a file below a go.mod that could not be checked, the import path of its package were that go.mod not
+        /// there: the one the nearest go.mod above gives, when it declares a module GitX can read.
+        var alternativeImportPaths: [String: String] = [:]
     }
 
     /// Which go.mod candidates a side has, and which it may have: a working tree candidate whose status could not
@@ -685,19 +708,33 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             return GoPackages()
         }
         var modules: [String: String?] = [:]
+        func module(declaredBy manifest: String) async throws -> String? {
+            if let known = modules[manifest] {
+                return known
+            }
+            try Task.checkCancellation()
+            let module = try await goModuleName(at: manifest, side: side, in: repositoryURL, limits: limits)
+            modules[manifest] = module
+            return module
+        }
         var packages = GoPackages()
         for path in goPaths {
             switch HistoryFlowGoModules.placement(of: path, present: manifests.present, undetermined: manifests.undetermined) {
             case let .module(manifest):
-                if modules[manifest] == nil {
-                    try Task.checkCancellation()
-                    modules[manifest] = try await goModuleName(at: manifest, side: side, in: repositoryURL, limits: limits)
-                }
-                if let module = modules[manifest].flatMap(\.self) {
+                if let module = try await module(declaredBy: manifest) {
                     packages.importPaths[path] = HistoryFlowGoModules.importPath(of: path, manifest: manifest, module: module)
+                } else {
+                    packages.unknownModules.insert(path)
                 }
             case let .undetermined(manifest):
                 // That go.mod may own the file, so neither a go.mod farther up nor GOPATH matching names its package.
+                // Coverage the go.mod above would give it may still be its own, so no other file takes that.
+                packages.unknownModules.insert(path)
+                if case let .module(above) = HistoryFlowGoModules.placement(of: path, present: manifests.present, undetermined: []),
+                   let module = try await module(declaredBy: above)
+                {
+                    packages.alternativeImportPaths[path] = HistoryFlowGoModules.importPath(of: path, manifest: above, module: module)
+                }
                 Self.logger.debug(
                     "The module of \(path, privacy: .private) is unknown: whether \(manifest, privacy: .private) exists could not be checked"
                 )
@@ -705,9 +742,8 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
                 packages.outsideModules.insert(path)
             }
         }
-        let unknown = goPaths.count - packages.importPaths.count - packages.outsideModules.count
         Self.logger.info(
-            "Found Go import paths for \(packages.importPaths.count) of \(goPaths.count) Go files on \(side.identity.value, privacy: .public); \(packages.outsideModules.count) are outside every module, and \(unknown) are in a module GitX could not name"
+            "Found Go import paths for \(packages.importPaths.count) of \(goPaths.count) Go files on \(side.identity.value, privacy: .public); \(packages.outsideModules.count) are outside every module, and \(packages.unknownModules.count) are in a module GitX could not name"
         )
         return packages
     }
