@@ -712,7 +712,11 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         return packages
     }
 
-    /// Which of `candidates` are go.mod files on `side`, and which might be.
+    /// Which of `candidates` are go.mod files on `side`, and which might be. A folder named go.mod is never one. In
+    /// the working tree a go.mod is what its path leads to, so a symbolic link to a file is one. On a commit or the
+    /// index Git stores a link as its text, so a link named go.mod is listed but declares no module GitX can read,
+    /// and its files' module is unknown. A submodule named go.mod is a folder: a commit's tree names it as a commit,
+    /// which `blobPath` leaves out, while the index lists it, and its module is then unknown too.
     private func presentManifests(among candidates: [String], side: Side, in repositoryURL: URL) async throws -> ManifestPresence {
         if side == .workingTree {
             var manifests = ManifestPresence()
@@ -779,7 +783,8 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
     }
 
     /// The path of an `ls-tree -z` entry, `<mode> <type> <object>\t<path>`,
-    /// when it names a file rather than a folder or a submodule.
+    /// when it names a file rather than a folder or a submodule. A symbolic
+    /// link is a blob of its text, so it is kept.
     private static func blobPath(_ entry: Data.SubSequence) -> String? {
         guard let line = String(bytes: entry, encoding: .utf8),
               let tab = line.firstIndex(of: "\t"),
