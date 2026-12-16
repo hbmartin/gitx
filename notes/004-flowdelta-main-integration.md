@@ -114,8 +114,8 @@ A review of #200 found gaps in the source gutter, the uncommitted scopes, covera
   - `FileCoverage.firstLineDifferingFromChecksums(in:)` checks lcov line checksums against a text.
 - **Coverage binding.**
   - GitX binds each record to its exact repository path, and the review's coverage report matches those paths exactly. FlowDelta can therefore no longer give a file whose coverage GitX withheld another file's coverage by suffix.
-  - Checksums decide what a tracefile written with `lcov --checksum` describes. A file whose checksums all agree is verified. One with a differing line has unknown coverage at that line (`differsFromCoverage`), whenever either was written.
-  - Coverage that records no source applies to files not modified since it was written, and the banner says it is unverified. This covers every Go profile, and lcov written without checksums.
+  - Checksums decide what a tracefile written with `lcov --checksum` describes. A file whose checksums all agree is verified. One with a differing line has unknown coverage, whenever either was written, and the banner names the first line that differs (`differsFromCoverage`). The whole file is unknown, not only that line: an edit can change which lines run, and can move the lines after it.
+  - Coverage that records no source applies to files not modified since it was written, and the banner says it is unverified. This covers every Go profile, and lcov written without checksums. If the coverage file's own write time cannot be read, such files are `unverifiable`.
   - Modification times come from the descriptor that read the bytes, before and after the read. A path replaced or removed meanwhile cannot vouch for them, and a symbolic link's text is `unverifiable`.
   - Files `ls-files --deleted` names are not candidates.
   - Paths split on `\` as well as `/`, for Windows tracefiles.

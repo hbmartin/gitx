@@ -639,8 +639,8 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
     }
 
     /// Coverage that records a checksum of every line says which text its tests ran: a file whose lines agree
-    /// is verified, one with another line has unknown coverage at that line even though it was edited before the
-    /// coverage was written, and coverage without checksums is unverified.
+    /// is verified; one with another line has unknown coverage, though it was edited before the coverage was
+    /// written, and the first line that differs is named; and coverage without checksums is unverified.
     func testLineChecksumsDecideWhatCoverageDescribes() async throws {
         let directory = try XCTUnwrap(temporaryDirectory)
         let checkout = try makeCheckout(in: directory, files: [
@@ -678,6 +678,36 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
             "Unstamped.swift": .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: "let u = 1\n")),
         ])
         XCTAssertEqual(lcov.bound.binding.verifiedPaths, ["Agrees.swift"])
+    }
+
+    /// Coverage whose write time is unknown cannot vouch for a file by its modification time, so a file it
+    /// records no checksums for is unverifiable; line checksums still verify the file they describe.
+    func testCoverageWithNoWriteTimeVerifiesFilesOnlyByChecksums() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        let checkout = try makeCheckout(in: directory, files: ["Stamped.swift": "let a = 1\n", "Plain.swift": "let b = 1\n"])
+        let checksum = Data(Insecure.MD5.hash(data: Data("let a = 1".utf8))).base64EncodedString()
+            .replacingOccurrences(of: "=", with: "")
+        let coverage = try CoverageFormat.parse(
+            detecting: """
+            SF:\(checkout.path)/Stamped.swift
+            DA:1,1,\(checksum)
+            end_of_record
+            SF:\(checkout.path)/Plain.swift
+            DA:1,1
+            end_of_record
+
+            """,
+            limits: CoverageParseLimits(maximumEntries: HistoryFlowCoveragePolicy.maximumEntries)
+        )
+
+        let bound = try await HistoryFlowRevisionProvider(gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git"))
+            .bindCoverage(coverage, isGoProfile: false, writtenAt: nil, in: checkout)
+
+        XCTAssertEqual(bound.binding.states, [
+            "Stamped.swift": .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: "let a = 1\n")),
+            "Plain.swift": .unverifiable,
+        ])
+        XCTAssertEqual(bound.binding.verifiedPaths, ["Stamped.swift"])
     }
 
     /// Paths that used to match still do: a Go profile written in GOPATH mode names files by import paths no

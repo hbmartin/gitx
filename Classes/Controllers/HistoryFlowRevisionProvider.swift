@@ -550,7 +550,8 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
     /// written. Other coverage does not record the source its tests ran, so a file not modified after it was
     /// written is taken as that source, unverified. The file's modification times come from the descriptor its
     /// bytes were read through, before and after the read, so a file replaced or removed at its path meanwhile
-    /// cannot vouch for text it did not supply. Text whose times cannot be had is not taken as what the tests ran.
+    /// cannot vouch for text it did not supply. Text whose times cannot be had, or coverage whose write time
+    /// cannot, is not taken as what the tests ran.
     private func coverageState(
         of path: String,
         coverage: FileCoverage,
@@ -576,15 +577,17 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
                     return (.loaded(fingerprint: fingerprint), true)
                 }
             }
-            if let writtenAt {
-                guard let times else {
-                    Self.logger.info("\(path, privacy: .private) has no modification time to check against its coverage")
-                    return (.unverifiable, false)
-                }
-                if max(times.beforeRead, times.afterRead) > writtenAt {
-                    Self.logger.info("\(path, privacy: .private) changed after its coverage was written")
-                    return (.modifiedAfterCoverage, false)
-                }
+            guard let writtenAt else {
+                Self.logger.info("\(path, privacy: .private) cannot be checked against coverage whose write time is unknown")
+                return (.unverifiable, false)
+            }
+            guard let times else {
+                Self.logger.info("\(path, privacy: .private) has no modification time to check against its coverage")
+                return (.unverifiable, false)
+            }
+            if max(times.beforeRead, times.afterRead) > writtenAt {
+                Self.logger.info("\(path, privacy: .private) changed after its coverage was written")
+                return (.modifiedAfterCoverage, false)
             }
             return (.loaded(fingerprint: fingerprint), false)
         } catch let error where !(error is CancellationError) {
