@@ -469,7 +469,13 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         try fixture.git(["add", "Other.swift"])
 
         let staged = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "INDEX")
-        let target = try fixture.commit("vendor the library")
+        // Commit the index as it is: `git add -A` would unstage the gitlink, which has no folder on disk.
+        try fixture.git(["commit", "-q", "-m", "vendor the library"])
+        let target = try fixture.git(["rev-parse", "HEAD"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertTrue(
+            try fixture.git(["ls-tree", target, "--", "Library.swift"]).hasPrefix("160000 commit \(submoduleCommit)"),
+            "The commit records Library.swift as a submodule"
+        )
         let commits = try await uncommittedComparison(repositoryURL: fixture.url, base: base, target: target)
 
         let expected: [String: [String?]] = [
