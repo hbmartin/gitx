@@ -255,7 +255,7 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
     /// Git can operate on it. A repository that passes is remembered until
     /// `repositoryDidClose(_:)`, so a later switch of Git can be checked too.
     @objc(openErrorForRepository:url:)
-    static func openError(for repository: PBGitRepository, url: URL) -> NSError? {
+    static func openError(for repository: PBGitRepository, url: URL) -> NSError? { // swiftlint:disable:this unused_declaration
         openError(for: repository, url: url, selection: { GitBinaryDiscovery.shared.currentSelection }, probe: probe)
     }
 

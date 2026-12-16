@@ -1,5 +1,3 @@
-import Foundation
-
 /// The bounds on a coverage file GitX loads into a History window.
 public enum HistoryFlowCoveragePolicy {
     /// The largest coverage file GitX reads.
