@@ -814,6 +814,32 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(bound.binding.unmatchedCoveragePathCount, 3)
     }
 
+    /// Git lists a tracked file outside a sparse checkout though it is not on disk, and `ls-files --deleted` does
+    /// not name it. It has no text for coverage to describe, so it does not make a coverage path that ends both its
+    /// path and a present file's look ambiguous.
+    func testFilesOutsideASparseCheckoutAreNotCoverageCandidates() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        let checkout = try makeCheckout(in: directory, files: ["a/x/foo.swift": "let a = 1\n", "b/x/foo.swift": "let b = 1\n"])
+        try GitXTestGitFixture.run(["add", "-A"], in: checkout)
+        try GitXTestGitFixture.run(["commit", "-q", "-m", "two files that end the same way"], in: checkout)
+        try GitXTestGitFixture.run(["sparse-checkout", "set", "--cone", "a"], in: checkout)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: checkout.appendingPathComponent("b/x/foo.swift").path))
+        XCTAssertEqual(try GitXTestGitFixture.run(["ls-files", "--deleted"], in: checkout).standardOutput, "")
+        let tracefile = directory.appendingPathComponent("lcov.info")
+        try "SF:x/foo.swift\nDA:1,1\nend_of_record\n".write(to: tracefile, atomically: true, encoding: .utf8)
+
+        let lcov = try await FlowDeltaAdapterView.readCoverage(
+            at: tracefile, workingDirectory: checkout, gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git")
+        )
+
+        XCTAssertEqual(lcov.bound.files.keys.sorted(), ["a/x/foo.swift"])
+        XCTAssertEqual(
+            lcov.bound.binding.states["a/x/foo.swift"],
+            .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: "let a = 1\n"))
+        )
+        XCTAssertEqual(lcov.bound.binding.unmatchedCoveragePathCount, 0)
+    }
+
     /// Clear Coverage stops a load in progress: what it reads afterwards, or
     /// fails with, is dropped.
     /// A file Git lists that cannot be opened, such as one without read permission, is unreadable: its coverage

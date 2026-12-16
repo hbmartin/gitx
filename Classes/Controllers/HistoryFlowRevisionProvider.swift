@@ -440,7 +440,7 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
     /// names, with the fingerprint of its text as the provider reads it, unless it was modified after
     /// `writtenAt`, when the coverage file was written. A Go profile names files by import path, which each
     /// file's nearest go.mod gives, so files of nested modules match; LCOV paths resolve under the top level, or
-    /// by a unique suffix. Only files whose name some coverage path ends with are considered.
+    /// by a unique suffix. Only files on disk whose name some coverage path ends with are considered.
     func bindCoverage(
         _ coverage: CoverageData,
         isGoProfile: Bool,
@@ -455,23 +455,27 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             context: "working tree file list",
             maximumOutputBytes: Self.maximumNameStatusOutputBytes
         )
-        // A tracked file deleted from the working tree, even without staging the deletion, is still listed. It has
-        // no text for coverage to describe, and counting it would make a coverage path look ambiguous.
-        let deletedListing = try await runGit(
-            ["ls-files", "-z", "--deleted"],
-            in: top,
-            context: "deleted working tree file list",
-            maximumOutputBytes: Self.maximumNameStatusOutputBytes
-        )
-        let deleted = try Set(Self.paths(in: deletedListing, context: "deleted working tree file list"))
         let coverageNames = Set(coverage.files.map { Self.fileName(of: $0.path) })
-        let candidates = try Self.paths(in: listing, context: "working tree file list")
-            .filter {
-                SourceLanguage(path: $0) != nil && coverageNames.contains(Self.fileName(of: $0)) && !deleted.contains($0)
-            }
+        let listed = try Self.paths(in: listing, context: "working tree file list")
+            .filter { SourceLanguage(path: $0) != nil && coverageNames.contains(Self.fileName(of: $0)) }
             .sorted()
-        if !deleted.isEmpty {
-            Self.logger.info("Coverage ignores \(deleted.count) tracked files deleted from the working tree")
+        // Git lists tracked files that are not on disk: one deleted, even without staging the deletion, and one
+        // outside a sparse checkout, which `ls-files --deleted` does not name. Such a file has no text for coverage
+        // to describe, and counting it would make a coverage path look ambiguous.
+        var candidates: [String] = []
+        candidates.reserveCapacity(listed.count)
+        for (index, path) in listed.enumerated() {
+            if index.isMultiple(of: 1024) {
+                try Task.checkCancellation()
+            }
+            if Self.isInWorkingTree(path, in: top) {
+                candidates.append(path)
+            }
+        }
+        if candidates.count < listed.count {
+            Self.logger.info(
+                "Coverage ignores \(listed.count - candidates.count) listed files not in the working tree: deleted, or outside the sparse checkout"
+            )
         }
         try Task.checkCancellation()
         var files: [String: FileCoverage] = [:]
@@ -592,6 +596,17 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         /// replace or remove the file there, as an editor's save might.
         static let afterCoverageReadForTesting = Mutex<(@Sendable (URL) -> Void)?>(nil)
     #endif
+
+    /// Whether a file Git lists is in the working tree at `top`: neither deleted nor left out by a sparse checkout,
+    /// and not a folder. A path whose status cannot be read is kept, so that reading it says why.
+    private static func isInWorkingTree(_ path: String, in top: URL) -> Bool {
+        var status = stat()
+        guard lstat(top.appendingPathComponent(path, isDirectory: false).path, &status) == 0 else {
+            let code = errno
+            return code != ENOENT && code != ENOTDIR
+        }
+        return status.st_mode & S_IFMT != S_IFDIR
+    }
 
     /// The last component of `path`, which a coverage tool on Windows separates with backslashes.
     private static func fileName(of path: String) -> Substring {
