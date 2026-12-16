@@ -7972,7 +7972,7 @@ final class HistoryControllerTests: XCTestCase, @unchecked Sendable {
         let script = """
         #!/bin/bash
         for argument in "$@"; do
-            if [[ "$argument" == "--name-status" ]]; then
+            if [[ "$argument" == "--raw" ]]; then
                 /bin/dd if=/dev/zero bs=1048576 count=9 2>/dev/null
                 exit 0
             fi

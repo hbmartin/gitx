@@ -3,8 +3,16 @@ import Foundation
 import XCTest
 
 final class HistoryFlowChangeSetTests: XCTestCase {
-    private func nameStatus(_ fields: [String]) -> Data {
-        Data((fields.joined(separator: "\0") + "\0").utf8)
+    /// `git diff --raw -z` output for name-status style `fields`: each status
+    /// becomes a raw header between two regular files.
+    private func raw(_ fields: [String]) -> Data {
+        let statuses: Set<Character> = ["A", "C", "D", "M", "R", "T"]
+        let raw = fields.map { field in
+            field.count <= 4 && field.first.map(statuses.contains) == true
+                ? ":100644 100644 \(String(repeating: "0", count: 40)) \(String(repeating: "1", count: 40)) \(field)"
+                : field
+        }
+        return Data((raw.joined(separator: "\0") + "\0").utf8)
     }
 
     private func isSwift(_ path: String) -> Bool {
@@ -12,13 +20,13 @@ final class HistoryFlowChangeSetTests: XCTestCase {
     }
 
     func testReducesRenamesAcrossTheSupportedBoundaryToTheLoadableSide() throws {
-        let data = nameStatus([
+        let data = raw([
             "R100", "Foo.swift", "Foo.swift.bak",
             "R087", "Bar.txt", "Bar.swift",
             "R100", "Both.swift", "Renamed.swift",
         ])
 
-        let files = try HistoryFlowChangeSet.changedFiles(nameStatus: data, isAnalyzable: isSwift)
+        let files = try HistoryFlowChangeSet.changedFiles(raw: data, isAnalyzable: isSwift)
 
         XCTAssertEqual(files, [
             HistoryFlowChangedFile(oldPath: "Foo.swift", newPath: nil),
@@ -28,7 +36,7 @@ final class HistoryFlowChangeSetTests: XCTestCase {
     }
 
     func testDropsRecordsWithoutAnAnalyzableSide() throws {
-        let data = nameStatus([
+        let data = raw([
             "M", "README.md",
             "A", "Added.swift",
             "D", "Deleted.swift",
@@ -38,7 +46,7 @@ final class HistoryFlowChangeSetTests: XCTestCase {
             "T", "Link.swift",
         ])
 
-        let files = try HistoryFlowChangeSet.changedFiles(nameStatus: data, isAnalyzable: isSwift)
+        let files = try HistoryFlowChangeSet.changedFiles(raw: data, isAnalyzable: isSwift)
 
         XCTAssertEqual(files, [
             HistoryFlowChangedFile(oldPath: nil, newPath: "Added.swift"),
@@ -49,30 +57,61 @@ final class HistoryFlowChangeSetTests: XCTestCase {
         ])
     }
 
+    /// A submodule's commit is not among the repository's objects, so a side
+    /// that is a submodule is left out: a file that became one is a deletion,
+    /// one that became a file is an addition, and a change between
+    /// submodules, or of a submodule, has no side to load.
+    func testSubmoduleSidesAreLeftOut() throws {
+        let zero = String(repeating: "0", count: 40)
+        let object = String(repeating: "1", count: 40)
+        let records = [
+            ":100644 160000 \(object) \(object) T", "Library.swift",
+            ":160000 100644 \(object) \(object) T", "Vendored.swift",
+            ":160000 160000 \(object) \(object) M", "Module.swift",
+            ":000000 160000 \(zero) \(object) A", "Added.swift",
+            ":120000 100644 \(object) \(object) T", "Link.swift",
+            ":xyz", "Bad.swift",
+        ]
+        let data = Data((records.dropLast(2).joined(separator: "\0") + "\0").utf8)
+
+        let files = try HistoryFlowChangeSet.changedFiles(raw: data, isAnalyzable: isSwift)
+
+        XCTAssertEqual(files, [
+            HistoryFlowChangedFile(oldPath: "Library.swift", newPath: nil),
+            HistoryFlowChangedFile(oldPath: nil, newPath: "Vendored.swift"),
+            HistoryFlowChangedFile(oldPath: "Link.swift", newPath: "Link.swift"),
+        ])
+        XCTAssertThrowsError(
+            try HistoryFlowChangeSet.changedFiles(raw: Data((records.suffix(2).joined(separator: "\0") + "\0").utf8), isAnalyzable: isSwift)
+        ) { error in
+            XCTAssertEqual(error as? HistoryFlowChangeSetError, .malformedNameStatus, "A header needs five fields")
+        }
+    }
+
     func testEmptyOutputYieldsNoFiles() throws {
-        XCTAssertEqual(try HistoryFlowChangeSet.changedFiles(nameStatus: Data(), isAnalyzable: isSwift), [])
+        XCTAssertEqual(try HistoryFlowChangeSet.changedFiles(raw: Data(), isAnalyzable: isSwift), [])
     }
 
     func testRejectsTruncatedAndNonUTF8Records() {
         XCTAssertThrowsError(
-            try HistoryFlowChangeSet.changedFiles(nameStatus: nameStatus(["R100", "Only.swift"]), isAnalyzable: isSwift)
+            try HistoryFlowChangeSet.changedFiles(raw: raw(["R100", "Only.swift"]), isAnalyzable: isSwift)
         ) { error in
             XCTAssertEqual(error as? HistoryFlowChangeSetError, .malformedNameStatus)
         }
         XCTAssertThrowsError(
-            try HistoryFlowChangeSet.changedFiles(nameStatus: nameStatus(["A"]), isAnalyzable: isSwift)
+            try HistoryFlowChangeSet.changedFiles(raw: raw(["A"]), isAnalyzable: isSwift)
         ) { error in
             XCTAssertEqual(error as? HistoryFlowChangeSetError, .malformedNameStatus)
         }
         for status in ["D", "M", "T"] {
             XCTAssertThrowsError(
-                try HistoryFlowChangeSet.changedFiles(nameStatus: nameStatus([status]), isAnalyzable: isSwift)
+                try HistoryFlowChangeSet.changedFiles(raw: raw([status]), isAnalyzable: isSwift)
             ) { error in
                 XCTAssertEqual(error as? HistoryFlowChangeSetError, .malformedNameStatus)
             }
         }
         XCTAssertThrowsError(
-            try HistoryFlowChangeSet.changedFiles(nameStatus: Data([0x4D, 0x00, 0xFF, 0xFE, 0x00]), isAnalyzable: isSwift)
+            try HistoryFlowChangeSet.changedFiles(raw: Data([0x3A, 0x00, 0xFF, 0xFE, 0x00]), isAnalyzable: isSwift)
         ) { error in
             XCTAssertEqual(error as? HistoryFlowChangeSetError, .invalidUTF8)
         }
@@ -81,11 +120,11 @@ final class HistoryFlowChangeSetTests: XCTestCase {
     func testErrorsDescribeTheMalformedGitOutput() {
         XCTAssertEqual(
             HistoryFlowChangeSetError.invalidUTF8.description,
-            "Git returned non-UTF-8 name-status data."
+            "Git returned non-UTF-8 changed-file data."
         )
         XCTAssertEqual(
             HistoryFlowChangeSetError.malformedNameStatus.description,
-            "Git returned malformed NUL-delimited name-status data."
+            "Git returned malformed NUL-delimited changed-file data."
         )
     }
 

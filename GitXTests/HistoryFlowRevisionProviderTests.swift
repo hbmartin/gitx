@@ -448,6 +448,34 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(texts(commits.comparison), ["Config.swift": fileToLink, "Link.swift": linkToFile])
     }
 
+    /// A file that became a submodule is compared as deleted: the submodule's
+    /// commit is not among the repository's objects, and reading it as a
+    /// file would end the review of every other file.
+    func testAFileThatBecameASubmoduleIsComparedAsDeleted() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("let library = 1\n", to: "Library.swift")
+        try fixture.write("let other = 1\n", to: "Other.swift")
+        let base = try fixture.commit("base")
+        try fixture.git(["rm", "-q", "Library.swift"])
+        // A commit of another repository, which this one does not have.
+        let submoduleCommit = String(repeating: "1", count: 40)
+        try fixture.git(["update-index", "--add", "--cacheinfo", "160000,\(submoduleCommit),Library.swift"])
+        try fixture.write("let other = 2\n", to: "Other.swift")
+        try fixture.git(["add", "Other.swift"])
+
+        let staged = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "INDEX")
+        let target = try fixture.commit("vendor the library")
+        let commits = try await uncommittedComparison(repositoryURL: fixture.url, base: base, target: target)
+
+        let expected: [String: [String?]] = [
+            "Library.swift": ["let library = 1\n", nil],
+            "Other.swift": ["let other = 1\n", "let other = 2\n"],
+        ]
+        XCTAssertEqual(texts(staged.comparison), expected)
+        XCTAssertEqual(texts(commits.comparison), expected)
+    }
+
     /// A staged rename whose source is back on disk is, in the working tree,
     /// a new file beside its unchanged or edited source: the source keeps its
     /// committed text as the baseline.
@@ -567,7 +595,7 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         status=0
         /usr/bin/git "$@" || status=$?
         case " $* " in
-          *" --name-status "*) rm -f '\(replaced)'; mkdir '\(replaced)' ;;
+          *" --raw "*) rm -f '\(replaced)'; mkdir '\(replaced)' ;;
         esac
         exit $status
         """)
@@ -861,7 +889,7 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         defer { fixture.remove() }
         let executable = try makeGitShim(
             in: fixture,
-            diffCommand: "printf 'R100\\0Old.swift\\0'"
+            diffCommand: Self.rawDiff("R100", "Old.swift")
         )
 
         let message = await failedComparison(repositoryURL: fixture.url, gitExecutableURL: executable)
@@ -874,7 +902,7 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         defer { fixture.remove() }
         let executable = try makeGitShim(
             in: fixture,
-            diffCommand: "printf 'M\\0\\377\\0'"
+            diffCommand: Self.rawDiff("M", "\\377")
         )
 
         let message = await failedComparison(repositoryURL: fixture.url, gitExecutableURL: executable)
@@ -890,7 +918,7 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(revisionMessage, "Git returned non-UTF-8 data for base revision.")
 
         let invalidBlobSize = try makeGitShim(
-            in: fixture, name: "invalid-blob-size-git", diffCommand: "printf 'M\\0File.swift\\0'",
+            in: fixture, name: "invalid-blob-size-git", diffCommand: Self.rawDiff("M", "File.swift"),
             catFileCommand: "printf '\\377'"
         )
         let sizeMessage = await failedComparison(repositoryURL: fixture.url, gitExecutableURL: invalidBlobSize)
@@ -990,13 +1018,13 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         defer { fixture.remove() }
         let invalidSizeGit = try makeGitShim(
             in: fixture,
-            diffCommand: "printf 'M\\0File.swift\\0'",
+            diffCommand: Self.rawDiff("M", "File.swift"),
             catFileCommand: "printf 'not-a-size\\n'"
         )
         let invalidBlobGit = try makeGitShim(
             in: fixture,
             name: "invalid-blob-git",
-            diffCommand: "printf 'M\\0File.swift\\0'",
+            diffCommand: Self.rawDiff("M", "File.swift"),
             catFileCommand: "printf '1\\n'",
             showCommand: "printf '\\377'"
         )
@@ -1019,7 +1047,7 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         defer { fixture.remove() }
         let executable = try makeGitShim(
             in: fixture,
-            diffCommand: "printf 'M\\0File.swift\\0'",
+            diffCommand: Self.rawDiff("M", "File.swift"),
             catFileCommand: "printf '1\\n'",
             showCommand: "printf 'too-large'"
         )
@@ -1038,7 +1066,7 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         defer { fixture.remove() }
         let executable = try makeGitShim(
             in: fixture,
-            diffCommand: "printf 'M\\0File.swift\\0'",
+            diffCommand: Self.rawDiff("M", "File.swift"),
             catFileCommand: "printf '1\\n'",
             showCommand: "/usr/bin/head -c 65537 /dev/zero >&2"
         )
@@ -1095,7 +1123,7 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
             let executable = try makeGitShim(
                 in: fixture,
                 name: "boundary-git-\(byteCount)",
-                diffCommand: "printf 'M\\0File.swift\\0'",
+                diffCommand: Self.rawDiff("M", "File.swift"),
                 catFileCommand: "printf '\(byteCount + 4)\\n'",
                 showCommand: """
                 /usr/bin/head -c 65536 /dev/zero >&2 &
@@ -1524,6 +1552,12 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
             esac
             """
         )
+    }
+
+    /// A shim's `printf` of `git diff --raw -z` output: one record of two regular files, then its `paths`.
+    private static func rawDiff(_ status: String, _ paths: String...) -> String {
+        let header = ":100644 100644 \(String(repeating: "1", count: 40)) \(String(repeating: "2", count: 40)) \(status)"
+        return "printf '" + ([header] + paths).map { $0 + "\\0" }.joined() + "'"
     }
 
     private func makeExecutableScript(

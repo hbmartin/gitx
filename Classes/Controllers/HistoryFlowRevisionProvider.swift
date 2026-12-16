@@ -315,16 +315,18 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
     }
 
     private func changedFiles(from base: Side, to target: Side, in repositoryURL: URL) async throws -> [HistoryFlowChangedFile] {
-        let nameStatus = try await runGit(
-            // T is a type change, such as a file that became a symbolic link: the same path on both sides.
-            ["diff", "--name-status", "-z", "--find-renames", "--diff-filter=ACDMRT"]
+        let raw = try await runGit(
+            // T is a type change, such as a file that became a symbolic link: the same path on both sides. The raw
+            // format gives each side's mode, so a side that is a submodule, whose commit has no text here, is left
+            // out.
+            ["diff", "--raw", "-z", "--no-abbrev", "--find-renames", "--diff-filter=ACDMRT"]
                 + Self.diffSelection(from: base, to: target) + ["--"],
             in: repositoryURL,
             context: "changed-file list",
             maximumOutputBytes: Self.maximumNameStatusOutputBytes
         )
         do {
-            return try HistoryFlowChangeSet.changedFiles(nameStatus: nameStatus) { path in
+            return try HistoryFlowChangeSet.changedFiles(raw: raw) { path in
                 SourceLanguage(path: path) != nil
             }
         } catch HistoryFlowChangeSetError.invalidUTF8 {
