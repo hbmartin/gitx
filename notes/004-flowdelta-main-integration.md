@@ -170,6 +170,13 @@ A review of #203 found seven problems. Each one is fixed here or in FlowDelta.
   - #99: Rust sizing fixes.
   GitX calls neither of #98's removed diff APIs, and its own diff ignores attributes, so #98's rename fix needs no mirror in GitX.
 
+## Follow-ups after #207
+
+- **Coverage below a module GitX cannot name.** A Go profile names a file by its module's path and then its path below that module's `go.mod`. So when GitX cannot name a file's module, because it cannot read the `go.mod` or cannot check whether one is there, the file now competes in GOPATH suffix matching with its path below that `go.mod` as well as with its whole path, and a record that ends with more of either than of any file outside every module binds nothing. Before, it competed by its whole path alone, so when the module path did not end with its folder's name, as `example.org/nested` declared by `subproject/go.mod`, a moduleless `http/app.go` took `example.org/nested/routes/http/app.go`. The path the `go.mod` above would give the file is still withheld from every file.
+- **Folders named go.mod on the index.** On the index, the `go.mod` lookup leaves out the entries below each candidate, which `ls-files` would otherwise list for a folder named `go.mod`, and which could take the listing past its 8 MiB limit and cost every file on the index its import path. A candidate that is a folder of the side's own Go files is no `go.mod`, and is not looked up, so a `go.mod` below a folder named `go.mod` still names its package.
+- **Reads only coverage needs.** Comparing commits or the index no longer reads the `go.mod` above an undetermined one, whose module only coverage uses. In a partial clone that read could fetch it from the remote.
+- **Coverage eligibility.** The overlay finds the files coverage can speak for in the report it has already filtered for the noise policy, instead of filtering it again, which repeated FlowDelta's statement-order calculation under Hide Formatting and Hide Cosmetic Changes. The coverage report still names the selected policy.
+
 ## Validation
 
 Before this note was first written (the current pin is in the latest follow-ups section):
