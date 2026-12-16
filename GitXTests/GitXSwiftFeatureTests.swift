@@ -1116,6 +1116,63 @@ final class GitXSwiftFeatureTests: XCTestCase {
         }
     }
 
+    /// `gitx --clone` dispatches before looking for a repository to open, so a
+    /// shell without PWD still clones: to its destination, or by default the
+    /// folder the tool runs in. A folder that cannot be found fails with status 1.
+    func testCommandLineCloneDispatchesWithoutPWD() throws {
+        #if DEBUG
+            try withTemporaryDirectory { folder in
+                try runGit(["init", "--quiet"], in: folder)
+                let here = folder.resolvingSymlinksInPath().path
+                let source = "https://example.invalid/shop.git"
+                /// The folder a dry-run clone names, with symbolic links resolved as `here` has them.
+                func clonedInto(_ output: String) -> String? {
+                    guard output.hasPrefix("clone \(source) -> "), output.hasSuffix("\n") else { return nil }
+                    let path = output.dropFirst("clone \(source) -> ".count).dropLast()
+                    return URL(fileURLWithPath: String(path)).resolvingSymlinksInPath().path
+                }
+                func run(_ arguments: [String], pwd: String?) throws -> (status: Int32, output: String) {
+                    let process = Process()
+                    process.executableURL = try XCTUnwrap(Bundle.main.url(forResource: "gitx", withExtension: nil))
+                    process.currentDirectoryURL = folder
+                    process.arguments = arguments
+                    var environment = ProcessInfo.processInfo.environment
+                    environment["PWD"] = pwd
+                    // The Debug tool prints the clone it would ask GitX for instead of sending it.
+                    environment["GITX_COMMAND_LINE_DRY_RUN"] = "1"
+                    process.environment = environment
+                    process.standardInput = FileHandle.nullDevice
+                    let output = Pipe()
+                    process.standardOutput = output
+                    process.standardError = FileHandle.nullDevice
+                    try process.run()
+                    let data = output.fileHandleForReading.readDataToEndOfFile()
+                    process.waitUntilExit()
+                    XCTAssertEqual(process.terminationReason, .exit)
+                    return (process.terminationStatus, String(decoding: data, as: UTF8.self))
+                }
+
+                let destination = try run(["--clone", source, "/Volumes/Shop Clone"], pwd: nil)
+                XCTAssertEqual(destination.status, 0)
+                XCTAssertEqual(destination.output, "clone \(source) -> /Volumes/Shop Clone\n", "A destination needs no working folder")
+
+                let defaulted = try run(["--clone", source], pwd: nil)
+                XCTAssertEqual(defaulted.status, 0)
+                XCTAssertEqual(clonedInto(defaulted.output), here, "Without PWD, the folder the tool runs in: \(defaulted.output)")
+
+                let withPWD = try run(["--clone", source], pwd: here)
+                XCTAssertEqual(withPWD.status, 0)
+                XCTAssertEqual(clonedInto(withPWD.output), here, withPWD.output)
+
+                let missing = try run([], pwd: folder.appendingPathComponent("missing").path)
+                XCTAssertEqual(missing.status, 1, "No working folder is an error")
+                XCTAssertEqual(missing.output, "Could not find a git working directory.\n")
+            }
+        #else
+            throw XCTSkip("The dry run exists only in the Debug tool.")
+        #endif
+    }
+
     func testCommandLineToolOpensCurrentRepositoryBeforeReturningFromTest() throws {
         try withTemporaryDirectory { worktree in
             try runGit(["init", "--quiet"], in: worktree)
