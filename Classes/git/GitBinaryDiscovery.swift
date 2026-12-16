@@ -318,7 +318,16 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
             // that here would hold the probe worker this result arrived on,
             // and two superseded checks would leave none for the newest choice.
             log("[GitDiscovery] Validating \(path) off the probe worker, generation \(generation)")
+            // Validations are not queued behind one another: a superseded one
+            // must not delay the newest choice. Each stays bounded instead: it
+            // stops before its next repository once superseded, waits for a
+            // git directory's stat only within the probe's budget, and ends
+            // without checking if superseded before it gets a thread.
             DispatchQueue.global(qos: .userInitiated).async { [self] in
+                guard state.withLock({ $0.isValidating(generation) }) else {
+                    log("[GitDiscovery] Validation generation \(generation) ended or was superseded before \(path) could be validated")
+                    return
+                }
                 validate(path, output: output, deadline: deadline, generation: generation)
             }
         case .advance:
