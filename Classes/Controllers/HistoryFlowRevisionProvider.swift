@@ -396,7 +396,9 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             }
             let data = try await runGit(
                 ["-c", "core.attributesFile=/dev/null", "diff"] + GitUnifiedDiffCommand.options
-                    + ["--no-index", "--no-prefix", "--text", "--", oldArgument, newArgument],
+                    // A relative diff.orderFile names a file the temporary folder lacks, which ends the
+                    // command; -O/dev/null overrides it, and the patch has one file to order anyway.
+                    + ["--no-index", "--no-prefix", "--text", "-O/dev/null", "--", oldArgument, newArgument],
                 in: folder,
                 context: "unified diff for \(path)",
                 maximumOutputBytes: 2 * limits.maximumBlobBytes + Self.unifiedDiffOverheadBytes,

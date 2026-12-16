@@ -260,7 +260,8 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
     /// The gutter reads every line of a hunk as changed, so a file's patch has
     /// no context lines whatever Git's settings: `diff.interHunkContext` would
     /// join nearby hunks with the lines between them, and `GIT_DIFF_OPTS`
-    /// would override `-U0`.
+    /// would override `-U0`. A relative `diff.orderFile` names a file the
+    /// patch's temporary folder lacks, which would leave no patch at all.
     func testTheGutterPatchHasNoContextWhateverGitsSettings() async throws {
         let fixture = try RepositoryFixture()
         defer { fixture.remove() }
@@ -268,9 +269,12 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         let base = try fixture.commit("base")
         try fixture.write("let a = 10\nlet b = 2\nlet c = 30\nlet d = 4\nlet e = 5\n", to: "Values.swift")
         let target = try fixture.commit("target")
+        // The order file exists at the top of the working tree, where Git reads a relative one for the repository.
+        try fixture.write("*.swift\n", to: ".diff-order")
         let settings = [
             ["GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "diff.interHunkContext", "GIT_CONFIG_VALUE_0": "10"],
             ["GIT_DIFF_OPTS": "--unified=3"],
+            ["GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "diff.orderFile", "GIT_CONFIG_VALUE_0": ".diff-order"],
         ]
 
         for environment in settings {
