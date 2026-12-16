@@ -515,6 +515,8 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             if !unexplained.isEmpty, !moduleless.isEmpty {
                 try Task.checkCancellation()
                 let resolution = CoveragePathResolver().resolve(moduleless, in: CoverageData(files: unexplained))
+                // The resolver cannot be interrupted, so a Clear Coverage during it takes effect here.
+                try Task.checkCancellation()
                 for match in resolution.matches {
                     files[match.path] = resolution.coverage(for: match.path)
                     matchedCoveragePaths.formUnion(match.coveragePaths)
@@ -524,7 +526,12 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
                 )
             }
         } else {
+            try Task.checkCancellation()
             let resolution = CoveragePathResolver(root: top.path).resolve(candidates, in: coverage)
+            try Task.checkCancellation()
+            Self.logger.info(
+                "Matched \(resolution.matches.count) changed-file candidates to coverage; \(resolution.diagnostics.count) diagnostics"
+            )
             for match in resolution.matches {
                 files[match.path] = resolution.coverage(for: match.path)
                 matchedCoveragePaths.formUnion(match.coveragePaths)

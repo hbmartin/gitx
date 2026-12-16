@@ -840,6 +840,96 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(lcov.bound.binding.unmatchedCoveragePathCount, 0)
     }
 
+    /// Git separates a repository path with `/` alone, so `src\foo.swift` names a file of its own, and a coverage path
+    /// that spells it, relative or under the checkout, binds to that file and not to src/foo.swift. A Windows
+    /// tracefile's path, which names no file as Git reads it, still separates on backslashes, as
+    /// `testGOPATHProfilesAndWindowsTracefilesBindBySuffix` checks.
+    func testABackslashInACoveragePathNamesTheFileGitNamesSo() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        let checkout = try makeCheckout(in: directory, files: [
+            "src/foo.swift": "let slash = 1\n",
+            "src\\foo.swift": "let backslash = 1\n",
+        ])
+        let git = URL(fileURLWithPath: "/usr/bin/git")
+        for (name, path) in [("relative.info", "src\\foo.swift"), ("absolute.info", checkout.path + "/src\\foo.swift")] {
+            let tracefile = directory.appendingPathComponent(name)
+            try "SF:\(path)\nDA:1,1\nend_of_record\n".write(to: tracefile, atomically: true, encoding: .utf8)
+
+            let lcov = try await FlowDeltaAdapterView.readCoverage(at: tracefile, workingDirectory: checkout, gitExecutableURL: git)
+
+            XCTAssertEqual(lcov.bound.files.keys.sorted(), ["src\\foo.swift"], name)
+            XCTAssertEqual(
+                lcov.bound.binding.states["src\\foo.swift"],
+                .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: "let backslash = 1\n")),
+                name
+            )
+            XCTAssertNil(lcov.bound.binding.states["src/foo.swift"], name)
+            XCTAssertEqual(lcov.bound.binding.unmatchedCoveragePathCount, 0, name)
+        }
+    }
+
+    /// A GOPATH profile path that ends thousands of Go files outside every module matches none of them, and binding
+    /// finishes promptly: FlowDelta names only a few of the tied files in each diagnostic.
+    func testAGOPATHPathThatEndsThousandsOfFilesEquallyBindsNone() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        var files: [String: String] = [:]
+        for index in 0 ..< 2000 {
+            files["d\(index)/shared/a.go"] = "package shared\n\nfunc A() int { return \(index) }\n"
+        }
+        let checkout = try makeCheckout(in: directory, files: files)
+        let profile = directory.appendingPathComponent("cover.out")
+        try "mode: set\nexample.com/legacy/shared/a.go:3.14,3.30 1 1\n".write(to: profile, atomically: true, encoding: .utf8)
+
+        let go = try await FlowDeltaAdapterView.readCoverage(
+            at: profile, workingDirectory: checkout, gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git")
+        )
+
+        XCTAssertEqual(go.bound.files, [:])
+        XCTAssertEqual(go.bound.binding.states, [:])
+        XCTAssertEqual(go.bound.binding.unmatchedCoveragePathCount, 1)
+    }
+
+    /// FlowDelta reads a changed file's path as Git does, so coverage GitX bound to `src\foo.swift` gives
+    /// src/foo.swift nothing: that file's coverage stays unknown.
+    func testCoverageBoundToABackslashPathIsNotGivenToTheSlashPath() async throws {
+        let old = "func total(_ a: Int) -> Int {\n    return a\n}\n"
+        let new = "func total(_ a: Int) -> Int {\n    let b = a + 1\n    return b\n}\n"
+        let report = try FlowDeltaAnalyzer().analyze(RevisionComparison(
+            base: Self.base,
+            target: Self.target,
+            files: ["src/foo.swift", "src\\foo.swift"].map { path in
+                FileComparison(
+                    old: SourceSnapshot(path: path, revision: Self.base, language: .swift, text: old),
+                    new: SourceSnapshot(path: path, revision: Self.target, language: .swift, text: new)
+                )
+            }
+        ))
+        let loaded = HistoryFlowLoadedCoverage(
+            bound: HistoryFlowBoundCoverage(
+                files: [
+                    "src\\foo.swift": FileCoverage(
+                        path: "src\\foo.swift", lines: (0 ..< 4).map { LineCoverage(line: $0, hits: 1) }
+                    ),
+                ],
+                binding: HistoryFlowCoverageBinding(
+                    states: ["src\\foo.swift": .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: new))],
+                    unmatchedCoveragePathCount: 0
+                )
+            ),
+            fileName: "coverage.info"
+        )
+
+        let overlays = await FlowDeltaAdapterView.overlays(for: report, noise: .showAll, coverage: loaded)
+
+        let coverage = try XCTUnwrap(overlays.coverage)
+        let slashNodes = coverage.functions.filter { $0.path == "src/foo.swift" }.flatMap(\.nodes)
+        let backslashNodes = coverage.functions.filter { $0.path == "src\\foo.swift" }.flatMap(\.nodes)
+        XCTAssertFalse(slashNodes.isEmpty)
+        XCTAssertFalse(backslashNodes.isEmpty)
+        XCTAssertEqual(Set(slashNodes.map(\.status)).subtracting([.notApplicable]), [.unknown])
+        XCTAssertFalse(backslashNodes.map(\.status).contains(.unknown), "\(backslashNodes.map(\.status))")
+    }
+
     /// Clear Coverage stops a load in progress: what it reads afterwards, or
     /// fails with, is dropped.
     /// A file Git lists that cannot be opened, such as one without read permission, is unreadable: its coverage

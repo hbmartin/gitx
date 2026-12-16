@@ -125,6 +125,22 @@ A review of #200 found gaps in the source gutter, the uncommitted scopes, covera
 - **Clear Coverage** stops a first import, and clears coverage, while no report is on screen.
 - **Switching Git.** A check that finds a stat of its git directory outstanding waits for that stat's result, within its own budget. A newer choice of Git therefore sees the directory answer.
 
+## Follow-ups after #203
+
+A review of #203 found seven problems. Each one is fixed here or in FlowDelta.
+
+- **FlowDelta.** [hbmartin/FlowDelta#93](https://github.com/hbmartin/FlowDelta/pull/93) and [#94](https://github.com/hbmartin/FlowDelta/pull/94), which GitX pins.
+  - A diagnostic for files tied on one coverage path names at most three of the others and counts the rest. Before, every tied file listed every other: 2,000 files took 10 s and wrote messages of tens of kilobytes each.
+  - A changed file's path, and a coverage root's directory, split on `/` alone, as Git's do. A coverage path is read that way first, so `src\foo.swift` binds to the file of that name and not to `src/foo.swift`. A path that names no file that way still splits on `\` too, for Windows tracefiles.
+  - Coming with the pin: #91's revision merging, lcov 1.16 and coverage.py line checksums, roots whose directory is authoritative, cancellable coverage parses, canonical decoding, own-patch filtering of per-path diffs, and Rust analysis work. GitX's own provider is unaffected by the diff changes. Its patch compares two temporary files with `--no-index --no-prefix`, so it holds one file's patch, and the later `--no-prefix` overrides the new `--src-prefix`/`--dst-prefix` options. GitX's resolver root is the top level with no directory.
+- **Coverage binding.**
+  - Line checksums only reject. lcov writes DA records only for instrumented lines, so checksums that agree do not show that the rest of the file is the source the tests ran. FlowDelta also keeps a stamp when a stamped record merges with an unstamped one. A file with a differing line still has unknown coverage. Every other file, stamped or not, goes through the write-time check, and the banner calls all applied coverage unverified. `HistoryFlowCoverageBinding.verifiedPaths` is gone. This replaces the checksum verification described under #202.
+  - Only Go files that no folder above holds a `go.mod` for fall back to GOPATH suffix matching. A file under a `go.mod` that GitX cannot read, finds invalid, or finds too large is in an unknown module, not outside one. A working tree `go.mod` whose status cannot be read counts as possibly present (`HistoryFlowGoModules.isOutsideEveryModule`).
+  - Candidates must be on disk: `lstat` replaces `ls-files --deleted`. In a sparse checkout, that call misses skip-worktree files.
+  - The binding checks for cancellation after each resolver call.
+- **Changed files.** `git diff --raw` abbreviates object names (`--abbrev=4`, which overrides `core.abbrev`), and its output limit is 24 MiB, three times the name-status limit. 60,000 changed JSON files and one Swift file printed 10.7 MB before; they now print about 6.7 MB, and the Swift file is compared.
+- **Tests.** The blocked-stat test waits for a second stat before checking the count, so a probe that joins the first stat before its entry is removed cannot pass early.
+
 ## Validation
 
 Before this note was written:
