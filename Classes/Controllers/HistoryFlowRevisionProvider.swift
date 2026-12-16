@@ -97,9 +97,10 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
     private static let logger = Logger(subsystem: "com.gitx.gitx", category: "FlowDelta")
     private static let maximumRevisionOutputBytes = 4 * 1024
     static let maximumNameStatusOutputBytes = 8 * 1024 * 1024
-    /// The most bytes `git diff --raw` may print for the changed-file list. A raw record adds 17 bytes of modes,
-    /// separators and status, plus both sides' abbreviated objects, to the name-status record of a path, so three
-    /// times the name-status limit holds as many changes as that limit did for paths of about 13 bytes and longer.
+    /// The most bytes `git diff --raw` may print for the changed-file list. A raw record adds 17 bytes of modes and
+    /// separators, plus both sides' abbreviated objects, to a path's name-status record; both carry its status. So
+    /// three times the name-status limit holds as many changes as that limit did for paths of about 13 bytes and
+    /// longer.
     static let maximumRawDiffOutputBytes = 3 * maximumNameStatusOutputBytes
     /// The most bytes `git ls-files` may print listing every file of a working tree for coverage: about a million
     /// paths, where the name-status limit failed in checkouts of about 140,000 files.
@@ -338,7 +339,7 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
                 SourceLanguage(path: path) != nil
             }
         } catch HistoryFlowChangeSetError.invalidUTF8 {
-            throw GitRevisionProviderError.invalidUTF8(context: "name status")
+            throw GitRevisionProviderError.invalidUTF8(context: "changed-file list")
         } catch {
             throw GitRevisionProviderError.malformedNameStatus
         }
@@ -533,7 +534,7 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             let resolution = CoveragePathResolver(root: top.path).resolve(candidates, in: coverage)
             try Task.checkCancellation()
             Self.logger.info(
-                "Matched \(resolution.matches.count) changed-file candidates to coverage; \(resolution.diagnostics.count) diagnostics"
+                "Matched \(resolution.matches.count) working tree candidates to coverage; \(resolution.diagnostics.count) diagnostics"
             )
             for match in resolution.matches {
                 files[match.path] = resolution.coverage(for: match.path)

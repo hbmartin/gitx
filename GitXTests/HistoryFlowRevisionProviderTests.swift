@@ -964,7 +964,7 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
 
         let message = await failedComparison(repositoryURL: fixture.url, gitExecutableURL: executable)
 
-        XCTAssertEqual(message, "Git returned non-UTF-8 data for name status.")
+        XCTAssertEqual(message, "Git returned non-UTF-8 data for changed-file list.")
     }
 
     func testNonUTF8RevisionAndBlobSizeMetadataAreRejected() async throws {

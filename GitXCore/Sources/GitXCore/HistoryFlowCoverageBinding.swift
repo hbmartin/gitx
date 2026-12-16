@@ -22,10 +22,12 @@ public struct HistoryFlowCoverageBinding: Equatable, Sendable {
         case modifiedAfterCoverage
         /// The file could not be read when the coverage was loaded, for the reason given.
         case unreadable(String)
-        /// The file's text was read, but not when it was last modified, so it may not be what the tests ran.
+        /// The file's text was read, but when it was last modified or when the coverage file was written is
+        /// unknown, so it may not be what the tests ran.
         case unverifiable
-        /// The coverage records each line's checksum, and the 0-based `line` of the file's text is not the line
-        /// its tests ran.
+        /// A line checksum the coverage records differs from the 0-based `line` of the file's text, so its tests
+        /// ran another text. Checksums cover only the lines the tests instrumented, so agreeing ones vouch for
+        /// nothing.
         case differsFromCoverage(line: Int)
     }
 

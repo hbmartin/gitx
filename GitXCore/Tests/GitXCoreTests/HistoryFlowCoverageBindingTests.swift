@@ -103,7 +103,7 @@ final class HistoryFlowCoverageBindingTests: XCTestCase {
         XCTAssertEqual(HistoryFlowCoveragePolicy.maximumEntries, 4_000_000)
     }
 
-    /// Coverage that does not record the source its tests ran says so once it applies to a changed file, after
+    /// Coverage that does not identify the whole source its tests ran says so once it applies to a changed file, after
     /// any unknown files, and also when every changed file has coverage.
     func testUnverifiedCoverageIsNoted() {
         let note = "Coverage from “cover.out” is unverified for 2 changed files: it does not identify the whole "
