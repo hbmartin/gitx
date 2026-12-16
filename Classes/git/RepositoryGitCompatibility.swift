@@ -144,8 +144,14 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
         case .missing:
             logger.notice("Skipping the compatibility probe of a git directory that no longer exists")
             return .compatible
-        case let .unexaminable(reason):
-            logger.notice("Probing a git directory that cannot be examined: \(reason, privacy: .public)")
+        case let .unresponsive(reason):
+            // Launching Git there would block as the stat does: the launch checks the directory and the child
+            // changes into it before the probe's timeout starts. Running out of time says nothing about the
+            // repository, so the switch is refused unless another repository refuses it first.
+            logger.notice("Not probing a git directory that does not answer: \(reason, privacy: .public)")
+            return .timedOut
+        case let .failed(code):
+            logger.notice("Probing a git directory that cannot be examined errno=\(code, privacy: .public)")
         case .present:
             break
         }
@@ -161,17 +167,19 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
     private enum Examination: Equatable {
         case present
         case missing
-        /// Stat failed otherwise, did not return in time, or is still outstanding from an earlier check.
-        case unexaminable(String)
+        /// Stat failed with this errno, as when a folder above the directory loses its permissions.
+        case failed(Int32)
+        /// Stat did not return in time, or one from an earlier check is still outstanding.
+        case unresponsive(String)
     }
 
     /// Stats `gitDirectory` off the caller and waits at most `timeout` seconds. A stat that blocks, as on an
     /// unavailable filesystem, is left to return on its own, and until it does another check of the same
-    /// directory reports it unexaminable at once instead of starting another.
+    /// directory reports it unresponsive at once instead of starting another.
     private static func examine(_ gitDirectory: URL, timeout: TimeInterval) -> Examination {
         let path = gitDirectory.path
         guard outstandingStats.withLock({ $0.insert(path).inserted }) else {
-            return .unexaminable("an earlier stat has not returned")
+            return .unresponsive("an earlier stat has not returned")
         }
         let result = Mutex<Int32?>(nil)
         let done = DispatchSemaphore(value: 0)
@@ -183,12 +191,12 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
         }
         guard done.wait(timeout: .now() + max(0, timeout)) == .success, let code = result.withLock({ $0 }) else {
             logger.error("A stat of a git directory did not return within \(timeout, privacy: .public) seconds")
-            return .unexaminable("stat did not return in time")
+            return .unresponsive("stat did not return in time")
         }
         switch code {
         case 0: return .present
         case ENOENT, ENOTDIR: return .missing
-        default: return .unexaminable("errno=\(code)")
+        default: return .failed(code)
         }
     }
 

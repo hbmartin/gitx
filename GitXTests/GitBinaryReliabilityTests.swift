@@ -1238,7 +1238,9 @@ final class GitBinaryReliabilityTests: XCTestCase {
     /// repositories were checked stops there, leaving the newer one to decide.
     /// A stat of a git directory that blocks, as on an unavailable filesystem,
     /// is waited for only within the probe's budget, and while it stays
-    /// blocked another check of that directory does not start one.
+    /// blocked another check of that directory does not start one. A directory
+    /// whose stat has not answered is never probed: launching Git there would
+    /// block as the stat does, before the probe's timeout starts.
     func testABlockedStatIsWaitedForOnlyWithinTheBudgetAndNotStartedAgain() throws {
         #if DEBUG
             let gitDirectory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -1260,22 +1262,28 @@ final class GitBinaryReliabilityTests: XCTestCase {
                 RepositoryGitCompatibility.statForTesting.withLock { $0 = nil }
                 release.signal()
             }
+            // A Git that records its launch and reports the repository compatible.
+            let marker = gitDirectory.appendingPathComponent("launched")
+            let git = gitDirectory.appendingPathComponent("record-launch")
+            try "#!/bin/sh\ntouch '\(marker.path)'\n".write(to: git, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: git.path)
             let started = ContinuousClock.now
 
-            let first = RepositoryGitCompatibility.switchProbe(gitPath: "/usr/bin/false", gitDirectory: gitDirectory, timeout: 0.3)
-            let second = RepositoryGitCompatibility.switchProbe(gitPath: "/usr/bin/false", gitDirectory: gitDirectory, timeout: 0.3)
-            let third = RepositoryGitCompatibility.switchProbe(gitPath: "/usr/bin/false", gitDirectory: gitDirectory, timeout: 0.3)
+            let first = RepositoryGitCompatibility.switchProbe(gitPath: git.path, gitDirectory: gitDirectory, timeout: 0.3)
+            let second = RepositoryGitCompatibility.switchProbe(gitPath: git.path, gitDirectory: gitDirectory, timeout: 0.3)
+            let third = RepositoryGitCompatibility.switchProbe(gitPath: git.path, gitDirectory: gitDirectory, timeout: 0.3)
 
             XCTAssertEqual(first, .timedOut, "The stat took the whole budget")
-            XCTAssertNotEqual(second, .compatible, "An unexaminable directory is probed, and false refuses")
-            XCTAssertNotEqual(third, .compatible)
+            XCTAssertEqual(second, .timedOut, "A directory whose stat is outstanding is not probed")
+            XCTAssertEqual(third, .timedOut)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path), "No Git was launched in the directory")
             XCTAssertLessThan(started.duration(to: .now), .seconds(3))
             XCTAssertEqual(stats.withLock { $0 }, 1, "The blocked stat is not started again")
 
             blocks.withLock { $0 = false }
             release.signal()
             let returned = expectation(for: NSPredicate { _, _ in
-                RepositoryGitCompatibility.switchProbe(gitPath: "/usr/bin/false", gitDirectory: gitDirectory, timeout: 0.3) == .compatible
+                RepositoryGitCompatibility.switchProbe(gitPath: git.path, gitDirectory: gitDirectory, timeout: 0.3) == .compatible
             }, evaluatedWith: nil)
             wait(for: [returned], timeout: 5)
             XCTAssertGreaterThanOrEqual(stats.withLock { $0 }, 2, "Once it returns, a check stats again, and ENOENT means no repository")
