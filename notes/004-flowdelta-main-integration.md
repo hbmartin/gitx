@@ -155,6 +155,21 @@ A review of #203 found seven problems. Each one is fixed here or in FlowDelta.
 - **Tests.** The changed-file list test sets `core.abbrev=no` and uses 75,000 paths of 251 bytes, which print about 26 MB with full object names, over the 24 MiB limit, and about 21 MB abbreviated, so it fails without `--abbrev=4`. The GOPATH tie test uses 200 files: FlowDelta's tests bound the diagnostics of many-way ties.
 - **FlowDelta pin.** GitX pins FlowDelta at [#97](https://github.com/hbmartin/FlowDelta/pull/97)'s merge, `1595dfa3`, whose diagnostics name three coverage paths and count the rest. The re-pin also brings #95 and #96: #96 reads a root's prefix and a suffix match's path the way Git reads a repository path, so a checkout folder whose name holds `\` binds `src\foo.swift` as written. A CI path ending `src\foo.swift` still binds `src/foo.swift` when that file is at the top of the repository: read as Git reads it, the path shares only the file's name, which FlowDelta does not take as a match.
 
+## Follow-ups after #206
+
+- **Looping go.mod links.** A working tree `go.mod` that is a symbolic link loop (ELOOP) is no `go.mod`, as for the Go command, which moves on to the folder above whenever it cannot stat a `go.mod`. Before, it was undetermined and hid the module above, for coverage and for the import paths that let calls between packages resolve. A `go.mod` GitX is not allowed to check (EACCES) stays undetermined: the tools that wrote a coverage file may have been allowed where GitX is not.
+- **Coverage a file of unknown module may own.** A Go profile path that a file whose module GitX cannot name may own binds no other file. That covers two cases:
+  - the path the `go.mod` above would give the file, if an unchecked `go.mod` were not there;
+  - in GOPATH suffix matching, a path that ends with more of that file's path than of any file outside every module.
+  Before, such a path fell through to suffix matching, where `inner/app.go` could take `example.com/outer/inner/app.go`.
+- **Go manifests on commits and the index.** GitX reads each `go.mod` entry's mode, from `ls-tree` on a commit and `ls-files --stage` on the index. A symbolic link is undetermined, so its target text is never read as a module declaration: a link to `module example.com/evil` declared that module before. A submodule named `go.mod` is no `go.mod` on the index, as on a commit.
+- **File times.** A coverage file's modification times before and after its read now compare as `stat` gives them, to the nanosecond. As `Date`s, times less than about 120 ns apart compared equal.
+- **Coverage eligibility.** Coverage, and the notes about it, apply only to files that FlowDelta's report can give a status (`FlowCoverageReport.coverablePaths`). A file that only adds an empty function no longer turns Coverage on or counts as unverified. A file whose coverage FlowDelta finds stale, such as one with a record past the end, is noted as unknown. Only the files FlowDelta took coverage for count as unverified.
+- **FlowDelta pin.** GitX pins FlowDelta at [#101](https://github.com/hbmartin/FlowDelta/pull/101)'s merge, `14df32d8`. #101 reads a coverage path that starts with a drive, such as `C:/ci/repo/src/unit\foo.swift`, as a Windows path, and adds `coverablePaths`. The re-pin also brings:
+  - #98: a lone gated `#[no_implicit_prelude]` module keeps its marker; the checksum fast path; cancellation at the parser hand-off;
+  - #99: Rust sizing fixes.
+  GitX calls neither of #98's removed diff APIs, and its own diff ignores attributes, so #98's rename fix needs no mirror in GitX.
+
 ## Validation
 
 Before this note was first written (the current pin is in the latest follow-ups section):

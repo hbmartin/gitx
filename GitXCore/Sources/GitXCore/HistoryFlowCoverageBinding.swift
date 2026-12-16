@@ -93,7 +93,6 @@ public struct HistoryFlowCoverageBinding: Equatable, Sendable {
         }
     }
 
-    /// The path a Go cover profile names a file by: the import path of its package, then its file name.
     /// The names a changed file's path can end with for FlowDelta to match it to the coverage path `path`. FlowDelta
     /// reads a coverage path two ways: as Git reads a path, with `/` alone separating its components, and with `\`
     /// separating them too. Either way it drops empty and `.` components and lets `..` remove the one before it. Each
@@ -126,6 +125,7 @@ public struct HistoryFlowCoverageBinding: Equatable, Sendable {
         return path[path.index(after: separator)...]
     }
 
+    /// The path a Go cover profile names a file by: the import path of its package, then its file name.
     public static func goCoveragePath(forRepositoryPath path: String, packageImportPath: String) -> String {
         let name = path.lastIndex(of: "/").map { String(path[path.index(after: $0)...]) } ?? path
         return "\(packageImportPath)/\(name)"
