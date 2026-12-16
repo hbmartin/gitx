@@ -11,23 +11,48 @@ final class HistoryFlowGoModulesTests: XCTestCase {
     }
 
     func testTheNearestModuleOwnsAFile() {
+        typealias Placement = HistoryFlowGoModules.ModulePlacement
         let present: Set = ["go.mod", "tools/go.mod"]
-        XCTAssertEqual(HistoryFlowGoModules.nearestManifest(for: "tools/gen/main.go", among: present), "tools/go.mod")
-        XCTAssertEqual(HistoryFlowGoModules.nearestManifest(for: "tools/main.go", among: present), "tools/go.mod")
-        XCTAssertEqual(HistoryFlowGoModules.nearestManifest(for: "pkg/a.go", among: present), "go.mod")
-        XCTAssertEqual(HistoryFlowGoModules.nearestManifest(for: "a.go", among: present), "go.mod")
-        XCTAssertNil(HistoryFlowGoModules.nearestManifest(for: "pkg/a.go", among: ["tools/go.mod"]))
+        func placement(_ path: String) -> Placement {
+            HistoryFlowGoModules.placement(of: path, present: present, undetermined: [])
+        }
+        XCTAssertEqual(placement("tools/gen/main.go"), .module(manifest: "tools/go.mod"))
+        XCTAssertEqual(placement("tools/main.go"), .module(manifest: "tools/go.mod"))
+        XCTAssertEqual(placement("pkg/a.go"), .module(manifest: "go.mod"))
+        XCTAssertEqual(placement("a.go"), .module(manifest: "go.mod"))
+        XCTAssertEqual(
+            HistoryFlowGoModules.placement(of: "pkg/a.go", present: ["tools/go.mod"], undetermined: []), .outsideEveryModule
+        )
     }
 
-    /// A file is outside every module only when Git or the working tree says no folder above it holds a go.mod:
-    /// one whose presence could not be learned might own it.
-    func testAFileIsOutsideEveryModuleOnlyWhenNoFolderAboveItMayHoldAGoMod() {
-        XCTAssertTrue(HistoryFlowGoModules.isOutsideEveryModule("legacy/sub/app.go", present: ["tools/go.mod"], undetermined: []))
-        XCTAssertTrue(HistoryFlowGoModules.isOutsideEveryModule("app.go", present: [], undetermined: ["tools/go.mod"]))
-        XCTAssertFalse(HistoryFlowGoModules.isOutsideEveryModule("legacy/sub/app.go", present: ["go.mod"], undetermined: []))
-        XCTAssertFalse(HistoryFlowGoModules.isOutsideEveryModule("legacy/sub/app.go", present: ["legacy/sub/go.mod"], undetermined: []))
-        XCTAssertFalse(HistoryFlowGoModules.isOutsideEveryModule("legacy/sub/app.go", present: [], undetermined: ["legacy/go.mod"]))
-        XCTAssertFalse(HistoryFlowGoModules.isOutsideEveryModule("app.go", present: [], undetermined: ["go.mod"]))
+    /// The nearest folder that may hold a go.mod decides a file's module, as the nearest that holds one does for the
+    /// Go command. A file is outside every module only when no folder above it may hold one, and a folder whose
+    /// go.mod could not be checked leaves the module of the files below it unknown, though a folder farther up
+    /// holds one. A go.mod nearer than such a folder still owns its files.
+    func testTheNearestFolderThatMayHoldAGoModPlacesAFile() {
+        typealias Placement = HistoryFlowGoModules.ModulePlacement
+        func placement(_ path: String, present: Set<String>, undetermined: Set<String>) -> Placement {
+            HistoryFlowGoModules.placement(of: path, present: present, undetermined: undetermined)
+        }
+        XCTAssertEqual(
+            placement("outer/inner/app.go", present: ["outer/go.mod"], undetermined: ["outer/inner/go.mod"]),
+            .undetermined(manifest: "outer/inner/go.mod")
+        )
+        XCTAssertEqual(
+            placement("loop/known/app.go", present: ["loop/known/go.mod"], undetermined: ["loop/go.mod"]),
+            .module(manifest: "loop/known/go.mod")
+        )
+        XCTAssertEqual(
+            placement("legacy/sub/app.go", present: [], undetermined: ["legacy/go.mod"]), .undetermined(manifest: "legacy/go.mod")
+        )
+        XCTAssertEqual(placement("app.go", present: [], undetermined: ["go.mod"]), .undetermined(manifest: "go.mod"))
+        XCTAssertEqual(placement("legacy/sub/app.go", present: ["go.mod"], undetermined: []), .module(manifest: "go.mod"))
+        XCTAssertEqual(
+            placement("legacy/sub/app.go", present: ["legacy/sub/go.mod"], undetermined: ["go.mod"]),
+            .module(manifest: "legacy/sub/go.mod")
+        )
+        XCTAssertEqual(placement("legacy/sub/app.go", present: ["tools/go.mod"], undetermined: []), .outsideEveryModule)
+        XCTAssertEqual(placement("app.go", present: [], undetermined: ["tools/go.mod"]), .outsideEveryModule)
     }
 
     func testTheModuleLineNamesTheModule() {

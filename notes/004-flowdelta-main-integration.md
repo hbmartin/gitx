@@ -141,6 +141,11 @@ A review of #203 found seven problems. Each one is fixed here or in FlowDelta.
 - **Changed files.** `git diff --raw` abbreviates object names (`--abbrev=4`, which overrides `core.abbrev`), and its output limit is 24 MiB, three times the name-status limit. 60,000 changed JSON files and one Swift file printed 10.7 MB before; they now print about 6.7 MB, and the Swift file is compared.
 - **Tests.** The blocked-stat test waits for a second stat before checking the count, so a probe that joins the first stat before its entry is removed cannot pass early.
 
+## Follow-ups after #204
+
+- **Go modules.** The nearest folder that may hold a `go.mod` decides a Go file's module: one that holds a `go.mod` (`HistoryFlowGoModules.placement`). A working tree `go.mod` that cannot be checked, such as an unreadable folder's or a symbolic link loop, might own the files below it. Their module is then unknown, even when a folder farther up holds a `go.mod`, so neither that module's import path nor GOPATH matching names their package. A `go.mod` nearer than such a folder still owns its files. Before, the nearest `go.mod` known to be present decided, so a file could take a farther module's import path and coverage.
+- **FlowDelta pin.** GitX pins [#94](https://github.com/hbmartin/FlowDelta/pull/94)'s merge on FlowDelta main, `33339dfc`, rather than its head. The tree is the same (`9aeff383`).
+
 ## Validation
 
 Before this note was written:

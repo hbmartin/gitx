@@ -37,18 +37,34 @@ public enum HistoryFlowGoModules {
         return batches
     }
 
-    /// The `go.mod` nearest to `path` among the ones a revision has, or nil
-    /// when no folder above the file has one.
-    public static func nearestManifest(for path: String, among present: Set<String>) -> String? {
-        manifestsAbove(path).first(where: present.contains)
+    /// Where a Go file stands among the modules of a revision.
+    public enum ModulePlacement: Equatable, Sendable {
+        /// The nearest folder above the file that may hold a `go.mod` holds this one, whose module owns the file.
+        case module(manifest: String)
+        /// The nearest folder above the file that may hold a `go.mod` might hold this one: its presence could not
+        /// be learned, so the file's module is unknown, whatever folders farther up hold.
+        case undetermined(manifest: String)
+        /// No folder above the file holds a `go.mod`.
+        case outsideEveryModule
     }
 
-    /// Whether no folder above `path` holds a `go.mod`: none of its
-    /// candidates is among the `present` ones a revision has, or among the
-    /// `undetermined` ones whose presence could not be learned, which might
-    /// own the file.
-    public static func isOutsideEveryModule(_ path: String, present: Set<String>, undetermined: Set<String>) -> Bool {
-        manifestsAbove(path).allSatisfy { !present.contains($0) && !undetermined.contains($0) }
+    /// Where `path` stands, given the `go.mod` candidates a revision is
+    /// known to have, `present`, and those whose presence could not be
+    /// learned, `undetermined`. The Go command takes the nearest folder that
+    /// holds a `go.mod` as the module's root, so the nearest candidate that
+    /// is present or undetermined decides: a present one nearer than an
+    /// undetermined one still owns the file, and an undetermined one nearer
+    /// than a present one leaves its module unknown.
+    public static func placement(of path: String, present: Set<String>, undetermined: Set<String>) -> ModulePlacement {
+        for manifest in manifestsAbove(path) {
+            if present.contains(manifest) {
+                return .module(manifest: manifest)
+            }
+            if undetermined.contains(manifest) {
+                return .undetermined(manifest: manifest)
+            }
+        }
+        return .outsideEveryModule
     }
 
     /// The module path a `go.mod` declares, read as the Go command reads it:

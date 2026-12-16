@@ -645,8 +645,11 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
     /// packages resolve, and the Go files outside every module. A file
     /// whose nearest go.mod declares no module GitX can read, as when it is
     /// invalid, unreadable or too large, gets no import path, and is not
-    /// outside every module either: its module is unknown. When the go.mod
-    /// files cannot be listed, no file is taken to be outside every module.
+    /// outside every module either: its module is unknown. So is the module
+    /// of a file whose nearest folder that may hold a go.mod is one whose
+    /// go.mod could not be checked, whatever folders farther up hold. When
+    /// the go.mod files cannot be listed, no file is taken to be outside
+    /// every module.
     private func goPackages(
         for paths: [String],
         side: Side,
@@ -671,19 +674,21 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         var modules: [String: String?] = [:]
         var packages = GoPackages()
         for path in goPaths {
-            guard let manifest = HistoryFlowGoModules.nearestManifest(for: path, among: manifests.present) else {
-                if HistoryFlowGoModules.isOutsideEveryModule(
-                    path, present: manifests.present, undetermined: manifests.undetermined
-                ) {
-                    packages.outsideModules.insert(path)
+            switch HistoryFlowGoModules.placement(of: path, present: manifests.present, undetermined: manifests.undetermined) {
+            case let .module(manifest):
+                if modules[manifest] == nil {
+                    modules[manifest] = try await goModuleName(at: manifest, side: side, in: repositoryURL, limits: limits)
                 }
-                continue
-            }
-            if modules[manifest] == nil {
-                modules[manifest] = try await goModuleName(at: manifest, side: side, in: repositoryURL, limits: limits)
-            }
-            if let module = modules[manifest].flatMap(\.self) {
-                packages.importPaths[path] = HistoryFlowGoModules.importPath(of: path, manifest: manifest, module: module)
+                if let module = modules[manifest].flatMap(\.self) {
+                    packages.importPaths[path] = HistoryFlowGoModules.importPath(of: path, manifest: manifest, module: module)
+                }
+            case let .undetermined(manifest):
+                // That go.mod may own the file, so neither a go.mod farther up nor GOPATH matching names its package.
+                Self.logger.debug(
+                    "The module of \(path, privacy: .private) is unknown: whether \(manifest, privacy: .private) exists could not be checked"
+                )
+            case .outsideEveryModule:
+                packages.outsideModules.insert(path)
             }
         }
         let unknown = goPaths.count - packages.importPaths.count - packages.outsideModules.count
