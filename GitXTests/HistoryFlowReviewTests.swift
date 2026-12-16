@@ -638,20 +638,26 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         )
     }
 
-    /// Coverage that records a checksum of every line says which text its tests ran: a file whose lines agree
-    /// is verified; one with another line has unknown coverage, though it was edited before the coverage was
-    /// written, and the first line that differs is named; and coverage without checksums is unverified.
-    func testLineChecksumsDecideWhatCoverageDescribes() async throws {
+    /// Line checksums say which text a file's tests did not run, never that they ran this one: lcov records them
+    /// only for instrumented lines, so an edit to another line, such as a type alias, leaves every checksum
+    /// agreeing. A file with a line that differs has unknown coverage, though it was edited before the coverage was
+    /// written, and the first line that differs is named. Every other file, stamped or not, applies only when it
+    /// was not modified after the coverage was written. A record merged from a stamped and an unstamped section
+    /// keeps the stamp but not the vouching: its file is still checked by time.
+    func testLineChecksumsOnlyRejectAndEveryOtherFileIsCheckedByTime() async throws {
         let directory = try XCTUnwrap(temporaryDirectory)
         let checkout = try makeCheckout(in: directory, files: [
             "Agrees.swift": "let a = 1\nlet b = 2\n",
             "Edited.swift": "let e = 10\nlet f = 2\n",
             "Unstamped.swift": "let u = 1\n",
+            "Retyped.swift": "typealias Count = Int8\nlet c: Count = 1\n",
+            "Merged.swift": "let m = 1\n",
         ])
         func checksum(_ line: String) -> String {
             Data(Insecure.MD5.hash(data: Data(line.utf8))).base64EncodedString().replacingOccurrences(of: "=", with: "")
         }
-        // The tests ran Edited.swift with `let e = 1`; it was edited before the coverage was written.
+        // The tests ran Edited.swift with `let e = 1`; it was edited before the coverage was written. They ran
+        // Retyped.swift with `typealias Count = Int`, which has no DA record; it was edited afterwards.
         let tracefile = directory.appendingPathComponent("lcov.info")
         try """
         SF:\(checkout.path)/Agrees.swift
@@ -665,8 +671,24 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         SF:\(checkout.path)/Unstamped.swift
         DA:1,1
         end_of_record
+        SF:\(checkout.path)/Retyped.swift
+        DA:2,1,\(checksum("let c: Count = 1"))
+        end_of_record
+        SF:\(checkout.path)/Merged.swift
+        DA:1,0,\(checksum("let m = 1"))
+        end_of_record
+        SF:\(checkout.path)/Merged.swift
+        DA:1,1
+        end_of_record
 
         """.write(to: tracefile, atomically: true, encoding: .utf8)
+        let written = try XCTUnwrap(tracefile.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+        for name in ["Retyped.swift", "Merged.swift"] {
+            try FileManager.default.setAttributes(
+                [.modificationDate: written.addingTimeInterval(60)],
+                ofItemAtPath: checkout.appendingPathComponent(name).path
+            )
+        }
 
         let lcov = try await FlowDeltaAdapterView.readCoverage(
             at: tracefile, workingDirectory: checkout, gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git")
@@ -676,24 +698,33 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
             "Agrees.swift": .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: "let a = 1\nlet b = 2\n")),
             "Edited.swift": .differsFromCoverage(line: 0),
             "Unstamped.swift": .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: "let u = 1\n")),
+            "Retyped.swift": .modifiedAfterCoverage,
+            "Merged.swift": .modifiedAfterCoverage,
         ])
-        XCTAssertEqual(lcov.bound.binding.verifiedPaths, ["Agrees.swift"])
+        XCTAssertEqual(lcov.bound.files["Merged.swift"]?.lines.map(\.hits), [1], "The merged record counts the hit")
     }
 
-    /// Coverage whose write time is unknown cannot vouch for a file by its modification time, so a file it
-    /// records no checksums for is unverifiable; line checksums still verify the file they describe.
-    func testCoverageWithNoWriteTimeVerifiesFilesOnlyByChecksums() async throws {
+    /// Coverage whose write time is unknown cannot vouch for a file by its modification time, so every file it
+    /// applies to is unverifiable, whether its line checksums agree or it has none; a line that differs from its
+    /// checksum still makes the file's coverage differ.
+    func testCoverageWithNoWriteTimeIsUnverifiableUnlessALineDiffers() async throws {
         let directory = try XCTUnwrap(temporaryDirectory)
-        let checkout = try makeCheckout(in: directory, files: ["Stamped.swift": "let a = 1\n", "Plain.swift": "let b = 1\n"])
-        let checksum = Data(Insecure.MD5.hash(data: Data("let a = 1".utf8))).base64EncodedString()
-            .replacingOccurrences(of: "=", with: "")
+        let checkout = try makeCheckout(in: directory, files: [
+            "Stamped.swift": "let a = 1\n", "Plain.swift": "let b = 1\n", "Differs.swift": "let d = 2\n",
+        ])
+        func checksum(_ line: String) -> String {
+            Data(Insecure.MD5.hash(data: Data(line.utf8))).base64EncodedString().replacingOccurrences(of: "=", with: "")
+        }
         let coverage = try CoverageFormat.parse(
             detecting: """
             SF:\(checkout.path)/Stamped.swift
-            DA:1,1,\(checksum)
+            DA:1,1,\(checksum("let a = 1"))
             end_of_record
             SF:\(checkout.path)/Plain.swift
             DA:1,1
+            end_of_record
+            SF:\(checkout.path)/Differs.swift
+            DA:1,1,\(checksum("let d = 1"))
             end_of_record
 
             """,
@@ -704,10 +735,10 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
             .bindCoverage(coverage, isGoProfile: false, writtenAt: nil, in: checkout)
 
         XCTAssertEqual(bound.binding.states, [
-            "Stamped.swift": .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: "let a = 1\n")),
+            "Stamped.swift": .unverifiable,
             "Plain.swift": .unverifiable,
+            "Differs.swift": .differsFromCoverage(line: 0),
         ])
-        XCTAssertEqual(bound.binding.verifiedPaths, ["Stamped.swift"])
     }
 
     /// Paths that used to match still do: a Go profile written in GOPATH mode names files by import paths no

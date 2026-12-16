@@ -1759,6 +1759,14 @@ final class HistoryControllerTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(validation.validateMenuItem(clearCoverage))
         XCTAssertTrue(NSApp.sendAction(action, to: target, from: showCoverage))
         XCTAssertTrue(waitForCondition(timeout: 10) { toggle.title.contains("untested") }, "Coverage: \(toggle.title)")
+        XCTAssertTrue(
+            waitForCondition(timeout: 10) {
+                self.flowLabels(in: flowView).contains {
+                    $0.contains("is unverified for 1 changed file: it does not identify the whole source its tests ran")
+                }
+            },
+            "The banner says the applied coverage is unverified: \(flowLabels(in: flowView))"
+        )
         try attachScreenshot(of: flowView, named: "History-Flow-Coverage-Working-Tree")
 
         // The staged text is not what the tests ran.

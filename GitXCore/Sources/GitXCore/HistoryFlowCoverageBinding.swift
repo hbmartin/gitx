@@ -61,15 +61,10 @@ public struct HistoryFlowCoverageBinding: Equatable, Sendable {
     public let states: [String: FileState]
     /// How many files the coverage names that match no file in the working tree.
     public let unmatchedCoveragePathCount: Int
-    /// The loaded files whose coverage records the source its tests ran, a checksum of every line, and agrees
-    /// with their text. The others are unverified: they are taken as what the tests ran because they were not
-    /// modified after the coverage was written.
-    public let verifiedPaths: Set<String>
 
-    public init(states: [String: FileState], unmatchedCoveragePathCount: Int, verifiedPaths: Set<String> = []) {
+    public init(states: [String: FileState], unmatchedCoveragePathCount: Int) {
         self.states = states
         self.unmatchedCoveragePathCount = unmatchedCoveragePathCount
-        self.verifiedPaths = verifiedPaths
     }
 
     /// Nil when the coverage describes `path` with the text whose fingerprint is `fingerprint`; otherwise why its
@@ -99,8 +94,8 @@ public struct HistoryFlowCoverageBinding: Equatable, Sendable {
 
     /// Lines for the Flow diagnostics banner naming the changed files whose coverage is unknown, sorted by path,
     /// at most `maximumDetails` of them, and how many coverage files matched nothing; then, when coverage applies
-    /// to `unverifiedFileCount` changed files it does not record the source of, that it is unverified. None when
-    /// every changed file has known, verified coverage.
+    /// to `unverifiedFileCount` changed files without identifying their whole source, that it is unverified. None
+    /// when no changed file has unknown or unverified coverage.
     public static func notes(
         fileName: String,
         unknown: [(path: String, reason: UnknownReason)],
@@ -128,11 +123,11 @@ public struct HistoryFlowCoverageBinding: Equatable, Sendable {
         return lines + unverified
     }
 
-    /// Says that coverage from `fileName` applies to `count` changed files without recording the source its tests
-    /// ran, as a Go profile never does and an lcov tracefile written without checksums does not.
+    /// Says that coverage from `fileName` applies to `count` changed files without identifying the whole source its
+    /// tests ran, as no Go profile or lcov tracefile does: lcov's line checksums cover only instrumented lines.
     static func unverifiedNote(fileName: String, count: Int) -> String {
         let files = count == 1 ? "1 changed file" : "\(count) changed files"
-        return "Coverage from “\(fileName)” is unverified for \(files): it does not record the source its tests ran, "
-            + "so GitX assumes files not modified since it was written are that source."
+        return "Coverage from “\(fileName)” is unverified for \(files): it does not identify the whole source its "
+            + "tests ran, so GitX assumes files not modified since it was written are that source."
     }
 }

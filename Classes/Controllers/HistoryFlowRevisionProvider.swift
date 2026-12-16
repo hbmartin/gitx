@@ -521,44 +521,36 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             }
         }
         var states: [String: HistoryFlowCoverageBinding.FileState] = [:]
-        var verifiedPaths = Set<String>()
         for (path, file) in files.sorted(by: { $0.key < $1.key }) {
             try Task.checkCancellation()
-            let state = try await coverageState(of: path, coverage: file, in: top, writtenAt: writtenAt, limits: limits)
-            states[path] = state.state
-            if state.isVerified {
-                verifiedPaths.insert(path)
-            }
+            states[path] = try await coverageState(of: path, coverage: file, in: top, writtenAt: writtenAt, limits: limits)
         }
         let unmatched = Set(coverage.files.map(\.path)).subtracting(matchedCoveragePaths).count
-        Self.logger.notice(
-            "Bound coverage to \(states.count) working tree files, \(verifiedPaths.count) verified by line checksums; \(unmatched) coverage files match none"
-        )
+        Self.logger.notice("Bound coverage to \(states.count) working tree files; \(unmatched) coverage files match none")
         return HistoryFlowBoundCoverage(
             files: files,
-            binding: HistoryFlowCoverageBinding(
-                states: states, unmatchedCoveragePathCount: unmatched, verifiedPaths: verifiedPaths
-            )
+            binding: HistoryFlowCoverageBinding(states: states, unmatchedCoveragePathCount: unmatched)
         )
     }
 
-    /// What `coverage`, written at `writtenAt`, can say about the working tree file at `path`, and whether it is
-    /// verified: recorded for exactly this text.
+    /// What `coverage`, written at `writtenAt`, can say about the working tree file at `path`.
     ///
-    /// Coverage that records a checksum of every line it describes, as `lcov --checksum` writes, is verified
-    /// when every checksum agrees with the text, and describes another text otherwise, whenever either was
-    /// written. Other coverage does not record the source its tests ran, so a file not modified after it was
-    /// written is taken as that source, unverified. The file's modification times come from the descriptor its
-    /// bytes were read through, before and after the read, so a file replaced or removed at its path meanwhile
-    /// cannot vouch for text it did not supply. Text whose times cannot be had, or coverage whose write time
-    /// cannot, is not taken as what the tests ran.
+    /// Line checksums, as `lcov --checksum` writes them, can say only that the tests ran another text: a file with
+    /// a line that differs from its checksum has unknown coverage, whenever either was written. They cannot say the
+    /// tests ran this text, since lcov records them only for instrumented lines, and an edit to another line, such
+    /// as a type alias, leaves them agreeing; nor can a record merged from a stamped and an unstamped run. So a file
+    /// whose checksums agree, like one without any, is taken as the source its tests ran only when it was not
+    /// modified after the coverage was written. The file's modification times come from the descriptor its bytes
+    /// were read through, before and after the read, so a file replaced or removed at its path meanwhile cannot
+    /// vouch for text it did not supply. Text whose times cannot be had, or coverage whose write time cannot, is not
+    /// taken as what the tests ran.
     private func coverageState(
         of path: String,
         coverage: FileCoverage,
         in top: URL,
         writtenAt: Date?,
         limits: AnalysisLimits
-    ) async throws -> (state: HistoryFlowCoverageBinding.FileState, isVerified: Bool) {
+    ) async throws -> HistoryFlowCoverageBinding.FileState {
         do {
             let (snapshot, times) = try await readSnapshot(
                 path: path, side: .workingTree, goPackageImportPath: nil, in: top, limits: limits
@@ -566,33 +558,31 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             #if DEBUG
                 Self.afterCoverageReadForTesting.withLock { $0 }?(top.appendingPathComponent(path, isDirectory: false))
             #endif
-            let fingerprint = Self.fingerprint(of: snapshot.text)
             if coverage.lines.contains(where: { $0.checksum != nil }) {
                 if let line = coverage.firstLineDifferingFromChecksums(in: snapshot.text) {
                     Self.logger.info("\(path, privacy: .private) differs from its coverage's checksum of line \(line + 1)")
-                    return (.differsFromCoverage(line: line), false)
+                    return .differsFromCoverage(line: line)
                 }
-                if coverage.lines.allSatisfy({ $0.checksum != nil }) {
-                    Self.logger.debug("\(path, privacy: .private) agrees with every line checksum of its coverage")
-                    return (.loaded(fingerprint: fingerprint), true)
-                }
+                Self.logger.debug(
+                    "\(path, privacy: .private) agrees with its coverage's line checksums; checking when it was modified"
+                )
             }
             guard let writtenAt else {
                 Self.logger.info("\(path, privacy: .private) cannot be checked against coverage whose write time is unknown")
-                return (.unverifiable, false)
+                return .unverifiable
             }
             guard let times else {
                 Self.logger.info("\(path, privacy: .private) has no modification time to check against its coverage")
-                return (.unverifiable, false)
+                return .unverifiable
             }
             if max(times.beforeRead, times.afterRead) > writtenAt {
                 Self.logger.info("\(path, privacy: .private) changed after its coverage was written")
-                return (.modifiedAfterCoverage, false)
+                return .modifiedAfterCoverage
             }
-            return (.loaded(fingerprint: fingerprint), false)
+            return .loaded(fingerprint: Self.fingerprint(of: snapshot.text))
         } catch let error where !(error is CancellationError) {
             Self.logger.notice("Could not read \(path, privacy: .private) for coverage: \(String(describing: error), privacy: .private)")
-            return (.unreadable((error as? LocalizedError)?.errorDescription ?? String(describing: error)), false)
+            return .unreadable((error as? LocalizedError)?.errorDescription ?? String(describing: error))
         }
     }
 
