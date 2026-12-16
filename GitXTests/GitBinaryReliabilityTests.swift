@@ -1282,8 +1282,11 @@ final class GitBinaryReliabilityTests: XCTestCase {
 
             blocks.withLock { $0 = false }
             release.signal()
+            // A probe right after the release can still join the first stat before its entry is removed, and
+            // answer from that stat; wait until one has statted afresh.
             let returned = expectation(for: NSPredicate { _, _ in
                 RepositoryGitCompatibility.switchProbe(gitPath: git.path, gitDirectory: gitDirectory, timeout: 0.3) == .compatible
+                    && stats.withLock { $0 } >= 2
             }, evaluatedWith: nil)
             wait(for: [returned], timeout: 5)
             XCTAssertGreaterThanOrEqual(stats.withLock { $0 }, 2, "Once it returns, a check stats again, and ENOENT means no repository")
