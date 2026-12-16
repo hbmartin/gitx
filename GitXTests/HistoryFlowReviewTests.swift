@@ -1352,7 +1352,8 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
     /// Git separates a repository path with `/` alone, so `src\foo.swift` names a file of its own, and a coverage path
     /// that spells it, relative or under the checkout, binds to that file and not to src/foo.swift; one that spells
     /// src/foo.swift binds to that file alone, as does a Windows path, which names no file as Git reads it. A CI path
-    /// ending `pkg/src\bar.swift` binds that file by suffix. FlowDelta takes no suffix match on a file name alone,
+    /// ending `pkg/src\bar.swift` binds that file by suffix, but one that starts with a drive, such as
+    /// `C:/ci/repo/pkg/src\bar.swift`, is a Windows path, whose `\` separates, and binds pkg/src/bar.swift. FlowDelta takes no suffix match on a file name alone,
     /// though, and read as Git reads it, a CI path ending `src\foo.swift` shares only that name with the file at the
     /// top of the repository, so it is read with `\` separating too, and binds src/foo.swift. A Windows
     /// tracefile's path, which names no file as Git reads it, still separates on backslashes, as
@@ -1373,6 +1374,7 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
             ("windows.info", "C:\\ci\\src\\foo.swift", "src/foo.swift", "let slash = 1\n"),
             ("ci.info", "/ci/work/pkg/src\\bar.swift", "pkg/src\\bar.swift", "let backslash = 2\n"),
             ("ci-top.info", "/ci/work/src\\foo.swift", "src/foo.swift", "let slash = 1\n"),
+            ("drive.info", "C:/ci/repo/pkg/src\\bar.swift", "pkg/src/bar.swift", "let slash = 2\n"),
         ]
         for (name, path, bound, text) in cases {
             let tracefile = directory.appendingPathComponent(name)
