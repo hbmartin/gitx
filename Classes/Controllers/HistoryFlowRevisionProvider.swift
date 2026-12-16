@@ -21,6 +21,8 @@ nonisolated enum HistoryFlowRevisionProviderError: Error, Equatable, Sendable, C
     case errorOutputLimitExceeded(context: String, limit: Int)
     case outputLimitExceeded(context: String, limit: Int)
     case unsupportedSourcePath(String)
+    /// `git diff --raw` printed a record GitX cannot read.
+    case malformedChangedFileList
     /// The file stores a Git LFS pointer whose object is not in the local store.
     case lfsObjectNotDownloaded(String)
     case lfsObjectExceedsBlobLimit(path: String, limit: Int, size: Int64)
@@ -39,6 +41,8 @@ nonisolated enum HistoryFlowRevisionProviderError: Error, Equatable, Sendable, C
             "Git returned more than \(limit) bytes for \(context)."
         case let .unsupportedSourcePath(path):
             "\(path) is not in a language Flow can analyze."
+        case .malformedChangedFileList:
+            "Git returned a malformed changed-file list."
         case let .lfsObjectNotDownloaded(path):
             "\(path): \(LFSPresentation.flowSkipReason)."
         case let .lfsObjectExceedsBlobLimit(path, limit, size):
@@ -341,7 +345,8 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         } catch HistoryFlowChangeSetError.invalidUTF8 {
             throw GitRevisionProviderError.invalidUTF8(context: "changed-file list")
         } catch {
-            throw GitRevisionProviderError.malformedNameStatus
+            Self.logger.error("Git returned a malformed changed-file list: \(String(describing: error), privacy: .public)")
+            throw HistoryFlowRevisionProviderError.malformedChangedFileList
         }
     }
 

@@ -941,7 +941,8 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(message.contains("forced git failure"), message)
     }
 
-    func testMalformedNameStatusIsRejected() async throws {
+    /// The changed-file list is read in Git's raw format, so a malformed one is named for what it is.
+    func testAMalformedChangedFileListIsRejected() async throws {
         let fixture = try RepositoryFixture()
         defer { fixture.remove() }
         let executable = try makeGitShim(
@@ -951,10 +952,10 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
 
         let message = await failedComparison(repositoryURL: fixture.url, gitExecutableURL: executable)
 
-        XCTAssertEqual(message, "Git returned malformed NUL-delimited name-status data.")
+        XCTAssertEqual(message, "Git returned a malformed changed-file list.")
     }
 
-    func testNonUTF8NameStatusIsRejected() async throws {
+    func testANonUTF8ChangedFileListIsRejected() async throws {
         let fixture = try RepositoryFixture()
         defer { fixture.remove() }
         let executable = try makeGitShim(
