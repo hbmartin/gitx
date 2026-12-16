@@ -497,6 +497,22 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             for (path, matched) in records {
                 files[path] = FileCoverage(path: path, lines: matched.flatMap(\.lines), branches: matched.flatMap(\.branches))
             }
+            // A profile written in GOPATH mode names a file by its import path below GOPATH/src, which no go.mod
+            // gives. Its records that no module path explains resolve by a unique suffix among the Go files outside
+            // any module, by FlowDelta's rules, so two files that match equally get neither.
+            let unexplained = coverage.files.filter { pathsByCoveragePath[$0.path] == nil }
+            let moduleless = candidates.filter { SourceLanguage(path: $0) == .go && importPaths[$0] == nil }
+            if !unexplained.isEmpty, !moduleless.isEmpty {
+                try Task.checkCancellation()
+                let resolution = CoveragePathResolver().resolve(moduleless, in: CoverageData(files: unexplained))
+                for match in resolution.matches {
+                    files[match.path] = resolution.coverage(for: match.path)
+                    matchedCoveragePaths.formUnion(match.coveragePaths)
+                }
+                Self.logger.info(
+                    "Matched \(resolution.matches.count) Go files outside a module by suffix; \(resolution.diagnostics.count) did not match"
+                )
+            }
         } else {
             let resolution = CoveragePathResolver(root: top.path).resolve(candidates, in: coverage)
             for match in resolution.matches {
@@ -505,30 +521,43 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             }
         }
         var states: [String: HistoryFlowCoverageBinding.FileState] = [:]
-        for path in files.keys.sorted() {
+        var verifiedPaths = Set<String>()
+        for (path, file) in files.sorted(by: { $0.key < $1.key }) {
             try Task.checkCancellation()
-            states[path] = try await coverageState(of: path, in: top, writtenAt: writtenAt, limits: limits)
+            let state = try await coverageState(of: path, coverage: file, in: top, writtenAt: writtenAt, limits: limits)
+            states[path] = state.state
+            if state.isVerified {
+                verifiedPaths.insert(path)
+            }
         }
         let unmatched = Set(coverage.files.map(\.path)).subtracting(matchedCoveragePaths).count
         Self.logger.notice(
-            "Bound coverage to \(states.count) working tree files; \(unmatched) coverage files match none"
+            "Bound coverage to \(states.count) working tree files, \(verifiedPaths.count) verified by line checksums; \(unmatched) coverage files match none"
         )
         return HistoryFlowBoundCoverage(
             files: files,
-            binding: HistoryFlowCoverageBinding(states: states, unmatchedCoveragePathCount: unmatched)
+            binding: HistoryFlowCoverageBinding(
+                states: states, unmatchedCoveragePathCount: unmatched, verifiedPaths: verifiedPaths
+            )
         )
     }
 
-    /// What coverage written at `writtenAt` can say about the working tree file at `path`. The file's modification
-    /// times come from the descriptor its bytes were read through, before and after the read, so a file replaced
-    /// or removed at its path meanwhile cannot vouch for text it did not supply. Text whose times cannot be had
-    /// is not taken as what the tests ran.
+    /// What `coverage`, written at `writtenAt`, can say about the working tree file at `path`, and whether it is
+    /// verified: recorded for exactly this text.
+    ///
+    /// Coverage that records a checksum of every line it describes, as `lcov --checksum` writes, is verified
+    /// when every checksum agrees with the text, and describes another text otherwise, whenever either was
+    /// written. Other coverage does not record the source its tests ran, so a file not modified after it was
+    /// written is taken as that source, unverified. The file's modification times come from the descriptor its
+    /// bytes were read through, before and after the read, so a file replaced or removed at its path meanwhile
+    /// cannot vouch for text it did not supply. Text whose times cannot be had is not taken as what the tests ran.
     private func coverageState(
         of path: String,
+        coverage: FileCoverage,
         in top: URL,
         writtenAt: Date?,
         limits: AnalysisLimits
-    ) async throws -> HistoryFlowCoverageBinding.FileState {
+    ) async throws -> (state: HistoryFlowCoverageBinding.FileState, isVerified: Bool) {
         do {
             let (snapshot, times) = try await readSnapshot(
                 path: path, side: .workingTree, goPackageImportPath: nil, in: top, limits: limits
@@ -536,20 +565,31 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             #if DEBUG
                 Self.afterCoverageReadForTesting.withLock { $0 }?(top.appendingPathComponent(path, isDirectory: false))
             #endif
+            let fingerprint = Self.fingerprint(of: snapshot.text)
+            if coverage.lines.contains(where: { $0.checksum != nil }) {
+                if let line = coverage.firstLineDifferingFromChecksums(in: snapshot.text) {
+                    Self.logger.info("\(path, privacy: .private) differs from its coverage's checksum of line \(line + 1)")
+                    return (.differsFromCoverage(line: line), false)
+                }
+                if coverage.lines.allSatisfy({ $0.checksum != nil }) {
+                    Self.logger.debug("\(path, privacy: .private) agrees with every line checksum of its coverage")
+                    return (.loaded(fingerprint: fingerprint), true)
+                }
+            }
             if let writtenAt {
                 guard let times else {
                     Self.logger.info("\(path, privacy: .private) has no modification time to check against its coverage")
-                    return .unverifiable
+                    return (.unverifiable, false)
                 }
                 if max(times.beforeRead, times.afterRead) > writtenAt {
                     Self.logger.info("\(path, privacy: .private) changed after its coverage was written")
-                    return .modifiedAfterCoverage
+                    return (.modifiedAfterCoverage, false)
                 }
             }
-            return .loaded(fingerprint: Self.fingerprint(of: snapshot.text))
+            return (.loaded(fingerprint: fingerprint), false)
         } catch let error where !(error is CancellationError) {
             Self.logger.notice("Could not read \(path, privacy: .private) for coverage: \(String(describing: error), privacy: .private)")
-            return .unreadable((error as? LocalizedError)?.errorDescription ?? String(describing: error))
+            return (.unreadable((error as? LocalizedError)?.errorDescription ?? String(describing: error)), false)
         }
     }
 
@@ -559,8 +599,9 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         static let afterCoverageReadForTesting = Mutex<(@Sendable (URL) -> Void)?>(nil)
     #endif
 
+    /// The last component of `path`, which a coverage tool on Windows separates with backslashes.
     private static func fileName(of path: String) -> Substring {
-        path.split(separator: "/", omittingEmptySubsequences: false).last ?? Substring(path)
+        path.split(omittingEmptySubsequences: false) { $0 == "/" || $0 == "\\" }.last ?? Substring(path)
     }
 
     /// The import path of each Go file's package on `side`, read from the

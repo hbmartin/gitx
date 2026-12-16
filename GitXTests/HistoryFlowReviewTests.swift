@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import FlowDeltaAnalysis
 import FlowDeltaCore
 import FlowDeltaUI
@@ -574,6 +575,142 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         #else
             throw XCTSkip("The coverage read seam exists only in Debug.")
         #endif
+    }
+
+    /// GitX binds coverage to exact repository paths, so FlowDelta gives no file coverage by suffix that GitX
+    /// withheld: src/foo.swift's text is not the one its coverage was loaded for, and vendor/src/foo.swift's
+    /// coverage, though its only change is a deleted function, stays its own. Coverage that records no source is
+    /// noted as unverified.
+    func testCoverageWithheldFromAFileIsNotGivenToItBySuffix() async throws {
+        let vendorNew = "func kept() -> Int {\n    1\n}\n"
+        let fooOld = "func total(_ a: Int) -> Int {\n    return a\n}\n"
+        let fooNew = "func total(_ a: Int) -> Int {\n    let b = a + 1\n    return b\n}\n"
+        let report = try FlowDeltaAnalyzer().analyze(RevisionComparison(
+            base: Self.base,
+            target: Self.target,
+            files: [
+                FileComparison(
+                    old: SourceSnapshot(
+                        path: "vendor/src/foo.swift", revision: Self.base, language: .swift,
+                        text: vendorNew + "\nfunc gone() -> Int {\n    2\n}\n"
+                    ),
+                    new: SourceSnapshot(path: "vendor/src/foo.swift", revision: Self.target, language: .swift, text: vendorNew)
+                ),
+                FileComparison(
+                    old: SourceSnapshot(path: "src/foo.swift", revision: Self.base, language: .swift, text: fooOld),
+                    new: SourceSnapshot(path: "src/foo.swift", revision: Self.target, language: .swift, text: fooNew)
+                ),
+            ]
+        ))
+        let records = (0 ..< 4).map { LineCoverage(line: $0, hits: 1) }
+        let loaded = HistoryFlowLoadedCoverage(
+            bound: HistoryFlowBoundCoverage(
+                files: [
+                    "vendor/src/foo.swift": FileCoverage(path: "vendor/src/foo.swift", lines: records),
+                    "src/foo.swift": FileCoverage(path: "src/foo.swift", lines: records),
+                ],
+                binding: HistoryFlowCoverageBinding(
+                    states: [
+                        "vendor/src/foo.swift": .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: vendorNew)),
+                        "src/foo.swift": .loaded(fingerprint: "the text its tests ran"),
+                    ],
+                    unmatchedCoveragePathCount: 0
+                )
+            ),
+            fileName: "coverage.info"
+        )
+
+        let overlays = await FlowDeltaAdapterView.overlays(for: report, noise: .showAll, coverage: loaded)
+
+        let coverage = try XCTUnwrap(overlays.coverage, "vendor/src/foo.swift's coverage is supplied")
+        XCTAssertEqual(coverage.files.map(\.path), [], "No changed file takes vendor's coverage by suffix")
+        let fooNodes = coverage.functions.filter { $0.path == "src/foo.swift" }.flatMap(\.nodes)
+        XCTAssertFalse(fooNodes.isEmpty)
+        XCTAssertEqual(Set(fooNodes.map(\.status)).subtracting([.notApplicable]), [.unknown])
+        XCTAssertTrue(
+            overlays.coverageNotes.contains("src/foo.swift: its text differs from the file the coverage was loaded for."),
+            "\(overlays.coverageNotes)"
+        )
+        XCTAssertEqual(
+            overlays.coverageNotes.last?.hasPrefix("Coverage from “coverage.info” is unverified for 1 changed file"),
+            true,
+            "\(overlays.coverageNotes)"
+        )
+    }
+
+    /// Coverage that records a checksum of every line says which text its tests ran: a file whose lines agree
+    /// is verified, one with another line has unknown coverage at that line even though it was edited before the
+    /// coverage was written, and coverage without checksums is unverified.
+    func testLineChecksumsDecideWhatCoverageDescribes() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        let checkout = try makeCheckout(in: directory, files: [
+            "Agrees.swift": "let a = 1\nlet b = 2\n",
+            "Edited.swift": "let e = 10\nlet f = 2\n",
+            "Unstamped.swift": "let u = 1\n",
+        ])
+        func checksum(_ line: String) -> String {
+            Data(Insecure.MD5.hash(data: Data(line.utf8))).base64EncodedString().replacingOccurrences(of: "=", with: "")
+        }
+        // The tests ran Edited.swift with `let e = 1`; it was edited before the coverage was written.
+        let tracefile = directory.appendingPathComponent("lcov.info")
+        try """
+        SF:\(checkout.path)/Agrees.swift
+        DA:1,1,\(checksum("let a = 1"))
+        DA:2,0,\(checksum("let b = 2"))
+        end_of_record
+        SF:\(checkout.path)/Edited.swift
+        DA:1,1,\(checksum("let e = 1"))
+        DA:2,1,\(checksum("let f = 2"))
+        end_of_record
+        SF:\(checkout.path)/Unstamped.swift
+        DA:1,1
+        end_of_record
+
+        """.write(to: tracefile, atomically: true, encoding: .utf8)
+
+        let lcov = try await FlowDeltaAdapterView.readCoverage(
+            at: tracefile, workingDirectory: checkout, gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git")
+        )
+
+        XCTAssertEqual(lcov.bound.binding.states, [
+            "Agrees.swift": .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: "let a = 1\nlet b = 2\n")),
+            "Edited.swift": .differsFromCoverage(line: 0),
+            "Unstamped.swift": .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: "let u = 1\n")),
+        ])
+        XCTAssertEqual(lcov.bound.binding.verifiedPaths, ["Agrees.swift"])
+    }
+
+    /// Paths that used to match still do: a Go profile written in GOPATH mode names files by import paths no
+    /// go.mod gives, which match a unique suffix, and an lcov tracefile written on Windows separates its paths
+    /// with backslashes. Two profile paths that match one file equally leave it unmatched.
+    func testGOPATHProfilesAndWindowsTracefilesBindBySuffix() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        let checkout = try makeCheckout(in: directory, files: [
+            "sub/app.go": "package sub\n\nfunc App() int { return 1 }\n",
+            "lone/main.go": "package lone\n\nfunc Main() int { return 1 }\n",
+            "src/win.swift": "let windows = 1\n",
+        ])
+        let git = URL(fileURLWithPath: "/usr/bin/git")
+        let profile = directory.appendingPathComponent("cover.out")
+        try """
+        mode: set
+        example.com/legacy/sub/app.go:3.18,3.30 1 1
+        example.com/a/lone/main.go:3.19,3.31 1 1
+        example.com/b/lone/main.go:3.19,3.31 1 0
+
+        """.write(to: profile, atomically: true, encoding: .utf8)
+        let tracefile = directory.appendingPathComponent("windows.info")
+        try "SF:C:\\ci\\checkout\\src\\win.swift\r\nDA:1,1\r\nend_of_record\r\n".write(
+            to: tracefile, atomically: true, encoding: .utf8
+        )
+
+        let go = try await FlowDeltaAdapterView.readCoverage(at: profile, workingDirectory: checkout, gitExecutableURL: git)
+        let lcov = try await FlowDeltaAdapterView.readCoverage(at: tracefile, workingDirectory: checkout, gitExecutableURL: git)
+
+        XCTAssertEqual(go.bound.files.keys.sorted(), ["sub/app.go"], "lone/main.go matches two profile paths equally")
+        XCTAssertEqual(go.bound.binding.unmatchedCoveragePathCount, 2)
+        XCTAssertEqual(lcov.bound.files.keys.sorted(), ["src/win.swift"])
+        XCTAssertEqual(lcov.bound.files["src/win.swift"]?.lines, [LineCoverage(line: 0, hits: 1)])
     }
 
     /// Clear Coverage stops a load in progress: what it reads afterwards, or

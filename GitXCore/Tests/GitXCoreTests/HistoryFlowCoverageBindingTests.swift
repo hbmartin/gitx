@@ -9,6 +9,7 @@ final class HistoryFlowCoverageBindingTests: XCTestCase {
             "Sources/Edited.swift": .modifiedAfterCoverage,
             "Sources/Huge.swift": .unreadable("It is larger than 2 MB."),
             "Sources/Link.swift": .unverifiable,
+            "Sources/Stamped.swift": .differsFromCoverage(line: 4),
         ],
         unmatchedCoveragePathCount: 2
     )
@@ -27,6 +28,14 @@ final class HistoryFlowCoverageBindingTests: XCTestCase {
             .unreadable("It is larger than 2 MB.")
         )
         XCTAssertEqual(binding.unknownReason(forPath: "Sources/Link.swift", fingerprint: "link"), .unverifiable)
+        XCTAssertEqual(
+            binding.unknownReason(forPath: "Sources/Stamped.swift", fingerprint: "stamped"),
+            .differsFromCoverage(line: 4)
+        )
+        XCTAssertEqual(
+            HistoryFlowCoverageBinding.UnknownReason.differsFromCoverage(line: 4).explanation,
+            "line 5 differs from the line the coverage was recorded for"
+        )
         XCTAssertEqual(
             HistoryFlowCoverageBinding.UnknownReason.unverifiable.explanation,
             "GitX could not tell whether it changed after the coverage was written"
@@ -92,5 +101,32 @@ final class HistoryFlowCoverageBindingTests: XCTestCase {
     func testCoverageFilesAndTheirEntriesAreBounded() {
         XCTAssertEqual(HistoryFlowCoveragePolicy.maximumBytes, 64 * 1024 * 1024)
         XCTAssertEqual(HistoryFlowCoveragePolicy.maximumEntries, 4_000_000)
+    }
+
+    /// Coverage that does not record the source its tests ran says so once it applies to a changed file, after
+    /// any unknown files, and also when every changed file has coverage.
+    func testUnverifiedCoverageIsNoted() {
+        let note = "Coverage from “cover.out” is unverified for 2 changed files: it does not record the source its "
+            + "tests ran, so GitX assumes files not modified since it was written are that source."
+        XCTAssertEqual(
+            HistoryFlowCoverageBinding.notes(
+                fileName: "cover.out", unknown: [], unmatchedCoveragePathCount: 3, unverifiedFileCount: 2
+            ),
+            [note],
+            "Unmatched coverage files are counted only beside unknown ones"
+        )
+        let notes = HistoryFlowCoverageBinding.notes(
+            fileName: "cover.out",
+            unknown: [("New.go", .notInCoverage)],
+            unmatchedCoveragePathCount: 0,
+            unverifiedFileCount: 1
+        )
+        XCTAssertEqual(notes.first, "Coverage from “cover.out” is unknown for 1 changed file:")
+        XCTAssertEqual(notes.last?.hasPrefix("Coverage from “cover.out” is unverified for 1 changed file:"), true)
+        XCTAssertEqual(
+            HistoryFlowCoverageBinding.notes(fileName: "lcov.info", unknown: [], unmatchedCoveragePathCount: 0),
+            []
+        )
+        XCTAssertEqual(HistoryFlowCoverageBinding(states: [:], unmatchedCoveragePathCount: 0).verifiedPaths, [])
     }
 }
