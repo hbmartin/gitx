@@ -28,7 +28,9 @@ extension FlowDeltaAdapterView: NSMenuItemValidation {
         guard window != nil, !isHiddenOrHasHiddenAncestor else { return .unavailable }
         var context = HistoryFlowCommandContext.unavailable
         if reviewsUncommittedChanges {
-            context.uncommittedScope = ApplicationSettings.historyFlowReviewPreferences.uncommittedScope
+            // The scope on screen, which another window's menu may have changed since; the saved one while loading.
+            context.uncommittedScope = displayedUncommittedScope
+                ?? ApplicationSettings.historyFlowReviewPreferences.uncommittedScope
         }
         guard let report = displayedReport else { return context }
         let state = reviewView.state
@@ -85,8 +87,9 @@ extension FlowDeltaAdapterView: NSMenuItemValidation {
             rememberPreference(.slice(next))
             reviewView.setSlice(next.map(Self.flowSlice))
         case let .noise(level):
+            // A host change: FlowDelta does not report it back, so the overlays are refreshed here.
             reviewView.setNoise(FlowNoisePolicy(rawValue: level.rawValue) ?? .showAll)
-            rememberPreference(.noise(level))
+            noiseDidChange(to: level)
         case .toggleGroupByConcern:
             reviewView.setGroupsByConcern(!context.groupsByConcern)
             rememberPreference(.groupByConcern(!context.groupsByConcern))
@@ -124,6 +127,7 @@ extension FlowDeltaAdapterView: NSMenuItemValidation {
         case let .uncommittedScope(scope):
             rememberPreference(.uncommittedScope(scope))
             reload()
+            NotificationCenter.default.post(name: Self.uncommittedScopeDidChange, object: self)
         }
     }
 

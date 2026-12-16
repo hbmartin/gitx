@@ -339,15 +339,26 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
     /// adapter supplies them, after each report and noise change.
     func testThePathsOverlayIsSuppliedForTheReportOnScreen() throws {
         let adapter = try makeAdapter()
-        try adapter.display(Self.report())
+        try adapter.display(Self.report(includingOtherFunctions: false))
         let paths = try XCTUnwrap(control(NSPopUpButton.self, "FlowDelta.Review.Paths", in: adapter))
 
         XCTAssertTrue(waitUntil { paths.isEnabled && paths.numberOfItems > 1 }, "Paths: \(paths.itemTitles)")
         XCTAssertEqual(paths.itemTitles.first, "Paths")
+        let hidingCosmeticNoise = paths.numberOfItems
 
+        // The menu changes the noise level as the host, which FlowDelta does not report back, so GitX supplies
+        // the paths again: the path through the parenthesized condition appears and disappears with it.
         adapter.performHistoryFlowCommand(menuItem(for: .noise(.showAll)))
-        XCTAssertTrue(waitUntil { paths.isEnabled && paths.numberOfItems > 1 }, "Paths after a noise change: \(paths.itemTitles)")
+        XCTAssertTrue(
+            waitUntil { paths.numberOfItems == hidingCosmeticNoise + 1 },
+            "Paths after Show All: \(paths.itemTitles), at Hide Cosmetic \(hidingCosmeticNoise) items"
+        )
         try attachScreenshot(of: adapter, named: "Flow review with changed paths")
+        adapter.performHistoryFlowCommand(menuItem(for: .noise(.hideCosmetic)))
+        XCTAssertTrue(
+            waitUntil { paths.numberOfItems == hidingCosmeticNoise },
+            "Paths after Hide Cosmetic: \(paths.itemTitles)"
+        )
     }
 
     // MARK: Coverage
@@ -672,8 +683,11 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         return pasteboard.string(forType: .string).flatMap { predicate($0) ? $0 : nil }
     }
 
-    private static func report(limits: AnalysisLimits = .default) throws -> RevisionFlowDeltaReport {
-        let old = """
+    private static func report(
+        limits: AnalysisLimits = .default,
+        includingOtherFunctions: Bool = true
+    ) throws -> RevisionFlowDeltaReport {
+        var old = """
         func shippingTotal(_ items: [Int], priority: Bool) -> Int {
             var total = 0
             for item in items {
@@ -682,10 +696,8 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
             if priority { total += 10 }
             return total
         }
-
-        func legacyDiscount(_ total: Int) -> Int { total > 100 ? 10 : 0 }
         """
-        let new = """
+        var new = """
         func shippingTotal(_ items: [Int], priority: Bool) -> Int {
             guard !items.isEmpty else { return 0 }
             var total = 0
@@ -695,11 +707,11 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
             if (priority) { total += 15 }
             return total
         }
-
-        func auditOrder(_ items: [Int]) {
-            for item in items { print(item) }
-        }
         """
+        if includingOtherFunctions {
+            old += "\n\nfunc legacyDiscount(_ total: Int) -> Int { total > 100 ? 10 : 0 }"
+            new += "\n\nfunc auditOrder(_ items: [Int]) {\n    for item in items { print(item) }\n}"
+        }
         return try FlowDeltaAnalyzer().analyze(
             RevisionComparison(
                 base: base,

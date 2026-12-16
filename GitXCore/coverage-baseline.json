@@ -9,6 +9,7 @@
     "HistoryFlowCoverage.swift": 1.0,
     "HistoryFlowDiagnosticsSummary.swift": 1.0,
     "HistoryFlowGoModules.swift": 1.0,
+    "HistoryFlowRequestState.swift": 1.0,
     "HistoryFlowReview.swift": 1.0,
     "HistoryFlowSelectionPolicy.swift": 1.0,
     "HistorySearchArgumentSyntax.swift": 1.0,

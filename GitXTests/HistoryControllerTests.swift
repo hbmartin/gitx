@@ -1618,6 +1618,80 @@ final class HistoryControllerTests: XCTestCase, @unchecked Sendable {
         try attachScreenshot(of: flowView, named: "History-Flow-Unstaged-Changes")
     }
 
+    /// A review of uncommitted changes that fails, as on a file that is not
+    /// UTF-8, stays represented: the index refresh after the file is fixed
+    /// loads it again, without leaving the row.
+    func testHistoryFlowRetriesAFailedReviewOfUncommittedChangesAfterAnIndexRefresh() throws {
+        let scopeKey = "PBHistoryFlowUncommittedScope"
+        let savedScope = UserDefaults.standard.object(forKey: scopeKey)
+        defer { UserDefaults.standard.set(savedScope, forKey: scopeKey) }
+        UserDefaults.standard.removeObject(forKey: scopeKey)
+        let source = "func flowValue(_ enabled: Bool) -> Int {\n    enabled ? 2 : -2\n}\n"
+        try fixture.write(source, to: "FlowSample.swift")
+        refreshIndex()
+        try showUncommittedChangesInFlow()
+        let flowView = try XCTUnwrap(descendant(identifier: "History.Flow.View", in: historyController.view))
+        XCTAssertTrue(
+            waitForCondition(timeout: 10) { self.flowLabels(in: flowView).contains { $0.hasPrefix("1 file (Swift)") } },
+            "Flow labels for uncommitted changes: \(flowLabels(in: flowView))"
+        )
+
+        let sample = URL(fileURLWithPath: fixture.path).appendingPathComponent("FlowSample.swift")
+        try (Data(source.utf8) + Data([0xFF, 0xFE, 0x0A])).write(to: sample)
+        refreshIndex()
+        XCTAssertTrue(
+            waitForCondition(timeout: 10) { self.flowLabels(in: flowView).contains { $0.hasPrefix("Flow analysis failed.\n") } },
+            "A file that is not UTF-8 fails the review: \(flowLabels(in: flowView))"
+        )
+        try attachScreenshot(of: flowView, named: "History-Flow-Uncommitted-Failure")
+
+        try fixture.write(source, to: "FlowSample.swift")
+        refreshIndex()
+        XCTAssertTrue(
+            waitForCondition(timeout: 10) { self.flowLabels(in: flowView).contains { $0.hasPrefix("1 file (Swift)") } },
+            "The index refresh after the fix retries the review: \(flowLabels(in: flowView))"
+        )
+    }
+
+    /// The Flow Review menu checks the uncommitted scope on screen, and a
+    /// scope another History window chose is shown here too.
+    func testHistoryFlowFollowsTheUncommittedScopeAnotherWindowChooses() throws {
+        let scopeKey = "PBHistoryFlowUncommittedScope"
+        let savedScope = UserDefaults.standard.object(forKey: scopeKey)
+        defer { UserDefaults.standard.set(savedScope, forKey: scopeKey) }
+        UserDefaults.standard.removeObject(forKey: scopeKey)
+        try fixture.write("func flowValue() -> Int {\n    3\n}\n", to: "FlowSample.swift")
+        refreshIndex()
+        try showUncommittedChangesInFlow()
+        let flowView = try XCTUnwrap(descendant(identifier: "History.Flow.View", in: historyController.view))
+        XCTAssertTrue(
+            waitForCondition(timeout: 10) { self.flowLabels(in: flowView).contains { $0.hasPrefix("1 file (Swift)") } },
+            "Flow labels for uncommitted changes: \(flowLabels(in: flowView))"
+        )
+        let action = NSSelectorFromString("performHistoryFlowCommand:")
+        let target = try XCTUnwrap(historyController.supplementalTarget(forAction: action, sender: nil) as? NSView)
+        let validation = try XCTUnwrap(target as? NSMenuItemValidation)
+        let all = flowMenuItem(tag: 190, action: action)
+        let staged = flowMenuItem(tag: 191, action: action)
+
+        // Another window's menu saves Staged and announces it.
+        UserDefaults.standard.set("staged", forKey: scopeKey)
+        XCTAssertTrue(validation.validateMenuItem(all))
+        XCTAssertTrue(validation.validateMenuItem(staged))
+        XCTAssertEqual(all.state, .on, "The menu checks the scope this window shows")
+        XCTAssertEqual(staged.state, .off)
+        NotificationCenter.default.post(name: Notification.Name("HistoryFlowUncommittedScopeDidChange"), object: NSObject())
+
+        XCTAssertTrue(
+            waitForCondition(timeout: 10) {
+                self.flowLabels(in: flowView).contains { $0.hasPrefix("There are no staged changes to files Flow can analyze.") }
+            },
+            "This window shows the scope the other chose: \(flowLabels(in: flowView))"
+        )
+        XCTAssertTrue(validation.validateMenuItem(staged))
+        XCTAssertEqual(staged.state, .on)
+    }
+
     /// Coverage loaded into the History window applies to HEAD's review,
     /// whose code the tests ran, and not to an older commit's.
     func testHistoryFlowAppliesLoadedCoverageOnlyToHead() throws {
@@ -7511,6 +7585,17 @@ final class HistoryControllerTests: XCTestCase, @unchecked Sendable {
             line: line
         )
         return sha
+    }
+
+    /// Selects the Uncommitted Changes row and shows its Flow tab.
+    private func showUncommittedChangesInFlow() throws {
+        historyController.updateUncommittedChanges()
+        let workingState = try XCTUnwrap(
+            historyController.commitController.value(forKey: "pinnedObject") as? PBUncommittedChanges
+        )
+        historyController.commitController.setSelectedObjects([workingState])
+        historyController.updateKeys()
+        historyController.selectedCommitDetailsIndex = 2
     }
 
     private func flowMenuItem(tag: Int, action: Selector) -> NSMenuItem {
