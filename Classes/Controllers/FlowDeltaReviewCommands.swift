@@ -236,22 +236,11 @@ extension FlowDeltaAdapterView: NSMenuItemValidation {
         limits: CoverageParseLimits = CoverageParseLimits(maximumEntries: HistoryFlowCoveragePolicy.maximumEntries)
     ) async throws -> HistoryFlowLoadedCoverage {
         let name = url.lastPathComponent
-        let data: Data
-        let writtenAt: Date?
-        do {
-            let handle = try FileHandle(forReadingFrom: url)
-            defer { try? handle.close() }
-            writtenAt = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
-            data = try handle.read(upToCount: HistoryFlowCoveragePolicy.maximumBytes + 1) ?? Data()
-        } catch {
-            throw HistoryFlowCoverageLoadError(fileName: name, reason: error.localizedDescription)
-        }
-        guard data.count <= HistoryFlowCoveragePolicy.maximumBytes else {
-            throw HistoryFlowCoverageLoadError(
-                fileName: name,
-                reason: "It is larger than \(HistoryFlowCoveragePolicy.maximumBytes / (1024 * 1024)) MB."
-            )
-        }
+        // The bytes and their write time come from one descriptor, so a link to a tracefile, or a file replaced
+        // while it is read, cannot pair these bytes with another file's time.
+        let (data, writtenAt) = try HistoryFlowRevisionProvider.readCoverageFile(
+            at: url, limit: HistoryFlowCoveragePolicy.maximumBytes
+        )
         guard let text = String(data: data, encoding: .utf8) else {
             throw HistoryFlowCoverageLoadError(fileName: name, reason: "It is not UTF-8 text.")
         }

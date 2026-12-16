@@ -1270,6 +1270,13 @@ final class GitBinaryReliabilityTests: XCTestCase {
             let started = ContinuousClock.now
 
             let first = RepositoryGitCompatibility.switchProbe(gitPath: git.path, gitDirectory: gitDirectory, timeout: 0.3)
+            // The stat runs on another queue; every later check finds it outstanding, so it is the only one. Polled,
+            // as a wait on its queue would invert priorities.
+            let statDeadline = ContinuousClock.now.advanced(by: .seconds(5))
+            while stats.withLock({ $0 }) == 0, ContinuousClock.now < statDeadline {
+                usleep(1000)
+            }
+            XCTAssertEqual(stats.withLock { $0 }, 1, "The first check started a stat")
             let second = RepositoryGitCompatibility.switchProbe(gitPath: git.path, gitDirectory: gitDirectory, timeout: 0.3)
             let third = RepositoryGitCompatibility.switchProbe(gitPath: git.path, gitDirectory: gitDirectory, timeout: 0.3)
 
@@ -1290,6 +1297,7 @@ final class GitBinaryReliabilityTests: XCTestCase {
             }, evaluatedWith: nil)
             wait(for: [returned], timeout: 5)
             XCTAssertGreaterThanOrEqual(stats.withLock { $0 }, 2, "Once it returns, a check stats again, and ENOENT means no repository")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path), "A directory that is not there needs no Git")
         #else
             throw XCTSkip("The stat seam exists only in Debug.")
         #endif

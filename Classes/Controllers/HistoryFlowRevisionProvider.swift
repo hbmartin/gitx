@@ -21,6 +21,8 @@ nonisolated enum HistoryFlowRevisionProviderError: Error, Equatable, Sendable, C
     case errorOutputLimitExceeded(context: String, limit: Int)
     case outputLimitExceeded(context: String, limit: Int)
     case unsupportedSourcePath(String)
+    /// `git diff --raw` printed a record GitX cannot read.
+    case malformedChangedFileList
     /// The file stores a Git LFS pointer whose object is not in the local store.
     case lfsObjectNotDownloaded(String)
     case lfsObjectExceedsBlobLimit(path: String, limit: Int, size: Int64)
@@ -39,6 +41,8 @@ nonisolated enum HistoryFlowRevisionProviderError: Error, Equatable, Sendable, C
             "Git returned more than \(limit) bytes for \(context)."
         case let .unsupportedSourcePath(path):
             "\(path) is not in a language Flow can analyze."
+        case .malformedChangedFileList:
+            "Git returned a malformed changed-file list."
         case let .lfsObjectNotDownloaded(path):
             "\(path): \(LFSPresentation.flowSkipReason)."
         case let .lfsObjectExceedsBlobLimit(path, limit, size):
@@ -96,11 +100,15 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
 
     private static let logger = Logger(subsystem: "com.gitx.gitx", category: "FlowDelta")
     private static let maximumRevisionOutputBytes = 4 * 1024
-    private static let maximumNameStatusOutputBytes = 8 * 1024 * 1024
-    /// The most bytes `git diff --raw` may print for the changed-file list. A raw record adds 17 bytes of modes,
-    /// separators and status, plus both sides' abbreviated objects, to the name-status record of a path, so three
-    /// times the name-status limit holds as many changes as that limit did for paths of about 13 bytes and longer.
+    static let maximumNameStatusOutputBytes = 8 * 1024 * 1024
+    /// The most bytes `git diff --raw` may print for the changed-file list. A raw record adds 17 bytes of modes and
+    /// separators, plus both sides' abbreviated objects, to a path's name-status record; both carry its status. So
+    /// three times the name-status limit holds as many changes as that limit did for paths of about 13 bytes and
+    /// longer.
     static let maximumRawDiffOutputBytes = 3 * maximumNameStatusOutputBytes
+    /// The most bytes `git ls-files` may print listing every file of a working tree for coverage: about a million
+    /// paths, where the name-status limit failed in checkouts of about 140,000 files.
+    static let maximumWorkingTreeListingBytes = 64 * 1024 * 1024
     private static let maximumErrorOutputBytes = 64 * 1024
     /// Room a unified diff needs beyond both sides' text, for its headers and line prefixes.
     private static let unifiedDiffOverheadBytes = 64 * 1024
@@ -335,9 +343,10 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
                 SourceLanguage(path: path) != nil
             }
         } catch HistoryFlowChangeSetError.invalidUTF8 {
-            throw GitRevisionProviderError.invalidUTF8(context: "name status")
+            throw GitRevisionProviderError.invalidUTF8(context: "changed-file list")
         } catch {
-            throw GitRevisionProviderError.malformedNameStatus
+            Self.logger.error("Git returned a malformed changed-file list: \(String(describing: error), privacy: .public)")
+            throw HistoryFlowRevisionProviderError.malformedChangedFileList
         }
     }
 
@@ -458,11 +467,16 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
             in: top,
             context: "working tree file list",
-            maximumOutputBytes: Self.maximumNameStatusOutputBytes
+            maximumOutputBytes: Self.maximumWorkingTreeListingBytes
         )
-        let coverageNames = Set(coverage.files.map { Self.fileName(of: $0.path) })
+        // Only files named as a coverage path ends, read as FlowDelta reads it, can match it.
+        let coverageNames = coverage.files.reduce(into: Set<Substring>()) { names, file in
+            for name in HistoryFlowCoverageBinding.fileNames(ofCoveragePath: file.path) {
+                names.insert(Substring(name))
+            }
+        }
         let listed = try Self.paths(in: listing, context: "working tree file list")
-            .filter { SourceLanguage(path: $0) != nil && coverageNames.contains(Self.fileName(of: $0)) }
+            .filter { SourceLanguage(path: $0) != nil && coverageNames.contains(HistoryFlowCoverageBinding.fileName(ofRepositoryPath: $0)) }
             .sorted()
         // Git lists tracked files that are not on disk: one deleted, even without staging the deletion, and one
         // outside a sparse checkout, which `ls-files --deleted` does not name. Such a file has no text for coverage
@@ -530,7 +544,7 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             let resolution = CoveragePathResolver(root: top.path).resolve(candidates, in: coverage)
             try Task.checkCancellation()
             Self.logger.info(
-                "Matched \(resolution.matches.count) changed-file candidates to coverage; \(resolution.diagnostics.count) diagnostics"
+                "Matched \(resolution.matches.count) working tree candidates to coverage; \(resolution.diagnostics.count) diagnostics"
             )
             for match in resolution.matches {
                 files[match.path] = resolution.coverage(for: match.path)
@@ -604,6 +618,10 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
     }
 
     #if DEBUG
+        /// Called with a file's URL after its bytes are read and before its modification time is read again. Tests
+        /// write to the file there, as a test run still writing its coverage might.
+        static let afterFileBytesReadForTesting = Mutex<(@Sendable (URL) -> Void)?>(nil)
+
         /// Called with a working tree file's URL after coverage read it and before its state is decided. Tests
         /// replace or remove the file there, as an editor's save might.
         static let afterCoverageReadForTesting = Mutex<(@Sendable (URL) -> Void)?>(nil)
@@ -618,11 +636,6 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             return code != ENOENT && code != ENOTDIR
         }
         return status.st_mode & S_IFMT != S_IFDIR
-    }
-
-    /// The last component of `path`, which a coverage tool on Windows separates with backslashes.
-    private static func fileName(of path: String) -> Substring {
-        path.split(omittingEmptySubsequences: false) { $0 == "/" || $0 == "\\" }.last ?? Substring(path)
     }
 
     /// What the go.mod files above some Go files on one side say about them.
@@ -677,6 +690,7 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             switch HistoryFlowGoModules.placement(of: path, present: manifests.present, undetermined: manifests.undetermined) {
             case let .module(manifest):
                 if modules[manifest] == nil {
+                    try Task.checkCancellation()
                     modules[manifest] = try await goModuleName(at: manifest, side: side, in: repositoryURL, limits: limits)
                 }
                 if let module = modules[manifest].flatMap(\.self) {
@@ -698,11 +712,18 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         return packages
     }
 
-    /// Which of `candidates` are go.mod files on `side`, and which might be.
+    /// Which of `candidates` are go.mod files on `side`, and which might be. A folder named go.mod is never one. In
+    /// the working tree a go.mod is what its path leads to, so a symbolic link to a file is one. On a commit or the
+    /// index Git stores a link as its text, so a link named go.mod is listed but declares no module GitX can read,
+    /// and its files' module is unknown. A submodule named go.mod is a folder: a commit's tree names it as a commit,
+    /// which `blobPath` leaves out, while the index lists it, and its module is then unknown too.
     private func presentManifests(among candidates: [String], side: Side, in repositoryURL: URL) async throws -> ManifestPresence {
         if side == .workingTree {
             var manifests = ManifestPresence()
-            for candidate in candidates {
+            for (index, candidate) in candidates.enumerated() {
+                if index.isMultiple(of: 1024) {
+                    try Task.checkCancellation()
+                }
                 switch Self.workingTreeManifest(at: repositoryURL.appendingPathComponent(candidate, isDirectory: false)) {
                 case .some(true): manifests.present.insert(candidate)
                 case .some(false): break
@@ -762,7 +783,8 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
     }
 
     /// The path of an `ls-tree -z` entry, `<mode> <type> <object>\t<path>`,
-    /// when it names a file rather than a folder or a submodule.
+    /// when it names a file rather than a folder or a submodule. A symbolic
+    /// link is a blob of its text, so it is kept.
     private static func blobPath(_ entry: Data.SubSequence) -> String? {
         guard let line = String(bytes: entry, encoding: .utf8),
               let tab = line.firstIndex(of: "\t"),
@@ -789,7 +811,15 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
                     maximumOutputBytes: limits.maximumBlobBytes
                 )
             } else {
-                text = try Self.workingTreeData(path: manifest, in: repositoryURL, limit: limits.maximumBlobBytes)
+                // The Go command follows a go.mod that is a symbolic link, as `presentManifests` does when it finds
+                // one, so its module is read from the file the link names. Git stores such a link as its text, so on
+                // the other sides its module stays unknown.
+                text = try Self.regularFileRead(
+                    at: repositoryURL.appendingPathComponent(manifest, isDirectory: false),
+                    path: manifest,
+                    limit: limits.maximumBlobBytes,
+                    followsLinks: true
+                ).data
             }
         } catch HistoryFlowRevisionProviderError.outputLimitExceeded, GitRevisionProviderError.blobLimitExceeded {
             Self.logger.notice("Skipped \(manifest, privacy: .private): larger than the Flow blob limit")
@@ -892,10 +922,6 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
     /// A working tree file as it is on disk, as FlowDelta's own reader reads it: no clean filter or end-of-line
     /// conversion, and a symbolic link as its target path, which is what Git stores for it. The file opened is
     /// checked to be a regular file within the limit, and at most one byte past the limit is read, in case it grew.
-    private static func workingTreeData(path: String, in repositoryURL: URL, limit: Int) throws -> Data {
-        try workingTreeRead(path: path, in: repositoryURL, limit: limit).data
-    }
-
     /// The bytes of the working tree file at `path`, with the modification times of a regular file as the
     /// descriptor that read it reported them. A symbolic link's text has none.
     private static func workingTreeRead(
@@ -922,12 +948,18 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         return (data, times)
     }
 
-    /// The bytes of the regular file at `url`, up to one past `limit`, and its modification time before and after
-    /// they were read. It is opened without following a link or waiting for a writer, so a path replaced since
-    /// Git listed it fails rather than blocks, and the file opened is the one checked. The times come from the
-    /// same descriptor, so they describe the bytes even if the path is replaced or removed meanwhile.
-    private static func regularFileRead(at url: URL, path: String, limit: Int) throws -> (data: Data, times: WorkingTreeFileTimes) {
-        let descriptor = open(url.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+    /// The bytes of the regular file at `url`, at most `limit`, and its modification time before and after they
+    /// were read. It is opened without waiting for a writer, and without following a link unless
+    /// `followsLinks`, so a path replaced since Git listed it fails rather than blocks, and the file opened is the
+    /// one checked. The times come from the same descriptor, so they describe the bytes even if the path is
+    /// replaced or removed meanwhile.
+    private static func regularFileRead(
+        at url: URL,
+        path: String,
+        limit: Int,
+        followsLinks: Bool = false
+    ) throws -> (data: Data, times: WorkingTreeFileTimes) {
+        let descriptor = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | (followsLinks ? 0 : O_NOFOLLOW))
         guard descriptor >= 0 else {
             throw GitRevisionProviderError.workingTreeFileUnreadable(path: path, reason: String(cString: strerror(errno)))
         }
@@ -941,12 +973,40 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         }
         try checkSize(Int(status.st_size), path: path, limit: limit)
         let data = try handle.read(upToCount: limit + 1) ?? Data()
+        // A file that grew while it was read is checked by what was read.
+        try checkSize(data.count, path: path, limit: limit)
+        #if DEBUG
+            afterFileBytesReadForTesting.withLock { $0 }?(url)
+        #endif
         var after = stat()
         // The handle owns the descriptor, so it must outlive this last use.
         guard withExtendedLifetime(handle, { fstat(descriptor, &after) }) == 0 else {
             throw GitRevisionProviderError.workingTreeFileUnreadable(path: path, reason: String(cString: strerror(errno)))
         }
         return (data, WorkingTreeFileTimes(beforeRead: date(of: status.st_mtimespec), afterRead: date(of: after.st_mtimespec)))
+    }
+
+    /// The bytes of the coverage file at `url`, at most `limit`, and when it was written: the modification time
+    /// the descriptor that read it reported, or nil when that time changed while it was read. A symbolic link, such
+    /// as one naming a build's latest tracefile, reads the file it names and gives that file's time, so the bytes
+    /// and their time are always one file's.
+    static func readCoverageFile(at url: URL, limit: Int) throws -> (data: Data, writtenAt: Date?) {
+        let name = url.lastPathComponent
+        let read: (data: Data, times: WorkingTreeFileTimes)
+        do {
+            read = try regularFileRead(at: url, path: name, limit: limit, followsLinks: true)
+        } catch GitRevisionProviderError.blobLimitExceeded {
+            throw HistoryFlowCoverageLoadError(fileName: name, reason: "It is larger than \(limit / (1024 * 1024)) MB.")
+        } catch let GitRevisionProviderError.workingTreeFileUnreadable(_, reason) {
+            throw HistoryFlowCoverageLoadError(fileName: name, reason: reason)
+        } catch {
+            throw HistoryFlowCoverageLoadError(fileName: name, reason: error.localizedDescription)
+        }
+        guard read.times.beforeRead == read.times.afterRead else {
+            logger.notice("Coverage file \(url.path, privacy: .private) changed while it was read; its write time is unknown")
+            return (read.data, nil)
+        }
+        return (read.data, read.times.beforeRead)
     }
 
     private static func date(of time: timespec) -> Date {

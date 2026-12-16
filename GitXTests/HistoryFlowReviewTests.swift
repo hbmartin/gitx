@@ -579,12 +579,13 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
 
     /// GitX binds coverage to exact repository paths, so FlowDelta gives no file coverage by suffix that GitX
     /// withheld: src/foo.swift's text is not the one its coverage was loaded for, and vendor/src/foo.swift's
-    /// coverage, though its only change is a deleted function, stays its own. Coverage that records no source is
-    /// noted as unverified.
+    /// coverage, its only change being a deleted function, is not supplied, as there is no change on its target
+    /// side for coverage to speak for. src/bar.swift's coverage applies, and is noted as unverified.
     func testCoverageWithheldFromAFileIsNotGivenToItBySuffix() async throws {
         let vendorNew = "func kept() -> Int {\n    1\n}\n"
         let fooOld = "func total(_ a: Int) -> Int {\n    return a\n}\n"
         let fooNew = "func total(_ a: Int) -> Int {\n    let b = a + 1\n    return b\n}\n"
+        let barNew = "func sum(_ a: Int) -> Int {\n    let c = a + 2\n    return c\n}\n"
         let report = try FlowDeltaAnalyzer().analyze(RevisionComparison(
             base: Self.base,
             target: Self.target,
@@ -600,6 +601,13 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
                     old: SourceSnapshot(path: "src/foo.swift", revision: Self.base, language: .swift, text: fooOld),
                     new: SourceSnapshot(path: "src/foo.swift", revision: Self.target, language: .swift, text: fooNew)
                 ),
+                FileComparison(
+                    old: SourceSnapshot(
+                        path: "src/bar.swift", revision: Self.base, language: .swift,
+                        text: "func sum(_ a: Int) -> Int {\n    return a\n}\n"
+                    ),
+                    new: SourceSnapshot(path: "src/bar.swift", revision: Self.target, language: .swift, text: barNew)
+                ),
             ]
         ))
         let records = (0 ..< 4).map { LineCoverage(line: $0, hits: 1) }
@@ -608,11 +616,13 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
                 files: [
                     "vendor/src/foo.swift": FileCoverage(path: "vendor/src/foo.swift", lines: records),
                     "src/foo.swift": FileCoverage(path: "src/foo.swift", lines: records),
+                    "src/bar.swift": FileCoverage(path: "src/bar.swift", lines: records),
                 ],
                 binding: HistoryFlowCoverageBinding(
                     states: [
                         "vendor/src/foo.swift": .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: vendorNew)),
                         "src/foo.swift": .loaded(fingerprint: "the text its tests ran"),
+                        "src/bar.swift": .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: barNew)),
                     ],
                     unmatchedCoveragePathCount: 0
                 )
@@ -622,8 +632,8 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
 
         let overlays = await FlowDeltaAdapterView.overlays(for: report, noise: .showAll, coverage: loaded)
 
-        let coverage = try XCTUnwrap(overlays.coverage, "vendor/src/foo.swift's coverage is supplied")
-        XCTAssertEqual(coverage.files.map(\.path), [], "No changed file takes vendor's coverage by suffix")
+        let coverage = try XCTUnwrap(overlays.coverage, "src/bar.swift's coverage is supplied")
+        XCTAssertEqual(coverage.files.map(\.path), ["src/bar.swift"], "No changed file takes vendor's coverage by suffix")
         let fooNodes = coverage.functions.filter { $0.path == "src/foo.swift" }.flatMap(\.nodes)
         XCTAssertFalse(fooNodes.isEmpty)
         XCTAssertEqual(Set(fooNodes.map(\.status)).subtracting([.notApplicable]), [.unknown])
@@ -683,9 +693,13 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
 
         """.write(to: tracefile, atomically: true, encoding: .utf8)
         let written = try XCTUnwrap(tracefile.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
-        for name in ["Retyped.swift", "Merged.swift"] {
+        // Edited.swift is also modified after the coverage was written: the line that differs still decides.
+        for (name, offset) in [
+            ("Agrees.swift", -60.0), ("Unstamped.swift", -60), ("Edited.swift", 60), ("Retyped.swift", 60),
+            ("Merged.swift", 60),
+        ] {
             try FileManager.default.setAttributes(
-                [.modificationDate: written.addingTimeInterval(60)],
+                [.modificationDate: written.addingTimeInterval(offset)],
                 ofItemAtPath: checkout.appendingPathComponent(name).path
             )
         }
@@ -702,6 +716,164 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
             "Merged.swift": .modifiedAfterCoverage,
         ])
         XCTAssertEqual(lcov.bound.files["Merged.swift"]?.lines.map(\.hits), [1], "The merged record counts the hit")
+    }
+
+    /// Coverage speaks only for changes the review shows: a file whose only change the noise policy hides as
+    /// formatting, here a comment added inside a statement, gets none of its coverage, and is neither noted as
+    /// unverified nor, when its text differs, as unknown.
+    func testCoverageOfAFileWhoseChangesAreHiddenAsNoiseIsNotApplied() async throws {
+        let old = "func total(_ a: Int) -> Int {\n    let b = a + 1\n    return b\n}\n"
+        let new = "func total(_ a: Int) -> Int {\n    let b = a /* one */ + 1\n    return b\n}\n"
+        let report = try FlowDeltaAnalyzer().analyze(RevisionComparison(
+            base: Self.base,
+            target: Self.target,
+            files: ["src/commented.swift", "src/stale.swift"].map { path in
+                FileComparison(
+                    old: SourceSnapshot(path: path, revision: Self.base, language: .swift, text: old),
+                    new: SourceSnapshot(path: path, revision: Self.target, language: .swift, text: new)
+                )
+            }
+        ))
+        let records = (0 ..< 4).map { LineCoverage(line: $0, hits: 1) }
+        let loaded = HistoryFlowLoadedCoverage(
+            bound: HistoryFlowBoundCoverage(
+                files: [
+                    "src/commented.swift": FileCoverage(path: "src/commented.swift", lines: records),
+                    "src/stale.swift": FileCoverage(path: "src/stale.swift", lines: records),
+                ],
+                binding: HistoryFlowCoverageBinding(
+                    states: [
+                        "src/commented.swift": .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: new)),
+                        "src/stale.swift": .loaded(fingerprint: "the text its tests ran"),
+                    ],
+                    unmatchedCoveragePathCount: 0
+                )
+            ),
+            fileName: "coverage.info"
+        )
+
+        let shown = await FlowDeltaAdapterView.overlays(for: report, noise: .showAll, coverage: loaded)
+        let hidden = await FlowDeltaAdapterView.overlays(for: report, noise: .hideFormatting, coverage: loaded)
+
+        XCTAssertEqual(shown.coverage?.files.map(\.path), ["src/commented.swift"], "Shown, the formatting change is covered")
+        XCTAssertEqual(shown.coverageNotes.first, "Coverage from “coverage.info” is unknown for 1 changed file:")
+        XCTAssertTrue(shown.coverageNotes.contains { $0.hasPrefix("src/stale.swift: ") }, "\(shown.coverageNotes)")
+        XCTAssertEqual(
+            shown.coverageNotes.last,
+            HistoryFlowCoverageBinding.notes(fileName: "coverage.info", unknown: [], unmatchedCoveragePathCount: 0, unverifiedFileCount: 1)
+                .first
+        )
+        XCTAssertNil(hidden.coverage, "Hidden, no change needs coverage")
+        XCTAssertEqual(hidden.coverageNotes, [])
+    }
+
+    /// A link to a tracefile, such as one naming a build's latest, gives the write time of the file it names, not
+    /// its own: a file edited after that tracefile was written is modified after its coverage, though the link is
+    /// newer than the edit.
+    func testALinkedTracefileIsAsOldAsTheFileItNames() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        let checkout = try makeCheckout(in: directory, files: ["src/a.swift": "let a = 1\n"])
+        let tracefile = directory.appendingPathComponent("build-41.info")
+        try "SF:src/a.swift\nDA:1,1\nend_of_record\n".write(to: tracefile, atomically: true, encoding: .utf8)
+        let now = Date()
+        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-3600)], ofItemAtPath: tracefile.path)
+        try FileManager.default.setAttributes(
+            [.modificationDate: now.addingTimeInterval(-1800)],
+            ofItemAtPath: checkout.appendingPathComponent("src/a.swift").path
+        )
+        let latest = directory.appendingPathComponent("latest.info")
+        try FileManager.default.createSymbolicLink(atPath: latest.path, withDestinationPath: tracefile.lastPathComponent)
+
+        let lcov = try await FlowDeltaAdapterView.readCoverage(
+            at: latest, workingDirectory: checkout, gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git")
+        )
+
+        XCTAssertEqual(lcov.bound.binding.states, ["src/a.swift": .modifiedAfterCoverage])
+        XCTAssertEqual(lcov.fileName, "latest.info")
+    }
+
+    /// A coverage file must be a regular file. A named pipe is refused at once rather than waited on for a writer,
+    /// and a file written to while it is read has an unknown write time, so every file it applies to is
+    /// unverifiable.
+    func testACoverageFileThatIsNotARegularFileOrChangesWhileReadIsNotTrusted() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        let checkout = try makeCheckout(in: directory, files: ["src/a.swift": "let a = 1\n"])
+        let git = URL(fileURLWithPath: "/usr/bin/git")
+        let pipe = directory.appendingPathComponent("pipe.info")
+        XCTAssertEqual(mkfifo(pipe.path, 0o600), 0)
+        do {
+            _ = try await FlowDeltaAdapterView.readCoverage(at: pipe, workingDirectory: checkout, gitExecutableURL: git)
+            XCTFail("A named pipe loaded")
+        } catch let error as HistoryFlowCoverageLoadError {
+            XCTAssertEqual(error.failureReason, "Expected a regular file or symbolic link.")
+        }
+
+        let tracefile = directory.appendingPathComponent("lcov.info")
+        try "SF:src/a.swift\nDA:1,1\nend_of_record\n".write(to: tracefile, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(-3600)],
+            ofItemAtPath: checkout.appendingPathComponent("src/a.swift").path
+        )
+        #if DEBUG
+            HistoryFlowRevisionProvider.afterFileBytesReadForTesting.withLock {
+                $0 = { url in
+                    guard url.lastPathComponent == "lcov.info", let handle = try? FileHandle(forWritingTo: url) else {
+                        return
+                    }
+                    _ = try? handle.seekToEnd()
+                    try? handle.write(contentsOf: Data("SF:src/b.swift\n".utf8))
+                    try? handle.close()
+                }
+            }
+            defer { HistoryFlowRevisionProvider.afterFileBytesReadForTesting.withLock { $0 = nil } }
+
+            let changing = try await FlowDeltaAdapterView.readCoverage(
+                at: tracefile, workingDirectory: checkout, gitExecutableURL: git
+            )
+
+            XCTAssertEqual(changing.bound.binding.states, ["src/a.swift": .unverifiable])
+        #endif
+    }
+
+    /// Line checksums that all agree still do not say which source the tests ran, so a changed file whose stamped
+    /// coverage applies is noted as unverified in the review, as one without checksums is.
+    func testAgreeingLineChecksumsStillLeaveCoverageUnverified() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        let old = "func total(_ a: Int) -> Int {\n    return a\n}\n"
+        let new = "func total(_ a: Int) -> Int {\n    let b = a + 1\n    return b\n}\n"
+        let checkout = try makeCheckout(in: directory, files: ["src/total.swift": new])
+        func checksum(_ line: String) -> String {
+            Data(Insecure.MD5.hash(data: Data(line.utf8))).base64EncodedString().replacingOccurrences(of: "=", with: "")
+        }
+        let lines = new.split(separator: "\n", omittingEmptySubsequences: false).dropLast()
+        let records = lines.enumerated().map { "DA:\($0.offset + 1),1,\(checksum(String($0.element)))\n" }.joined()
+        let tracefile = directory.appendingPathComponent("lcov.info")
+        try "SF:\(checkout.path)/src/total.swift\n\(records)end_of_record\n".write(to: tracefile, atomically: true, encoding: .utf8)
+        let written = try XCTUnwrap(tracefile.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+        try FileManager.default.setAttributes(
+            [.modificationDate: written.addingTimeInterval(-60)],
+            ofItemAtPath: checkout.appendingPathComponent("src/total.swift").path
+        )
+        let report = try FlowDeltaAnalyzer().analyze(RevisionComparison(
+            base: Self.base,
+            target: Self.target,
+            files: [FileComparison(
+                old: SourceSnapshot(path: "src/total.swift", revision: Self.base, language: .swift, text: old),
+                new: SourceSnapshot(path: "src/total.swift", revision: Self.target, language: .swift, text: new)
+            )]
+        ))
+
+        let loaded = try await FlowDeltaAdapterView.readCoverage(
+            at: tracefile, workingDirectory: checkout, gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git")
+        )
+        let overlays = await FlowDeltaAdapterView.overlays(for: report, noise: .showAll, coverage: loaded)
+
+        XCTAssertEqual(loaded.bound.binding.states, ["src/total.swift": .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: new))])
+        XCTAssertEqual(overlays.coverage?.files.map(\.path), ["src/total.swift"])
+        XCTAssertEqual(
+            overlays.coverageNotes,
+            HistoryFlowCoverageBinding.notes(fileName: "lcov.info", unknown: [], unmatchedCoveragePathCount: 0, unverifiedFileCount: 1)
+        )
     }
 
     /// Coverage whose write time is unknown cannot vouch for a file by its modification time, so every file it
@@ -851,6 +1023,183 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(bound.binding.unmatchedCoveragePathCount, 1)
     }
 
+    /// A working tree go.mod that is not a regular file: one that links to another go.mod declares that file's
+    /// module, as it does for the Go command; one that is a named pipe cannot be read without waiting for a writer,
+    /// so its folder's module is unknown and the go.mod above it does not name its files; and a folder named go.mod
+    /// is no go.mod, so a file under it alone falls back to GOPATH matching.
+    func testWorkingTreeGoModsThatAreNotRegularFiles() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        let app = "package app\n\nfunc App() int { return 1 }\n"
+        let checkout = try makeCheckout(in: directory, files: [
+            "shared/go.mod": "module example.com/shared\n",
+            "linked/a.go": app,
+            "pipe/go.mod": "module example.com/pipe\n",
+            "pipe/inner/a.go": app,
+            "folder/a.go": app,
+        ])
+        try FileManager.default.createSymbolicLink(
+            atPath: checkout.appendingPathComponent("linked/go.mod").path, withDestinationPath: "../shared/go.mod"
+        )
+        XCTAssertEqual(mkfifo(checkout.appendingPathComponent("pipe/inner/go.mod").path, 0o600), 0)
+        try FileManager.default.createDirectory(
+            at: checkout.appendingPathComponent("folder/go.mod", isDirectory: true), withIntermediateDirectories: false
+        )
+        let coverage = try CoverageFormat.parse(
+            detecting: """
+            mode: set
+            example.com/shared/a.go:3.18,3.30 1 1
+            example.com/pipe/inner/a.go:3.18,3.30 1 1
+            example.com/legacy/folder/a.go:3.18,3.30 1 1
+
+            """,
+            limits: CoverageParseLimits(maximumEntries: HistoryFlowCoveragePolicy.maximumEntries)
+        )
+
+        let bound = try await HistoryFlowRevisionProvider(gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git"))
+            .bindCoverage(coverage, isGoProfile: true, writtenAt: Date().addingTimeInterval(60), in: checkout)
+
+        XCTAssertEqual(bound.files.keys.sorted(), ["folder/a.go", "linked/a.go"], "pipe/inner/go.mod may own pipe/inner/a.go")
+        XCTAssertEqual(bound.binding.unmatchedCoveragePathCount, 1)
+    }
+
+    /// Coverage is matched against every file of the working tree, which in a large checkout lists more than the
+    /// changed-file limit allows: listing it does not fail.
+    func testAWorkingTreeListingPastTheChangedFileLimitStillBinds() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        let checkout = try makeCheckout(in: directory, files: ["src/a.swift": "let a = 1\n"])
+        // Git as the shim runs it lists 45,000 more files, about 10 MB, none of them source.
+        let git = directory.appendingPathComponent("git-with-many-files")
+        try """
+        #!/bin/sh
+        /usr/bin/git "$@" || exit
+        if [ "$3" = ls-files ]; then
+          /usr/bin/perl -e 'print "assets/" . ("x" x 200) . "/$_.dat\\0" for 1 .. 45000'
+        fi
+        """.write(to: git, atomically: false, encoding: .utf8)
+        XCTAssertEqual(chmod(git.path, 0o700), 0)
+        let coverage = try CoverageFormat.parse(
+            detecting: "SF:src/a.swift\nDA:1,1\nend_of_record\n",
+            limits: CoverageParseLimits(maximumEntries: HistoryFlowCoveragePolicy.maximumEntries)
+        )
+        let lister = Process()
+        lister.executableURL = git
+        lister.arguments = ["-C", checkout.path, "ls-files", "-z", "--cached", "--others", "--exclude-standard"]
+        let output = Pipe()
+        lister.standardOutput = output
+        try lister.run()
+        let listed = output.fileHandleForReading.readDataToEndOfFile()
+        lister.waitUntilExit()
+        XCTAssertGreaterThan(listed.count, HistoryFlowRevisionProvider.maximumNameStatusOutputBytes)
+
+        let bound = try await HistoryFlowRevisionProvider(gitExecutableURL: git)
+            .bindCoverage(coverage, isGoProfile: false, writtenAt: Date().addingTimeInterval(60), in: checkout)
+
+        XCTAssertEqual(bound.files.keys.sorted(), ["src/a.swift"])
+    }
+
+    /// Git still lists a tracked file replaced by a folder of that name, but the folder is no file for coverage to
+    /// describe, so a coverage path that ends both its path and a present file's binds the present file.
+    func testATrackedFileReplacedByAFolderIsNotACoverageCandidate() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        let checkout = try makeCheckout(in: directory, files: ["a/x/foo.swift": "let a = 1\n", "b/x/foo.swift": "let b = 1\n"])
+        try GitXTestGitFixture.run(["add", "-A"], in: checkout)
+        try GitXTestGitFixture.run(["commit", "-q", "-m", "two files that end the same way"], in: checkout)
+        let replaced = checkout.appendingPathComponent("b/x/foo.swift")
+        try FileManager.default.removeItem(at: replaced)
+        try FileManager.default.createDirectory(at: replaced, withIntermediateDirectories: false)
+        XCTAssertEqual(
+            try GitXTestGitFixture.run(["ls-files", "--cached"], in: checkout).standardOutput,
+            "a/x/foo.swift\nb/x/foo.swift\n"
+        )
+        let tracefile = directory.appendingPathComponent("lcov.info")
+        try "SF:x/foo.swift\nDA:1,1\nend_of_record\n".write(to: tracefile, atomically: true, encoding: .utf8)
+
+        let lcov = try await FlowDeltaAdapterView.readCoverage(
+            at: tracefile, workingDirectory: checkout, gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git")
+        )
+
+        XCTAssertEqual(lcov.bound.files.keys.sorted(), ["a/x/foo.swift"])
+        XCTAssertEqual(lcov.bound.binding.unmatchedCoveragePathCount, 0)
+    }
+
+    /// FlowDelta reads a coverage path's components as a path: empty and `.` components drop, and `..` goes up a
+    /// folder. GitX looks among the working tree's files only for those named as such a path ends when FlowDelta
+    /// reads it, so `src/foo.swift/.` still binds src/foo.swift.
+    func testACoveragePathIsLookedForByTheNameFlowDeltaReadsItWith() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        let checkout = try makeCheckout(in: directory, files: ["src/foo.swift": "let a = 1\n"])
+        let tracefile = directory.appendingPathComponent("lcov.info")
+        try "SF:\(checkout.path)/src/foo.swift/.\nDA:1,1\nend_of_record\n".write(to: tracefile, atomically: true, encoding: .utf8)
+
+        let lcov = try await FlowDeltaAdapterView.readCoverage(
+            at: tracefile, workingDirectory: checkout, gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git")
+        )
+
+        XCTAssertEqual(
+            lcov.bound.binding.states,
+            ["src/foo.swift": .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: "let a = 1\n"))]
+        )
+        XCTAssertEqual(lcov.bound.binding.unmatchedCoveragePathCount, 0)
+    }
+
+    /// A file Git tracks is a coverage candidate only while something is at its path: one whose folder became a file
+    /// is not, like a deleted one. One in a folder that cannot be searched is kept, so that reading it says why its
+    /// coverage is unknown, and a symbolic link to nothing is read as its link, whose modification time is unknown.
+    func testWorkingTreeEntriesThatAreNotPlainFiles() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        let checkout = try makeCheckout(in: directory, files: ["gone/a.swift": "let a = 1\n", "locked/b.swift": "let b = 1\n"])
+        let dangling = checkout.appendingPathComponent("dangling/c.swift")
+        try FileManager.default.createDirectory(at: dangling.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: dangling.path, withDestinationPath: "missing.swift")
+        try GitXTestGitFixture.run(["add", "-A"], in: checkout)
+        try GitXTestGitFixture.run(["commit", "-q", "-m", "three files"], in: checkout)
+        let gone = checkout.appendingPathComponent("gone")
+        try FileManager.default.removeItem(at: gone)
+        try "not a folder\n".write(to: gone, atomically: false, encoding: .utf8)
+        let locked = checkout.appendingPathComponent("locked")
+        XCTAssertEqual(chmod(locked.path, 0), 0)
+        defer { chmod(locked.path, 0o755) }
+        let tracefile = directory.appendingPathComponent("lcov.info")
+        try ["gone/a.swift", "locked/b.swift", "dangling/c.swift"].map { "SF:\($0)\nDA:1,1\nend_of_record\n" }.joined()
+            .write(to: tracefile, atomically: true, encoding: .utf8)
+
+        let lcov = try await FlowDeltaAdapterView.readCoverage(
+            at: tracefile, workingDirectory: checkout, gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git")
+        )
+
+        XCTAssertEqual(lcov.bound.binding.states.keys.sorted(), ["dangling/c.swift", "locked/b.swift"])
+        XCTAssertEqual(lcov.bound.binding.states["dangling/c.swift"], .unverifiable)
+        if case let .unreadable(reason)? = lcov.bound.binding.states["locked/b.swift"] {
+            XCTAssertFalse(reason.isEmpty)
+        } else {
+            XCTFail("locked/b.swift is \(String(describing: lcov.bound.binding.states["locked/b.swift"]))")
+        }
+        XCTAssertEqual(lcov.bound.binding.unmatchedCoveragePathCount, 1, "gone/a.swift's coverage matches no file")
+    }
+
+    /// A load whose task is cancelled ends with the cancellation rather than as a load that failed, so Clear
+    /// Coverage reports no error.
+    func testACancelledLoadEndsWithTheCancellation() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        let checkout = try makeCheckout(in: directory, files: ["src/a.swift": "let a = 1\n"])
+        let tracefile = directory.appendingPathComponent("lcov.info")
+        try "SF:src/a.swift\nDA:1,1\nend_of_record\n".write(to: tracefile, atomically: true, encoding: .utf8)
+        let load = Task {
+            try await FlowDeltaAdapterView.readCoverage(
+                at: tracefile, workingDirectory: checkout, gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git")
+            )
+        }
+        load.cancel()
+
+        do {
+            _ = try await load.value
+            XCTFail("A cancelled load bound coverage")
+        } catch is CancellationError {
+        } catch {
+            XCTFail("A cancelled load failed with \(error)")
+        }
+    }
+
     /// Git lists a tracked file outside a sparse checkout though it is not on disk, and `ls-files --deleted` does
     /// not name it. It has no text for coverage to describe, so it does not make a coverage path that ends both its
     /// path and a present file's look ambiguous.
@@ -878,7 +1227,11 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
     }
 
     /// Git separates a repository path with `/` alone, so `src\foo.swift` names a file of its own, and a coverage path
-    /// that spells it, relative or under the checkout, binds to that file and not to src/foo.swift. A Windows
+    /// that spells it, relative or under the checkout, binds to that file and not to src/foo.swift; one that spells
+    /// src/foo.swift binds to that file alone, as does a Windows path, which names no file as Git reads it. A CI path
+    /// ending `pkg/src\bar.swift` binds that file by suffix. FlowDelta takes no suffix match on a file name alone,
+    /// though, and read as Git reads it, a CI path ending `src\foo.swift` shares only that name with the file at the
+    /// top of the repository, so it is read with `\` separating too, and binds src/foo.swift. A Windows
     /// tracefile's path, which names no file as Git reads it, still separates on backslashes, as
     /// `testGOPATHProfilesAndWindowsTracefilesBindBySuffix` checks.
     func testABackslashInACoveragePathNamesTheFileGitNamesSo() async throws {
@@ -886,31 +1239,64 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         let checkout = try makeCheckout(in: directory, files: [
             "src/foo.swift": "let slash = 1\n",
             "src\\foo.swift": "let backslash = 1\n",
+            "pkg/src/bar.swift": "let slash = 2\n",
+            "pkg/src\\bar.swift": "let backslash = 2\n",
         ])
         let git = URL(fileURLWithPath: "/usr/bin/git")
-        for (name, path) in [("relative.info", "src\\foo.swift"), ("absolute.info", checkout.path + "/src\\foo.swift")] {
+        let cases = [
+            ("relative.info", "src\\foo.swift", "src\\foo.swift", "let backslash = 1\n"),
+            ("absolute.info", checkout.path + "/src\\foo.swift", "src\\foo.swift", "let backslash = 1\n"),
+            ("slash.info", checkout.path + "/src/foo.swift", "src/foo.swift", "let slash = 1\n"),
+            ("windows.info", "C:\\ci\\src\\foo.swift", "src/foo.swift", "let slash = 1\n"),
+            ("ci.info", "/ci/work/pkg/src\\bar.swift", "pkg/src\\bar.swift", "let backslash = 2\n"),
+            ("ci-top.info", "/ci/work/src\\foo.swift", "src/foo.swift", "let slash = 1\n"),
+        ]
+        for (name, path, bound, text) in cases {
             let tracefile = directory.appendingPathComponent(name)
             try "SF:\(path)\nDA:1,1\nend_of_record\n".write(to: tracefile, atomically: true, encoding: .utf8)
 
             let lcov = try await FlowDeltaAdapterView.readCoverage(at: tracefile, workingDirectory: checkout, gitExecutableURL: git)
 
-            XCTAssertEqual(lcov.bound.files.keys.sorted(), ["src\\foo.swift"], name)
+            XCTAssertEqual(lcov.bound.files.keys.sorted(), [bound], name)
             XCTAssertEqual(
-                lcov.bound.binding.states["src\\foo.swift"],
-                .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: "let backslash = 1\n")),
+                lcov.bound.binding.states,
+                [bound: .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: text))],
                 name
             )
-            XCTAssertNil(lcov.bound.binding.states["src/foo.swift"], name)
             XCTAssertEqual(lcov.bound.binding.unmatchedCoveragePathCount, 0, name)
         }
     }
 
-    /// A GOPATH profile path that ends thousands of Go files outside every module matches none of them, and binding
-    /// finishes promptly: FlowDelta names only a few of the tied files in each diagnostic.
-    func testAGOPATHPathThatEndsThousandsOfFilesEquallyBindsNone() async throws {
+    /// A checkout folder whose name holds `\` is still one folder of the coverage root, which a tracefile path under
+    /// it leads, so the rest of that path is read as Git reads a repository path: `src\foo.swift` binds as written,
+    /// not as src/foo.swift.
+    func testABackslashInTheCheckoutFolderNameLeadsCoverageOfTheFileGitNamesSo() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory).appendingPathComponent("my\\repo", isDirectory: true)
+        let checkout = try makeCheckout(in: directory, files: [
+            "src/foo.swift": "let slash = 1\n",
+            "src\\foo.swift": "let backslash = 1\n",
+        ])
+        XCTAssertTrue(checkout.path.contains("my\\repo"), checkout.path)
+        let tracefile = directory.appendingPathComponent("lcov.info")
+        try "SF:\(checkout.path)/src\\foo.swift\nDA:1,1\nend_of_record\n".write(to: tracefile, atomically: true, encoding: .utf8)
+
+        let lcov = try await FlowDeltaAdapterView.readCoverage(
+            at: tracefile, workingDirectory: checkout, gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git")
+        )
+
+        XCTAssertEqual(
+            lcov.bound.binding.states,
+            ["src\\foo.swift": .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: "let backslash = 1\n"))]
+        )
+        XCTAssertEqual(lcov.bound.binding.unmatchedCoveragePathCount, 0)
+    }
+
+    /// A GOPATH profile path that ends many Go files outside every module equally matches none of them. How long the
+    /// diagnostics for such ties may grow is FlowDelta's to bound, and its tests check that.
+    func testAGOPATHPathThatEndsManyFilesEquallyBindsNone() async throws {
         let directory = try XCTUnwrap(temporaryDirectory)
         var files: [String: String] = [:]
-        for index in 0 ..< 2000 {
+        for index in 0 ..< 200 {
             files["d\(index)/shared/a.go"] = "package shared\n\nfunc A() int { return \(index) }\n"
         }
         let checkout = try makeCheckout(in: directory, files: files)
@@ -967,8 +1353,6 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(backslashNodes.map(\.status).contains(.unknown), "\(backslashNodes.map(\.status))")
     }
 
-    /// Clear Coverage stops a load in progress: what it reads afterwards, or
-    /// fails with, is dropped.
     /// A file Git lists that cannot be opened, such as one without read permission, is unreadable: its coverage
     /// stays unknown, and the reason is kept for the banner.
     func testCoverageOfAFileThatCannotBeOpenedIsUnreadable() async throws {
@@ -1032,6 +1416,7 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(adapter.reviewView.accessibilityIdentifier(), "History.Flow.Review")
     }
 
+    /// Clear Coverage stops a load in progress: what it reads afterwards, or fails with, is dropped.
     func testClearCoverageDropsALoadStillInProgress() throws {
         let adapter = try makeAdapter()
         try adapter.display(Self.report())
@@ -1320,7 +1705,11 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         for (path, text) in files {
             let url = checkout.appendingPathComponent(path)
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try text.write(to: url, atomically: true, encoding: .utf8)
+            // Written in place: an atomic write's temporary file and rename cost more than the tests need.
+            try text.write(to: url, atomically: false, encoding: .utf8)
+            // An hour back, so a tracefile written afterwards is newer whatever the clock's resolution. A test that
+            // needs a file to be newer sets its time afterwards.
+            try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-3600)], ofItemAtPath: url.path)
         }
         return checkout.resolvingSymlinksInPath()
     }

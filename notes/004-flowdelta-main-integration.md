@@ -138,7 +138,7 @@ A review of #203 found seven problems. Each one is fixed here or in FlowDelta.
   - Only Go files that no folder above holds a `go.mod` for fall back to GOPATH suffix matching. A file under a `go.mod` that GitX cannot read, finds invalid, or finds too large is in an unknown module, not outside one. A working tree `go.mod` whose status cannot be read counts as possibly present (`HistoryFlowGoModules.isOutsideEveryModule`).
   - Candidates must be on disk: `lstat` replaces `ls-files --deleted`. In a sparse checkout, that call misses skip-worktree files.
   - The binding checks for cancellation after each resolver call.
-- **Changed files.** `git diff --raw` abbreviates object names (`--abbrev=4`, which overrides `core.abbrev`), and its output limit is 24 MiB, three times the name-status limit. 60,000 changed JSON files and one Swift file printed 10.7 MB before; they now print about 6.7 MB, and the Swift file is compared.
+- **Changed files.** `git diff --raw` abbreviates object names (`--abbrev=4`, which overrides `core.abbrev`), and its output limit is 24 MiB, three times the name-status limit. 60,000 changed JSON files and one Swift file printed 10.7 MB before; they now print about 6.36 MB, and the Swift file is compared.
 - **Tests.** The blocked-stat test waits for a second stat before checking the count, so a probe that joins the first stat before its entry is removed cannot pass early.
 
 ## Follow-ups after #204
@@ -146,11 +146,20 @@ A review of #203 found seven problems. Each one is fixed here or in FlowDelta.
 - **Go modules.** The nearest folder that may hold a `go.mod` decides a Go file's module: one that holds a `go.mod` (`HistoryFlowGoModules.placement`). A working tree `go.mod` that cannot be checked, such as an unreadable folder's or a symbolic link loop, might own the files below it. Their module is then unknown, even when a folder farther up holds a `go.mod`, so neither that module's import path nor GOPATH matching names their package. A `go.mod` nearer than such a folder still owns its files. Before, the nearest `go.mod` known to be present decided, so a file could take a farther module's import path and coverage.
 - **FlowDelta pin.** GitX pins [#94](https://github.com/hbmartin/FlowDelta/pull/94)'s merge on FlowDelta main, `33339dfc`, rather than its head. The tree is the same (`9aeff383`).
 
+## Follow-ups after #205
+
+- **Coverage file time.** The coverage file's bytes and its write time come from one descriptor (`HistoryFlowRevisionProvider.readCoverageFile`). A symbolic link such as `latest.info` reads the tracefile it names and gives that file's time; before, the link's own time vouched for files edited after the tracefile was written. A named pipe is refused at once instead of blocking. If the file's time changes while it is read, the write time is unknown, so every file it applies to is unverifiable.
+- **Linked go.mod.** A working tree `go.mod` that is a symbolic link declares the module of the file it names, as for the Go command. On a commit or the index, Git stores such a link as its text, so the module there stays unknown. A submodule named `go.mod` is a folder: on a commit it is no `go.mod`, and on the index, which lists it, its module is unknown. A `go.mod` that is a named pipe is undetermined; a folder named `go.mod` is no `go.mod`.
+- **Noise-hidden changes.** Coverage, and the notes about it, apply only to files whose target side has a change the review shows. A file whose changes the noise policy hides, or that only deletes functions, is no longer counted as unverified or noted as unknown.
+- **Working tree listing.** `git ls-files` for coverage may print 64 MiB (`maximumWorkingTreeListingBytes`); the 8 MiB name-status limit failed coverage loading in checkouts of about 140,000 files. Finding go.mod files and reading each module check for cancellation.
+- **Tests.** The changed-file list test sets `core.abbrev=no` and uses 75,000 paths of 251 bytes, which print about 26 MB with full object names, over the 24 MiB limit, and about 21 MB abbreviated, so it fails without `--abbrev=4`. The GOPATH tie test uses 200 files: FlowDelta's tests bound the diagnostics of many-way ties.
+- **FlowDelta pin.** GitX pins FlowDelta at [#97](https://github.com/hbmartin/FlowDelta/pull/97)'s merge, `1595dfa3`, whose diagnostics name three coverage paths and count the rest. The re-pin also brings #95 and #96: #96 reads a root's prefix and a suffix match's path the way Git reads a repository path, so a checkout folder whose name holds `\` binds `src\foo.swift` as written. A CI path ending `src\foo.swift` still binds `src/foo.swift` when that file is at the top of the repository: read as Git reads it, the path shares only the file's name, which FlowDelta does not take as a match.
+
 ## Validation
 
-Before this note was written:
+Before this note was first written (the current pin is in the latest follow-ups section):
 
-- Xcode resolved the workspace to FlowDelta `61e6a7dc` (now `91e74e6c`), tree-sitter-go 0.25.0 and tree-sitter-rust 0.24.2.
+- Xcode resolved the workspace to FlowDelta `61e6a7dc`, tree-sitter-go 0.25.0 and tree-sitter-rust 0.24.2.
 - FlowDelta's Git, Analysis, Export and UI products compiled with `-sanitize=thread`.
 - `scripts/check_flowdelta_boundary.py` passed.
 - These passed: the GitXCore tests (260), with a coverage floor added for `HistoryFlowGoModules.swift`; `HistoryFlowReviewTests`; `HistoryFlowRevisionProviderTests`.
