@@ -610,6 +610,46 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    /// Clear Coverage stops the window's first load too, before any coverage has finished loading, and while
+    /// the comparison on screen is still loading; coverage loaded then can be cleared as well.
+    func testClearCoverageStopsAFirstLoadWithOrWithoutAReport() throws {
+        #if DEBUG
+            let savedReader = FlowDeltaAdapterView.readCoverageFile
+            defer { FlowDeltaAdapterView.readCoverageFile = savedReader }
+            let gate = CoverageReadGate()
+            FlowDeltaAdapterView.readCoverageFile = { url, _, _ in
+                guard url.lastPathComponent == "slow.info" else { return CoverageReadGate.coverage(named: url.lastPathComponent) }
+                return try await gate.read(url)
+            }
+            for showsReport in [true, false] {
+                let adapter = try makeAdapter()
+                if showsReport {
+                    try adapter.display(Self.report())
+                }
+                XCTAssertFalse(validate(.clearCoverage, in: adapter, checked: false), "Nothing to clear yet")
+
+                adapter.loadCoverageForTesting(at: URL(fileURLWithPath: "/coverage/slow.info"))
+                XCTAssertTrue(waitUntil { gate.isWaiting }, "The first load started")
+                XCTAssertTrue(validate(.clearCoverage, in: adapter, checked: false), "Clear stops the first load")
+                adapter.performHistoryFlowCommand(menuItem(for: .clearCoverage))
+                XCTAssertFalse(validate(.clearCoverage, in: adapter, checked: false), "Nothing is left to clear")
+                gate.finish(.success(()))
+                XCTAssertFalse(
+                    waitUntil(timeout: 0.5) { adapter.loadedCoverage != nil },
+                    "The cleared first load was dropped (report shown: \(showsReport))"
+                )
+
+                adapter.loadCoverageForTesting(at: URL(fileURLWithPath: "/coverage/first.info"))
+                XCTAssertTrue(waitUntil { adapter.loadedCoverage?.fileName == "first.info" })
+                XCTAssertTrue(validate(.clearCoverage, in: adapter, checked: false), "Loaded coverage can be cleared")
+                adapter.performHistoryFlowCommand(menuItem(for: .clearCoverage))
+                XCTAssertNil(adapter.loadedCoverage)
+            }
+        #else
+            throw XCTSkip("Loading coverage without the open panel is Debug-only.")
+        #endif
+    }
+
     func testACoverageFileThatFailsToLoadIsPresentedOnTheWindow() throws {
         let adapter = try makeAdapter()
         try adapter.display(Self.report())

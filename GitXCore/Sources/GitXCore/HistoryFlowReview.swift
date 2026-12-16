@@ -304,6 +304,8 @@ public struct HistoryFlowCommandContext: Equatable, Sendable {
     public var hasCoverage: Bool
     /// Whether this window has coverage loaded, whatever comparison it covers.
     public var hasLoadedCoverage: Bool
+    /// Whether this window is reading a coverage file, which Clear Coverage stops.
+    public var isLoadingCoverage: Bool
     /// The scope of the uncommitted changes on screen, or nil when the Flow tab does not show the Uncommitted
     /// Changes row. It may show a message rather than a report.
     public var uncommittedScope: HistoryFlowUncommittedScope?
@@ -323,6 +325,7 @@ public struct HistoryFlowCommandContext: Equatable, Sendable {
         showsCoverage: Bool = false,
         hasCoverage: Bool = false,
         hasLoadedCoverage: Bool = false,
+        isLoadingCoverage: Bool = false,
         uncommittedScope: HistoryFlowUncommittedScope? = nil
     ) {
         self.hasReport = hasReport
@@ -339,6 +342,7 @@ public struct HistoryFlowCommandContext: Equatable, Sendable {
         self.showsCoverage = showsCoverage
         self.hasCoverage = hasCoverage
         self.hasLoadedCoverage = hasLoadedCoverage
+        self.isLoadingCoverage = isLoadingCoverage
         self.uncommittedScope = uncommittedScope
     }
 
@@ -380,6 +384,13 @@ public enum HistoryFlowCommandPolicy {
                 isEnabled: context.uncommittedScope != nil,
                 isChecked: context.uncommittedScope == scope
             )
+        case .clearCoverage:
+            // Coverage belongs to the window, not the report on screen, so it can be cleared, or its first load
+            // stopped, while a comparison loads.
+            return HistoryFlowCommandState(
+                isEnabled: context.hasLoadedCoverage || context.isLoadingCoverage,
+                isChecked: false
+            )
         case _ where !context.hasReport:
             return HistoryFlowCommandState(isEnabled: false, isChecked: false)
         case let .presentation(presentation):
@@ -420,8 +431,6 @@ public enum HistoryFlowCommandPolicy {
             return HistoryFlowCommandState(isEnabled: context.hasFunction, isChecked: false)
         case .copyReport, .exportReport, .loadCoverage:
             return HistoryFlowCommandState(isEnabled: true, isChecked: false)
-        case .clearCoverage:
-            return HistoryFlowCommandState(isEnabled: context.hasLoadedCoverage, isChecked: false)
         }
     }
 }

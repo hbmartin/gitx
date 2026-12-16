@@ -288,6 +288,28 @@ final class HistoryFlowReviewTests: XCTestCase {
         XCTAssertTrue(HistoryFlowCommandPolicy.state(for: .clearCoverage, in: loaded).isEnabled)
     }
 
+    /// Coverage belongs to the window: Clear Coverage stops a first load, and clears loaded coverage, while the
+    /// comparison is still loading and no report is on screen.
+    func testClearCoverageAppliesWhileLoadingAndWithoutAReport() {
+        var loading = reviewing
+        loading.isLoadingCoverage = true
+        XCTAssertEqual(
+            HistoryFlowCommandPolicy.state(for: .clearCoverage, in: loading),
+            HistoryFlowCommandState(isEnabled: true, isChecked: false)
+        )
+        var noReport = HistoryFlowCommandContext.unavailable
+        XCTAssertFalse(HistoryFlowCommandPolicy.state(for: .clearCoverage, in: noReport).isEnabled)
+        noReport.isLoadingCoverage = true
+        XCTAssertTrue(HistoryFlowCommandPolicy.state(for: .clearCoverage, in: noReport).isEnabled)
+        noReport.isLoadingCoverage = false
+        noReport.hasLoadedCoverage = true
+        XCTAssertTrue(HistoryFlowCommandPolicy.state(for: .clearCoverage, in: noReport).isEnabled)
+        XCTAssertFalse(
+            HistoryFlowCommandPolicy.state(for: .loadCoverage, in: noReport).isEnabled,
+            "Loading needs a report to bind to"
+        )
+    }
+
     func testZoomNeedsAGraphAndEndWalkthroughNeedsAWalkthrough() {
         for command in [HistoryFlowCommand.zoomIn, .zoomOut, .zoomToActualSize, .zoomToFit] {
             XCTAssertEqual(
