@@ -96,9 +96,12 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         }
 
         @discardableResult
-        func git(_ arguments: [String]) throws -> String {
+        func git(_ arguments: [String], standardInput: URL? = nil) throws -> String {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+            if let standardInput {
+                process.standardInput = try FileHandle(forReadingFrom: standardInput)
+            }
             process.arguments = [
                 "-C", url.path,
                 "-c", "commit.gpgsign=false",
@@ -450,6 +453,41 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         let target = try fixture.commit("change types")
         let commits = try await uncommittedComparison(repositoryURL: fixture.url, base: base, target: target)
         XCTAssertEqual(texts(commits.comparison), ["Config.swift": fileToLink, "Link.swift": linkToFile])
+    }
+
+    /// The changed-file list is read in Git's raw format, which names both sides' objects. Abbreviated, they leave
+    /// room for a comparison with tens of thousands of changes outside the analyzed languages, which full object
+    /// names would push past the output limit before the one source file among them was reached.
+    func testAComparisonWithManyChangesOutsideTheAnalyzedLanguagesReachesItsSourceFile() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        let records = (0 ..< 60000).map {
+            String(format: "data/generated/fixtures/records/batch-%02d/record-%06d-with-a-longer-name.json", $0 % 100, $0)
+        }
+        func blob(_ mark: Int, _ text: String) -> String {
+            "blob\nmark :\(mark)\ndata \(text.utf8.count)\n\(text)\n"
+        }
+        func commit(_ mark: Int, parent: Int?, record: Int, source: Int) -> String {
+            let message = "commit \(mark)"
+            return "commit refs/heads/flow-many-files\nmark :\(mark)\n"
+                + "committer GitX Tests <gitx-tests@example.invalid> 1700000000 +0000\n"
+                + "data \(message.utf8.count)\n\(message)\n"
+                + (parent.map { "from :\($0)\n" } ?? "")
+                + records.map { "M 100644 :\(record) \($0)\n" }.joined()
+                + "M 100644 :\(source) Sources/Only.swift\n"
+        }
+        let stream = blob(1, "{\"v\":1}\n") + blob(2, "{\"v\":2}\n") + blob(3, "let only = 1\n") + blob(4, "let only = 2\n")
+            + commit(10, parent: nil, record: 1, source: 3) + commit(11, parent: 10, record: 2, source: 4)
+        let input = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("fast-import-\(UUID().uuidString)")
+        try Data(stream.utf8).write(to: input)
+        defer { try? FileManager.default.removeItem(at: input) }
+        try fixture.git(["fast-import", "--quiet"], standardInput: input)
+        let base = try fixture.git(["rev-parse", "flow-many-files~1"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let target = try fixture.git(["rev-parse", "flow-many-files"]).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let comparison = try await successfulComparison(repositoryURL: fixture.url, base: base, target: target)
+
+        XCTAssertEqual(texts(comparison), ["Sources/Only.swift": ["let only = 1\n", "let only = 2\n"]])
     }
 
     /// A file that became a submodule is compared as deleted: the submodule's
@@ -1396,7 +1434,7 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
             guard case let .failure(message) = try await boundedResult(of: invocation.result) else {
                 return XCTFail("Expected changed-file output overflow")
             }
-            XCTAssertEqual(message, "Git returned more than 8388608 bytes for changed-file list.")
+            XCTAssertEqual(message, "Git returned more than 25165824 bytes for changed-file list.")
             let identifiers = try recordedProcessIdentifiers(at: record)
             XCTAssertEqual(identifiers.count, 2)
             try await waitForTerminatedProcesses(identifiers)

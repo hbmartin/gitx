@@ -97,6 +97,10 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
     private static let logger = Logger(subsystem: "com.gitx.gitx", category: "FlowDelta")
     private static let maximumRevisionOutputBytes = 4 * 1024
     private static let maximumNameStatusOutputBytes = 8 * 1024 * 1024
+    /// The most bytes `git diff --raw` may print for the changed-file list. A raw record adds 17 bytes of modes,
+    /// separators and status, plus both sides' abbreviated objects, to the name-status record of a path, so three
+    /// times the name-status limit holds as many changes as that limit did for paths of about 13 bytes and longer.
+    static let maximumRawDiffOutputBytes = 3 * maximumNameStatusOutputBytes
     private static let maximumErrorOutputBytes = 64 * 1024
     /// Room a unified diff needs beyond both sides' text, for its headers and line prefixes.
     private static let unifiedDiffOverheadBytes = 64 * 1024
@@ -318,12 +322,13 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         let raw = try await runGit(
             // T is a type change, such as a file that became a symbolic link: the same path on both sides. The raw
             // format gives each side's mode, so a side that is a submodule, whose commit has no text here, is left
-            // out.
-            ["diff", "--raw", "-z", "--no-abbrev", "--find-renames", "--diff-filter=ACDMRT"]
+            // out. Its object names go unread, so they are abbreviated as far as Git allows, whatever core.abbrev
+            // says, to leave room for large comparisons.
+            ["diff", "--raw", "-z", "--abbrev=4", "--find-renames", "--diff-filter=ACDMRT"]
                 + Self.diffSelection(from: base, to: target) + ["--"],
             in: repositoryURL,
             context: "changed-file list",
-            maximumOutputBytes: Self.maximumNameStatusOutputBytes
+            maximumOutputBytes: Self.maximumRawDiffOutputBytes
         )
         do {
             return try HistoryFlowChangeSet.changedFiles(raw: raw) { path in

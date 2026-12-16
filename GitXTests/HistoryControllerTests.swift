@@ -2040,7 +2040,7 @@ final class HistoryControllerTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(
             waitForCondition(timeout: 10) {
                 self.flowLabels(in: flowView).contains {
-                    $0.contains("more than 8388608 bytes for changed-file list")
+                    $0.contains("more than 25165824 bytes for changed-file list")
                 }
             },
             "Flow labels after oversized name-status output: \(flowLabels(in: flowView))"
@@ -7994,7 +7994,7 @@ final class HistoryControllerTests: XCTestCase, @unchecked Sendable {
         #!/bin/bash
         for argument in "$@"; do
             if [[ "$argument" == "--raw" ]]; then
-                /bin/dd if=/dev/zero bs=1048576 count=9 2>/dev/null
+                /bin/dd if=/dev/zero bs=1048576 count=25 2>/dev/null
                 exit 0
             fi
         done
