@@ -62,6 +62,9 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
         /// Stands in for stat in compatibility checks, returning 0 or an errno. Tests make it block as on an
         /// unavailable filesystem.
         static let statForTesting = Mutex<(@Sendable (String) -> Int32)?>(nil)
+        /// Called when a check starts waiting for a stat an earlier check started. Tests let the stat return
+        /// there, once the check is known to wait for it.
+        static let joinedOutstandingStatForTesting = Mutex<(@Sendable () -> Void)?>(nil)
     #endif
     /// The longest one repository's probe may run.
     static let probeTimeout: TimeInterval = 10
@@ -205,6 +208,9 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
             }
         } else {
             logger.info("Waiting for a stat of a git directory that an earlier check started")
+            #if DEBUG
+                joinedOutstandingStatForTesting.withLock { $0 }?()
+            #endif
         }
         guard pending.finished.wait(timeout: .now() + max(0, timeout)) == .success,
               let code = pending.code.withLock({ $0 })

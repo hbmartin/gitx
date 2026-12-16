@@ -1325,14 +1325,20 @@ final class GitBinaryReliabilityTests: XCTestCase {
                 olderFinished.fulfill()
             }
             XCTAssertEqual(statStarted.wait(timeout: .now() + 5), .success, "The older check started a stat")
-            // The filesystem answers while the newer check waits.
-            DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) { release.signal() }
-            let started = ContinuousClock.now
+            // The filesystem answers once the newer check waits for the older check's stat.
+            let joined = Mutex(0)
+            RepositoryGitCompatibility.joinedOutstandingStatForTesting.withLock {
+                $0 = {
+                    joined.withLock { $0 += 1 }
+                    release.signal()
+                }
+            }
+            defer { RepositoryGitCompatibility.joinedOutstandingStatForTesting.withLock { $0 = nil } }
 
             let newer = RepositoryGitCompatibility.switchProbe(gitPath: git.path, gitDirectory: gitDirectory, timeout: 8)
 
+            XCTAssertEqual(joined.withLock { $0 }, 1, "The newer check waited for the older check's stat")
             XCTAssertEqual(newer, .compatible, "The newer check sees the stat return within its own budget")
-            XCTAssertGreaterThanOrEqual(started.duration(to: .now), .milliseconds(250), "It waited for the stat")
             wait(for: [olderFinished], timeout: 10)
             XCTAssertEqual(older.withLock { $0 }, .compatible)
             XCTAssertEqual(stats.withLock { $0 }, 1, "Both checks shared one stat")
