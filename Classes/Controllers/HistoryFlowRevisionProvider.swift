@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Dispatch
 import FlowDeltaCore
@@ -411,6 +412,104 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data(snapshot.text.utf8).write(to: file)
         return relative
+    }
+
+    // MARK: Coverage
+
+    /// An opaque fingerprint of `text`, which coverage binds a file's text by.
+    static func fingerprint(of text: String) -> String {
+        SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Binds `coverage` to the working tree of `repositoryURL` as it is now: each analyzable file the coverage
+    /// names, with the fingerprint of its text as the provider reads it, unless it was modified after
+    /// `writtenAt`, when the coverage file was written. A Go profile names files by import path, which each
+    /// file's nearest go.mod gives, so files of nested modules match; LCOV paths resolve under the top level, or
+    /// by a unique suffix. Only files whose name some coverage path ends with are considered.
+    func bindCoverage(
+        _ coverage: CoverageData,
+        isGoProfile: Bool,
+        writtenAt: Date?,
+        in repositoryURL: URL,
+        limits: AnalysisLimits = .default
+    ) async throws -> HistoryFlowBoundCoverage {
+        let top = try await topLevel(of: repositoryURL)
+        let listing = try await runGit(
+            ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            in: top,
+            context: "working tree file list",
+            maximumOutputBytes: Self.maximumNameStatusOutputBytes
+        )
+        let coverageNames = Set(coverage.files.map { Self.fileName(of: $0.path) })
+        let candidates = try Self.paths(in: listing, context: "working tree file list")
+            .filter { SourceLanguage(path: $0) != nil && coverageNames.contains(Self.fileName(of: $0)) }
+            .sorted()
+        try Task.checkCancellation()
+        var files: [String: FileCoverage] = [:]
+        var matchedCoveragePaths = Set<String>()
+        if isGoProfile {
+            let importPaths = try await goImportPaths(for: candidates, side: .workingTree, in: top, limits: limits)
+            var pathByCoveragePath: [String: String] = [:]
+            for (path, importPath) in importPaths {
+                pathByCoveragePath[HistoryFlowCoverageBinding.goCoveragePath(forRepositoryPath: path, packageImportPath: importPath)] = path
+            }
+            var records: [String: [FileCoverage]] = [:]
+            for record in coverage.files {
+                guard let path = pathByCoveragePath[record.path] else { continue }
+                records[path, default: []].append(record)
+                matchedCoveragePaths.insert(record.path)
+            }
+            for (path, matched) in records {
+                files[path] = FileCoverage(path: path, lines: matched.flatMap(\.lines), branches: matched.flatMap(\.branches))
+            }
+        } else {
+            let resolution = CoveragePathResolver(root: top.path).resolve(candidates, in: coverage)
+            for match in resolution.matches {
+                files[match.path] = resolution.coverage(for: match.path)
+                matchedCoveragePaths.formUnion(match.coveragePaths)
+            }
+        }
+        var states: [String: HistoryFlowCoverageBinding.FileState] = [:]
+        for path in files.keys.sorted() {
+            try Task.checkCancellation()
+            states[path] = try await coverageState(of: path, in: top, writtenAt: writtenAt, limits: limits)
+        }
+        let unmatched = Set(coverage.files.map(\.path)).subtracting(matchedCoveragePaths).count
+        Self.logger.notice(
+            "Bound coverage to \(states.count) working tree files; \(unmatched) coverage files match none"
+        )
+        return HistoryFlowBoundCoverage(
+            files: files,
+            binding: HistoryFlowCoverageBinding(states: states, unmatchedCoveragePathCount: unmatched)
+        )
+    }
+
+    /// What coverage written at `writtenAt` can say about the working tree file at `path`.
+    private func coverageState(
+        of path: String,
+        in top: URL,
+        writtenAt: Date?,
+        limits: AnalysisLimits
+    ) async throws -> HistoryFlowCoverageBinding.FileState {
+        let url = top.appendingPathComponent(path, isDirectory: false)
+        if let writtenAt,
+           let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+           modified > writtenAt
+        {
+            Self.logger.info("\(path, privacy: .private) changed after its coverage was written")
+            return .modifiedAfterCoverage
+        }
+        do {
+            let snapshot = try await snapshot(path: path, side: .workingTree, goPackageImportPath: nil, in: top, limits: limits)
+            return .loaded(fingerprint: Self.fingerprint(of: snapshot.text))
+        } catch let error where !(error is CancellationError) {
+            Self.logger.notice("Could not read \(path, privacy: .private) for coverage: \(String(describing: error), privacy: .private)")
+            return .unreadable((error as? LocalizedError)?.errorDescription ?? String(describing: error))
+        }
+    }
+
+    private static func fileName(of path: String) -> Substring {
+        path.split(separator: "/", omittingEmptySubsequences: false).last ?? Substring(path)
     }
 
     /// The import path of each Go file's package on `side`, read from the
@@ -917,6 +1016,13 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         }
     }
 #endif
+
+/// Coverage bound to a working tree: each described file's records under its repository-relative path, and the
+/// text each had when the coverage was loaded.
+nonisolated struct HistoryFlowBoundCoverage: Sendable {
+    let files: [String: FileCoverage]
+    let binding: HistoryFlowCoverageBinding
+}
 
 /// One git invocation whose process group remains owned until its pipes drain.
 /// Blocking I/O runs on dispatch queues, outside Swift's cooperative pool.

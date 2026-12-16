@@ -1692,57 +1692,90 @@ final class HistoryControllerTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(staged.state, .on)
     }
 
-    /// Coverage loaded into the History window applies to HEAD's review,
-    /// whose code the tests ran, and not to an older commit's.
-    func testHistoryFlowAppliesLoadedCoverageOnlyToHead() throws {
+    /// Coverage loaded into the History window applies to a changed file only
+    /// where its text is the one the coverage was loaded for: the working
+    /// tree the tests ran, not the staged text of a file edited since, and not
+    /// once the file is edited again.
+    func testHistoryFlowAppliesLoadedCoverageOnlyToTheTextItDescribes() throws {
         let coverageKey = "PBHistoryFlowShowsCoverage"
+        let scopeKey = "PBHistoryFlowUncommittedScope"
         let savedCoverage = UserDefaults.standard.object(forKey: coverageKey)
-        defer { UserDefaults.standard.set(savedCoverage, forKey: coverageKey) }
+        let savedScope = UserDefaults.standard.object(forKey: scopeKey)
+        defer {
+            UserDefaults.standard.set(savedCoverage, forKey: coverageKey)
+            UserDefaults.standard.set(savedScope, forKey: scopeKey)
+        }
         UserDefaults.standard.set(false, forKey: coverageKey)
-        try fixture.write("func shipped() -> Int {\n    if Bool.random() {\n        return 1\n    }\n    return 0\n}\n", to: "Shipped.swift")
+        UserDefaults.standard.removeObject(forKey: scopeKey)
+        let shipped = "func shipped(_ flag: Bool) -> Int {\n    if flag {\n        return 1\n    }\n    return 0\n}\n"
+        try fixture.write(shipped, to: "Shipped.swift")
         try fixture.git(["add", "Shipped.swift"])
         try commitAndReloadHistory("ship")
+        // Staged text A, then the working tree text B that the tests ran.
+        let staged = shipped.replacingOccurrences(of: "return 1", with: "return 2")
+        try fixture.write(staged, to: "Shipped.swift")
+        try fixture.git(["add", "Shipped.swift"])
+        let tested = staged.replacingOccurrences(of: "return 0", with: "return -1")
+        try fixture.write(tested, to: "Shipped.swift")
         let root = try XCTUnwrap(repository.workingDirectoryURL()).standardizedFileURL.path
-        // Shipped.swift's branch on line 3 never ran.
+        // The branch on line 3 never ran.
         let lines = (1 ... 6).map { "DA:\($0),\($0 == 3 ? 0 : 1)" }.joined(separator: "\n")
         let tracefile = testArtifactDirectory.appendingPathComponent("coverage.info")
         try "SF:\(root)/Shipped.swift\n\(lines)\nend_of_record\n".write(to: tracefile, atomically: true, encoding: .utf8)
-
-        selectCommitForFlowAnalysis(revision: "HEAD~1")
-        historyController.selectedCommitDetailsIndex = 2
+        refreshIndex()
+        try showUncommittedChangesInFlow()
         let flowView = try XCTUnwrap(descendant(identifier: "History.Flow.View", in: historyController.view))
         XCTAssertTrue(
-            waitForCondition(timeout: 10) { self.flowLabels(in: flowView).contains { $0.contains("function delta") } },
-            "Flow labels for HEAD~1: \(flowLabels(in: flowView))"
+            waitForCondition(timeout: 10) { self.flowLabels(in: flowView).contains { $0.hasPrefix("1 file (Swift)") } },
+            "Flow labels for uncommitted changes: \(flowLabels(in: flowView))"
         )
         let action = NSSelectorFromString("performHistoryFlowCommand:")
         let target = try XCTUnwrap(historyController.supplementalTarget(forAction: action, sender: nil) as? NSView)
         let validation = try XCTUnwrap(target as? NSMenuItemValidation)
         let showCoverage = flowMenuItem(tag: 132, action: action)
         let clearCoverage = flowMenuItem(tag: 181, action: action)
+        let toggle = try XCTUnwrap(descendant(identifier: "FlowDelta.Review.Coverage", in: flowView) as? NSButton)
+        let unknown = "Shipped.swift: its text differs from the file the coverage was loaded for."
 
         target.perform(NSSelectorFromString("loadCoverageForTestingAt:"), with: tracefile)
 
-        // Loading reloads the review to learn whether HEAD is under review.
-        XCTAssertTrue(
-            waitForCondition(timeout: 10) { (target.value(forKey: "unchangedReloadCountForTesting") as? Int) == 1 },
-            "The review reloaded after the coverage loaded"
-        )
-        XCTAssertTrue(validation.validateMenuItem(clearCoverage))
-        XCTAssertFalse(validation.validateMenuItem(showCoverage), "An older commit's code may not be what the tests ran")
-
-        selectCommitForFlowAnalysis(revision: "HEAD")
-        let toggle = try XCTUnwrap(descendant(identifier: "FlowDelta.Review.Coverage", in: flowView) as? NSButton)
         XCTAssertTrue(
             waitForCondition(timeout: 10) { validation.validateMenuItem(showCoverage) && toggle.isEnabled },
-            "HEAD's review takes the coverage"
+            "The working tree the tests ran takes the coverage"
         )
+        XCTAssertTrue(validation.validateMenuItem(clearCoverage))
         XCTAssertTrue(NSApp.sendAction(action, to: target, from: showCoverage))
         XCTAssertTrue(waitForCondition(timeout: 10) { toggle.title.contains("untested") }, "Coverage: \(toggle.title)")
-        try attachScreenshot(of: flowView, named: "History-Flow-Coverage-On-HEAD")
+        try attachScreenshot(of: flowView, named: "History-Flow-Coverage-Working-Tree")
+
+        // The staged text is not what the tests ran.
+        XCTAssertTrue(NSApp.sendAction(action, to: target, from: flowMenuItem(tag: 191, action: action)))
+        XCTAssertTrue(
+            waitForCondition(timeout: 10) { self.flowLabels(in: flowView).contains { $0.contains(unknown) } },
+            "The staged review explains its unknown coverage: \(flowLabels(in: flowView))"
+        )
+        XCTAssertFalse(validation.validateMenuItem(showCoverage), "No staged file matches the coverage")
+        XCTAssertFalse(toggle.isEnabled)
+        try attachScreenshot(of: flowView, named: "History-Flow-Coverage-Unknown-For-Staged")
+
+        // Nor is the working tree once it is edited again.
+        XCTAssertTrue(NSApp.sendAction(action, to: target, from: flowMenuItem(tag: 190, action: action)))
+        XCTAssertTrue(waitForCondition(timeout: 10) { toggle.isEnabled }, "The working tree takes the coverage again")
+        try fixture.write(tested + "\nlet edited = 1\n", to: "Shipped.swift")
+        refreshIndex()
+        XCTAssertTrue(
+            waitForCondition(timeout: 10) {
+                !toggle.isEnabled && self.flowLabels(in: flowView).contains { $0.contains(unknown) }
+            },
+            "An edit after loading makes the coverage unknown: \(flowLabels(in: flowView))"
+        )
+
         XCTAssertTrue(NSApp.sendAction(action, to: target, from: clearCoverage))
         XCTAssertFalse(validation.validateMenuItem(clearCoverage))
-        XCTAssertTrue(waitForCondition(timeout: 10) { !toggle.isEnabled }, "Clearing the coverage disables the toggle")
+        XCTAssertTrue(
+            waitForCondition(timeout: 10) { !self.flowLabels(in: flowView).contains { $0.contains(unknown) } },
+            "Clearing the coverage removes its explanation: \(flowLabels(in: flowView))"
+        )
     }
 
     func testHistoryFlowReportsRevisionAnalysisFailure() throws {

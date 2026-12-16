@@ -363,31 +363,37 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
 
     // MARK: Coverage
 
-    /// Coverage loaded for the window enables Show Coverage only for a review
-    /// it describes, and marks the untested change once shown.
-    func testLoadedCoverageEnablesShowCoverageOnlyWhereItApplies() throws {
+    /// Coverage loaded for the window applies to a changed file whose text is
+    /// the one it was loaded for, and marks the untested change once shown;
+    /// another text of the file has unknown coverage, which the banner explains.
+    func testLoadedCoverageAppliesToTheTextItWasLoadedFor() throws {
         let adapter = try makeAdapter()
-        try adapter.display(Self.report())
+        let report = try Self.report()
+        adapter.display(report)
         let directory = try XCTUnwrap(temporaryDirectory)
+        let shown = try XCTUnwrap(report.files.first?.comparison.new?.text)
+        // The working tree the tests ran holds the text under review.
+        let checkout = try makeCheckout(in: directory, files: ["Shipping.swift": shown])
+        adapter.coverageWorkingDirectoryForTesting = checkout
         let tracefile = directory.appendingPathComponent("coverage.info")
         // shippingTotal's new lines 1-8; its guard on line 2 never ran.
         let lines = (1 ... 8).map { "DA:\($0),\($0 == 2 ? 0 : 1)" }.joined(separator: "\n")
-        try "TN:\nSF:/checkout/Shipping.swift\n\(lines)\nend_of_record\n".write(to: tracefile, atomically: true, encoding: .utf8)
+        try "TN:\nSF:\(checkout.path)/Shipping.swift\n\(lines)\nend_of_record\n".write(
+            to: tracefile, atomically: true, encoding: .utf8
+        )
         FlowDeltaAdapterView.chooseCoverageFile = { _, _, completion in completion(tracefile) }
 
         adapter.performHistoryFlowCommand(menuItem(for: .loadCoverage))
 
         XCTAssertTrue(waitUntil { adapter.loadedCoverage != nil }, "The coverage was not loaded")
         XCTAssertEqual(adapter.loadedCoverage?.fileName, "coverage.info")
-        XCTAssertTrue(validate(.clearCoverage, in: adapter, checked: false))
-        XCTAssertFalse(validate(.toggleShowCoverage, in: adapter, checked: false), "A commit that is not HEAD")
-
-        adapter.loadedCoverage = try HistoryFlowLoadedCoverage(
-            data: XCTUnwrap(adapter.loadedCoverage).data, root: "/checkout", fileName: "coverage.info"
+        XCTAssertEqual(
+            adapter.loadedCoverage?.bound.binding.states,
+            ["Shipping.swift": .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: shown))]
         )
-        try adapter.display(Self.report(), coverageApplies: true)
         let toggle = try XCTUnwrap(control(NSButton.self, "FlowDelta.Review.Coverage", in: adapter))
         XCTAssertTrue(waitUntil { toggle.isEnabled }, "FlowDelta enables its toggle once the coverage matches the review")
+        XCTAssertTrue(validate(.clearCoverage, in: adapter, checked: false))
         XCTAssertTrue(validate(.toggleShowCoverage, in: adapter, checked: false))
         adapter.performHistoryFlowCommand(menuItem(for: .toggleShowCoverage))
         XCTAssertEqual(adapter.reviewView.state.showsCoverage, true)
@@ -395,21 +401,53 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(waitUntil { toggle.title.contains("untested") }, "Coverage button: \(toggle.title)")
         try attachScreenshot(of: adapter, named: "Flow review with loaded coverage")
 
+        // Another text of Shipping.swift is not what the tests ran.
+        try adapter.display(Self.report(includingOtherFunctions: false))
+        let banner = try XCTUnwrap(control(NSTextField.self, "History.Flow.Diagnostics", in: adapter))
+        let unknown = "Shipping.swift: its text differs from the file the coverage was loaded for."
+        XCTAssertTrue(
+            waitUntil { !toggle.isEnabled && banner.stringValue.contains(unknown) && !banner.isHiddenOrHasHiddenAncestor },
+            "Banner: \(banner.stringValue)"
+        )
+        XCTAssertFalse(validate(.toggleShowCoverage, in: adapter, checked: true), "The saved choice stays checked")
+        try attachScreenshot(of: adapter, named: "Flow review with unknown coverage")
+
         adapter.performHistoryFlowCommand(menuItem(for: .clearCoverage))
         XCTAssertNil(adapter.loadedCoverage)
-        XCTAssertFalse(validate(.toggleShowCoverage, in: adapter, checked: true), "The saved choice stays checked")
-        XCTAssertTrue(waitUntil { !toggle.isEnabled }, "Clearing the coverage disables FlowDelta's toggle")
+        XCTAssertTrue(waitUntil { banner.isHiddenOrHasHiddenAncestor }, "Clearing the coverage removes its notes: \(banner.stringValue)")
     }
 
-    func testCoverageFilesAreBoundedParsedAndRootedInTheirRepository() async throws {
+    /// A coverage file is read within its bounds and bound to the working tree's files: a Go profile through each
+    /// file's nearest go.mod, LCOV under the checkout, each file with the text its tests ran unless it changed
+    /// after the coverage was written.
+    func testCoverageFilesAreBoundedParsedAndBoundToTheirWorkingTree() async throws {
         let directory = try XCTUnwrap(temporaryDirectory)
-        try "module example.com/shop // the root module\n".write(
-            to: directory.appendingPathComponent("go.mod"), atomically: true, encoding: .utf8
-        )
+        let cart = "package shop\n\nfunc Cart() int { return 1 }\n"
+        let checkout = try makeCheckout(in: directory, files: [
+            "go.mod": "module example.com/shop // the root module\n",
+            "cart.go": cart,
+            "tools/go.mod": "module example.com/tools\n",
+            "tools/lint/lint.go": "package lint\n\nfunc Lint() int { return 2 }\n",
+            "a.swift": "let a = 1\n",
+            "b.swift": "let b = 1\n",
+        ])
+        let git = URL(fileURLWithPath: "/usr/bin/git")
         let profile = directory.appendingPathComponent("cover.out")
-        try "mode: set\nexample.com/shop/cart.go:3.14,5.2 1 1\n".write(to: profile, atomically: true, encoding: .utf8)
+        try """
+        mode: set
+        example.com/shop/cart.go:3.18,3.30 1 1
+        example.com/tools/lint/lint.go:3.18,3.30 1 0
+        example.com/shop/gone.go:1.1,2.2 1 1
+
+        """.write(to: profile, atomically: true, encoding: .utf8)
         let tracefile = directory.appendingPathComponent("lcov.info")
-        try "SF:\(directory.path)/a.swift\nDA:1,1\nend_of_record\n".write(to: tracefile, atomically: true, encoding: .utf8)
+        try "SF:\(checkout.path)/a.swift\nDA:1,1\nend_of_record\nSF:\(checkout.path)/b.swift\nDA:1,1\nend_of_record\n"
+            .write(to: tracefile, atomically: true, encoding: .utf8)
+        // b.swift changed after the coverage was written.
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(60)],
+            ofItemAtPath: checkout.appendingPathComponent("b.swift").path
+        )
         let binary = directory.appendingPathComponent("binary.info")
         try Data([0xFF, 0xFE, 0x00]).write(to: binary)
         let malformed = directory.appendingPathComponent("malformed.info")
@@ -421,23 +459,31 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         try handle.truncate(atOffset: UInt64(HistoryFlowCoveragePolicy.maximumBytes + 1))
         try handle.close()
 
-        let go = try await FlowDeltaAdapterView.readCoverage(at: profile, workingDirectory: directory)
-        let lcov = try await FlowDeltaAdapterView.readCoverage(at: tracefile, workingDirectory: directory)
-        let unrooted = try await FlowDeltaAdapterView.readCoverage(at: profile, workingDirectory: nil)
+        let go = try await FlowDeltaAdapterView.readCoverage(at: profile, workingDirectory: checkout, gitExecutableURL: git)
+        let lcov = try await FlowDeltaAdapterView.readCoverage(at: tracefile, workingDirectory: checkout, gitExecutableURL: git)
 
-        XCTAssertEqual(go.root, "example.com/shop")
-        XCTAssertEqual(go.data.files.count, 1)
-        XCTAssertEqual(lcov.root, directory.standardizedFileURL.path)
-        XCTAssertNil(unrooted.root)
-        let failures: [(URL, String?)] = [
-            (binary, "It is not UTF-8 text."),
-            (oversized, "It is larger than 64 MB."),
-            (malformed, nil),
-            (directory.appendingPathComponent("missing.info"), nil),
+        XCTAssertEqual(go.bound.files.keys.sorted(), ["cart.go", "tools/lint/lint.go"], "Nested modules match too")
+        XCTAssertEqual(go.bound.files["tools/lint/lint.go"]?.lines.first?.hits, 0)
+        XCTAssertEqual(go.bound.binding.states["cart.go"], .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: cart)))
+        XCTAssertEqual(go.bound.binding.unmatchedCoveragePathCount, 1, "gone.go is in no working tree")
+        XCTAssertEqual(lcov.bound.files.keys.sorted(), ["a.swift", "b.swift"])
+        XCTAssertEqual(lcov.bound.binding.states["a.swift"], .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: "let a = 1\n")))
+        XCTAssertEqual(lcov.bound.binding.states["b.swift"], .modifiedAfterCoverage)
+        XCTAssertEqual(lcov.bound.binding.unmatchedCoveragePathCount, 0)
+        let failures: [(URL, URL?, CoverageParseLimits?, String?)] = [
+            (binary, checkout, nil, "It is not UTF-8 text."),
+            (oversized, checkout, nil, "It is larger than 64 MB."),
+            (malformed, checkout, nil, nil),
+            (directory.appendingPathComponent("missing.info"), checkout, nil, nil),
+            (tracefile, nil, nil, "This window has no working tree to match it with."),
+            (profile, checkout, CoverageParseLimits(maximumEntries: 1), nil),
         ]
-        for (url, reason) in failures {
+        for (url, workingDirectory, limits, reason) in failures {
             do {
-                _ = try await FlowDeltaAdapterView.readCoverage(at: url, workingDirectory: directory)
+                _ = try await FlowDeltaAdapterView.readCoverage(
+                    at: url, workingDirectory: workingDirectory, gitExecutableURL: git,
+                    limits: limits ?? CoverageParseLimits(maximumEntries: HistoryFlowCoveragePolicy.maximumEntries)
+                )
                 XCTFail("\(url.lastPathComponent) loaded")
             } catch let error as HistoryFlowCoverageLoadError {
                 XCTAssertEqual(error.errorDescription, "Could not load coverage from “\(url.lastPathComponent)”.")
@@ -446,7 +492,44 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
                 } else {
                     XCTAssertFalse(error.reason.isEmpty)
                 }
+                if limits != nil {
+                    XCTAssertTrue(error.reason.contains("limit"), error.reason)
+                }
             }
+        }
+    }
+
+    /// Clear Coverage stops a load in progress: what it reads afterwards, or
+    /// fails with, is dropped.
+    func testClearCoverageDropsALoadStillInProgress() throws {
+        let adapter = try makeAdapter()
+        try adapter.display(Self.report())
+        let savedReader = FlowDeltaAdapterView.readCoverageFile
+        defer { FlowDeltaAdapterView.readCoverageFile = savedReader }
+        let gate = CoverageReadGate()
+        FlowDeltaAdapterView.readCoverageFile = { url, _, _ in
+            guard url.lastPathComponent == "slow.info" else { return CoverageReadGate.coverage(named: url.lastPathComponent) }
+            return try await gate.read(url)
+        }
+        func load(_ name: String) {
+            FlowDeltaAdapterView.chooseCoverageFile = { _, _, completion in completion(URL(fileURLWithPath: "/coverage/\(name)")) }
+            adapter.performHistoryFlowCommand(menuItem(for: .loadCoverage))
+        }
+
+        for outcome in [Result<Void, any Error>.success(()), .failure(CocoaError(.fileReadCorruptFile))] {
+            load("first.info")
+            XCTAssertTrue(waitUntil { adapter.loadedCoverage?.fileName == "first.info" })
+            load("slow.info")
+            XCTAssertTrue(waitUntil { gate.isWaiting }, "The slow load started")
+            adapter.performHistoryFlowCommand(menuItem(for: .clearCoverage))
+            XCTAssertNil(adapter.loadedCoverage)
+
+            gate.finish(outcome)
+
+            XCTAssertFalse(
+                waitUntil(timeout: 0.5) { adapter.loadedCoverage != nil || self.window?.attachedSheet != nil },
+                "The cleared load was dropped: \(String(describing: adapter.loadedCoverage?.fileName))"
+            )
         }
     }
 
@@ -658,6 +741,19 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         return enabled
     }
 
+    /// A Git working tree in `directory` holding `files`, untracked.
+    private func makeCheckout(in directory: URL, files: [String: String]) throws -> URL {
+        let checkout = directory.appendingPathComponent("checkout", isDirectory: true)
+        try FileManager.default.createDirectory(at: checkout, withIntermediateDirectories: true)
+        try GitXTestGitFixture.run(["init", "-q"], in: checkout)
+        for (path, text) in files {
+            let url = checkout.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try text.write(to: url, atomically: true, encoding: .utf8)
+        }
+        return checkout.resolvingSymlinksInPath()
+    }
+
     private func control<Control: NSView>(_: Control.Type, _ identifier: String, in root: NSView?) -> Control? {
         guard let root else { return nil }
         var views = [root]
@@ -722,6 +818,48 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
                 )]
             ),
             limits: limits
+        )
+    }
+}
+
+/// Holds a coverage load until the test finishes it, ignoring cancellation as a slow reader might.
+// swift6-safety-justification: The lock guards the continuation and URL, the only mutable state.
+private final class CoverageReadGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<HistoryFlowLoadedCoverage, any Error>?
+    private var url: URL?
+
+    var isWaiting: Bool {
+        lock.withLock { continuation != nil }
+    }
+
+    func read(_ url: URL) async throws -> HistoryFlowLoadedCoverage {
+        try await withCheckedThrowingContinuation { continuation in
+            lock.withLock {
+                self.continuation = continuation
+                self.url = url
+            }
+        }
+    }
+
+    func finish(_ outcome: Result<Void, any Error>) {
+        let (continuation, url) = lock.withLock {
+            defer {
+                self.continuation = nil
+                self.url = nil
+            }
+            return (self.continuation, self.url)
+        }
+        continuation?.resume(with: outcome.map { Self.coverage(named: url?.lastPathComponent ?? "") })
+    }
+
+    static func coverage(named name: String) -> HistoryFlowLoadedCoverage {
+        HistoryFlowLoadedCoverage(
+            bound: HistoryFlowBoundCoverage(
+                files: [:],
+                binding: HistoryFlowCoverageBinding(states: [:], unmatchedCoveragePathCount: 0)
+            ),
+            fileName: name
         )
     }
 }
