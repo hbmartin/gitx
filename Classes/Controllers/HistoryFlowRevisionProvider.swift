@@ -748,11 +748,11 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         return packages
     }
 
-    /// Which of `candidates` are go.mod files on `side`, and which might be. A folder named go.mod is never one. In
-    /// the working tree a go.mod is what its path leads to, so a symbolic link to a file is one. On a commit or the
-    /// index Git stores a link as its text, so a link named go.mod is listed but declares no module GitX can read,
-    /// and its files' module is unknown. A submodule named go.mod is a folder: a commit's tree names it as a commit,
-    /// which `blobPath` leaves out, while the index lists it, and its module is then unknown too.
+    /// Which of `candidates` are go.mod files on `side`, and which might be. A folder named go.mod is never one, nor
+    /// is a submodule, which a checkout makes a folder. In the working tree a go.mod is what its path leads to, so a
+    /// symbolic link to a file is one, and a link that loops is none. On a commit or the index Git stores a link as
+    /// the text of its target, which a checkout may or may not lead to a go.mod, so a link named go.mod might be one,
+    /// and its files' module is unknown.
     private func presentManifests(among candidates: [String], side: Side, in repositoryURL: URL) async throws -> ManifestPresence {
         if side == .workingTree {
             var manifests = ManifestPresence()
@@ -776,30 +776,33 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         // Every changed file's folders can name hundreds of thousands of
         // bytes of candidates, past what one command line may hold.
         let batches = HistoryFlowGoModules.batches(of: candidates, maximumBytes: HistoryFlowGoModules.maximumArgumentBytes)
-        var present: Set<String> = []
+        var manifests = ManifestPresence()
         for batch in batches {
+            // Both listings start each entry with its mode, and end it with a tab and its path.
+            let arguments: [String]
             if case let .object(id) = side {
-                let listing = try await runGit(
-                    ["--literal-pathspecs", "ls-tree", "-z", id, "--"] + batch,
-                    in: repositoryURL,
-                    context: "Go module list",
-                    maximumOutputBytes: Self.maximumNameStatusOutputBytes
-                )
-                present.formUnion(listing.split(separator: 0).compactMap(Self.blobPath))
+                arguments = ["--literal-pathspecs", "ls-tree", "-z", id, "--"] + batch
             } else {
-                let listing = try await runGit(
-                    ["--literal-pathspecs", "ls-files", "-z", "--cached", "--"] + batch,
-                    in: repositoryURL,
-                    context: "Go module list",
-                    maximumOutputBytes: Self.maximumNameStatusOutputBytes
-                )
-                try present.formUnion(Self.paths(in: listing, context: "Go module list"))
+                arguments = ["--literal-pathspecs", "ls-files", "-z", "--stage", "--"] + batch
+            }
+            let listing = try await runGit(
+                arguments,
+                in: repositoryURL,
+                context: "Go module list",
+                maximumOutputBytes: Self.maximumNameStatusOutputBytes
+            )
+            for entry in listing.split(separator: 0) {
+                switch Self.manifestEntry(entry) {
+                case let .file(path)?: manifests.present.insert(path)
+                case let .link(path)?: manifests.undetermined.insert(path)
+                case nil: break
+                }
             }
         }
         Self.logger.info(
-            "Listed \(present.count) go.mod files on \(side.identity.value, privacy: .public) in \(batches.count) batches"
+            "Listed \(manifests.present.count) go.mod files on \(side.identity.value, privacy: .public) in \(batches.count) batches, and \(manifests.undetermined.count) symbolic links named go.mod, whose module is unknown"
         )
-        return ManifestPresence(present: present)
+        return manifests
     }
 
     /// Whether a working tree go.mod is at `url`: true for a regular file; false when nothing or a folder is
@@ -819,15 +822,27 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         }
     }
 
-    /// The path of an `ls-tree -z` entry, `<mode> <type> <object>\t<path>`,
-    /// when it names a file rather than a folder or a submodule. A symbolic
-    /// link is a blob of its text, so it is kept.
-    private static func blobPath(_ entry: Data.SubSequence) -> String? {
+    /// A go.mod Git lists on a commit or the index.
+    private enum ManifestEntry: Equatable {
+        /// A regular file, whose text declares the module.
+        case file(String)
+        /// A symbolic link, which Git stores as the text of its target.
+        case link(String)
+    }
+
+    /// The go.mod an `ls-tree -z` entry, `<mode> <type> <object>\t<path>`,
+    /// or an `ls-files -z --stage` entry, `<mode> <object> <stage>\t<path>`,
+    /// names by its mode, or nil for a folder or a submodule, which is none.
+    private static func manifestEntry(_ entry: Data.SubSequence) -> ManifestEntry? {
         guard let line = String(bytes: entry, encoding: .utf8),
               let tab = line.firstIndex(of: "\t"),
-              line[..<tab].split(separator: " ").dropFirst().first == "blob"
+              let mode = line[..<tab].split(separator: " ").first
         else { return nil }
-        return String(line[line.index(after: tab)...])
+        let path = String(line[line.index(after: tab)...])
+        if mode == "120000" {
+            return .link(path)
+        }
+        return mode.hasPrefix("100") ? .file(path) : nil
     }
 
     /// The module a go.mod on `side` declares, or nil when it declares
@@ -849,8 +864,8 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
                 )
             } else {
                 // The Go command follows a go.mod that is a symbolic link, as `presentManifests` does when it finds
-                // one, so its module is read from the file the link names. Git stores such a link as its text, so on
-                // the other sides its module stays unknown.
+                // one, so its module is read from the file the link names. On the other sides `presentManifests`
+                // finds such a link undetermined, so its text is never read as a go.mod.
                 text = try Self.regularFileRead(
                     at: repositoryURL.appendingPathComponent(manifest, isDirectory: false),
                     path: manifest,

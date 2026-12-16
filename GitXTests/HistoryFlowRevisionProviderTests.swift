@@ -774,6 +774,57 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(files["denied/a.go"]?.new?.goPackageImportPath, "denied/go.mod may declare another module")
     }
 
+    /// Git stores a symbolic link as the text of its target, so on a commit or
+    /// the index a go.mod that is a link declares no module GitX can read,
+    /// whatever that text says, and its folder's package is unknown.
+    func testAGoModLinkOnACommitOrTheIndexDeclaresNoModule() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("module example.com/outer\n", to: "go.mod")
+        try fixture.write("package link\n", to: "link/a.go")
+        try FileManager.default.createSymbolicLink(
+            atPath: fixture.url.appendingPathComponent("link/go.mod").path,
+            withDestinationPath: "module example.com/evil"
+        )
+        let base = try fixture.commit("base")
+        try fixture.write("package link\nfunc A() {}\n", to: "link/a.go")
+        let target = try fixture.commit("target")
+        try fixture.write("package link\nfunc A() { _ = 1 }\n", to: "link/a.go")
+        try fixture.git(["add", "link/a.go"])
+
+        let committed = try await successfulComparison(repositoryURL: fixture.url, base: base, target: target)
+        let staged = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "INDEX")
+
+        XCTAssertEqual(committed.files.map(\.path), ["link/a.go"])
+        XCTAssertNil(committed.files.first?.old?.goPackageImportPath)
+        XCTAssertNil(committed.files.first?.new?.goPackageImportPath)
+        XCTAssertEqual(staged.comparison.files.map(\.path), ["link/a.go"])
+        XCTAssertNil(staged.comparison.files.first?.new?.goPackageImportPath)
+    }
+
+    /// A submodule named go.mod is a folder, which the Go command passes over,
+    /// so the go.mod above names its neighbors' package, on the index as on a
+    /// commit.
+    func testASubmoduleNamedGoModIsNoGoModOnTheIndexOrACommit() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("module example.com/outer\n", to: "go.mod")
+        try fixture.write("package sub\n", to: "sub/a.go")
+        let base = try fixture.commit("base")
+        try fixture.git(["update-index", "--add", "--cacheinfo", "160000,\(base),sub/go.mod"])
+        try fixture.write("package sub\nfunc A() {}\n", to: "sub/a.go")
+        try fixture.git(["add", "sub/a.go"])
+
+        let staged = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "INDEX")
+        try fixture.git(["commit", "-q", "-m", "target"])
+        let committed = try await successfulComparison(repositoryURL: fixture.url, base: base, target: "HEAD")
+
+        XCTAssertEqual(
+            staged.comparison.files.first { $0.path == "sub/a.go" }?.new?.goPackageImportPath, "example.com/outer/sub"
+        )
+        XCTAssertEqual(committed.files.first { $0.path == "sub/a.go" }?.new?.goPackageImportPath, "example.com/outer/sub")
+    }
+
     /// Go files carry their package's import path, from the nearest go.mod at
     /// each side's revision, so FlowDelta can resolve calls between packages.
     func testGoFilesCarryTheImportPathOfTheirPackageAtEachRevision() async throws {
