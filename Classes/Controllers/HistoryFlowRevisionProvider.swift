@@ -199,10 +199,10 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         }
 
         let baseGoPackages = try await goPackages(
-            for: changedFiles.compactMap(\.oldPath), side: baseSide, in: repositoryURL, limits: limits
+            for: changedFiles.compactMap(\.oldPath), side: baseSide, forCoverage: false, in: repositoryURL, limits: limits
         ).importPaths
         let targetGoPackages = try await goPackages(
-            for: changedFiles.compactMap(\.newPath), side: targetSide, in: repositoryURL, limits: limits
+            for: changedFiles.compactMap(\.newPath), side: targetSide, forCoverage: false, in: repositoryURL, limits: limits
         ).importPaths
         var files: [FileComparison] = []
         files.reserveCapacity(changedFiles.count)
@@ -520,7 +520,7 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         var files: [String: FileCoverage] = [:]
         var matchedCoveragePaths = Set<String>()
         if isGoProfile {
-            let packages = try await goPackages(for: candidates, side: .workingTree, in: top, limits: limits)
+            let packages = try await goPackages(for: candidates, side: .workingTree, forCoverage: true, in: top, limits: limits)
             // Two modules can declare one path, so a coverage path can name several files; it then matches none.
             var pathsByCoveragePath: [String: [String]] = [:]
             for (path, importPath) in packages.importPaths {
@@ -687,8 +687,8 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         /// The files whose module GitX could not name, each with the go.mod that may own it: their nearest go.mod,
         /// when it declares none GitX can read, or the nearest whose presence GitX could not check.
         var unknownModules: [String: String] = [:]
-        /// For a file below a go.mod that could not be checked, the import path of its package were that go.mod not
-        /// there: the one the nearest go.mod above gives, when it declares a module GitX can read.
+        /// For coverage, for a file below a go.mod that could not be checked, the import path of its package were
+        /// that go.mod not there: the one the nearest go.mod above gives, when it declares a module GitX can read.
         var alternativeImportPaths: [String: String] = [:]
     }
 
@@ -708,10 +708,14 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
     /// of a file whose nearest folder that may hold a go.mod is one whose
     /// go.mod could not be checked, whatever folders farther up hold. When
     /// the go.mod files cannot be listed, no file is taken to be outside
-    /// every module.
+    /// every module. Only `forCoverage` reads a go.mod above one that could
+    /// not be checked for the alternative import path of the files below,
+    /// which only coverage uses: on a commit or the index, as in a partial
+    /// clone, that read could fetch the go.mod from a remote for nothing.
     private func goPackages(
         for paths: [String],
         side: Side,
+        forCoverage: Bool,
         in repositoryURL: URL,
         limits: AnalysisLimits
     ) async throws -> GoPackages {
@@ -753,7 +757,8 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
                 // That go.mod may own the file, so neither a go.mod farther up nor GOPATH matching names its package.
                 // Coverage the go.mod above would give it may still be its own, so no other file takes that.
                 packages.unknownModules[path] = manifest
-                if case let .module(above) = HistoryFlowGoModules.placement(of: path, present: manifests.present, undetermined: []),
+                if forCoverage,
+                   case let .module(above) = HistoryFlowGoModules.placement(of: path, present: manifests.present, undetermined: []),
                    let module = try await module(declaredBy: above)
                 {
                     packages.alternativeImportPaths[path] = HistoryFlowGoModules.importPath(of: path, manifest: above, module: module)

@@ -825,6 +825,46 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(committed.files.first { $0.path == "sub/a.go" }?.new?.goPackageImportPath, "example.com/outer/sub")
     }
 
+    /// Only coverage needs the path a go.mod above one whose presence is
+    /// unknown would give that one's files, so comparing commits or the index
+    /// does not read the go.mod above: in a partial clone, reading it could
+    /// fetch it from the remote for nothing.
+    func testComparingRevisionsDoesNotReadAGoModOnlyCoverageNeeds() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("module example.com/outer\n", to: "outer/go.mod")
+        try fixture.write("package inner\n", to: "outer/inner/app.go")
+        try FileManager.default.createSymbolicLink(
+            atPath: fixture.url.appendingPathComponent("outer/inner/go.mod").path,
+            withDestinationPath: "../go.mod"
+        )
+        let base = try fixture.commit("base")
+        try fixture.write("package inner\nfunc A() {}\n", to: "outer/inner/app.go")
+        let target = try fixture.commit("target")
+        try fixture.write("package inner\nfunc A() { _ = 1 }\n", to: "outer/inner/app.go")
+        try fixture.git(["add", "outer/inner/app.go"])
+        let reads = fixture.url.appendingPathComponent(".git/outer-go-mod-reads")
+        let executable = try makeExecutableScript(in: fixture, name: "git-outer-go-mod-reads", body: """
+        case " $* " in
+          *" cat-file blob "*"outer/go.mod "*) echo "$*" >> '\(reads.path)' ;;
+        esac
+        exec /usr/bin/git "$@"
+        """)
+
+        let committed = try await successfulComparison(
+            repositoryURL: fixture.url, gitExecutableURL: executable, base: base, target: target
+        )
+        let staged = try await uncommittedComparison(
+            repositoryURL: fixture.url, gitExecutableURL: executable, base: "HEAD", target: "INDEX"
+        )
+
+        XCTAssertEqual(committed.files.map(\.path), ["outer/inner/app.go"])
+        XCTAssertNil(committed.files.first?.new?.goPackageImportPath)
+        XCTAssertEqual(staged.comparison.files.map(\.path), ["outer/inner/app.go"])
+        XCTAssertNil(staged.comparison.files.first?.new?.goPackageImportPath)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: reads.path), (try? String(contentsOf: reads, encoding: .utf8)) ?? "")
+    }
+
     /// Go files carry their package's import path, from the nearest go.mod at
     /// each side's revision, so FlowDelta can resolve calls between packages.
     func testGoFilesCarryTheImportPathOfTheirPackageAtEachRevision() async throws {
