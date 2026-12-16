@@ -1122,6 +1122,26 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(lcov.bound.binding.unmatchedCoveragePathCount, 0)
     }
 
+    /// FlowDelta reads a coverage path's components as a path: empty and `.` components drop, and `..` goes up a
+    /// folder. GitX looks among the working tree's files only for those named as such a path ends when FlowDelta
+    /// reads it, so `src/foo.swift/.` still binds src/foo.swift.
+    func testACoveragePathIsLookedForByTheNameFlowDeltaReadsItWith() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        let checkout = try makeCheckout(in: directory, files: ["src/foo.swift": "let a = 1\n"])
+        let tracefile = directory.appendingPathComponent("lcov.info")
+        try "SF:\(checkout.path)/src/foo.swift/.\nDA:1,1\nend_of_record\n".write(to: tracefile, atomically: true, encoding: .utf8)
+
+        let lcov = try await FlowDeltaAdapterView.readCoverage(
+            at: tracefile, workingDirectory: checkout, gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git")
+        )
+
+        XCTAssertEqual(
+            lcov.bound.binding.states,
+            ["src/foo.swift": .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: "let a = 1\n"))]
+        )
+        XCTAssertEqual(lcov.bound.binding.unmatchedCoveragePathCount, 0)
+    }
+
     /// Git lists a tracked file outside a sparse checkout though it is not on disk, and `ls-files --deleted` does
     /// not name it. It has no text for coverage to describe, so it does not make a coverage path that ends both its
     /// path and a present file's look ambiguous.

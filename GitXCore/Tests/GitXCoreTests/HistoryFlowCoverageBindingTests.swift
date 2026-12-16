@@ -45,6 +45,32 @@ final class HistoryFlowCoverageBindingTests: XCTestCase {
                        "Paths compare exactly")
     }
 
+    /// A coverage path's names are its last component's, read with `/` alone separating and with `\` too, after
+    /// empty and `.` components drop and `..` removes the one before it, as FlowDelta reads it. A changed file's
+    /// name is what follows its path's last `/` or `\`.
+    func testCoveragePathsAreLookedForByTheNamesFlowDeltaReadsThemWith() {
+        let names = HistoryFlowCoverageBinding.fileNames(ofCoveragePath:)
+        XCTAssertEqual(names("src/foo.swift"), ["foo.swift"])
+        XCTAssertEqual(names("/ci/checkout/src/foo.swift"), ["foo.swift"])
+        XCTAssertEqual(names("C:\\ci\\src\\foo.swift"), ["foo.swift"])
+        XCTAssertEqual(names("src\\foo.swift"), ["foo.swift"])
+        XCTAssertEqual(names("src/foo.swift/"), ["foo.swift"])
+        XCTAssertEqual(names("src/foo.swift/."), ["foo.swift"])
+        XCTAssertEqual(names("src/foo.swift/build/.."), ["foo.swift"])
+        XCTAssertEqual(names("src/./sub/../foo.swift"), ["foo.swift"])
+        XCTAssertEqual(names("a/b\\.."), ["..", "a"], "Read as Git reads it, `b\\..` is one component")
+        XCTAssertEqual(names("../foo.swift"), ["foo.swift"])
+        XCTAssertEqual(names(".."), [".."])
+        XCTAssertEqual(names("/"), [])
+        XCTAssertEqual(names(""), [])
+
+        let name = HistoryFlowCoverageBinding.fileName(ofRepositoryPath:)
+        XCTAssertEqual(name("src/foo.swift"), "foo.swift")
+        XCTAssertEqual(name("foo.swift"), "foo.swift")
+        XCTAssertEqual(name("src\\foo.swift"), "foo.swift")
+        XCTAssertEqual(name("src/"), "")
+    }
+
     func testAGoProfileNamesAFileByItsPackageImportPath() {
         XCTAssertEqual(
             HistoryFlowCoverageBinding.goCoveragePath(

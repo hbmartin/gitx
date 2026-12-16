@@ -89,6 +89,38 @@ public struct HistoryFlowCoverageBinding: Equatable, Sendable {
     }
 
     /// The path a Go cover profile names a file by: the import path of its package, then its file name.
+    /// The names a changed file's path can end with for FlowDelta to match it to the coverage path `path`. FlowDelta
+    /// reads a coverage path two ways: as Git reads a path, with `/` alone separating its components, and with `\`
+    /// separating them too. Either way it drops empty and `.` components and lets `..` remove the one before it. Each
+    /// reading's last component, cut after its last `/` or `\` as `fileName(ofRepositoryPath:)` cuts a changed
+    /// file's path, is a name; a file whose name is neither cannot match.
+    public static func fileNames(ofCoveragePath path: String) -> Set<String> {
+        var names: Set<String> = []
+        for splitsBackslashes in [false, true] {
+            var components: [Substring] = []
+            for component in path.split(whereSeparator: { $0 == "/" || splitsBackslashes && $0 == "\\" })
+                where component != "."
+            {
+                if component == "..", let last = components.last, last != ".." {
+                    components.removeLast()
+                } else {
+                    components.append(component)
+                }
+            }
+            if let last = components.last {
+                names.insert(String(fileName(ofRepositoryPath: String(last))))
+            }
+        }
+        return names
+    }
+
+    /// The part of `path`, a changed file's repository path, after its last `/` or `\`, without copying it: a
+    /// working tree can list a million paths.
+    public static func fileName(ofRepositoryPath path: String) -> Substring {
+        guard let separator = path.lastIndex(where: { $0 == "/" || $0 == "\\" }) else { return path[...] }
+        return path[path.index(after: separator)...]
+    }
+
     public static func goCoveragePath(forRepositoryPath path: String, packageImportPath: String) -> String {
         let name = path.lastIndex(of: "/").map { String(path[path.index(after: $0)...]) } ?? path
         return "\(packageImportPath)/\(name)"

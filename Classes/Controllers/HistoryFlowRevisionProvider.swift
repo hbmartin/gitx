@@ -469,9 +469,14 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             context: "working tree file list",
             maximumOutputBytes: Self.maximumWorkingTreeListingBytes
         )
-        let coverageNames = Set(coverage.files.map { Self.fileName(of: $0.path) })
+        // Only files named as a coverage path ends, read as FlowDelta reads it, can match it.
+        let coverageNames = coverage.files.reduce(into: Set<Substring>()) { names, file in
+            for name in HistoryFlowCoverageBinding.fileNames(ofCoveragePath: file.path) {
+                names.insert(Substring(name))
+            }
+        }
         let listed = try Self.paths(in: listing, context: "working tree file list")
-            .filter { SourceLanguage(path: $0) != nil && coverageNames.contains(Self.fileName(of: $0)) }
+            .filter { SourceLanguage(path: $0) != nil && coverageNames.contains(HistoryFlowCoverageBinding.fileName(ofRepositoryPath: $0)) }
             .sorted()
         // Git lists tracked files that are not on disk: one deleted, even without staging the deletion, and one
         // outside a sparse checkout, which `ls-files --deleted` does not name. Such a file has no text for coverage
@@ -631,11 +636,6 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             return code != ENOENT && code != ENOTDIR
         }
         return status.st_mode & S_IFMT != S_IFDIR
-    }
-
-    /// The last component of `path`, which a coverage tool on Windows separates with backslashes.
-    private static func fileName(of path: String) -> Substring {
-        path.split(omittingEmptySubsequences: false) { $0 == "/" || $0 == "\\" }.last ?? Substring(path)
     }
 
     /// What the go.mod files above some Go files on one side say about them.
