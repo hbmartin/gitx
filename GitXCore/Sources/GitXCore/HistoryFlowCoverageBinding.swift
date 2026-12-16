@@ -24,6 +24,8 @@ public struct HistoryFlowCoverageBinding: Equatable, Sendable {
         case modifiedAfterCoverage
         /// The file could not be read when the coverage was loaded, for the reason given.
         case unreadable(String)
+        /// The file's text was read, but not when it was last modified, so it may not be what the tests ran.
+        case unverifiable
     }
 
     /// Why a changed file's coverage is unknown.
@@ -32,6 +34,7 @@ public struct HistoryFlowCoverageBinding: Equatable, Sendable {
         case differsFromLoadedText
         case modifiedAfterCoverage
         case unreadable(String)
+        case unverifiable
 
         /// A clause completing "path: ".
         public var explanation: String {
@@ -44,6 +47,8 @@ public struct HistoryFlowCoverageBinding: Equatable, Sendable {
                 "it was modified after the coverage was written"
             case let .unreadable(reason):
                 "it could not be read when the coverage was loaded: \(reason)"
+            case .unverifiable:
+                "GitX could not tell whether it changed after the coverage was written"
             }
         }
     }
@@ -70,6 +75,8 @@ public struct HistoryFlowCoverageBinding: Equatable, Sendable {
             .modifiedAfterCoverage
         case let .unreadable(reason):
             .unreadable(reason)
+        case .unverifiable:
+            .unverifiable
         }
     }
 

@@ -480,6 +480,12 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(go.bound.files["tools/lint/lint.go"]?.lines.first?.hits, 0)
         XCTAssertEqual(go.bound.binding.states["cart.go"], .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: cart)))
         XCTAssertEqual(go.bound.binding.unmatchedCoveragePathCount, 2, "gone.go is in no working tree, and dup's a.go is ambiguous")
+        // Once one of the two is deleted, even with the deletion unstaged, the coverage path names only the other.
+        try GitXTestGitFixture.run(["add", "dup"], in: checkout)
+        try FileManager.default.removeItem(at: checkout.appendingPathComponent("dup/copy/pkg/a.go"))
+        let afterDeletion = try await FlowDeltaAdapterView.readCoverage(at: profile, workingDirectory: checkout, gitExecutableURL: git)
+        XCTAssertEqual(afterDeletion.bound.files.keys.sorted(), ["cart.go", "dup/pkg/a.go", "tools/lint/lint.go"])
+        XCTAssertEqual(afterDeletion.bound.binding.unmatchedCoveragePathCount, 1, "Only gone.go is in no working tree")
         XCTAssertEqual(lcov.bound.files.keys.sorted(), ["a.swift", "b.swift"])
         XCTAssertEqual(lcov.bound.binding.states["a.swift"], .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: "let a = 1\n")))
         XCTAssertEqual(lcov.bound.binding.states["b.swift"], .modifiedAfterCoverage)
@@ -511,6 +517,63 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
                 }
             }
         }
+    }
+
+    /// Coverage judges the file it read, not whatever its path names afterwards: a file already newer than its
+    /// coverage stays so when an editor's save replaces it with an older one, or removes it, while GitX reads it.
+    /// A symbolic link has no time of its own to judge, so its coverage is unknown.
+    func testCoverageJudgesTheFileItReadNotWhatItsPathNamesLater() async throws {
+        #if DEBUG
+            let directory = try XCTUnwrap(temporaryDirectory)
+            let checkout = try makeCheckout(in: directory, files: ["a.swift": "let a = 1\n", "b.swift": "let b = 1\n"])
+            try FileManager.default.createSymbolicLink(
+                atPath: checkout.appendingPathComponent("link.swift").path, withDestinationPath: "a.swift"
+            )
+            let tracefile = directory.appendingPathComponent("lcov.info")
+            try ["a.swift", "b.swift", "link.swift"]
+                .map { "SF:\(checkout.path)/\($0)\nDA:1,1\nend_of_record\n" }.joined()
+                .write(to: tracefile, atomically: true, encoding: .utf8)
+            let written = try XCTUnwrap(tracefile.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+            for name in ["a.swift", "b.swift"] {
+                try FileManager.default.setAttributes(
+                    [.modificationDate: written.addingTimeInterval(60)],
+                    ofItemAtPath: checkout.appendingPathComponent(name).path
+                )
+            }
+            HistoryFlowRevisionProvider.afterCoverageReadForTesting.withLock {
+                $0 = { url in
+                    switch url.lastPathComponent {
+                    case "a.swift":
+                        // An atomic save puts a file older than the coverage at the path.
+                        let replacement = url.deletingLastPathComponent().appendingPathComponent(".a.swift.saving")
+                        try? "let a = 1\n".write(to: replacement, atomically: false, encoding: .utf8)
+                        try? FileManager.default.setAttributes(
+                            [.modificationDate: written.addingTimeInterval(-3600)], ofItemAtPath: replacement.path
+                        )
+                        _ = rename(replacement.path, url.path)
+                    case "b.swift":
+                        try? FileManager.default.removeItem(at: url)
+                    default:
+                        break
+                    }
+                }
+            }
+            defer { HistoryFlowRevisionProvider.afterCoverageReadForTesting.withLock { $0 = nil } }
+
+            let lcov = try await FlowDeltaAdapterView.readCoverage(
+                at: tracefile, workingDirectory: checkout, gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git")
+            )
+
+            XCTAssertEqual(lcov.bound.files.keys.sorted(), ["a.swift", "b.swift", "link.swift"])
+            XCTAssertEqual(
+                lcov.bound.binding.states["a.swift"], .modifiedAfterCoverage,
+                "The replacement's older time does not vouch for the newer bytes read"
+            )
+            XCTAssertEqual(lcov.bound.binding.states["b.swift"], .modifiedAfterCoverage, "Removing the file read changes nothing")
+            XCTAssertEqual(lcov.bound.binding.states["link.swift"], .unverifiable)
+        #else
+            throw XCTSkip("The coverage read seam exists only in Debug.")
+        #endif
     }
 
     /// Clear Coverage stops a load in progress: what it reads afterwards, or

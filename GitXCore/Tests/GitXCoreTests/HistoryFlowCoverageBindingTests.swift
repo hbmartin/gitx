@@ -8,6 +8,7 @@ final class HistoryFlowCoverageBindingTests: XCTestCase {
             "Sources/Cart.swift": .loaded(fingerprint: "cart-b"),
             "Sources/Edited.swift": .modifiedAfterCoverage,
             "Sources/Huge.swift": .unreadable("It is larger than 2 MB."),
+            "Sources/Link.swift": .unverifiable,
         ],
         unmatchedCoveragePathCount: 2
     )
@@ -24,6 +25,11 @@ final class HistoryFlowCoverageBindingTests: XCTestCase {
         XCTAssertEqual(
             binding.unknownReason(forPath: "Sources/Huge.swift", fingerprint: "huge"),
             .unreadable("It is larger than 2 MB.")
+        )
+        XCTAssertEqual(binding.unknownReason(forPath: "Sources/Link.swift", fingerprint: "link"), .unverifiable)
+        XCTAssertEqual(
+            HistoryFlowCoverageBinding.UnknownReason.unverifiable.explanation,
+            "GitX could not tell whether it changed after the coverage was written"
         )
         XCTAssertEqual(binding.unknownReason(forPath: "Sources/New.swift", fingerprint: "new"), .notInCoverage)
         XCTAssertEqual(binding.unknownReason(forPath: "sources/cart.swift", fingerprint: "cart-b"), .notInCoverage,
