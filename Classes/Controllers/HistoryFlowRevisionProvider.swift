@@ -187,8 +187,11 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
                         in: repositoryURL, limits: limits
                     )
                 }
-                if let old, let new, untracked.contains(old.path), old.path == new.path, old.text == new.text {
-                    // An untracked file back on disk unchanged, as a restored rename source, changes nothing.
+                if let old, let new, untracked.contains(old.path), old.path == new.path,
+                   old.text.utf8.elementsEqual(new.text.utf8)
+                {
+                    // An untracked file back on disk unchanged, as a restored rename source, changes nothing. Bytes
+                    // are compared: String equality would also equate a change of Unicode normalization.
                     Self.logger.debug("Skipping \(old.path, privacy: .private): both sides are identical")
                     continue
                 }
@@ -451,13 +454,19 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         var matchedCoveragePaths = Set<String>()
         if isGoProfile {
             let importPaths = try await goImportPaths(for: candidates, side: .workingTree, in: top, limits: limits)
-            var pathByCoveragePath: [String: String] = [:]
+            // Two modules can declare one path, so a coverage path can name several files; it then matches none.
+            var pathsByCoveragePath: [String: [String]] = [:]
             for (path, importPath) in importPaths {
-                pathByCoveragePath[HistoryFlowCoverageBinding.goCoveragePath(forRepositoryPath: path, packageImportPath: importPath)] = path
+                let coveragePath = HistoryFlowCoverageBinding.goCoveragePath(forRepositoryPath: path, packageImportPath: importPath)
+                pathsByCoveragePath[coveragePath, default: []].append(path)
             }
             var records: [String: [FileCoverage]] = [:]
             for record in coverage.files {
-                guard let path = pathByCoveragePath[record.path] else { continue }
+                guard let paths = pathsByCoveragePath[record.path] else { continue }
+                guard paths.count == 1, let path = paths.first else {
+                    Self.logger.notice("Leaving a Go coverage path unmatched: \(paths.count) working tree files share it")
+                    continue
+                }
                 records[path, default: []].append(record)
                 matchedCoveragePaths.insert(record.path)
             }
@@ -494,15 +503,16 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         limits: AnalysisLimits
     ) async throws -> HistoryFlowCoverageBinding.FileState {
         let url = top.appendingPathComponent(path, isDirectory: false)
-        if let writtenAt,
-           let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
-           modified > writtenAt
-        {
-            Self.logger.info("\(path, privacy: .private) changed after its coverage was written")
-            return .modifiedAfterCoverage
-        }
         do {
             let snapshot = try await snapshot(path: path, side: .workingTree, goPackageImportPath: nil, in: top, limits: limits)
+            // Checked after the read, so an edit that lands while the file is read is not fingerprinted as covered.
+            if let writtenAt,
+               let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+               modified > writtenAt
+            {
+                Self.logger.info("\(path, privacy: .private) changed after its coverage was written")
+                return .modifiedAfterCoverage
+            }
             return .loaded(fingerprint: Self.fingerprint(of: snapshot.text))
         } catch let error where !(error is CancellationError) {
             Self.logger.notice("Could not read \(path, privacy: .private) for coverage: \(String(describing: error), privacy: .private)")

@@ -1118,7 +1118,9 @@ final class GitXSwiftFeatureTests: XCTestCase {
 
     /// `gitx --clone` dispatches before looking for a repository to open, so a
     /// shell without PWD still clones: to its destination, or by default the
-    /// folder the tool runs in. A folder that cannot be found fails with status 1.
+    /// shell's own folder, even inside a repository. A repository selector
+    /// before `--clone` still names the destination. A folder that cannot be
+    /// found fails with status 1.
     func testCommandLineCloneDispatchesWithoutPWD() throws {
         #if DEBUG
             try withTemporaryDirectory { folder in
@@ -1131,10 +1133,10 @@ final class GitXSwiftFeatureTests: XCTestCase {
                     let path = output.dropFirst("clone \(source) -> ".count).dropLast()
                     return URL(fileURLWithPath: String(path)).resolvingSymlinksInPath().path
                 }
-                func run(_ arguments: [String], pwd: String?) throws -> (status: Int32, output: String) {
+                func run(_ arguments: [String], pwd: String?, in directory: URL? = nil) throws -> (status: Int32, output: String) {
                     let process = Process()
                     process.executableURL = try XCTUnwrap(Bundle.main.url(forResource: "gitx", withExtension: nil))
-                    process.currentDirectoryURL = folder
+                    process.currentDirectoryURL = directory ?? folder
                     process.arguments = arguments
                     var environment = ProcessInfo.processInfo.environment
                     environment["PWD"] = pwd
@@ -1163,6 +1165,24 @@ final class GitXSwiftFeatureTests: XCTestCase {
                 let withPWD = try run(["--clone", source], pwd: here)
                 XCTAssertEqual(withPWD.status, 0)
                 XCTAssertEqual(clonedInto(withPWD.output), here, withPWD.output)
+
+                let nested = folder.appendingPathComponent("nested", isDirectory: true)
+                try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+                let nestedPath = nested.resolvingSymlinksInPath().path
+                for pwd in [nil, nestedPath] {
+                    let inside = try run(["--clone", source], pwd: pwd, in: nested)
+                    XCTAssertEqual(inside.status, 0)
+                    XCTAssertEqual(
+                        clonedInto(inside.output), nestedPath,
+                        "The shell's own folder, not the repository it is in (PWD \(pwd ?? "unset")): \(inside.output)"
+                    )
+                }
+
+                for selector in [[here], ["--git-dir=\(here)"], ["--git-dir", here]] {
+                    let selected = try run(selector + ["--clone", source], pwd: nil, in: nested)
+                    XCTAssertEqual(selected.status, 0)
+                    XCTAssertEqual(clonedInto(selected.output), here, "\(selector) names the destination: \(selected.output)")
+                }
 
                 let missing = try run([], pwd: folder.appendingPathComponent("missing").path)
                 XCTAssertEqual(missing.status, 1, "No working folder is an error")

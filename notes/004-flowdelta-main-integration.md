@@ -74,7 +74,7 @@ A review of #200 found gaps in the source gutter, the uncommitted scopes, covera
 - **Changed files.**
   - Type changes, such as a file that became a symbolic link, are compared in every scope and between commits.
   - In All Changes, an untracked file that is a staged rename's source splits the rename: the new path is an addition, and the source is compared with its file on disk.
-  - An unchanged restored source is left out.
+  - A restored source whose bytes are unchanged is left out. A change of Unicode normalization alone still counts.
   - The rule is `HistoryFlowChangeSet.reconciling(untracked:with:isAnalyzable:)`.
 - **Source gutter.** Each file's patch is made from the two texts handed to FlowDelta, as FlowDelta's own `diffAgainstDisk` does.
   - The texts are written to a private folder and compared with `git diff --no-index`, with no filters, conversions or attributes.
@@ -84,7 +84,7 @@ A review of #200 found gaps in the source gutter, the uncommitted scopes, covera
 - **Coverage.** Load Coverage… binds the coverage to the working tree as it is at that moment.
   - Each file it describes gets a SHA-256 of its text, or is marked as modified after the coverage file was written.
   - A review applies the coverage only to a changed file whose text matches. Other files read as unknown, and the diagnostics banner says why.
-  - A Go profile maps through each file's own import path, so nested modules match. Coverage paths that match no file are counted.
+  - A Go profile maps through each file's own import path, so nested modules match. A coverage path that two files share, because two modules declare one path, matches neither. Coverage paths that match no file are counted.
   - `HistoryFlowCoverageBinding` holds the rules. It replaces the rule that coverage applies to the working tree, the index and HEAD.
   - Clear Coverage stops a load in progress.
 - **Reviews.**
@@ -97,9 +97,10 @@ A review of #200 found gaps in the source gutter, the uncommitted scopes, covera
   - Working tree files are read up to the limit plus one byte.
   - A git killed by a signal fails, even when the signal's number is a status the command accepts.
   - `moduleName` returns only module paths the go command accepts, and decodes escapes in one pass.
-- **`gitx --clone`.** It runs before the tool looks for a repository, so it works without `PWD`. Without `PWD`, the tool uses the folder it runs in. "Could not find a git working directory." now exits with status 1.
+- **`gitx --clone`.** It runs before the tool looks for a repository, so it works without `PWD`. By default it clones into the shell's own folder (`PWD`, or the folder the tool runs in), not a repository that folder is in. A repository selector before it, as in `gitx --git-dir=<path> --clone <source>`, still names the destination. "Could not find a git working directory." now exits with status 1.
 - **Switching Git.**
   - A stat of a git directory is waited for only within the probe's budget. While one is still blocked, another check of that directory does not start a new stat.
+  - A directory whose stat has not answered is not probed, since launching Git there would block too. The probe times out instead, and a timed-out probe refuses the switch.
   - A validation superseded before it gets a thread ends without checking. Validations are not capped at a number of threads, since a stuck check must not delay the newest choice. Each superseded check ends within one probe's budget.
 
 ## Validation
