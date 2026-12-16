@@ -102,4 +102,48 @@ final class HistoryFlowSelectionPolicyTests: XCTestCase {
             .message("The repository working directory is unavailable.")
         )
     }
+
+    /// A window's Uncommitted Changes checkmark follows the comparison it
+    /// shows, which another window's choice may not have reloaded yet.
+    func testARequestNamesTheScopeItCompares() {
+        let url = URL(fileURLWithPath: "/repo")
+        for scope in HistoryFlowUncommittedScope.allCases {
+            let request = HistoryFlowRevisionRequest(repositoryURL: url, base: scope.base, target: scope.target)
+            XCTAssertEqual(HistoryFlowUncommittedScope(request: request), scope)
+        }
+        XCTAssertEqual(
+            HistoryFlowUncommittedScope(request: .init(repositoryURL: url, base: .commit("abc"), target: .workingTree)),
+            .all
+        )
+        XCTAssertNil(HistoryFlowUncommittedScope(request: .init(repositoryURL: url, base: "abc", target: "def")))
+    }
+
+    /// A failed load stays represented, so selecting it again or an index
+    /// refresh retries it; a loaded one is not loaded twice.
+    func testTheRepresentedRequestRetriesAfterAFailure() {
+        let url = URL(fileURLWithPath: "/repo")
+        let commits = HistoryFlowRevisionRequest(repositoryURL: url, base: "abc", target: "def")
+        let uncommitted = HistoryFlowRevisionRequest(repositoryURL: url, base: .head, target: .workingTree)
+        var state = HistoryFlowRequestState()
+        XCTAssertNil(state.requestReloadedByIndexRefresh)
+
+        XCTAssertTrue(state.admit(commits))
+        XCTAssertFalse(state.admit(commits), "The same comparison is not loaded twice")
+        XCTAssertNil(state.requestReloadedByIndexRefresh, "Commits do not change when the index does")
+        state.noteFailure()
+        XCTAssertTrue(state.hasFailed)
+        XCTAssertTrue(state.admit(commits), "Selecting a failed comparison again retries it")
+        XCTAssertFalse(state.hasFailed)
+
+        XCTAssertTrue(state.admit(uncommitted))
+        XCTAssertEqual(state.requestReloadedByIndexRefresh, uncommitted)
+        state.noteFailure()
+        XCTAssertEqual(state.request, uncommitted, "A failure keeps the request")
+        XCTAssertEqual(state.requestReloadedByIndexRefresh, uncommitted, "An index refresh retries it")
+
+        state.clear()
+        XCTAssertEqual(state, HistoryFlowRequestState())
+        state.noteFailure()
+        XCTAssertFalse(state.hasFailed, "Nothing represented cannot fail")
+    }
 }

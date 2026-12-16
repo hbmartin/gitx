@@ -28,7 +28,9 @@ extension FlowDeltaAdapterView: NSMenuItemValidation {
         guard window != nil, !isHiddenOrHasHiddenAncestor else { return .unavailable }
         var context = HistoryFlowCommandContext.unavailable
         if reviewsUncommittedChanges {
-            context.uncommittedScope = ApplicationSettings.historyFlowReviewPreferences.uncommittedScope
+            // The scope on screen, which another window's menu may have changed since; the saved one while loading.
+            context.uncommittedScope = displayedUncommittedScope
+                ?? ApplicationSettings.historyFlowReviewPreferences.uncommittedScope
         }
         guard let report = displayedReport else { return context }
         let state = reviewView.state
@@ -44,7 +46,7 @@ extension FlowDeltaAdapterView: NSMenuItemValidation {
         context.walkthroughStepCount = reviewView.activeWalkthroughSteps.count
         context.collapsesUnchanged = state.collapsesUnchanged ?? false
         context.showsCoverage = state.showsCoverage ?? false
-        context.hasCoverage = coverageApplies && loadedCoverage != nil
+        context.hasCoverage = suppliesCoverage
         context.hasLoadedCoverage = loadedCoverage != nil
         return context
     }
@@ -85,8 +87,9 @@ extension FlowDeltaAdapterView: NSMenuItemValidation {
             rememberPreference(.slice(next))
             reviewView.setSlice(next.map(Self.flowSlice))
         case let .noise(level):
+            // A host change: FlowDelta does not report it back, so the overlays are refreshed here.
             reviewView.setNoise(FlowNoisePolicy(rawValue: level.rawValue) ?? .showAll)
-            rememberPreference(.noise(level))
+            noiseDidChange(to: level)
         case .toggleGroupByConcern:
             reviewView.setGroupsByConcern(!context.groupsByConcern)
             rememberPreference(.groupByConcern(!context.groupsByConcern))
@@ -119,18 +122,18 @@ extension FlowDeltaAdapterView: NSMenuItemValidation {
         case .loadCoverage:
             loadCoverage()
         case .clearCoverage:
-            loadedCoverage = nil
-            announce("Cleared the coverage.")
+            clearCoverage()
         case let .uncommittedScope(scope):
             rememberPreference(.uncommittedScope(scope))
             reload()
+            NotificationCenter.default.post(name: Self.uncommittedScopeDidChange, object: self)
         }
     }
 
     // MARK: Coverage
 
-    /// Asks for an LCOV tracefile or a Go cover profile and keeps it for this window's reviews of the working tree,
-    /// the index and HEAD.
+    /// Asks for an LCOV tracefile or a Go cover profile and keeps it for this window's reviews, bound to the working
+    /// tree as it is now: it applies to each changed file whose text is the one it was loaded for.
     private func loadCoverage() {
         guard let window else { return }
         let panel = NSOpenPanel()
@@ -150,21 +153,43 @@ extension FlowDeltaAdapterView: NSMenuItemValidation {
         }
     }
 
-    /// Reads the coverage file at `url` off the main actor and keeps it for this window.
+    /// Reads the coverage file at `url` off the main actor and keeps it for this window. A later load or Clear
+    /// Coverage cancels it, and its result, even one that ignores the cancellation, is then dropped.
     private func loadCoverage(from url: URL) {
         let workingDirectory = repositoryWorkingDirectory
+        let gitExecutableURL = URL(fileURLWithPath: PBGitBinary.path() ?? "/usr/bin/git")
+        let read = Self.readCoverageFile
         coverageTask?.cancel()
+        coverageGeneration += 1
+        let generation = coverageGeneration
         coverageTask = Task { [weak self] in
             do {
-                let coverage = try await Self.readCoverage(at: url, workingDirectory: workingDirectory)
+                let coverage = try await read(url, workingDirectory, gitExecutableURL)
                 try Task.checkCancellation()
-                self?.useCoverage(coverage)
-            } catch is CancellationError {
-                Self.commandLogger.debug("Cancelled a superseded coverage load")
+                guard let self, coverageGeneration == generation else { return }
+                useCoverage(coverage)
             } catch {
-                self?.reportCoverageFailure(error)
+                guard let self, !Task.isCancelled, !(error is CancellationError), coverageGeneration == generation else {
+                    Self.commandLogger.debug("Dropped a superseded or cleared coverage load")
+                    return
+                }
+                reportCoverageFailure(error)
             }
         }
+    }
+
+    /// Forgets the loaded coverage and stops a load in progress.
+    private func clearCoverage() {
+        coverageTask?.cancel()
+        coverageTask = nil
+        coverageGeneration += 1
+        loadedCoverage = nil
+        announce("Cleared the coverage.")
+    }
+
+    /// Reads and binds a coverage file. Tests replace it to decide when a load finishes.
+    static var readCoverageFile: @Sendable (URL, URL?, URL) async throws -> HistoryFlowLoadedCoverage = { url, workingDirectory, git in
+        try await FlowDeltaAdapterView.readCoverage(at: url, workingDirectory: workingDirectory, gitExecutableURL: git)
     }
 
     #if DEBUG
@@ -175,16 +200,17 @@ extension FlowDeltaAdapterView: NSMenuItemValidation {
         }
     #endif
 
-    /// Keeps `coverage` for this window. A commit under review may be HEAD, which only a reload can tell.
+    /// Keeps `coverage` for this window. The review on screen takes it as soon as its overlays are supplied again.
     func useCoverage(_ coverage: HistoryFlowLoadedCoverage) {
         loadedCoverage = coverage
+        let described = coverage.bound.binding.states.count
+        let unmatched = coverage.bound.binding.unmatchedCoveragePathCount
         Self.commandLogger.notice(
-            "Loaded coverage of \(coverage.data.files.count) files from \(coverage.fileName, privacy: .private)"
+            "Loaded coverage of \(described) working tree files from \(coverage.fileName, privacy: .private); \(unmatched) of its files match none"
         )
-        announce("Loaded coverage from \(coverage.fileName).")
-        if displayedReport != nil, !coverageApplies {
-            reload(keepingDisplayedReport: true)
-        }
+        let files = described == 1 ? "1 file" : "\(described) files"
+        let unmatchedNote = unmatched == 0 ? "" : " \(unmatched) of its files match no file in this working tree."
+        announce("Loaded coverage of \(files) from \(coverage.fileName).\(unmatchedNote)")
     }
 
     private func reportCoverageFailure(_ error: any Error) {
@@ -193,15 +219,22 @@ extension FlowDeltaAdapterView: NSMenuItemValidation {
         presentError(error, modalFor: window, delegate: nil, didPresent: nil, contextInfo: nil)
     }
 
-    /// Reads and parses a coverage file of at most `HistoryFlowCoveragePolicy.maximumBytes`, and finds what its
-    /// paths start with in `workingDirectory`.
+    /// Reads a coverage file of at most `HistoryFlowCoveragePolicy.maximumBytes`, parses it within `limits` and
+    /// binds it to the files of `workingDirectory` as they are now.
     @concurrent
-    nonisolated static func readCoverage(at url: URL, workingDirectory: URL?) async throws -> HistoryFlowLoadedCoverage {
+    nonisolated static func readCoverage(
+        at url: URL,
+        workingDirectory: URL?,
+        gitExecutableURL: URL,
+        limits: CoverageParseLimits = CoverageParseLimits(maximumEntries: HistoryFlowCoveragePolicy.maximumEntries)
+    ) async throws -> HistoryFlowLoadedCoverage {
         let name = url.lastPathComponent
         let data: Data
+        let writtenAt: Date?
         do {
             let handle = try FileHandle(forReadingFrom: url)
             defer { try? handle.close() }
+            writtenAt = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
             data = try handle.read(upToCount: HistoryFlowCoveragePolicy.maximumBytes + 1) ?? Data()
         } catch {
             throw HistoryFlowCoverageLoadError(fileName: name, reason: error.localizedDescription)
@@ -217,24 +250,26 @@ extension FlowDeltaAdapterView: NSMenuItemValidation {
         }
         let coverage: CoverageData
         do {
-            coverage = try CoverageFormat.parse(detecting: text)
+            coverage = try CoverageFormat.parse(detecting: text, limits: limits)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             throw HistoryFlowCoverageLoadError(fileName: name, reason: String(describing: error))
         }
-        let format: HistoryFlowCoverageFormat = CoverageFormat.detect(text) == .goCoverProfile ? .goProfile : .lcov
-        var rootModule: String?
-        if format == .goProfile, let workingDirectory {
-            // A Go profile names files by import path, under the module the root go.mod declares.
-            let manifest = workingDirectory.appendingPathComponent("go.mod", isDirectory: false)
-            rootModule = (try? FileHandle(forReadingFrom: manifest)).flatMap { handle in
-                defer { try? handle.close() }
-                return try? handle.read(upToCount: 1024 * 1024)
-            }.flatMap { String(data: $0, encoding: .utf8) }.flatMap(HistoryFlowGoModules.moduleName(in:))
+        guard let workingDirectory else {
+            throw HistoryFlowCoverageLoadError(fileName: name, reason: "This window has no working tree to match it with.")
         }
-        let root = workingDirectory.flatMap {
-            HistoryFlowCoveragePolicy.root(for: format, workingDirectory: $0, rootGoModule: rootModule)
+        let isGoProfile = CoverageFormat.detect(text) == .goCoverProfile
+        do {
+            let bound = try await HistoryFlowRevisionProvider(gitExecutableURL: gitExecutableURL).bindCoverage(
+                coverage, isGoProfile: isGoProfile, writtenAt: writtenAt, in: workingDirectory
+            )
+            return HistoryFlowLoadedCoverage(bound: bound, fileName: name)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw HistoryFlowCoverageLoadError(fileName: name, reason: String(describing: error))
         }
-        return HistoryFlowLoadedCoverage(data: coverage, root: root, fileName: name)
     }
 
     // MARK: Copy and export
@@ -401,8 +436,7 @@ extension FlowDeltaAdapterView: NSMenuItemValidation {
 
 /// Coverage loaded from a file, with what its paths start with before the repository-relative path.
 struct HistoryFlowLoadedCoverage: Sendable {
-    let data: CoverageData
-    let root: String?
+    let bound: HistoryFlowBoundCoverage
     let fileName: String
 }
 

@@ -66,6 +66,18 @@ public enum HistoryFlowUncommittedScope: String, CaseIterable, Sendable {
     }
 }
 
+public extension HistoryFlowUncommittedScope {
+    /// The scope whose comparison `request` makes, or nil when it compares commits.
+    init?(request: HistoryFlowRevisionRequest) {
+        switch (request.base, request.target) {
+        case (.index, .workingTree): self = .unstaged
+        case (_, .index): self = .staged
+        case (_, .workingTree): self = .all
+        default: return nil
+        }
+    }
+}
+
 public struct HistoryFlowRevisionRequest: Equatable, Sendable {
     public let repositoryURL: URL
     public let base: HistoryFlowEndpoint

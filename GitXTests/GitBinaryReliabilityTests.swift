@@ -1236,6 +1236,54 @@ final class GitBinaryReliabilityTests: XCTestCase {
 
     /// A switch whose validation a newer one replaced while the open
     /// repositories were checked stops there, leaving the newer one to decide.
+    /// A stat of a git directory that blocks, as on an unavailable filesystem,
+    /// is waited for only within the probe's budget, and while it stays
+    /// blocked another check of that directory does not start one.
+    func testABlockedStatIsWaitedForOnlyWithinTheBudgetAndNotStartedAgain() throws {
+        #if DEBUG
+            let gitDirectory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: gitDirectory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: gitDirectory) }
+            let release = DispatchSemaphore(value: 0)
+            let stats = Mutex(0)
+            let blocks = Mutex(true)
+            RepositoryGitCompatibility.statForTesting.withLock {
+                $0 = { _ in
+                    stats.withLock { $0 += 1 }
+                    if blocks.withLock({ $0 }) {
+                        _ = release.wait(timeout: .now() + 5)
+                    }
+                    return ENOENT
+                }
+            }
+            defer {
+                RepositoryGitCompatibility.statForTesting.withLock { $0 = nil }
+                release.signal()
+            }
+            let started = ContinuousClock.now
+
+            let first = RepositoryGitCompatibility.switchProbe(gitPath: "/usr/bin/false", gitDirectory: gitDirectory, timeout: 0.3)
+            let second = RepositoryGitCompatibility.switchProbe(gitPath: "/usr/bin/false", gitDirectory: gitDirectory, timeout: 0.3)
+            let third = RepositoryGitCompatibility.switchProbe(gitPath: "/usr/bin/false", gitDirectory: gitDirectory, timeout: 0.3)
+
+            XCTAssertEqual(first, .timedOut, "The stat took the whole budget")
+            XCTAssertNotEqual(second, .compatible, "An unexaminable directory is probed, and false refuses")
+            XCTAssertNotEqual(third, .compatible)
+            XCTAssertLessThan(started.duration(to: .now), .seconds(3))
+            XCTAssertEqual(stats.withLock { $0 }, 1, "The blocked stat is not started again")
+
+            blocks.withLock { $0 = false }
+            release.signal()
+            let returned = expectation(for: NSPredicate { _, _ in
+                RepositoryGitCompatibility.switchProbe(gitPath: "/usr/bin/false", gitDirectory: gitDirectory, timeout: 0.3) == .compatible
+            }, evaluatedWith: nil)
+            wait(for: [returned], timeout: 5)
+            XCTAssertGreaterThanOrEqual(stats.withLock { $0 }, 2, "Once it returns, a check stats again, and ENOENT means no repository")
+        #else
+            throw XCTSkip("The stat seam exists only in Debug.")
+        #endif
+    }
+
     func testASupersededSwitchCheckIsNotRepeated() {
         let checked = Mutex<[String]>([])
         let messages = Mutex<[String]>([])

@@ -199,6 +199,13 @@ void handleClone(NSURL *repositoryURL, NSMutableArray *arguments)
 				repositoryURL = url;
 		}
 
+#if DEBUG
+		// Tests run the tool without GitX answering Apple events.
+		if ([NSProcessInfo.processInfo.environment[@"GITX_COMMAND_LINE_DRY_RUN"] isEqualToString:@"1"]) {
+			printf("clone %s -> %s\n", repository.UTF8String, repositoryURL.path.fileSystemRepresentation);
+			exit(0);
+		}
+#endif
 		GitXApplication *gitXApp = gitXApplication();
 		[gitXApp cloneRepository:repository to:repositoryURL isBare:NO];
 	} else {
@@ -279,9 +286,23 @@ void handleGitXSavedSearch(NSURL *repositoryURL, NSString *name)
 
 #define kGitDirPrefix @"--git-dir"
 
-NSURL *checkWorkingDirectoryPath(NSString *path)
+/// The folder gitx runs in: the shell's PWD, or the process's own when the environment has no PWD.
+static NSString *GitXCommandLineWorkingDirectoryPath(void)
 {
 	NSString *workingDirectory = [[[NSProcessInfo processInfo] environment] objectForKey:@"PWD"];
+	if (workingDirectory.length > 0)
+		return workingDirectory;
+	char path[MAXPATHLEN];
+	if (!getcwd(path, sizeof(path)))
+		return nil;
+	return [[NSFileManager defaultManager] stringWithFileSystemRepresentation:path length:strlen(path)];
+}
+
+NSURL *checkWorkingDirectoryPath(NSString *path)
+{
+	if (!path)
+		return nil;
+	NSString *workingDirectory = GitXCommandLineWorkingDirectoryPath();
 
 	// We might be looking at a filesystem path, try to standardize it
 	if (!([path hasPrefix:@"/"] || [path hasPrefix:@"~"])) {
@@ -301,7 +322,7 @@ NSURL *checkWorkingDirectoryPath(NSString *path)
 
 NSURL *workingDirectoryURL(NSMutableArray *arguments)
 {
-	NSString *workingDirectory = [[[NSProcessInfo processInfo] environment] objectForKey:@"PWD"];
+	NSString *workingDirectory = GitXCommandLineWorkingDirectoryPath();
 	NSUInteger repositoryScanLimit = GitXCommandLineRepositoryScanLimit(arguments);
 
 	// First check our arguments for a --git-dir option
@@ -389,11 +410,22 @@ int main(int argc, const char **argv)
 		NSMutableArray *arguments = [[[NSProcessInfo processInfo] arguments] mutableCopy];
 		[arguments removeObjectAtIndex:0]; // url to executable path is not needed
 
+		// A clone needs a working folder only as its default destination.
+		if ([arguments.firstObject isEqualToString:@"--clone"]) {
+			NSURL *defaultDestination = arguments.count > 2 ? nil : workingDirectoryURL(arguments);
+			if (arguments.count == 2 && !defaultDestination) {
+				printf("Could not find a git working directory.\n");
+				exit(1);
+			}
+			[arguments removeObjectAtIndex:0];
+			handleClone(defaultDestination, arguments);
+		}
+
 		// From this point, we require a working directory and the arguments
 		NSURL *wdURL = workingDirectoryURL(arguments);
 		if (!wdURL) {
 			printf("Could not find a git working directory.\n");
-			exit(0);
+			exit(1);
 		}
 
 		if ([arguments count]) {
@@ -407,11 +439,6 @@ int main(int argc, const char **argv)
 			if ([firstArgument isEqualToString:@"--init"]) {
 				[arguments removeObjectAtIndex:0];
 				handleInit(wdURL);
-			}
-
-			if ([firstArgument isEqualToString:@"--clone"]) {
-				[arguments removeObjectAtIndex:0];
-				handleClone(wdURL, arguments);
 			}
 
 			NSString *savedSearchName = GitXCommandLineSavedSearchName(arguments);

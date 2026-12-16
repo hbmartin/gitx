@@ -48,8 +48,8 @@ public enum HistoryFlowGoModules {
     /// `module ( … )` block holds the directive; a double-quoted path is
     /// unquoted with Go's escapes. Nil when the file declares no module, or
     /// declares one in a way the Go command refuses: without a path, more
-    /// than once, with backquotes or a quote outside double quotes, or with
-    /// a `/*` comment.
+    /// than once, with backquotes or a quote outside double quotes, with a
+    /// `/*` comment, or with a path that is not a valid import path.
     public static func moduleName(in manifest: String) -> String? {
         guard let lines = GoModLexer.lines(of: manifest) else { return nil }
         // Each module directive's arguments.
@@ -74,8 +74,39 @@ public enum HistoryFlowGoModules {
             guard index < lines.endIndex else { return nil }
             index += 1
         }
-        guard directives.count == 1, directives[0].count == 1, let path = directives[0][0].modulePath, !path.isEmpty else { return nil }
+        guard directives.count == 1, directives[0].count == 1, let path = directives[0][0].modulePath,
+              isValidImportPath(path)
+        else { return nil }
         return path
+    }
+
+    /// Whether the go command accepts `path` as an import path, as it checks
+    /// a main module's path before loading it (`module.CheckImportPath`):
+    /// non-empty elements of ASCII letters, digits and `-._~+`, no leading
+    /// dash, no element of only dots or ending in one, no Windows device
+    /// name before an element's first dot, and no `~` followed only by digits.
+    static func isValidImportPath(_ path: String) -> Bool {
+        guard !path.isEmpty, !path.hasPrefix("-") else { return false }
+        return path.split(separator: "/", omittingEmptySubsequences: false).allSatisfy(isValidImportPathElement)
+    }
+
+    private static let windowsDeviceNames: Set<String> = Set(
+        ["CON", "PRN", "AUX", "NUL"] + (1 ... 9).flatMap { ["COM\($0)", "LPT\($0)"] }
+    )
+
+    private static func isValidImportPathElement(_ element: Substring) -> Bool {
+        guard !element.isEmpty, !element.allSatisfy({ $0 == "." }), !element.hasSuffix(".") else { return false }
+        let allowed = element.unicodeScalars.allSatisfy { scalar in
+            scalar.isASCII && (scalar.properties.isAlphabetic || ("0" ... "9").contains(scalar) || "-._~+".unicodeScalars.contains(scalar))
+        }
+        guard allowed else { return false }
+        let short = element.prefix { $0 != "." }
+        guard !windowsDeviceNames.contains(short.uppercased()) else { return false }
+        // Windows short names, such as PROGRA~1.
+        if let tilde = short.lastIndex(of: "~"), short.index(after: tilde) < short.endIndex {
+            return !short[short.index(after: tilde)...].allSatisfy { ("0" ... "9").contains($0) }
+        }
+        return true
     }
 
     /// The import path of the package holding `path`, a file below the
@@ -230,9 +261,10 @@ private enum GoModLexer {
             default: (0, 0, 0)
             }
             scalars.removeFirst(skip)
-            guard count > 0, scalars.count >= count,
-                  let value = UInt32(String(String.UnicodeScalarView(scalars.prefix(count))), radix: radix)
-            else { return nil }
+            // Only this escape's digits are read: counting the rest of the
+            // token for each escape would make a long token quadratic.
+            let digits = scalars.prefix(count)
+            guard count > 0, let value = Self.value(of: digits, count: count, radix: UInt32(radix)) else { return nil }
             scalars.removeFirst(count)
             if count <= 3 {
                 guard value <= 0xFF else { return nil }
@@ -243,5 +275,24 @@ private enum GoModLexer {
             }
         }
         return String(bytes: bytes, encoding: .utf8)
+    }
+
+    /// The number `count` digits in `radix` spell, or nil when there are
+    /// fewer or one is not a digit; a sign is not a digit.
+    private static func value(of digits: Substring.UnicodeScalarView, count: Int, radix: UInt32) -> UInt32? {
+        var value: UInt32 = 0
+        var read = 0
+        for scalar in digits {
+            let digit: UInt32? = switch scalar {
+            case "0" ... "9": scalar.value - 48
+            case "a" ... "f": scalar.value - 87
+            case "A" ... "F": scalar.value - 55
+            default: nil
+            }
+            guard let digit, digit < radix else { return nil }
+            value = value &* radix &+ digit
+            read += 1
+        }
+        return read == count ? value : nil
     }
 }

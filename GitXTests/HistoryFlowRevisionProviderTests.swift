@@ -63,10 +63,12 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         let url: URL
         private let inheritedEnvironment: [String: String]
 
-        init(inheritedEnvironment: [String: String] = ProcessInfo.processInfo.environment) throws {
+        init(
+            name: String = "gitx-history-flow-provider-\(UUID().uuidString)",
+            inheritedEnvironment: [String: String] = ProcessInfo.processInfo.environment
+        ) throws {
             self.inheritedEnvironment = inheritedEnvironment
-            url = GitXTestGitEnvironment.temporaryDirectory
-                .appendingPathComponent("gitx-history-flow-provider-\(UUID().uuidString)", isDirectory: true)
+            url = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent(name, isDirectory: true)
             try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
             _ = try git(["init", "-q"])
             _ = try git(["config", "user.name", "GitX Tests"])
@@ -211,6 +213,81 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(baseMarks.filter { $0.kind == .removed }.map(\.line), [6, 7, 8], "The base side marks each deleted line")
     }
 
+    /// The gutter marks the working tree text Flow shows. Git diffs a working
+    /// tree file after its clean filter, which here drops a header line, so
+    /// Git's own diff would put the change a line too high.
+    func testTheGutterMarksTheTextShownWhenACleanFilterChangesIt() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.git(["config", "filter.strip.clean", "sed 1d"])
+        try fixture.git(["config", "filter.strip.smudge", "cat"])
+        try fixture.write("*.swift filter=strip\n", to: ".gitattributes")
+        let body = "import Foundation\nfunc total() -> Int {\n    return 1\n}\n"
+        try fixture.write("// generated\n" + body, to: "Total.swift")
+        try fixture.commit("base")
+        try fixture.write("// generated\n" + body.replacingOccurrences(of: "return 1", with: "return 2"), to: "Total.swift")
+
+        let loaded = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "WORKTREE")
+        let report = try FlowDeltaAnalyzer().analyze(loaded.comparison)
+        let file = try XCTUnwrap(report.files.first)
+        let marks = try XCTUnwrap(FlowSourceMarks(file: file, side: .target)).marks
+
+        XCTAssertEqual(file.comparison.old?.text, body, "Git stores the filtered text")
+        XCTAssertTrue(marks.contains(FlowSourceMark(kind: .added, line: 0)), "The header is new to the text shown: \(marks)")
+        XCTAssertTrue(marks.contains(FlowSourceMark(kind: .modified, line: 3)), "return 2 is on line 4 of the text shown: \(marks)")
+        XCTAssertFalse(marks.contains(FlowSourceMark(kind: .modified, line: 2)), "Git's filtered diff names line 3: \(marks)")
+    }
+
+    /// A CRLF file's patch keeps each hunk, so the gutter marks every change.
+    func testTheGutterMarksEveryHunkOfCRLFSource() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        let source = "func total() -> Int {\r\n    return 1\r\n}\r\n\r\nlet x = 1\r\nlet y = 2\r\n"
+        try fixture.write(source, to: "Total.swift")
+        let base = try fixture.commit("base")
+        let changed = source.replacingOccurrences(of: "return 1", with: "return 2").replacingOccurrences(of: "y = 2", with: "y = 3")
+        try fixture.write(changed, to: "Total.swift")
+        let target = try fixture.commit("target")
+
+        let comparison = try await successfulComparison(repositoryURL: fixture.url, base: base, target: target)
+        let report = try FlowDeltaAnalyzer().analyze(comparison)
+        let marks = try XCTUnwrap(FlowSourceMarks(file: XCTUnwrap(report.files.first), side: .target)).marks
+
+        XCTAssertTrue(marks.contains(FlowSourceMark(kind: .modified, line: 1)), "\(marks)")
+        XCTAssertTrue(marks.contains(FlowSourceMark(kind: .modified, line: 5)), "The second hunk is kept: \(marks)")
+    }
+
+    /// The gutter reads every line of a hunk as changed, so a file's patch has
+    /// no context lines whatever Git's settings: `diff.interHunkContext` would
+    /// join nearby hunks with the lines between them, and `GIT_DIFF_OPTS`
+    /// would override `-U0`.
+    func testTheGutterPatchHasNoContextWhateverGitsSettings() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("let a = 1\nlet b = 2\nlet c = 3\nlet d = 4\nlet e = 5\n", to: "Values.swift")
+        let base = try fixture.commit("base")
+        try fixture.write("let a = 10\nlet b = 2\nlet c = 30\nlet d = 4\nlet e = 5\n", to: "Values.swift")
+        let target = try fixture.commit("target")
+        let settings = [
+            ["GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "diff.interHunkContext", "GIT_CONFIG_VALUE_0": "10"],
+            ["GIT_DIFF_OPTS": "--unified=3"],
+        ]
+
+        for environment in settings {
+            let comparison = try await withEnvironment(environment) {
+                try await successfulComparison(repositoryURL: fixture.url, base: base, target: target)
+            }
+
+            let diff = try XCTUnwrap(comparison.files.first?.unifiedDiff, "\(environment)")
+            let lines = diff.split(separator: "\n")
+            let hunks = lines.filter { $0.hasPrefix("@@ ") }
+            XCTAssertEqual(hunks.count, 2, "\(environment): \(diff)")
+            XCTAssertTrue(hunks.first?.hasPrefix("@@ -1 +1 @@") == true, "\(environment): \(diff)")
+            XCTAssertTrue(hunks.last?.hasPrefix("@@ -3 +3 @@") == true, "\(environment): \(diff)")
+            XCTAssertFalse(lines.contains { $0.hasPrefix(" ") }, "\(environment): \(diff)")
+        }
+    }
+
     /// A file's diff only adds gutter marks: when Git cannot produce it, the
     /// file is still compared, and the gutter marks what the function deltas show.
     func testAFailedUnifiedDiffLeavesTheFileComparedWithoutOne() async throws {
@@ -333,6 +410,106 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         let loaded = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "WORKTREE")
 
         XCTAssertEqual(texts(loaded.comparison), ["Link.swift": ["Old.swift", "New.swift"]])
+    }
+
+    /// Git reports a file that became a symbolic link, or a link that became
+    /// a file, as a type change (T): one path, compared on both sides, in
+    /// every scope and between commits.
+    func testTypeChangesAreComparedInEveryScopeAndBetweenCommits() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("let config = 1\n", to: "Config.swift")
+        try fixture.write("let other = 1\n", to: "Other.swift")
+        let link = fixture.url.appendingPathComponent("Link.swift")
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "Config.swift")
+        let base = try fixture.commit("base")
+        // A file becomes a link, staged; a link becomes a file, not staged.
+        try FileManager.default.removeItem(at: fixture.url.appendingPathComponent("Config.swift"))
+        try FileManager.default.createSymbolicLink(
+            atPath: fixture.url.appendingPathComponent("Config.swift").path, withDestinationPath: "Other.swift"
+        )
+        try fixture.git(["add", "Config.swift"])
+        try FileManager.default.removeItem(at: link)
+        try fixture.write("let link = 1\n", to: "Link.swift")
+
+        let all = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "WORKTREE")
+        let staged = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "INDEX")
+        let unstaged = try await uncommittedComparison(repositoryURL: fixture.url, base: "INDEX", target: "WORKTREE")
+
+        let fileToLink = ["let config = 1\n", "Other.swift"]
+        let linkToFile = ["Config.swift", "let link = 1\n"]
+        XCTAssertEqual(texts(all.comparison), ["Config.swift": fileToLink, "Link.swift": linkToFile])
+        XCTAssertEqual(texts(staged.comparison), ["Config.swift": fileToLink])
+        XCTAssertEqual(texts(unstaged.comparison), ["Link.swift": linkToFile])
+
+        try fixture.git(["add", "Link.swift"])
+        let target = try fixture.commit("change types")
+        let commits = try await uncommittedComparison(repositoryURL: fixture.url, base: base, target: target)
+        XCTAssertEqual(texts(commits.comparison), ["Config.swift": fileToLink, "Link.swift": linkToFile])
+    }
+
+    /// A staged rename whose source is back on disk is, in the working tree,
+    /// a new file beside its unchanged or edited source: the source keeps its
+    /// committed text as the baseline.
+    func testARestoredRenameSourceIsComparedWithItsFileOnDisk() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("let order = 1\n", to: "Old.swift")
+        try fixture.commit("base")
+        try fixture.git(["mv", "Old.swift", "New.swift"])
+        try fixture.write("let order = 1\n", to: "Old.swift")
+
+        let unchanged = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "WORKTREE")
+        XCTAssertEqual(texts(unchanged.comparison), ["New.swift": [nil, "let order = 1\n"]])
+
+        try fixture.write("let order = 2\n", to: "Old.swift")
+        let edited = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "WORKTREE")
+        XCTAssertEqual(texts(edited.comparison), [
+            "New.swift": [nil, "let order = 1\n"],
+            "Old.swift": ["let order = 1\n", "let order = 2\n"],
+        ])
+
+        let staged = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "INDEX")
+        XCTAssertEqual(staged.comparison.files.map(\.old?.path), ["Old.swift"], "The index still holds the rename")
+        XCTAssertEqual(texts(staged.comparison), ["New.swift": ["let order = 1\n", "let order = 1\n"]])
+    }
+
+    /// Git ends --show-toplevel with one LF, and only that is removed: a
+    /// folder's own name may end in a newline.
+    func testATopLevelWhoseNameEndsInANewlineIsKept() async throws {
+        let fixture = try RepositoryFixture(name: "gitx-history-flow-provider-\(UUID().uuidString)\n")
+        defer { fixture.remove() }
+        try fixture.write("let a = 1\n", to: "A.swift")
+        try fixture.commit("base")
+        try fixture.write("let a = 2\n", to: "A.swift")
+
+        let loaded = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "WORKTREE")
+
+        XCTAssertEqual(texts(loaded.comparison), ["A.swift": ["let a = 1\n", "let a = 2\n"]])
+    }
+
+    /// A git killed by a signal fails, even when the signal's number is a
+    /// status the command accepts: SIGHUP is 1, which `--quiet` uses for an
+    /// unborn HEAD.
+    func testAGitTerminatedBySignalFailsRatherThanReadingAsAStatus() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("let a = 1\n", to: "A.swift")
+        try fixture.commit("base")
+        try fixture.write("let a = 2\n", to: "A.swift")
+        let shim = try makeExecutableScript(in: fixture, body: """
+        if [ "$3" = rev-parse ] && [ "$4" = --verify ]; then kill -HUP $$; fi
+        exec /usr/bin/git "$@"
+        """)
+        try fixture.write("git-shim\n", to: ".gitignore")
+
+        let (data, _, error) = await compareEndpoints(
+            repositoryURL: fixture.url, gitExecutableURL: shim, base: "HEAD", target: "WORKTREE",
+            maximumBlobBytes: 1024
+        )
+
+        XCTAssertNil(data, "HEAD is not unborn because git was killed while reading it")
+        XCTAssertTrue(error?.contains("terminated by signal 1") == true, error ?? "")
     }
 
     /// A working tree file over the blob limit fails the comparison as an
@@ -588,7 +765,10 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(comparison.files.map(\.path), ["Stored.swift"], "Generated.swift has no stored object, so Flow skips it")
         XCTAssertEqual(comparison.files.first?.old?.text, "func stored() -> Int { 1 }\n")
         XCTAssertEqual(comparison.files.first?.new?.text, "func stored() -> Int { 2 }\n")
-        XCTAssertNil(comparison.files.first?.unifiedDiff, "A diff of the pointers would mark the wrong lines of the source")
+        // The diff compares the stored sources shown, not the pointers Git holds.
+        let diff = comparison.files.first?.unifiedDiff ?? ""
+        XCTAssertTrue(diff.contains("+func stored() -> Int { 2 }"), diff)
+        XCTAssertFalse(diff.contains("oid sha256"), diff)
     }
 
     func testPointerTextGitLFSDoesNotTrackIsSourceAndAnOversizedObjectIsOmitted() async throws {
@@ -1103,6 +1283,25 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
             }
             try await Task.sleep(for: .milliseconds(10))
         }
+    }
+
+    /// Runs `body` with `environment` set in this process, which the
+    /// provider's git inherits, and restores each variable afterwards.
+    private func withEnvironment<T>(_ environment: [String: String], _ body: () async throws -> T) async rethrows -> T {
+        let previous = environment.keys.map { key in (key, getenv(key).map { String(cString: $0) }) }
+        for (key, value) in environment {
+            setenv(key, value, 1)
+        }
+        defer {
+            for (key, value) in previous {
+                if let value {
+                    setenv(key, value, 1)
+                } else {
+                    unsetenv(key)
+                }
+            }
+        }
+        return try await body()
     }
 
     private func successfulComparison(

@@ -1,0 +1,109 @@
+import Foundation
+
+/// The bounds on a coverage file GitX loads into a History window.
+public enum HistoryFlowCoveragePolicy {
+    /// The largest coverage file GitX reads.
+    public static let maximumBytes = 64 * 1024 * 1024
+    /// The most line and branch entries its parse may produce, which bounds the memory a small profile of wide Go
+    /// blocks could take.
+    public static let maximumEntries = 4_000_000
+}
+
+/// Which working tree files loaded coverage describes, and the text each had when it was loaded.
+///
+/// Coverage records hits by line, so it describes only the text its tests ran. A review applies it to a changed
+/// file only when the file's text there is the text the coverage was loaded for: the staged text of a file edited
+/// since, an older commit's text or a file edited after loading has unknown coverage instead of marks on the wrong
+/// lines. Fingerprints are opaque: the app hashes the texts.
+public struct HistoryFlowCoverageBinding: Equatable, Sendable {
+    /// What loading the coverage learned about one file it describes.
+    public enum FileState: Equatable, Sendable {
+        /// The file's text when the coverage was loaded.
+        case loaded(fingerprint: String)
+        /// The file changed after the coverage file was written, so its tests may have run another text.
+        case modifiedAfterCoverage
+        /// The file could not be read when the coverage was loaded, for the reason given.
+        case unreadable(String)
+    }
+
+    /// Why a changed file's coverage is unknown.
+    public enum UnknownReason: Equatable, Sendable {
+        case notInCoverage
+        case differsFromLoadedText
+        case modifiedAfterCoverage
+        case unreadable(String)
+
+        /// A clause completing "path: ".
+        public var explanation: String {
+            switch self {
+            case .notInCoverage:
+                "the coverage does not include it"
+            case .differsFromLoadedText:
+                "its text differs from the file the coverage was loaded for"
+            case .modifiedAfterCoverage:
+                "it was modified after the coverage was written"
+            case let .unreadable(reason):
+                "it could not be read when the coverage was loaded: \(reason)"
+            }
+        }
+    }
+
+    /// Each described file's state, by repository-relative path.
+    public let states: [String: FileState]
+    /// How many files the coverage names that match no file in the working tree.
+    public let unmatchedCoveragePathCount: Int
+
+    public init(states: [String: FileState], unmatchedCoveragePathCount: Int) {
+        self.states = states
+        self.unmatchedCoveragePathCount = unmatchedCoveragePathCount
+    }
+
+    /// Nil when the coverage describes `path` with the text whose fingerprint is `fingerprint`; otherwise why its
+    /// coverage is unknown.
+    public func unknownReason(forPath path: String, fingerprint: String) -> UnknownReason? {
+        switch states[path] {
+        case nil:
+            .notInCoverage
+        case let .loaded(loaded):
+            loaded == fingerprint ? nil : .differsFromLoadedText
+        case .modifiedAfterCoverage:
+            .modifiedAfterCoverage
+        case let .unreadable(reason):
+            .unreadable(reason)
+        }
+    }
+
+    /// The path a Go cover profile names a file by: the import path of its package, then its file name.
+    public static func goCoveragePath(forRepositoryPath path: String, packageImportPath: String) -> String {
+        let name = path.lastIndex(of: "/").map { String(path[path.index(after: $0)...]) } ?? path
+        return "\(packageImportPath)/\(name)"
+    }
+
+    /// Lines for the Flow diagnostics banner naming the changed files whose coverage is unknown, sorted by path,
+    /// at most `maximumDetails` of them, and how many coverage files matched nothing. None when every changed
+    /// file has known coverage.
+    public static func notes(
+        fileName: String,
+        unknown: [(path: String, reason: UnknownReason)],
+        unmatchedCoveragePathCount: Int,
+        maximumDetails: Int = 3
+    ) -> [String] {
+        guard !unknown.isEmpty else { return [] }
+        let sorted = unknown.sorted { $0.path < $1.path }
+        let files = sorted.count == 1 ? "1 changed file" : "\(sorted.count) changed files"
+        var lines = ["Coverage from “\(fileName)” is unknown for \(files):"]
+        lines += sorted.prefix(maximumDetails).map { file in
+            let line = "\(file.path): \(file.reason.explanation)"
+            return line.hasSuffix(".") ? line : line + "."
+        }
+        if sorted.count > maximumDetails {
+            lines.append("… and \(sorted.count - maximumDetails) more.")
+        }
+        if unmatchedCoveragePathCount > 0 {
+            let count = unmatchedCoveragePathCount == 1 ? "1 file" : "\(unmatchedCoveragePathCount) files"
+            let verb = unmatchedCoveragePathCount == 1 ? "matches" : "match"
+            lines.append("\(count) in the coverage \(verb) no file in this working tree.")
+        }
+        return lines
+    }
+}
