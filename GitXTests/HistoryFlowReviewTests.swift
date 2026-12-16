@@ -767,6 +767,37 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(hidden.coverageNotes, [])
     }
 
+    /// Coverage under a noise policy names it: a file whose formatting change the policy hides, and whose other
+    /// change it shows, gets its coverage in a report that says which policy left changes out.
+    func testCoverageUnderANoisePolicyNamesThatPolicy() async throws {
+        let path = "src/mixed.swift"
+        let old = "func total(_ a: Int) -> Int {\n    let b = a + 1\n    return b\n}\n"
+        let new = "func total(_ a: Int) -> Int {\n    let b = a /* one */ + 1\n    return b * 2\n}\n"
+        let report = try FlowDeltaAnalyzer().analyze(RevisionComparison(
+            base: Self.base,
+            target: Self.target,
+            files: [FileComparison(
+                old: SourceSnapshot(path: path, revision: Self.base, language: .swift, text: old),
+                new: SourceSnapshot(path: path, revision: Self.target, language: .swift, text: new)
+            )]
+        ))
+        let loaded = HistoryFlowLoadedCoverage(
+            bound: HistoryFlowBoundCoverage(
+                files: [path: FileCoverage(path: path, lines: (0 ..< 4).map { LineCoverage(line: $0, hits: 1) })],
+                binding: HistoryFlowCoverageBinding(
+                    states: [path: .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: new))],
+                    unmatchedCoveragePathCount: 0
+                )
+            ),
+            fileName: "coverage.info"
+        )
+
+        let overlays = await FlowDeltaAdapterView.overlays(for: report, noise: .hideFormatting, coverage: loaded)
+
+        XCTAssertEqual(overlays.coverage?.files.map(\.path), [path])
+        XCTAssertEqual(overlays.coverage?.noise, .hideFormatting)
+    }
+
     /// Coverage applies only where FlowDelta can give a change a status. A file that only adds an empty function,
     /// whose nodes are its entry and exit, gets none, so Coverage stays off and nothing is noted. A file whose
     /// coverage FlowDelta finds stale, here because it records a line past the file's end, has unknown coverage and
