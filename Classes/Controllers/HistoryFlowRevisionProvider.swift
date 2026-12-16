@@ -793,7 +793,15 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
                     maximumOutputBytes: limits.maximumBlobBytes
                 )
             } else {
-                text = try Self.workingTreeData(path: manifest, in: repositoryURL, limit: limits.maximumBlobBytes)
+                // The Go command follows a go.mod that is a symbolic link, as `presentManifests` does when it finds
+                // one, so its module is read from the file the link names. Git stores such a link as its text, so on
+                // the other sides its module stays unknown.
+                text = try Self.regularFileRead(
+                    at: repositoryURL.appendingPathComponent(manifest, isDirectory: false),
+                    path: manifest,
+                    limit: limits.maximumBlobBytes,
+                    followsLinks: true
+                ).data
             }
         } catch HistoryFlowRevisionProviderError.outputLimitExceeded, GitRevisionProviderError.blobLimitExceeded {
             Self.logger.notice("Skipped \(manifest, privacy: .private): larger than the Flow blob limit")
@@ -896,10 +904,6 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
     /// A working tree file as it is on disk, as FlowDelta's own reader reads it: no clean filter or end-of-line
     /// conversion, and a symbolic link as its target path, which is what Git stores for it. The file opened is
     /// checked to be a regular file within the limit, and at most one byte past the limit is read, in case it grew.
-    private static func workingTreeData(path: String, in repositoryURL: URL, limit: Int) throws -> Data {
-        try workingTreeRead(path: path, in: repositoryURL, limit: limit).data
-    }
-
     /// The bytes of the working tree file at `path`, with the modification times of a regular file as the
     /// descriptor that read it reported them. A symbolic link's text has none.
     private static func workingTreeRead(

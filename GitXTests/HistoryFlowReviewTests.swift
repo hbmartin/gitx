@@ -919,6 +919,45 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(bound.binding.unmatchedCoveragePathCount, 1)
     }
 
+    /// A working tree go.mod that is not a regular file: one that links to another go.mod declares that file's
+    /// module, as it does for the Go command; one that is a named pipe cannot be read without waiting for a writer,
+    /// so its folder's module is unknown and the go.mod above it does not name its files; and a folder named go.mod
+    /// is no go.mod, so a file under it alone falls back to GOPATH matching.
+    func testWorkingTreeGoModsThatAreNotRegularFiles() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        let app = "package app\n\nfunc App() int { return 1 }\n"
+        let checkout = try makeCheckout(in: directory, files: [
+            "shared/go.mod": "module example.com/shared\n",
+            "linked/a.go": app,
+            "pipe/go.mod": "module example.com/pipe\n",
+            "pipe/inner/a.go": app,
+            "folder/a.go": app,
+        ])
+        try FileManager.default.createSymbolicLink(
+            atPath: checkout.appendingPathComponent("linked/go.mod").path, withDestinationPath: "../shared/go.mod"
+        )
+        XCTAssertEqual(mkfifo(checkout.appendingPathComponent("pipe/inner/go.mod").path, 0o600), 0)
+        try FileManager.default.createDirectory(
+            at: checkout.appendingPathComponent("folder/go.mod", isDirectory: true), withIntermediateDirectories: false
+        )
+        let coverage = try CoverageFormat.parse(
+            detecting: """
+            mode: set
+            example.com/shared/a.go:3.18,3.30 1 1
+            example.com/pipe/inner/a.go:3.18,3.30 1 1
+            example.com/legacy/folder/a.go:3.18,3.30 1 1
+
+            """,
+            limits: CoverageParseLimits(maximumEntries: HistoryFlowCoveragePolicy.maximumEntries)
+        )
+
+        let bound = try await HistoryFlowRevisionProvider(gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git"))
+            .bindCoverage(coverage, isGoProfile: true, writtenAt: Date().addingTimeInterval(60), in: checkout)
+
+        XCTAssertEqual(bound.files.keys.sorted(), ["folder/a.go", "linked/a.go"], "pipe/inner/go.mod may own pipe/inner/a.go")
+        XCTAssertEqual(bound.binding.unmatchedCoveragePathCount, 1)
+    }
+
     /// Git lists a tracked file outside a sparse checkout though it is not on disk, and `ls-files --deleted` does
     /// not name it. It has no text for coverage to describe, so it does not make a coverage path that ends both its
     /// path and a present file's look ambiguous.
