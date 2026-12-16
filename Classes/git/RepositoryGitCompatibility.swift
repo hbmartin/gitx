@@ -46,9 +46,17 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
     }
 
     private static let registry = Mutex(Registry())
-    /// The git directories whose stat has not returned, such as one on an unavailable filesystem. Another check of
-    /// one of them does not start a stat of its own.
-    private static let outstandingStats = Mutex(Set<String>())
+    /// A stat of a git directory that has not returned, such as one on an unavailable filesystem. Every check of the
+    /// directory waits for its result, each within its own budget, instead of starting a stat of its own.
+    private final class PendingStat: Sendable {
+        /// Left once the stat returns, which wakes every waiting check.
+        let finished = DispatchGroup()
+        /// 0 when the stat succeeded, or else its errno; nil until it returns.
+        let code = Mutex<Int32?>(nil)
+    }
+
+    /// The stats in flight, by git directory.
+    private static let outstandingStats = Mutex([String: PendingStat]())
     private static let statQueue = DispatchQueue(label: "com.gitx.compatibility-stat", qos: .utility, attributes: .concurrent)
     #if DEBUG
         /// Stands in for stat in compatibility checks, returning 0 or an errno. Tests make it block as on an
@@ -169,29 +177,40 @@ final nonisolated class RepositoryGitCompatibility: NSObject {
         case missing
         /// Stat failed with this errno, as when a folder above the directory loses its permissions.
         case failed(Int32)
-        /// Stat did not return in time, or one from an earlier check is still outstanding.
+        /// Stat did not return in time, whether this check or an earlier one started it.
         case unresponsive(String)
     }
 
     /// Stats `gitDirectory` off the caller and waits at most `timeout` seconds. A stat that blocks, as on an
-    /// unavailable filesystem, is left to return on its own, and until it does another check of the same
-    /// directory reports it unresponsive at once instead of starting another.
+    /// unavailable filesystem, is left to return on its own. Until it does, another check of the same directory
+    /// waits for that stat's result within its own `timeout` instead of starting another, so a newer check sees
+    /// the directory answer as soon as it does.
     private static func examine(_ gitDirectory: URL, timeout: TimeInterval) -> Examination {
         let path = gitDirectory.path
-        guard outstandingStats.withLock({ $0.insert(path).inserted }) else {
-            return .unresponsive("an earlier stat has not returned")
+        let (pending, isNew) = outstandingStats.withLock { stats -> (PendingStat, Bool) in
+            if let pending = stats[path] {
+                return (pending, false)
+            }
+            let pending = PendingStat()
+            pending.finished.enter()
+            stats[path] = pending
+            return (pending, true)
         }
-        let result = Mutex<Int32?>(nil)
-        let done = DispatchSemaphore(value: 0)
-        statQueue.async {
-            let code = statResult(path)
-            result.withLock { $0 = code }
-            _ = outstandingStats.withLock { $0.remove(path) }
-            done.signal()
+        if isNew {
+            statQueue.async {
+                let code = statResult(path)
+                pending.code.withLock { $0 = code }
+                _ = outstandingStats.withLock { $0.removeValue(forKey: path) }
+                pending.finished.leave()
+            }
+        } else {
+            logger.info("Waiting for a stat of a git directory that an earlier check started")
         }
-        guard done.wait(timeout: .now() + max(0, timeout)) == .success, let code = result.withLock({ $0 }) else {
+        guard pending.finished.wait(timeout: .now() + max(0, timeout)) == .success,
+              let code = pending.code.withLock({ $0 })
+        else {
             logger.error("A stat of a git directory did not return within \(timeout, privacy: .public) seconds")
-            return .unresponsive("stat did not return in time")
+            return .unresponsive(isNew ? "stat did not return in time" : "an earlier stat did not return in time")
         }
         switch code {
         case 0: return .present
