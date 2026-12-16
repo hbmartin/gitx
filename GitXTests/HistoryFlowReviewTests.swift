@@ -704,6 +704,74 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(lcov.bound.files["Merged.swift"]?.lines.map(\.hits), [1], "The merged record counts the hit")
     }
 
+    /// A link to a tracefile, such as one naming a build's latest, gives the write time of the file it names, not
+    /// its own: a file edited after that tracefile was written is modified after its coverage, though the link is
+    /// newer than the edit.
+    func testALinkedTracefileIsAsOldAsTheFileItNames() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        let checkout = try makeCheckout(in: directory, files: ["src/a.swift": "let a = 1\n"])
+        let tracefile = directory.appendingPathComponent("build-41.info")
+        try "SF:src/a.swift\nDA:1,1\nend_of_record\n".write(to: tracefile, atomically: true, encoding: .utf8)
+        let now = Date()
+        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-3600)], ofItemAtPath: tracefile.path)
+        try FileManager.default.setAttributes(
+            [.modificationDate: now.addingTimeInterval(-1800)],
+            ofItemAtPath: checkout.appendingPathComponent("src/a.swift").path
+        )
+        let latest = directory.appendingPathComponent("latest.info")
+        try FileManager.default.createSymbolicLink(atPath: latest.path, withDestinationPath: tracefile.lastPathComponent)
+
+        let lcov = try await FlowDeltaAdapterView.readCoverage(
+            at: latest, workingDirectory: checkout, gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git")
+        )
+
+        XCTAssertEqual(lcov.bound.binding.states, ["src/a.swift": .modifiedAfterCoverage])
+        XCTAssertEqual(lcov.fileName, "latest.info")
+    }
+
+    /// A coverage file must be a regular file. A named pipe is refused at once rather than waited on for a writer,
+    /// and a file written to while it is read has an unknown write time, so every file it applies to is
+    /// unverifiable.
+    func testACoverageFileThatIsNotARegularFileOrChangesWhileReadIsNotTrusted() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        let checkout = try makeCheckout(in: directory, files: ["src/a.swift": "let a = 1\n"])
+        let git = URL(fileURLWithPath: "/usr/bin/git")
+        let pipe = directory.appendingPathComponent("pipe.info")
+        XCTAssertEqual(mkfifo(pipe.path, 0o600), 0)
+        do {
+            _ = try await FlowDeltaAdapterView.readCoverage(at: pipe, workingDirectory: checkout, gitExecutableURL: git)
+            XCTFail("A named pipe loaded")
+        } catch let error as HistoryFlowCoverageLoadError {
+            XCTAssertEqual(error.failureReason, "Expected a regular file or symbolic link.")
+        }
+
+        let tracefile = directory.appendingPathComponent("lcov.info")
+        try "SF:src/a.swift\nDA:1,1\nend_of_record\n".write(to: tracefile, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(-3600)],
+            ofItemAtPath: checkout.appendingPathComponent("src/a.swift").path
+        )
+        #if DEBUG
+            HistoryFlowRevisionProvider.afterFileBytesReadForTesting.withLock {
+                $0 = { url in
+                    guard url.lastPathComponent == "lcov.info", let handle = try? FileHandle(forWritingTo: url) else {
+                        return
+                    }
+                    _ = try? handle.seekToEnd()
+                    try? handle.write(contentsOf: Data("SF:src/b.swift\n".utf8))
+                    try? handle.close()
+                }
+            }
+            defer { HistoryFlowRevisionProvider.afterFileBytesReadForTesting.withLock { $0 = nil } }
+
+            let changing = try await FlowDeltaAdapterView.readCoverage(
+                at: tracefile, workingDirectory: checkout, gitExecutableURL: git
+            )
+
+            XCTAssertEqual(changing.bound.binding.states, ["src/a.swift": .unverifiable])
+        #endif
+    }
+
     /// Coverage whose write time is unknown cannot vouch for a file by its modification time, so every file it
     /// applies to is unverifiable, whether its line checksums agree or it has none; a line that differs from its
     /// checksum still makes the file's coverage differ.

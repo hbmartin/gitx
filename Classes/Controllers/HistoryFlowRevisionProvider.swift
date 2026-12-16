@@ -604,6 +604,10 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
     }
 
     #if DEBUG
+        /// Called with a file's URL after its bytes are read and before its modification time is read again. Tests
+        /// write to the file there, as a test run still writing its coverage might.
+        static let afterFileBytesReadForTesting = Mutex<(@Sendable (URL) -> Void)?>(nil)
+
         /// Called with a working tree file's URL after coverage read it and before its state is decided. Tests
         /// replace or remove the file there, as an editor's save might.
         static let afterCoverageReadForTesting = Mutex<(@Sendable (URL) -> Void)?>(nil)
@@ -922,12 +926,18 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         return (data, times)
     }
 
-    /// The bytes of the regular file at `url`, up to one past `limit`, and its modification time before and after
-    /// they were read. It is opened without following a link or waiting for a writer, so a path replaced since
-    /// Git listed it fails rather than blocks, and the file opened is the one checked. The times come from the
-    /// same descriptor, so they describe the bytes even if the path is replaced or removed meanwhile.
-    private static func regularFileRead(at url: URL, path: String, limit: Int) throws -> (data: Data, times: WorkingTreeFileTimes) {
-        let descriptor = open(url.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+    /// The bytes of the regular file at `url`, at most `limit`, and its modification time before and after they
+    /// were read. It is opened without waiting for a writer, and without following a link unless
+    /// `followsLinks`, so a path replaced since Git listed it fails rather than blocks, and the file opened is the
+    /// one checked. The times come from the same descriptor, so they describe the bytes even if the path is
+    /// replaced or removed meanwhile.
+    private static func regularFileRead(
+        at url: URL,
+        path: String,
+        limit: Int,
+        followsLinks: Bool = false
+    ) throws -> (data: Data, times: WorkingTreeFileTimes) {
+        let descriptor = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | (followsLinks ? 0 : O_NOFOLLOW))
         guard descriptor >= 0 else {
             throw GitRevisionProviderError.workingTreeFileUnreadable(path: path, reason: String(cString: strerror(errno)))
         }
@@ -941,12 +951,40 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         }
         try checkSize(Int(status.st_size), path: path, limit: limit)
         let data = try handle.read(upToCount: limit + 1) ?? Data()
+        // A file that grew while it was read is checked by what was read.
+        try checkSize(data.count, path: path, limit: limit)
+        #if DEBUG
+            afterFileBytesReadForTesting.withLock { $0 }?(url)
+        #endif
         var after = stat()
         // The handle owns the descriptor, so it must outlive this last use.
         guard withExtendedLifetime(handle, { fstat(descriptor, &after) }) == 0 else {
             throw GitRevisionProviderError.workingTreeFileUnreadable(path: path, reason: String(cString: strerror(errno)))
         }
         return (data, WorkingTreeFileTimes(beforeRead: date(of: status.st_mtimespec), afterRead: date(of: after.st_mtimespec)))
+    }
+
+    /// The bytes of the coverage file at `url`, at most `limit`, and when it was written: the modification time
+    /// the descriptor that read it reported, or nil when that time changed while it was read. A symbolic link, such
+    /// as one naming a build's latest tracefile, reads the file it names and gives that file's time, so the bytes
+    /// and their time are always one file's.
+    static func readCoverageFile(at url: URL, limit: Int) throws -> (data: Data, writtenAt: Date?) {
+        let name = url.lastPathComponent
+        let read: (data: Data, times: WorkingTreeFileTimes)
+        do {
+            read = try regularFileRead(at: url, path: name, limit: limit, followsLinks: true)
+        } catch GitRevisionProviderError.blobLimitExceeded {
+            throw HistoryFlowCoverageLoadError(fileName: name, reason: "It is larger than \(limit / (1024 * 1024)) MB.")
+        } catch let GitRevisionProviderError.workingTreeFileUnreadable(_, reason) {
+            throw HistoryFlowCoverageLoadError(fileName: name, reason: reason)
+        } catch {
+            throw HistoryFlowCoverageLoadError(fileName: name, reason: error.localizedDescription)
+        }
+        guard read.times.beforeRead == read.times.afterRead else {
+            logger.notice("Coverage file \(url.path, privacy: .private) changed while it was read; its write time is unknown")
+            return (read.data, nil)
+        }
+        return (read.data, read.times.beforeRead)
     }
 
     private static func date(of time: timespec) -> Date {
