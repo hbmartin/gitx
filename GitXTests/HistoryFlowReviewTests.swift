@@ -367,54 +367,59 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
     /// the one it was loaded for, and marks the untested change once shown;
     /// another text of the file has unknown coverage, which the banner explains.
     func testLoadedCoverageAppliesToTheTextItWasLoadedFor() throws {
-        let adapter = try makeAdapter()
-        let report = try Self.report()
-        adapter.display(report)
-        let directory = try XCTUnwrap(temporaryDirectory)
-        let shown = try XCTUnwrap(report.files.first?.comparison.new?.text)
-        // The working tree the tests ran holds the text under review.
-        let checkout = try makeCheckout(in: directory, files: ["Shipping.swift": shown])
-        adapter.coverageWorkingDirectoryForTesting = checkout
-        let tracefile = directory.appendingPathComponent("coverage.info")
-        // shippingTotal's new lines 1-8; its guard on line 2 never ran.
-        let lines = (1 ... 8).map { "DA:\($0),\($0 == 2 ? 0 : 1)" }.joined(separator: "\n")
-        try "TN:\nSF:\(checkout.path)/Shipping.swift\n\(lines)\nend_of_record\n".write(
-            to: tracefile, atomically: true, encoding: .utf8
-        )
-        FlowDeltaAdapterView.chooseCoverageFile = { _, _, completion in completion(tracefile) }
+        // The adapter finds no repository without a History window; the Debug seam gives it the checkout.
+        #if DEBUG
+            let adapter = try makeAdapter()
+            let report = try Self.report()
+            adapter.display(report)
+            let directory = try XCTUnwrap(temporaryDirectory)
+            let shown = try XCTUnwrap(report.files.first?.comparison.new?.text)
+            // The working tree the tests ran holds the text under review.
+            let checkout = try makeCheckout(in: directory, files: ["Shipping.swift": shown])
+            adapter.coverageWorkingDirectoryForTesting = checkout
+            let tracefile = directory.appendingPathComponent("coverage.info")
+            // shippingTotal's new lines 1-8; its guard on line 2 never ran.
+            let lines = (1 ... 8).map { "DA:\($0),\($0 == 2 ? 0 : 1)" }.joined(separator: "\n")
+            try "TN:\nSF:\(checkout.path)/Shipping.swift\n\(lines)\nend_of_record\n".write(
+                to: tracefile, atomically: true, encoding: .utf8
+            )
+            FlowDeltaAdapterView.chooseCoverageFile = { _, _, completion in completion(tracefile) }
 
-        adapter.performHistoryFlowCommand(menuItem(for: .loadCoverage))
+            adapter.performHistoryFlowCommand(menuItem(for: .loadCoverage))
 
-        XCTAssertTrue(waitUntil { adapter.loadedCoverage != nil }, "The coverage was not loaded")
-        XCTAssertEqual(adapter.loadedCoverage?.fileName, "coverage.info")
-        XCTAssertEqual(
-            adapter.loadedCoverage?.bound.binding.states,
-            ["Shipping.swift": .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: shown))]
-        )
-        let toggle = try XCTUnwrap(control(NSButton.self, "FlowDelta.Review.Coverage", in: adapter))
-        XCTAssertTrue(waitUntil { toggle.isEnabled }, "FlowDelta enables its toggle once the coverage matches the review")
-        XCTAssertTrue(validate(.clearCoverage, in: adapter, checked: false))
-        XCTAssertTrue(validate(.toggleShowCoverage, in: adapter, checked: false))
-        adapter.performHistoryFlowCommand(menuItem(for: .toggleShowCoverage))
-        XCTAssertEqual(adapter.reviewView.state.showsCoverage, true)
-        XCTAssertEqual(defaults.object(forKey: "PBHistoryFlowShowsCoverage") as? Bool, true)
-        XCTAssertTrue(waitUntil { toggle.title.contains("untested") }, "Coverage button: \(toggle.title)")
-        try attachScreenshot(of: adapter, named: "Flow review with loaded coverage")
+            XCTAssertTrue(waitUntil { adapter.loadedCoverage != nil }, "The coverage was not loaded")
+            XCTAssertEqual(adapter.loadedCoverage?.fileName, "coverage.info")
+            XCTAssertEqual(
+                adapter.loadedCoverage?.bound.binding.states,
+                ["Shipping.swift": .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: shown))]
+            )
+            let toggle = try XCTUnwrap(control(NSButton.self, "FlowDelta.Review.Coverage", in: adapter))
+            XCTAssertTrue(waitUntil { toggle.isEnabled }, "FlowDelta enables its toggle once the coverage matches the review")
+            XCTAssertTrue(validate(.clearCoverage, in: adapter, checked: false))
+            XCTAssertTrue(validate(.toggleShowCoverage, in: adapter, checked: false))
+            adapter.performHistoryFlowCommand(menuItem(for: .toggleShowCoverage))
+            XCTAssertEqual(adapter.reviewView.state.showsCoverage, true)
+            XCTAssertEqual(defaults.object(forKey: "PBHistoryFlowShowsCoverage") as? Bool, true)
+            XCTAssertTrue(waitUntil { toggle.title.contains("untested") }, "Coverage button: \(toggle.title)")
+            try attachScreenshot(of: adapter, named: "Flow review with loaded coverage")
 
-        // Another text of Shipping.swift is not what the tests ran.
-        try adapter.display(Self.report(includingOtherFunctions: false))
-        let banner = try XCTUnwrap(control(NSTextField.self, "History.Flow.Diagnostics", in: adapter))
-        let unknown = "Shipping.swift: its text differs from the file the coverage was loaded for."
-        XCTAssertTrue(
-            waitUntil { !toggle.isEnabled && banner.stringValue.contains(unknown) && !banner.isHiddenOrHasHiddenAncestor },
-            "Banner: \(banner.stringValue)"
-        )
-        XCTAssertFalse(validate(.toggleShowCoverage, in: adapter, checked: true), "The saved choice stays checked")
-        try attachScreenshot(of: adapter, named: "Flow review with unknown coverage")
+            // Another text of Shipping.swift is not what the tests ran.
+            try adapter.display(Self.report(includingOtherFunctions: false))
+            let banner = try XCTUnwrap(control(NSTextField.self, "History.Flow.Diagnostics", in: adapter))
+            let unknown = "Shipping.swift: its text differs from the file the coverage was loaded for."
+            XCTAssertTrue(
+                waitUntil { !toggle.isEnabled && banner.stringValue.contains(unknown) && !banner.isHiddenOrHasHiddenAncestor },
+                "Banner: \(banner.stringValue)"
+            )
+            XCTAssertFalse(validate(.toggleShowCoverage, in: adapter, checked: true), "The saved choice stays checked")
+            try attachScreenshot(of: adapter, named: "Flow review with unknown coverage")
 
-        adapter.performHistoryFlowCommand(menuItem(for: .clearCoverage))
-        XCTAssertNil(adapter.loadedCoverage)
-        XCTAssertTrue(waitUntil { banner.isHiddenOrHasHiddenAncestor }, "Clearing the coverage removes its notes: \(banner.stringValue)")
+            adapter.performHistoryFlowCommand(menuItem(for: .clearCoverage))
+            XCTAssertNil(adapter.loadedCoverage)
+            XCTAssertTrue(waitUntil { banner.isHiddenOrHasHiddenAncestor }, "Clearing the coverage removes its notes: \(banner.stringValue)")
+        #else
+            throw XCTSkip("The coverage working directory seam exists only in Debug.")
+        #endif
     }
 
     /// A coverage file is read within its bounds and bound to the working tree's files: a Go profile through each
