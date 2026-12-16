@@ -479,12 +479,13 @@ final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
         var unknown: [(path: String, reason: HistoryFlowCoverageBinding.UnknownReason)] = []
         // Coverage speaks only for a change FlowDelta's coverage report can give a status: one the review shows on
         // the target side that holds a statement with a source range. A file whose changes the noise policy hides,
-        // that only deletes functions, or that only adds an empty one gets none, and no note.
+        // that only deletes functions, or that only adds an empty one gets none, and no note. `shown` already has
+        // the noise policy applied, so applying it again, statement order and all, would only repeat the work.
         let targets = Dictionary(
             shown.files.compactMap { $0.comparison.new.map { ($0.path, $0.text) } },
             uniquingKeysWith: { first, _ in first }
         )
-        for path in FlowCoverageReport.coverablePaths(in: report, noise: noise) {
+        for path in FlowCoverageReport.coverablePaths(in: shown, noise: .showAll) {
             guard let text = targets[path] else { continue }
             let fingerprint = HistoryFlowRevisionProvider.fingerprint(of: text)
             if let reason = coverage.bound.binding.unknownReason(forPath: path, fingerprint: fingerprint) {
@@ -495,7 +496,8 @@ final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
         }
         // Coverage of a file whose text differs would mark the wrong lines, so FlowDelta gets none for it and
         // shows its changes as unknown. GitX already bound each record to its repository path, so FlowDelta
-        // matches paths exactly: by suffix it could give such a file another file's coverage.
+        // matches paths exactly: by suffix it could give such a file another file's coverage. The report takes the
+        // unfiltered report and the policy, so that it names the policy whose changes it left out.
         let built = applied.isEmpty ? nil : FlowCoverageReport(
             report: report,
             coverage: CoverageData(files: applied),

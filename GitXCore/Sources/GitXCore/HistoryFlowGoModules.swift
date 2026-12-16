@@ -6,35 +6,52 @@ import Foundation
 public enum HistoryFlowGoModules {
     /// Every `go.mod` that could own one of `paths`: one in each folder from
     /// the file's own up to the repository root, sorted and without repeats.
+    /// A folder of one of `paths` is a folder on the revision that holds that
+    /// path, so it is no candidate, even when it is named go.mod.
     public static func manifestCandidates(for paths: [String]) -> [String] {
-        Set(paths.flatMap(manifestsAbove)).sorted()
+        let folders = Set(paths.flatMap(foldersAbove))
+        return Set(paths.flatMap(manifestsAbove)).subtracting(folders).sorted()
     }
 
     /// The most argument bytes one manifest lookup passes Git: well within
     /// macOS's 1 MiB limit on arguments and environment together.
     public static let maximumArgumentBytes = 128 * 1024
 
-    /// `candidates` in order, split so that no batch's arguments, each with
-    /// its terminating NUL, take more than `maximumBytes`. A candidate longer
-    /// than that goes alone.
-    public static func batches(of candidates: [String], maximumBytes: Int) -> [[String]] {
+    /// The arguments for `candidates`, in order, each candidate's from
+    /// `arguments`, split so that no batch's arguments, each with its
+    /// terminating NUL, take more than `maximumBytes`. A candidate's arguments
+    /// stay together, and go alone when they take more than that.
+    public static func batches(
+        of candidates: [String],
+        maximumBytes: Int,
+        arguments: (String) -> [String] = { [$0] }
+    ) -> [[String]] {
         var batches: [[String]] = []
         var batch: [String] = []
         var bytes = 0
         for candidate in candidates {
-            let size = candidate.utf8.count + 1
+            let candidateArguments = arguments(candidate)
+            let size = candidateArguments.reduce(0) { $0 + $1.utf8.count + 1 }
             if !batch.isEmpty, bytes + size > maximumBytes {
                 batches.append(batch)
                 batch = []
                 bytes = 0
             }
-            batch.append(candidate)
+            batch += candidateArguments
             bytes += size
         }
         if !batch.isEmpty {
             batches.append(batch)
         }
         return batches
+    }
+
+    /// Pathspecs that match only the index entry at `candidate`. Git matches a
+    /// pathspec that names a folder to every entry below it, so the second
+    /// leaves those out. Pass them without `--literal-pathspecs`, which would
+    /// read their magic as part of the path.
+    public static func exactIndexPathspecs(for candidate: String) -> [String] {
+        [":(literal)" + candidate, ":(exclude,literal)" + candidate + "/"]
     }
 
     /// Where a Go file stands among the modules of a revision.
@@ -140,6 +157,24 @@ public enum HistoryFlowGoModules {
         let fileFolder = path.split(separator: "/", omittingEmptySubsequences: false).dropLast().joined(separator: "/")
         let relative = manifestFolder.isEmpty ? fileFolder : String(fileFolder.dropFirst(manifestFolder.count + 1))
         return relative.isEmpty ? module : module + "/" + relative
+    }
+
+    /// `path` as named from the folder of the `go.mod` at `manifest`, which
+    /// is above it: a Go profile names the file by the module's path and then
+    /// this.
+    public static func path(of path: String, below manifest: String) -> String {
+        String(path.dropFirst(manifest.count - "go.mod".count))
+    }
+
+    /// The folders that hold `path`, from its own up, without the repository root.
+    private static func foldersAbove(_ path: String) -> [String] {
+        var folders: [String] = []
+        var folder = path[...]
+        while let slash = folder.lastIndex(of: "/") {
+            folder = folder[..<slash]
+            folders.append(String(folder))
+        }
+        return folders
     }
 
     /// The `go.mod` paths from `path`'s own folder up to the repository root, nearest first.

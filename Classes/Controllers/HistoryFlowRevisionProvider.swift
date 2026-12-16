@@ -199,10 +199,10 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         }
 
         let baseGoPackages = try await goPackages(
-            for: changedFiles.compactMap(\.oldPath), side: baseSide, in: repositoryURL, limits: limits
+            for: changedFiles.compactMap(\.oldPath), side: baseSide, forCoverage: false, in: repositoryURL, limits: limits
         ).importPaths
         let targetGoPackages = try await goPackages(
-            for: changedFiles.compactMap(\.newPath), side: targetSide, in: repositoryURL, limits: limits
+            for: changedFiles.compactMap(\.newPath), side: targetSide, forCoverage: false, in: repositoryURL, limits: limits
         ).importPaths
         var files: [FileComparison] = []
         files.reserveCapacity(changedFiles.count)
@@ -520,7 +520,7 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         var files: [String: FileCoverage] = [:]
         var matchedCoveragePaths = Set<String>()
         if isGoProfile {
-            let packages = try await goPackages(for: candidates, side: .workingTree, in: top, limits: limits)
+            let packages = try await goPackages(for: candidates, side: .workingTree, forCoverage: true, in: top, limits: limits)
             // Two modules can declare one path, so a coverage path can name several files; it then matches none.
             var pathsByCoveragePath: [String: [String]] = [:]
             for (path, importPath) in packages.importPaths {
@@ -553,27 +553,30 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             // gives. Its records that no module path explains resolve by a unique suffix among the Go files outside
             // every module, by FlowDelta's rules, so two files that match equally get neither. A file under a go.mod
             // whose module GitX could not name is in some module, so another module's path is not its coverage; but
-            // its own coverage may end with its path, so it competes for each record, and a record that ends with
-            // more of its path than of any file outside every module binds nothing.
+            // its own coverage may end with its path, or with its path below that go.mod after whatever module that
+            // go.mod declares. So it competes for each record with both, and a record that ends with more of either
+            // than of any file outside every module binds nothing, as does one whose best match is a file outside
+            // every module whose path is also such a tail.
             let unexplained = coverage.files.filter {
                 pathsByCoveragePath[$0.path] == nil && !mayBeUnknownModules.contains($0.path)
             }
             let moduleless = candidates.filter(packages.outsideModules.contains)
             if !unexplained.isEmpty, !moduleless.isEmpty {
                 try Task.checkCancellation()
-                let contenders = candidates.filter {
-                    packages.outsideModules.contains($0) || packages.unknownModules.contains($0)
-                }
+                let tails = Set(packages.unknownModules.map { path, manifest in
+                    HistoryFlowGoModules.path(of: path, below: manifest)
+                })
+                let contenders = Set(moduleless).union(packages.unknownModules.keys).union(tails).sorted()
                 let resolution = CoveragePathResolver().resolve(contenders, in: CoverageData(files: unexplained))
                 // The resolver cannot be interrupted, so a Clear Coverage during it takes effect here.
                 try Task.checkCancellation()
-                let bound = resolution.matches.filter { packages.outsideModules.contains($0.path) }
+                let bound = resolution.matches.filter { packages.outsideModules.contains($0.path) && !tails.contains($0.path) }
                 for match in bound {
                     files[match.path] = resolution.coverage(for: match.path)
                     matchedCoveragePaths.formUnion(match.coveragePaths)
                 }
                 Self.logger.info(
-                    "Matched \(bound.count) Go files outside a module by suffix, and left \(resolution.matches.count - bound.count) paths to files whose module is unknown; \(resolution.diagnostics.count) did not match"
+                    "Matched \(bound.count) Go files outside a module by suffix, and left \(resolution.matches.count - bound.count) paths that a file whose module is unknown may own; \(resolution.diagnostics.count) did not match"
                 )
             }
         } else {
@@ -681,11 +684,11 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         var importPaths: [String: String] = [:]
         /// The files no folder above holds a go.mod for, as far as Git or the working tree can tell.
         var outsideModules: Set<String> = []
-        /// The files whose module GitX could not name: their nearest go.mod declares none it can read, or a folder
-        /// nearer than any go.mod it found may hold one it could not check.
-        var unknownModules: Set<String> = []
-        /// For a file below a go.mod that could not be checked, the import path of its package were that go.mod not
-        /// there: the one the nearest go.mod above gives, when it declares a module GitX can read.
+        /// The files whose module GitX could not name, each with the go.mod that may own it: their nearest go.mod,
+        /// when it declares none GitX can read, or the nearest whose presence GitX could not check.
+        var unknownModules: [String: String] = [:]
+        /// For coverage, for a file below a go.mod that could not be checked, the import path of its package were
+        /// that go.mod not there: the one the nearest go.mod above gives, when it declares a module GitX can read.
         var alternativeImportPaths: [String: String] = [:]
     }
 
@@ -705,10 +708,14 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
     /// of a file whose nearest folder that may hold a go.mod is one whose
     /// go.mod could not be checked, whatever folders farther up hold. When
     /// the go.mod files cannot be listed, no file is taken to be outside
-    /// every module.
+    /// every module. Only `forCoverage` reads a go.mod above one that could
+    /// not be checked for the alternative import path of the files below,
+    /// which only coverage uses: on a commit or the index, as in a partial
+    /// clone, that read could fetch the go.mod from a remote for nothing.
     private func goPackages(
         for paths: [String],
         side: Side,
+        forCoverage: Bool,
         in repositoryURL: URL,
         limits: AnalysisLimits
     ) async throws -> GoPackages {
@@ -744,13 +751,14 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
                 if let module = try await module(declaredBy: manifest) {
                     packages.importPaths[path] = HistoryFlowGoModules.importPath(of: path, manifest: manifest, module: module)
                 } else {
-                    packages.unknownModules.insert(path)
+                    packages.unknownModules[path] = manifest
                 }
             case let .undetermined(manifest):
                 // That go.mod may own the file, so neither a go.mod farther up nor GOPATH matching names its package.
                 // Coverage the go.mod above would give it may still be its own, so no other file takes that.
-                packages.unknownModules.insert(path)
-                if case let .module(above) = HistoryFlowGoModules.placement(of: path, present: manifests.present, undetermined: []),
+                packages.unknownModules[path] = manifest
+                if forCoverage,
+                   case let .module(above) = HistoryFlowGoModules.placement(of: path, present: manifests.present, undetermined: []),
                    let module = try await module(declaredBy: above)
                 {
                     packages.alternativeImportPaths[path] = HistoryFlowGoModules.importPath(of: path, manifest: above, module: module)
@@ -794,8 +802,17 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             return manifests
         }
         // Every changed file's folders can name hundreds of thousands of
-        // bytes of candidates, past what one command line may hold.
-        let batches = HistoryFlowGoModules.batches(of: candidates, maximumBytes: HistoryFlowGoModules.maximumArgumentBytes)
+        // bytes of candidates, past what one command line may hold. `ls-tree`
+        // lists a folder as itself, but `ls-files` lists every entry below
+        // it, which could take a folder named go.mod past the output limit, so
+        // on the index each candidate's pathspecs leave those out; they need
+        // pathspec magic, which an inherited GIT_LITERAL_PATHSPECS would turn off.
+        let isIndex = side == .index
+        let batches = HistoryFlowGoModules.batches(
+            of: candidates,
+            maximumBytes: HistoryFlowGoModules.maximumArgumentBytes,
+            arguments: isIndex ? HistoryFlowGoModules.exactIndexPathspecs(for:) : { [$0] }
+        )
         var manifests = ManifestPresence()
         for batch in batches {
             // Both listings start each entry with its mode, and end it with a tab and its path.
@@ -803,13 +820,14 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             if case let .object(id) = side {
                 arguments = ["--literal-pathspecs", "ls-tree", "-z", id, "--"] + batch
             } else {
-                arguments = ["--literal-pathspecs", "ls-files", "-z", "--stage", "--"] + batch
+                arguments = ["ls-files", "-z", "--stage", "--"] + batch
             }
             let listing = try await runGit(
                 arguments,
                 in: repositoryURL,
                 context: "Go module list",
-                maximumOutputBytes: Self.maximumNameStatusOutputBytes
+                maximumOutputBytes: Self.maximumNameStatusOutputBytes,
+                environment: isIndex ? ["GIT_LITERAL_PATHSPECS": "0"] : [:]
             )
             for entry in listing.split(separator: 0) {
                 switch Self.manifestEntry(entry) {

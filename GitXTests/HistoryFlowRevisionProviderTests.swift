@@ -825,6 +825,96 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(committed.files.first { $0.path == "sub/a.go" }?.new?.goPackageImportPath, "example.com/outer/sub")
     }
 
+    /// Only coverage needs the path a go.mod above one whose presence is
+    /// unknown would give that one's files, so comparing commits or the index
+    /// does not read the go.mod above: in a partial clone, reading it could
+    /// fetch it from the remote for nothing.
+    func testComparingRevisionsDoesNotReadAGoModOnlyCoverageNeeds() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("module example.com/outer\n", to: "outer/go.mod")
+        try fixture.write("package inner\n", to: "outer/inner/app.go")
+        try FileManager.default.createSymbolicLink(
+            atPath: fixture.url.appendingPathComponent("outer/inner/go.mod").path,
+            withDestinationPath: "../go.mod"
+        )
+        let base = try fixture.commit("base")
+        try fixture.write("package inner\nfunc A() {}\n", to: "outer/inner/app.go")
+        let target = try fixture.commit("target")
+        try fixture.write("package inner\nfunc A() { _ = 1 }\n", to: "outer/inner/app.go")
+        try fixture.git(["add", "outer/inner/app.go"])
+        let reads = fixture.url.appendingPathComponent(".git/outer-go-mod-reads")
+        let executable = try makeExecutableScript(in: fixture, name: "git-outer-go-mod-reads", body: """
+        case " $* " in
+          *" cat-file blob "*"outer/go.mod "*) echo "$*" >> '\(reads.path)' ;;
+        esac
+        exec /usr/bin/git "$@"
+        """)
+
+        let committed = try await successfulComparison(
+            repositoryURL: fixture.url, gitExecutableURL: executable, base: base, target: target
+        )
+        let staged = try await uncommittedComparison(
+            repositoryURL: fixture.url, gitExecutableURL: executable, base: "HEAD", target: "INDEX"
+        )
+
+        XCTAssertEqual(committed.files.map(\.path), ["outer/inner/app.go"])
+        XCTAssertNil(committed.files.first?.new?.goPackageImportPath)
+        XCTAssertEqual(staged.comparison.files.map(\.path), ["outer/inner/app.go"])
+        XCTAssertNil(staged.comparison.files.first?.new?.goPackageImportPath)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: reads.path), (try? String(contentsOf: reads, encoding: .utf8)) ?? "")
+    }
+
+    /// Git matches a pathspec that names a folder to every index entry below
+    /// it, so a folder named go.mod with many entries could take the go.mod
+    /// listing past its output limit and cost every file on the index its
+    /// import path. The lookup lists only the entry itself.
+    func testAFolderNamedGoModOnTheIndexListsNothingBelowIt() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("module example.com/root\n", to: "go.mod")
+        try fixture.write("package pkg\n", to: "pkg/a.go")
+        try fixture.write("filler\n", to: "filler.txt")
+        try fixture.commit("base")
+        let blob = try fixture.git(["rev-parse", "HEAD:filler.txt"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        // `ls-files --stage` lists each entry in about 260 bytes, so 40,000 of them pass the 8 MiB limit.
+        let name = String(repeating: "n", count: 190)
+        let entries = fixture.url.appendingPathComponent(".git/entries-below-pkg-go-mod")
+        try (0 ..< 40000).map { "100644 \(blob)\tpkg/go.mod/\(name)-\($0)\n" }.joined()
+            .write(to: entries, atomically: false, encoding: .utf8)
+        try fixture.git(["update-index", "--index-info"], standardInput: entries)
+        try fixture.git(["commit", "-q", "-m", "entries below pkg/go.mod"])
+        try fixture.write("package pkg\nfunc A() {}\n", to: "pkg/a.go")
+        try fixture.git(["add", "pkg/a.go"])
+
+        let staged = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "INDEX")
+
+        XCTAssertEqual(staged.comparison.files.map(\.path), ["pkg/a.go"])
+        XCTAssertEqual(staged.comparison.files.first?.new?.goPackageImportPath, "example.com/root/pkg")
+    }
+
+    /// A go.mod below a folder named go.mod names its package on the index,
+    /// though the lookup leaves out what lies below each go.mod it lists.
+    func testAGoModBelowAFolderNamedGoModNamesItsPackageOnTheIndex() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("module example.com/root\n", to: "go.mod")
+        try fixture.write("module example.com/deep\n", to: "deep/go.mod/b/go.mod")
+        try fixture.write("package b\n", to: "deep/go.mod/b/c.go")
+        try fixture.write("package deep\n", to: "deep/a.go")
+        try fixture.commit("base")
+        try fixture.write("package b\nfunc C() {}\n", to: "deep/go.mod/b/c.go")
+        try fixture.write("package deep\nfunc A() {}\n", to: "deep/a.go")
+        try fixture.git(["add", "-A"])
+
+        let staged = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "INDEX")
+        let files = Dictionary(uniqueKeysWithValues: staged.comparison.files.map { ($0.path, $0) })
+
+        XCTAssertEqual(files.keys.sorted(), ["deep/a.go", "deep/go.mod/b/c.go"])
+        XCTAssertEqual(files["deep/go.mod/b/c.go"]?.new?.goPackageImportPath, "example.com/deep")
+        XCTAssertEqual(files["deep/a.go"]?.new?.goPackageImportPath, "example.com/root/deep")
+    }
+
     /// Go files carry their package's import path, from the nearest go.mod at
     /// each side's revision, so FlowDelta can resolve calls between packages.
     func testGoFilesCarryTheImportPathOfTheirPackageAtEachRevision() async throws {

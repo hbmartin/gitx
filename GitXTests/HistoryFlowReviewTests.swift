@@ -767,6 +767,37 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(hidden.coverageNotes, [])
     }
 
+    /// Coverage under a noise policy names it: a file whose formatting change the policy hides, and whose other
+    /// change it shows, gets its coverage in a report that says which policy left changes out.
+    func testCoverageUnderANoisePolicyNamesThatPolicy() async throws {
+        let path = "src/mixed.swift"
+        let old = "func total(_ a: Int) -> Int {\n    let b = a + 1\n    return b\n}\n"
+        let new = "func total(_ a: Int) -> Int {\n    let b = a /* one */ + 1\n    return b * 2\n}\n"
+        let report = try FlowDeltaAnalyzer().analyze(RevisionComparison(
+            base: Self.base,
+            target: Self.target,
+            files: [FileComparison(
+                old: SourceSnapshot(path: path, revision: Self.base, language: .swift, text: old),
+                new: SourceSnapshot(path: path, revision: Self.target, language: .swift, text: new)
+            )]
+        ))
+        let loaded = HistoryFlowLoadedCoverage(
+            bound: HistoryFlowBoundCoverage(
+                files: [path: FileCoverage(path: path, lines: (0 ..< 4).map { LineCoverage(line: $0, hits: 1) })],
+                binding: HistoryFlowCoverageBinding(
+                    states: [path: .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: new))],
+                    unmatchedCoveragePathCount: 0
+                )
+            ),
+            fileName: "coverage.info"
+        )
+
+        let overlays = await FlowDeltaAdapterView.overlays(for: report, noise: .hideFormatting, coverage: loaded)
+
+        XCTAssertEqual(overlays.coverage?.files.map(\.path), [path])
+        XCTAssertEqual(overlays.coverage?.noise, .hideFormatting)
+    }
+
     /// Coverage applies only where FlowDelta can give a change a status. A file that only adds an empty function,
     /// whose nodes are its entry and exit, gets none, so Coverage stays off and nothing is noted. A file whose
     /// coverage FlowDelta finds stale, here because it records a line past the file's end, has unknown coverage and
@@ -1152,8 +1183,9 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
     }
 
     /// A Go file whose module GitX cannot name may own a profile path, which is then no other file's: the path the go.mod
-    /// above would give it, were a go.mod that cannot be checked not there, and a path that ends with more of its own
-    /// path than of any file outside every module. The profile paths no such file may own still fall back to GOPATH
+    /// above would give it, were a go.mod that cannot be checked not there, even when a file of another module has
+    /// that path; and a path that ends with more of its own path, or of its path below the go.mod that may own it,
+    /// than of any file outside every module. The profile paths no such file may own still fall back to GOPATH
     /// matching.
     func testCoverageAFileWhoseModuleIsUnknownMayOwnIsNoOtherFilesCoverage() async throws {
         let directory = try XCTUnwrap(temporaryDirectory)
@@ -1162,6 +1194,8 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
             "outer/go.mod": "module example.com/outer\n",
             "outer/inner/app.go": source,
             "inner/app.go": source,
+            "copy/go.mod": "module example.com/outer/inner\n",
+            "copy/app.go": source,
             "other/go.mod": "module foo.org/bar\n",
             "other/inner/lib.go": source,
             "bar/inner/lib.go": source,
@@ -1194,6 +1228,47 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
 
         XCTAssertEqual(bound.files.keys.sorted(), ["lone/cmd/main.go"])
         XCTAssertEqual(bound.binding.unmatchedCoveragePathCount, 3)
+    }
+
+    /// A Go file whose module GitX cannot name may own a profile path that ends with its path below the go.mod that
+    /// may own it, whatever module that go.mod declares, so a file outside every module that matches less of that
+    /// path does not take it. Here neither module path ends with its folder's name: subproject/go.mod, which GitX
+    /// cannot read now, declared example.org/nested when the profile was written, and services/go.mod cannot be
+    /// checked.
+    func testCoverageAFileOfAModuleGitXCannotNameMayOwnEndsWithItsPathBelowThatModule() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        let source = "package app\n\nfunc App() int { return 1 }\n"
+        let checkout = try makeCheckout(in: directory, files: [
+            "subproject/go.mod": "module example.org/nested\n",
+            "subproject/routes/http/app.go": source,
+            "http/app.go": source,
+            "services/api/v2/handler.go": source,
+            "v2/handler.go": source,
+            "lone/cmd/main.go": source,
+        ])
+        let unreadable = checkout.appendingPathComponent("subproject/go.mod")
+        XCTAssertEqual(chmod(unreadable.path, 0), 0)
+        addTeardownBlock { chmod(unreadable.path, 0o644) }
+        try FileManager.default.createSymbolicLink(
+            atPath: checkout.appendingPathComponent("services/go.mod").path,
+            withDestinationPath: makeUnsearchableGoMod(in: directory).path
+        )
+        let coverage = try CoverageFormat.parse(
+            detecting: """
+            mode: set
+            example.org/nested/routes/http/app.go:3.18,3.30 1 1
+            example.net/svc/api/v2/handler.go:3.18,3.30 1 1
+            github.com/old/repo/lone/cmd/main.go:3.18,3.30 1 1
+
+            """,
+            limits: CoverageParseLimits(maximumEntries: HistoryFlowCoveragePolicy.maximumEntries)
+        )
+
+        let bound = try await HistoryFlowRevisionProvider(gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git"))
+            .bindCoverage(coverage, isGoProfile: true, writtenAt: Date().addingTimeInterval(60), in: checkout)
+
+        XCTAssertEqual(bound.files.keys.sorted(), ["lone/cmd/main.go"])
+        XCTAssertEqual(bound.binding.unmatchedCoveragePathCount, 2)
     }
 
     /// A go.mod in a folder outside `directory`'s checkout that cannot be searched until the test ends, so a link
