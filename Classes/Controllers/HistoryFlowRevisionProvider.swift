@@ -802,8 +802,17 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             return manifests
         }
         // Every changed file's folders can name hundreds of thousands of
-        // bytes of candidates, past what one command line may hold.
-        let batches = HistoryFlowGoModules.batches(of: candidates, maximumBytes: HistoryFlowGoModules.maximumArgumentBytes)
+        // bytes of candidates, past what one command line may hold. `ls-tree`
+        // lists a folder as itself, but `ls-files` lists every entry below
+        // it, which could take a folder named go.mod past the output limit, so
+        // on the index each candidate's pathspecs leave those out; they need
+        // pathspec magic, which an inherited GIT_LITERAL_PATHSPECS would turn off.
+        let isIndex = side == .index
+        let batches = HistoryFlowGoModules.batches(
+            of: candidates,
+            maximumBytes: HistoryFlowGoModules.maximumArgumentBytes,
+            arguments: isIndex ? HistoryFlowGoModules.exactIndexPathspecs(for:) : { [$0] }
+        )
         var manifests = ManifestPresence()
         for batch in batches {
             // Both listings start each entry with its mode, and end it with a tab and its path.
@@ -811,13 +820,14 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             if case let .object(id) = side {
                 arguments = ["--literal-pathspecs", "ls-tree", "-z", id, "--"] + batch
             } else {
-                arguments = ["--literal-pathspecs", "ls-files", "-z", "--stage", "--"] + batch
+                arguments = ["ls-files", "-z", "--stage", "--"] + batch
             }
             let listing = try await runGit(
                 arguments,
                 in: repositoryURL,
                 context: "Go module list",
-                maximumOutputBytes: Self.maximumNameStatusOutputBytes
+                maximumOutputBytes: Self.maximumNameStatusOutputBytes,
+                environment: isIndex ? ["GIT_LITERAL_PATHSPECS": "0"] : [:]
             )
             for entry in listing.split(separator: 0) {
                 switch Self.manifestEntry(entry) {

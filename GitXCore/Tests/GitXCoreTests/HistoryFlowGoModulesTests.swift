@@ -10,6 +10,15 @@ final class HistoryFlowGoModulesTests: XCTestCase {
         XCTAssertEqual(HistoryFlowGoModules.manifestCandidates(for: []), [])
     }
 
+    /// A folder of one of the paths is a folder on the revision that holds that path, so it is no go.mod, even when
+    /// it is named go.mod, and is no candidate.
+    func testAFolderAboveAGoFileIsNoCandidate() {
+        XCTAssertEqual(
+            HistoryFlowGoModules.manifestCandidates(for: ["deep/go.mod/b/c.go", "deep/a.go"]),
+            ["deep/go.mod/b/go.mod", "deep/go.mod/go.mod", "go.mod"]
+        )
+    }
+
     func testTheNearestModuleOwnsAFile() {
         typealias Placement = HistoryFlowGoModules.ModulePlacement
         let present: Set = ["go.mod", "tools/go.mod"]
@@ -159,6 +168,21 @@ final class HistoryFlowGoModulesTests: XCTestCase {
         XCTAssertEqual(batches.flatMap(\.self), many)
         XCTAssertTrue(batches.allSatisfy { $0.reduce(0) { $0 + $1.utf8.count + 1 } <= HistoryFlowGoModules.maximumArgumentBytes })
         XCTAssertGreaterThan(batches.count, 1)
+    }
+
+    /// On the index a pathspec that names a folder matches every entry below it, so each candidate takes a second
+    /// pathspec that leaves those out. A batch is sized by both, and keeps them together.
+    func testIndexPathspecsNameOnlyTheEntryItself() {
+        let pathspecs = HistoryFlowGoModules.exactIndexPathspecs(for:)
+        XCTAssertEqual(pathspecs("a/go.mod"), [":(literal)a/go.mod", ":(exclude,literal)a/go.mod/"])
+        // 19 and 28 bytes, each with its NUL: 47 for a candidate.
+        XCTAssertEqual(HistoryFlowGoModules.batches(of: ["a/go.mod", "b/go.mod"], maximumBytes: 93, arguments: pathspecs), [
+            [":(literal)a/go.mod", ":(exclude,literal)a/go.mod/"],
+            [":(literal)b/go.mod", ":(exclude,literal)b/go.mod/"],
+        ])
+        XCTAssertEqual(HistoryFlowGoModules.batches(of: ["a/go.mod", "b/go.mod"], maximumBytes: 94, arguments: pathspecs), [
+            [":(literal)a/go.mod", ":(exclude,literal)a/go.mod/", ":(literal)b/go.mod", ":(exclude,literal)b/go.mod/"],
+        ])
     }
 
     func testAPackagesImportPathIsItsFolderBelowTheModule() {
