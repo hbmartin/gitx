@@ -472,11 +472,15 @@ final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
         noise: FlowNoisePolicy,
         coverage: HistoryFlowLoadedCoverage?
     ) async -> (paths: FlowPathDeltaReport, coverage: FlowCoverageReport?, coverageNotes: [String]) {
-        let paths = FlowPathDeltaReport(report: FlowNoiseFilter.apply(noise, to: report))
+        let shown = FlowNoiseFilter.apply(noise, to: report)
+        let paths = FlowPathDeltaReport(report: shown)
         guard let coverage else { return (paths, nil, []) }
         var applied: [FileCoverage] = []
         var unknown: [(path: String, reason: HistoryFlowCoverageBinding.UnknownReason)] = []
-        for file in report.files where !file.functionDeltas.isEmpty {
+        // Coverage speaks only for a change the review shows on the target side, as FlowDelta's coverage report
+        // decides: a file whose changes the noise policy hides, or that only deletes functions, gets none, and no
+        // note.
+        for file in shown.files where Self.showsTargetChange(file) {
             guard let target = file.comparison.new else { continue }
             let fingerprint = HistoryFlowRevisionProvider.fingerprint(of: target.text)
             if let reason = coverage.bound.binding.unknownReason(forPath: target.path, fingerprint: fingerprint) {
@@ -501,6 +505,13 @@ final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
             unverifiedFileCount: applied.count
         )
         return (paths, coverageReport, notes)
+    }
+
+    /// Whether a file has a node the review shows as added, modified or affected on its target side.
+    private nonisolated static func showsTargetChange(_ file: FileFlowDelta) -> Bool {
+        file.functionDeltas.contains { delta in
+            delta.nodes.contains { $0.new != nil && [.added, .modified, .affected].contains($0.state) }
+        }
     }
 
     private static func diagnosticsSummary(for report: RevisionFlowDeltaReport, omitting diagnostics: [HistoryFlowDiagnosticInput]) -> HistoryFlowDiagnosticsSummary? {

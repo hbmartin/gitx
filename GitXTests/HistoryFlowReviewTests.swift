@@ -579,12 +579,13 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
 
     /// GitX binds coverage to exact repository paths, so FlowDelta gives no file coverage by suffix that GitX
     /// withheld: src/foo.swift's text is not the one its coverage was loaded for, and vendor/src/foo.swift's
-    /// coverage, though its only change is a deleted function, stays its own. Coverage that records no source is
-    /// noted as unverified.
+    /// coverage, its only change being a deleted function, is not supplied, as there is no change on its target
+    /// side for coverage to speak for. src/bar.swift's coverage applies, and is noted as unverified.
     func testCoverageWithheldFromAFileIsNotGivenToItBySuffix() async throws {
         let vendorNew = "func kept() -> Int {\n    1\n}\n"
         let fooOld = "func total(_ a: Int) -> Int {\n    return a\n}\n"
         let fooNew = "func total(_ a: Int) -> Int {\n    let b = a + 1\n    return b\n}\n"
+        let barNew = "func sum(_ a: Int) -> Int {\n    let c = a + 2\n    return c\n}\n"
         let report = try FlowDeltaAnalyzer().analyze(RevisionComparison(
             base: Self.base,
             target: Self.target,
@@ -600,6 +601,13 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
                     old: SourceSnapshot(path: "src/foo.swift", revision: Self.base, language: .swift, text: fooOld),
                     new: SourceSnapshot(path: "src/foo.swift", revision: Self.target, language: .swift, text: fooNew)
                 ),
+                FileComparison(
+                    old: SourceSnapshot(
+                        path: "src/bar.swift", revision: Self.base, language: .swift,
+                        text: "func sum(_ a: Int) -> Int {\n    return a\n}\n"
+                    ),
+                    new: SourceSnapshot(path: "src/bar.swift", revision: Self.target, language: .swift, text: barNew)
+                ),
             ]
         ))
         let records = (0 ..< 4).map { LineCoverage(line: $0, hits: 1) }
@@ -608,11 +616,13 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
                 files: [
                     "vendor/src/foo.swift": FileCoverage(path: "vendor/src/foo.swift", lines: records),
                     "src/foo.swift": FileCoverage(path: "src/foo.swift", lines: records),
+                    "src/bar.swift": FileCoverage(path: "src/bar.swift", lines: records),
                 ],
                 binding: HistoryFlowCoverageBinding(
                     states: [
                         "vendor/src/foo.swift": .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: vendorNew)),
                         "src/foo.swift": .loaded(fingerprint: "the text its tests ran"),
+                        "src/bar.swift": .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: barNew)),
                     ],
                     unmatchedCoveragePathCount: 0
                 )
@@ -622,8 +632,8 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
 
         let overlays = await FlowDeltaAdapterView.overlays(for: report, noise: .showAll, coverage: loaded)
 
-        let coverage = try XCTUnwrap(overlays.coverage, "vendor/src/foo.swift's coverage is supplied")
-        XCTAssertEqual(coverage.files.map(\.path), [], "No changed file takes vendor's coverage by suffix")
+        let coverage = try XCTUnwrap(overlays.coverage, "src/bar.swift's coverage is supplied")
+        XCTAssertEqual(coverage.files.map(\.path), ["src/bar.swift"], "No changed file takes vendor's coverage by suffix")
         let fooNodes = coverage.functions.filter { $0.path == "src/foo.swift" }.flatMap(\.nodes)
         XCTAssertFalse(fooNodes.isEmpty)
         XCTAssertEqual(Set(fooNodes.map(\.status)).subtracting([.notApplicable]), [.unknown])
@@ -702,6 +712,55 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
             "Merged.swift": .modifiedAfterCoverage,
         ])
         XCTAssertEqual(lcov.bound.files["Merged.swift"]?.lines.map(\.hits), [1], "The merged record counts the hit")
+    }
+
+    /// Coverage speaks only for changes the review shows: a file whose only change the noise policy hides as
+    /// formatting, here a comment added inside a statement, gets none of its coverage, and is neither noted as
+    /// unverified nor, when its text differs, as unknown.
+    func testCoverageOfAFileWhoseChangesAreHiddenAsNoiseIsNotApplied() async throws {
+        let old = "func total(_ a: Int) -> Int {\n    let b = a + 1\n    return b\n}\n"
+        let new = "func total(_ a: Int) -> Int {\n    let b = a /* one */ + 1\n    return b\n}\n"
+        let report = try FlowDeltaAnalyzer().analyze(RevisionComparison(
+            base: Self.base,
+            target: Self.target,
+            files: ["src/commented.swift", "src/stale.swift"].map { path in
+                FileComparison(
+                    old: SourceSnapshot(path: path, revision: Self.base, language: .swift, text: old),
+                    new: SourceSnapshot(path: path, revision: Self.target, language: .swift, text: new)
+                )
+            }
+        ))
+        let records = (0 ..< 4).map { LineCoverage(line: $0, hits: 1) }
+        let loaded = HistoryFlowLoadedCoverage(
+            bound: HistoryFlowBoundCoverage(
+                files: [
+                    "src/commented.swift": FileCoverage(path: "src/commented.swift", lines: records),
+                    "src/stale.swift": FileCoverage(path: "src/stale.swift", lines: records),
+                ],
+                binding: HistoryFlowCoverageBinding(
+                    states: [
+                        "src/commented.swift": .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: new)),
+                        "src/stale.swift": .loaded(fingerprint: "the text its tests ran"),
+                    ],
+                    unmatchedCoveragePathCount: 0
+                )
+            ),
+            fileName: "coverage.info"
+        )
+
+        let shown = await FlowDeltaAdapterView.overlays(for: report, noise: .showAll, coverage: loaded)
+        let hidden = await FlowDeltaAdapterView.overlays(for: report, noise: .hideFormatting, coverage: loaded)
+
+        XCTAssertEqual(shown.coverage?.files.map(\.path), ["src/commented.swift"], "Shown, the formatting change is covered")
+        XCTAssertEqual(shown.coverageNotes.first, "Coverage from “coverage.info” is unknown for 1 changed file:")
+        XCTAssertTrue(shown.coverageNotes.contains { $0.hasPrefix("src/stale.swift: ") }, "\(shown.coverageNotes)")
+        XCTAssertEqual(
+            shown.coverageNotes.last,
+            HistoryFlowCoverageBinding.notes(fileName: "coverage.info", unknown: [], unmatchedCoveragePathCount: 0, unverifiedFileCount: 1)
+                .first
+        )
+        XCTAssertNil(hidden.coverage, "Hidden, no change needs coverage")
+        XCTAssertEqual(hidden.coverageNotes, [])
     }
 
     /// A link to a tracefile, such as one naming a build's latest, gives the write time of the file it names, not
