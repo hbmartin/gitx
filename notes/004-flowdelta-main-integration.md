@@ -153,6 +153,7 @@ A review of #203 found seven problems. Each one is fixed here or in FlowDelta.
 - **Noise-hidden changes.** Coverage, and the notes about it, apply only to files whose target side has a change the review shows. A file whose changes the noise policy hides, or that only deletes functions, is no longer counted as unverified or noted as unknown.
 - **Working tree listing.** `git ls-files` for coverage may print 64 MiB (`maximumWorkingTreeListingBytes`); the 8 MiB name-status limit failed coverage loading in checkouts of about 140,000 files. Finding go.mod files and reading each module check for cancellation.
 - **Tests.** The changed-file list test sets `core.abbrev=no` and uses 75,000 paths of 251 bytes, which print about 26 MB with full object names, over the 24 MiB limit, and about 21 MB abbreviated, so it fails without `--abbrev=4`. The GOPATH tie test uses 200 files: FlowDelta's tests bound the diagnostics of many-way ties.
+- **FlowDelta pin.** GitX pins FlowDelta at [#97](https://github.com/hbmartin/FlowDelta/pull/97)'s merge, whose diagnostics name three coverage paths and count the rest. The re-pin also brings #95 and #96: #96 reads a root's prefix and a suffix match's path the way Git reads a repository path, so a checkout folder whose name holds `\` binds `src\foo.swift` as written.
 
 ## Validation
 

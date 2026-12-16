@@ -1181,6 +1181,30 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    /// A checkout folder whose name holds `\` is still one folder of the coverage root, which a tracefile path under
+    /// it leads, so the rest of that path is read as Git reads a repository path: `src\foo.swift` binds as written,
+    /// not as src/foo.swift.
+    func testABackslashInTheCheckoutFolderNameLeadsCoverageOfTheFileGitNamesSo() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory).appendingPathComponent("my\\repo", isDirectory: true)
+        let checkout = try makeCheckout(in: directory, files: [
+            "src/foo.swift": "let slash = 1\n",
+            "src\\foo.swift": "let backslash = 1\n",
+        ])
+        XCTAssertTrue(checkout.path.contains("my\\repo"), checkout.path)
+        let tracefile = directory.appendingPathComponent("lcov.info")
+        try "SF:\(checkout.path)/src\\foo.swift\nDA:1,1\nend_of_record\n".write(to: tracefile, atomically: true, encoding: .utf8)
+
+        let lcov = try await FlowDeltaAdapterView.readCoverage(
+            at: tracefile, workingDirectory: checkout, gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git")
+        )
+
+        XCTAssertEqual(
+            lcov.bound.binding.states,
+            ["src\\foo.swift": .loaded(fingerprint: HistoryFlowRevisionProvider.fingerprint(of: "let backslash = 1\n"))]
+        )
+        XCTAssertEqual(lcov.bound.binding.unmatchedCoveragePathCount, 0)
+    }
+
     /// A GOPATH profile path that ends many Go files outside every module equally matches none of them. How long the
     /// diagnostics for such ties may grow is FlowDelta's to bound, and its tests check that.
     func testAGOPATHPathThatEndsManyFilesEquallyBindsNone() async throws {
