@@ -51,8 +51,12 @@ recover_interrupted_swap() {
 
 recover_interrupted_swap
 
+# A CLI whose version probe fails cannot run, whatever it printed first.
 is_expected_apollo_cli() {
-  [[ -f "$1" && -x "$1" ]] && [[ "$("$1" --version 2>/dev/null)" == "$EXPECTED_APOLLO_VERSION" ]]
+  local version
+  [[ -f "$1" && -x "$1" ]] || return 1
+  version="$("$1" --version 2>/dev/null)" || return 1
+  [[ "$version" == "$EXPECTED_APOLLO_VERSION" ]]
 }
 
 # An explicit APOLLO_IOS_CLI is used as given, so a wrong version is reported below.
