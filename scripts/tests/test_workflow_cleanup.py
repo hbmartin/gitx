@@ -1473,7 +1473,7 @@ else:
         (self.root / 'source.txt').write_text('source')
         (self.root / 'scripts').mkdir()
         for name in ('dev_workflow.py', 'workflow_session.py', 'workflow_records.py', 'workflow_feedback.py', 'workflow_cleanup.py', 'workflow_evidence_reuse.py',
-                     'verification-config.json'):
+                     'swift_format_inputs.py', 'verification-config.json'):
             shutil.copyfile(ROOT / 'scripts' / name, self.root / 'scripts' / name)
         self.git('add', '.')
         self.git('commit', '-qm', 'fixture')
