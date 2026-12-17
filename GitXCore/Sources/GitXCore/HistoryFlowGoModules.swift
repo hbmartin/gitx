@@ -112,16 +112,32 @@ public enum HistoryFlowGoModules {
         present: Set<ExactPath>,
         undetermined: Set<ExactPath>
     ) -> ModulePlacement {
+        possibleOwners(of: path, present: present, undetermined: undetermined).first ?? .outsideEveryModule
+    }
+
+    /// Each `go.mod` that may own `path`, nearest first, as `placement` would
+    /// place the file were the nearer ones not there: every one whose
+    /// presence could not be learned, up to and with the nearest present one,
+    /// which owns the file when none nearer exists. A `go.mod` farther up
+    /// than that one owns no file below it. Empty when the file is outside
+    /// every module.
+    public static func possibleOwners(
+        of path: String,
+        present: Set<ExactPath>,
+        undetermined: Set<ExactPath>
+    ) -> [ModulePlacement] {
+        var owners: [ModulePlacement] = []
         for manifest in manifestsAbove(path) {
             let candidate = ExactPath(manifest)
             if present.contains(candidate) {
-                return .module(manifest: manifest)
+                owners.append(.module(manifest: manifest))
+                break
             }
             if undetermined.contains(candidate) {
-                return .undetermined(manifest: manifest)
+                owners.append(.undetermined(manifest: manifest))
             }
         }
-        return .outsideEveryModule
+        return owners
     }
 
     /// The module path a `go.mod` declares, read as the Go command reads it:

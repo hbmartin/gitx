@@ -63,6 +63,33 @@ final class HistoryFlowGoModulesTests: XCTestCase {
         XCTAssertEqual(Array(manifest.utf8), Array("\(decomposed)/go.mod".utf8))
     }
 
+    /// A go.mod whose presence could not be learned may own the files below it, and so may each farther up, until
+    /// the nearest present one, which owns them if no nearer one exists. A go.mod farther up than that owns none.
+    func testEachGoModUpToTheNearestPresentOneMayOwnAFile() {
+        typealias Placement = HistoryFlowGoModules.ModulePlacement
+        func owners(_ path: String, present: Set<HistoryFlowGoModules.ExactPath>, undetermined: Set<HistoryFlowGoModules.ExactPath>)
+            -> [Placement]
+        {
+            HistoryFlowGoModules.possibleOwners(of: path, present: present, undetermined: undetermined)
+        }
+        XCTAssertEqual(
+            owners(
+                "far/near/mid/pkg/z.go",
+                present: ["far/near/go.mod", "go.mod"],
+                undetermined: ["far/near/mid/go.mod", "far/go.mod"]
+            ),
+            [.undetermined(manifest: "far/near/mid/go.mod"), .module(manifest: "far/near/go.mod")]
+        )
+        XCTAssertEqual(
+            owners("alpha/beta/gamma/delta/x.go", present: [], undetermined: ["alpha/beta/gamma/delta/go.mod", "alpha/beta/go.mod"]),
+            [.undetermined(manifest: "alpha/beta/gamma/delta/go.mod"), .undetermined(manifest: "alpha/beta/go.mod")]
+        )
+        XCTAssertEqual(
+            owners("known/app.go", present: ["known/go.mod"], undetermined: ["go.mod"]), [.module(manifest: "known/go.mod")]
+        )
+        XCTAssertEqual(owners("lone/app.go", present: ["other/go.mod"], undetermined: ["other/inner/go.mod"]), [])
+    }
+
     func testTheNearestModuleOwnsAFile() {
         typealias Placement = HistoryFlowGoModules.ModulePlacement
         let present: Set<HistoryFlowGoModules.ExactPath> = ["go.mod", "tools/go.mod"]
