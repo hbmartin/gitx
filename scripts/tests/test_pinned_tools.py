@@ -103,10 +103,10 @@ class PinnedToolsTests(unittest.TestCase):
     def test_verify_workflow_pins_actions_and_does_not_persist_checkout_credentials(self) -> None:
         verify_workflow = (ROOT / ".github" / "workflows" / "Verify.yml").read_text()
         pinned_actions = {
-            "actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0": 10,
+            "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1": 10,
             "maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90": 10,
-            "actions/cache@caa296126883cff596d87d8935842f9db880ef25": 4,
-            "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a": 9,
+            "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9": 4,
+            "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9": 9,
         }
 
         for action, expected_count in pinned_actions.items():
@@ -115,10 +115,25 @@ class PinnedToolsTests(unittest.TestCase):
         for mutable_tag in [
             "actions/checkout@v7",
             "maxim-lobanov/setup-xcode@v1",
-            "actions/cache@v5",
+            "actions/cache@v6",
             "actions/upload-artifact@v7",
         ]:
             self.assertNotIn(mutable_tag, verify_workflow)
+
+    def test_workflows_pin_every_action_to_a_full_commit(self) -> None:
+        for name in ("Verify.yml", "BuildPR.yml"):
+            workflow = (ROOT / ".github" / "workflows" / name).read_text()
+            actions = [
+                line.split("uses:", maxsplit=1)[1].strip()
+                for line in workflow.splitlines()
+                if line.lstrip().startswith(("uses:", "- uses:"))
+            ]
+            self.assertTrue(actions, name)
+            for action in actions:
+                with self.subTest(workflow=name, action=action):
+                    reference, _, comment = action.partition(" # ")
+                    self.assertRegex(reference, r"^[\w.-]+/[\w.-]+@[0-9a-f]{40}$")
+                    self.assertRegex(comment, r"^v[0-9]+$")
 
     def test_performance_suite_keeps_trusted_scheduled_and_manual_execution(self) -> None:
         verify_workflow = (ROOT / ".github" / "workflows" / "Verify.yml").read_text()

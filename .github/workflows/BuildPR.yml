@@ -23,7 +23,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           fetch-tags: true
@@ -41,7 +41,7 @@ jobs:
         run: scripts/xcodebuild.sh --run-id "buildpr-smoke-${{ github.run_id }}-${{ github.run_attempt }}" smoke
       - name: Upload smoke receipt and logs
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: GitX-build-smoke-verification
           path: |
@@ -69,7 +69,7 @@ jobs:
       - name: ls Xcode
         run: ls -la /Applications/Xcode*
       - name: Checkout
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           fetch-tags: true
@@ -129,7 +129,7 @@ jobs:
             ./scripts/screenshots-${{ matrix.abi }}
       - name: Upload screenshots
         if: ${{ !cancelled() && hashFiles(format('scripts/screenshots-{0}/**/*.png', matrix.abi)) != '' }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: Screenshots-${{ matrix.abi }}
           path: ./scripts/screenshots-${{ matrix.abi }}/*.png
@@ -195,7 +195,7 @@ jobs:
             "$GITHUB_WORKSPACE" "${{ matrix.abi }}" --outputs "$GITHUB_OUTPUT"
       - name: Upload verification receipts and logs
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: GitX-build-verification-${{ matrix.abi }}
           path: |
@@ -204,7 +204,7 @@ jobs:
             artifacts/verification/*/Results
           retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
       - name: Upload distribution
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: ${{ success() && env.variableSet != '' }}
         with:
           name: HalfDark-${{ matrix.abi }}-distribution
@@ -228,19 +228,19 @@ jobs:
     runs-on: macos-26
     steps:
       - name: Checkout
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           persist-credentials: false
           submodules: recursive
       - name: Find Tag
         id: tagger
-        uses: jimschubert/query-tag-action@ebe504c35d1ea44d7272c8eccc7a71e2e4f1b1cb # v2
+        uses: jimschubert/query-tag-action@d9bb53b62f15c1fb7a050b4b632714ee4aad0f2f # v2
         with:
           skip-unshallow: 'true'
           abbrev: false
           commit-ish: HEAD
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: HalfDark-arm64-distribution
           path: distribution
@@ -258,7 +258,7 @@ jobs:
           echo "PRE_RELEASE=$prerelease" >> "$GITHUB_ENV"
           echo "prerelease=$prerelease"
       - name: Create Release
-        uses: softprops/action-gh-release@c12583777ecdfd3be55c69cf75464299dc01057e # v3
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3
         with:
           tag_name: ${{steps.tagger.outputs.tag}}
           generate_release_notes: true
@@ -276,7 +276,7 @@ jobs:
         run: curl -u "$GITHUB_ACTOR:$CLASSIC_TOKEN" -X POST "https://api.github.com/repos/$GITHUB_REPOSITORY/pages/builds"
 
       - name: Checkout brew repo
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           token: ${{ secrets.PERSONALACCESSTOKEN }}
           repository: Homebrew/homebrew-cask.git
@@ -347,7 +347,7 @@ jobs:
           EOF
           cat brew/Casks/g/gitx.rb
       - name: Create Pull Request in brew https://github.com/Homebrew/homebrew-cask
-        uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1 # v8
+        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8
         if: ${{ env.PRE_RELEASE == 'false' }}
         with:
           path: ${{ github.workspace }}/brew
