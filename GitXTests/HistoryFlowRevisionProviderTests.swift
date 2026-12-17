@@ -927,6 +927,39 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(files["deep/a.go"]?.new?.goPackageImportPath, "example.com/root/deep")
     }
 
+    /// Git tells two spellings of one name apart, as a precomposed and a
+    /// decomposed é, though Swift takes them for one string. A go.mod in a
+    /// folder spelled one way names the package of the files beside it,
+    /// though a folder spelled the other way holds a folder named go.mod, and
+    /// owns nothing below that folder.
+    func testAGoModOwnsOnlyTheFilesBelowItsOwnSpellingOfAFolder() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        // Git reads each spelling as written only without precomposing.
+        try fixture.git(["config", "core.precomposeUnicode", "false"])
+        let decomposed = "cafe\u{301}"
+        let precomposed = "caf\u{e9}"
+        try fixture.stage("module example.com/cafe\n", at: "\(decomposed)/go.mod")
+        try fixture.stage("package cafe\n", at: "\(decomposed)/a.go")
+        try fixture.stage("package nested\n", at: "\(precomposed)/go.mod/nested/b.go")
+        try fixture.git(["commit", "-q", "-m", "base"])
+        try fixture.stage("package cafe\nfunc A() {}\n", at: "\(decomposed)/a.go")
+        try fixture.stage("package nested\nfunc B() {}\n", at: "\(precomposed)/go.mod/nested/b.go")
+        try fixture.git(["commit", "-q", "-m", "target"])
+
+        let comparison = try await successfulComparison(repositoryURL: fixture.url)
+        let file = { (path: String) in comparison.files.first { $0.path.utf8.elementsEqual(path.utf8) } }
+
+        XCTAssertEqual(
+            comparison.files.map { Array($0.path.utf8) },
+            [Array("\(decomposed)/a.go".utf8), Array("\(precomposed)/go.mod/nested/b.go".utf8)]
+        )
+        XCTAssertEqual(file("\(decomposed)/a.go")?.old?.goPackageImportPath, "example.com/cafe")
+        XCTAssertEqual(file("\(decomposed)/a.go")?.new?.goPackageImportPath, "example.com/cafe")
+        XCTAssertNotNil(file("\(precomposed)/go.mod/nested/b.go"))
+        XCTAssertNil(file("\(precomposed)/go.mod/nested/b.go")?.new?.goPackageImportPath)
+    }
+
     /// Inherited pathspec settings do not change which go.mod files a side
     /// has: Git refuses the literal pathspecs of a commit's lookup with icase
     /// or glob, and with icase the index lookup's exclusion of what lies

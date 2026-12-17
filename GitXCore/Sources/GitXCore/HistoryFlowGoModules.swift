@@ -4,13 +4,48 @@ import Foundation
 /// `go.mod` declares, plus the file's folder below that `go.mod`. FlowDelta
 /// resolves calls between Go packages by these paths.
 public enum HistoryFlowGoModules {
+    /// A repository path that compares and hashes by its UTF-8 bytes, as Git
+    /// compares paths. Swift takes two spellings of one name, such as a
+    /// precomposed and a decomposed é, for one string, but a revision can hold
+    /// a file under one spelling and a folder under the other.
+    public struct ExactPath: Hashable, Sendable, ExpressibleByStringLiteral {
+        public let path: String
+
+        public init(_ path: String) {
+            self.path = path
+        }
+
+        public init(stringLiteral path: String) {
+            self.path = path
+        }
+
+        public static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.path.utf8.elementsEqual(rhs.path.utf8)
+        }
+
+        public func hash(into hasher: inout Hasher) {
+            for byte in path.utf8 {
+                hasher.combine(byte)
+            }
+        }
+    }
+
     /// Every `go.mod` that could own one of `paths`: one in each folder from
-    /// the file's own up to the repository root, sorted and without repeats.
-    /// A folder of one of `paths` is a folder on the revision that holds that
-    /// path, so it is no candidate, even when it is named go.mod.
+    /// the file's own up to the repository root, in Git's byte order and
+    /// without repeats. A folder of one of `paths` is a folder on the
+    /// revision that holds that path, so it is no candidate, even when it is
+    /// named go.mod. Paths compare by their bytes, so a folder does not rule
+    /// out a go.mod whose path only another spelling of its name shares.
     public static func manifestCandidates(for paths: [String]) -> [String] {
-        let folders = Set(paths.flatMap(foldersAbove))
-        return Set(paths.flatMap(manifestsAbove)).subtracting(folders).sorted()
+        let folders = Set(paths.flatMap(foldersAbove).map { ExactPath($0) })
+        var candidates = Set<ExactPath>()
+        for manifest in paths.flatMap(manifestsAbove) {
+            let candidate = ExactPath(manifest)
+            if !folders.contains(candidate) {
+                candidates.insert(candidate)
+            }
+        }
+        return candidates.map(\.path).sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }
     }
 
     /// The most argument bytes one manifest lookup passes Git: well within
@@ -72,12 +107,17 @@ public enum HistoryFlowGoModules {
     /// is present or undetermined decides: a present one nearer than an
     /// undetermined one still owns the file, and an undetermined one nearer
     /// than a present one leaves its module unknown.
-    public static func placement(of path: String, present: Set<String>, undetermined: Set<String>) -> ModulePlacement {
+    public static func placement(
+        of path: String,
+        present: Set<ExactPath>,
+        undetermined: Set<ExactPath>
+    ) -> ModulePlacement {
         for manifest in manifestsAbove(path) {
-            if present.contains(manifest) {
+            let candidate = ExactPath(manifest)
+            if present.contains(candidate) {
                 return .module(manifest: manifest)
             }
-            if undetermined.contains(manifest) {
+            if undetermined.contains(candidate) {
                 return .undetermined(manifest: manifest)
             }
         }

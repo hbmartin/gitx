@@ -693,10 +693,10 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
     }
 
     /// Which go.mod candidates a side has, and which it may have: a working tree candidate whose status could not
-    /// be read.
+    /// be read. Paths compare by their bytes, as Git's do.
     private struct ManifestPresence {
-        var present: Set<String> = []
-        var undetermined: Set<String> = []
+        var present: Set<HistoryFlowGoModules.ExactPath> = []
+        var undetermined: Set<HistoryFlowGoModules.ExactPath> = []
     }
 
     /// The import path of each Go file's package on `side`, read from the
@@ -734,14 +734,15 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             )
             return GoPackages()
         }
-        var modules: [String: String?] = [:]
+        // Keyed by bytes: a go.mod in a folder spelled one way declares nothing for one spelled another way.
+        var modules: [HistoryFlowGoModules.ExactPath: String?] = [:]
         func module(declaredBy manifest: String) async throws -> String? {
-            if let known = modules[manifest] {
+            if let known = modules[.init(manifest)] {
                 return known
             }
             try Task.checkCancellation()
             let module = try await goModuleName(at: manifest, side: side, in: repositoryURL, limits: limits)
-            modules[manifest] = module
+            modules[.init(manifest)] = module
             return module
         }
         var packages = GoPackages()
@@ -789,9 +790,9 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
                     try Task.checkCancellation()
                 }
                 switch Self.workingTreeManifest(at: repositoryURL.appendingPathComponent(candidate, isDirectory: false)) {
-                case .some(true): manifests.present.insert(candidate)
+                case .some(true): manifests.present.insert(.init(candidate))
                 case .some(false): break
-                case .none: manifests.undetermined.insert(candidate)
+                case .none: manifests.undetermined.insert(.init(candidate))
                 }
             }
             if !manifests.undetermined.isEmpty {
@@ -840,8 +841,8 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             )
             for entry in listing.split(separator: 0) {
                 switch Self.manifestEntry(entry) {
-                case let .file(path)?: manifests.present.insert(path)
-                case let .link(path)?: manifests.undetermined.insert(path)
+                case let .file(path)?: manifests.present.insert(.init(path))
+                case let .link(path)?: manifests.undetermined.insert(.init(path))
                 case nil: break
                 }
             }
