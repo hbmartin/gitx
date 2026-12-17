@@ -931,7 +931,7 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
     /// decomposed é, though Swift takes them for one string. A go.mod in a
     /// folder spelled one way names the package of the files beside it,
     /// though a folder spelled the other way holds a folder named go.mod, and
-    /// owns nothing below that folder.
+    /// owns nothing below that folder, nor a file of the same name beside it.
     func testAGoModOwnsOnlyTheFilesBelowItsOwnSpellingOfAFolder() async throws {
         let fixture = try RepositoryFixture()
         defer { fixture.remove() }
@@ -941,23 +941,28 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         let precomposed = "caf\u{e9}"
         try fixture.stage("module example.com/cafe\n", at: "\(decomposed)/go.mod")
         try fixture.stage("package cafe\n", at: "\(decomposed)/a.go")
+        try fixture.stage("package other\n", at: "\(precomposed)/a.go")
         try fixture.stage("package nested\n", at: "\(precomposed)/go.mod/nested/b.go")
         try fixture.git(["commit", "-q", "-m", "base"])
         try fixture.stage("package cafe\nfunc A() {}\n", at: "\(decomposed)/a.go")
+        try fixture.stage("package other\nfunc A() {}\n", at: "\(precomposed)/a.go")
         try fixture.stage("package nested\nfunc B() {}\n", at: "\(precomposed)/go.mod/nested/b.go")
         try fixture.git(["commit", "-q", "-m", "target"])
 
         let comparison = try await successfulComparison(repositoryURL: fixture.url)
-        let file = { (path: String) in comparison.files.first { $0.path.utf8.elementsEqual(path.utf8) } }
+        let expected: [(label: String, path: String, importPath: String?)] = [
+            ("decomposed a.go", "\(decomposed)/a.go", "example.com/cafe"),
+            ("precomposed a.go", "\(precomposed)/a.go", nil),
+            ("precomposed b.go", "\(precomposed)/go.mod/nested/b.go", nil),
+        ]
 
-        XCTAssertEqual(
-            comparison.files.map { Array($0.path.utf8) },
-            [Array("\(decomposed)/a.go".utf8), Array("\(precomposed)/go.mod/nested/b.go".utf8)]
-        )
-        XCTAssertEqual(file("\(decomposed)/a.go")?.old?.goPackageImportPath, "example.com/cafe")
-        XCTAssertEqual(file("\(decomposed)/a.go")?.new?.goPackageImportPath, "example.com/cafe")
-        XCTAssertNotNil(file("\(precomposed)/go.mod/nested/b.go"))
-        XCTAssertNil(file("\(precomposed)/go.mod/nested/b.go")?.new?.goPackageImportPath)
+        XCTAssertEqual(comparison.files.map { Array($0.path.utf8) }, expected.map { Array($0.path.utf8) })
+        for (label, path, importPath) in expected {
+            let file = comparison.files.first { $0.path.utf8.elementsEqual(path.utf8) }
+            XCTAssertNotNil(file, label)
+            XCTAssertEqual(file?.old?.goPackageImportPath, importPath, "\(label), base")
+            XCTAssertEqual(file?.new?.goPackageImportPath, importPath, "\(label), target")
+        }
     }
 
     /// Inherited pathspec settings do not change which go.mod files a side
