@@ -498,14 +498,23 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             context: "working tree file list",
             maximumOutputBytes: Self.maximumWorkingTreeListingBytes
         )
-        // Only files named as a coverage path ends, read as FlowDelta reads it, can match it.
+        // Only files named as a coverage path ends, read as FlowDelta reads it, can match it. A Go record names its
+        // file by what follows its last `/` byte too, as a module's file does, so every file a record may describe
+        // reaches the check that leaves a record two files share unbound.
         let coverageNames = coverage.files.reduce(into: Set<Substring>()) { names, file in
             for name in HistoryFlowCoverageBinding.fileNames(ofCoveragePath: file.path) {
                 names.insert(Substring(name))
             }
+            if isGoProfile {
+                names.insert(HistoryFlowCoverageBinding.goFileName(ofPath: file.path))
+            }
         }
         let listed = try Self.paths(in: listing, context: "working tree file list").map(\.path)
-            .filter { SourceLanguage(path: $0) != nil && coverageNames.contains(HistoryFlowCoverageBinding.fileName(ofRepositoryPath: $0)) }
+            .filter { path in
+                SourceLanguage(path: path) != nil
+                    && (coverageNames.contains(HistoryFlowCoverageBinding.fileName(ofRepositoryPath: path))
+                        || isGoProfile && coverageNames.contains(HistoryFlowCoverageBinding.goFileName(ofPath: path)))
+            }
             .sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }
         // Git lists tracked files that are not on disk: one deleted, even without staging the deletion, and one
         // outside a sparse checkout, which `ls-files --deleted` does not name. Such a file has no text for coverage

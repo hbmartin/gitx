@@ -1098,6 +1098,51 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(go.bound.binding.unmatchedCoveragePathCount, 0)
     }
 
+    /// A module's path need not end with its folder's name: other/go.mod declaring example.com/lib names
+    /// other/\u{301}a.go example.com/lib/\u{301}a.go. Only the name after the last `/` byte, the same in both, can
+    /// say which files a Go record may describe; the Characters before it differ.
+    func testAGoFileStartingWithACombiningMarkBindsInAModuleNamedForAnotherFolder() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        let file = "other/\u{301}a.go"
+        let checkout = try makeCheckout(in: directory, files: [
+            "go.mod": "module example.com/root\n",
+            "other/go.mod": "module example.com/lib\n",
+            file: "package lib\n\nfunc A() int { return 1 }\n",
+        ])
+        let profile = directory.appendingPathComponent("cover.out")
+        try "mode: set\nexample.com/lib/\u{301}a.go:3.16,3.26 1 1\n".write(to: profile, atomically: true, encoding: .utf8)
+
+        let go = try await FlowDeltaAdapterView.readCoverage(
+            at: profile, workingDirectory: checkout, gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git")
+        )
+
+        XCTAssertEqual(go.bound.files.keys.map { Array($0.utf8) }, [Array(file.utf8)])
+        XCTAssertEqual(go.bound.binding.unmatchedCoveragePathCount, 0)
+    }
+
+    /// Two modules that declare one path give their files one profile path, which then binds to neither. Every
+    /// file the record may describe must reach that check, or the one that does is credited with the other's
+    /// coverage.
+    func testTwoModulesDeclaringOnePathLeaveTheirCombiningMarkFilesUnbound() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        let checkout = try makeCheckout(in: directory, files: [
+            "go.mod": "module example.com/root\n",
+            "lib/go.mod": "module example.com/lib\n",
+            "other/go.mod": "module example.com/lib\n",
+            "lib/\u{301}a.go": "package lib\n\nfunc A() int { return 1 }\n",
+            "other/\u{301}a.go": "package lib\n\nfunc A() int { return 2 }\n",
+        ])
+        let profile = directory.appendingPathComponent("cover.out")
+        try "mode: set\nexample.com/lib/\u{301}a.go:3.16,3.26 1 1\n".write(to: profile, atomically: true, encoding: .utf8)
+
+        let go = try await FlowDeltaAdapterView.readCoverage(
+            at: profile, workingDirectory: checkout, gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git")
+        )
+
+        XCTAssertEqual(go.bound.files.keys.map { Array($0.utf8) }, [], "neither file is credited with the record")
+        XCTAssertEqual(go.bound.binding.unmatchedCoveragePathCount, 1)
+    }
+
     /// Only a Go file no go.mod owns falls back to GOPATH suffix matching. A file under a go.mod that declares no
     /// valid module, is larger than a blob may be, or cannot be read has a module GitX could not name, so a profile
     /// path from another module that ends with the file's path is not its coverage.
