@@ -183,6 +183,11 @@ A review of #203 found seven problems. Each one is fixed here or in FlowDelta.
 - **Every go.mod that may own a file.** When GitX cannot name a file's module, the file now competes in GOPATH suffix matching with its path below each `go.mod` that may own it, not only the nearest: each one up to the nearest present one whose presence GitX cannot check, and the nearest present one when GitX cannot read its module. Before, with `nested/team/routes/http/go.mod` unchecked and `nested/team/go.mod` unreadable, a moduleless `http/app.go` took `example.org/services/routes/http/app.go`. A `go.mod` farther up than the nearest present one owns nothing below it, and the path a readable one gives the file is still withheld whole.
 - **Inherited pathspec settings.** Both `go.mod` lookups clear `GIT_ICASE_PATHSPECS`, `GIT_GLOB_PATHSPECS` and `GIT_NOGLOB_PATHSPECS`, as the history previews do. With icase or glob inherited, Git refused the literal pathspecs of a commit's lookup, which cost every Go file there its import path, and with icase the index lookup's exclusion of what lies below `x/go.mod` also dropped `X/go.mod/nested/go.mod`.
 
+## Follow-ups after #210
+
+- **Import paths by file, byte for byte.** The import paths found for a side are now keyed by the bytes of each file's path through to building its snapshot. Before, they were keyed by `String`, so with a `go.mod` in `cafe\u{301}/`, the file `caf\u{e9}/a.go`, outside that module, also took `example.com/cafe`. FlowDelta's call resolution still keys files by `String`, including its own map of Go package paths, so two files whose paths differ only in normalization can still share one package there.
+- **Possible owners.** `HistoryFlowGoModules.possibleOwners` returns `PossibleOwner`, either a present or an undetermined `go.mod`, so the provider no longer handles an outside-every-module case it can never get.
+
 ## Validation
 
 Before this note was first written (the current pin is in the latest follow-ups section):
