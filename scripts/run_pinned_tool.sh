@@ -15,11 +15,11 @@ shift
 
 case "$tool" in
 	swiftformat)
-		expected=0.64.8
+		package=nicklockwood/SwiftFormat
 		version_arguments=(--version)
 		;;
 	swiftlint)
-		expected=0.65.1
+		package=realm/SwiftLint
 		version_arguments=(version)
 		;;
 	*)
@@ -27,6 +27,14 @@ case "$tool" in
 		exit 2
 		;;
 esac
+
+# Mintfile pins each version once: Mint installs it, and without Mint the
+# installed tool must report it.
+expected=$(sed -n "s|^${package}@||p" Mintfile)
+if [[ -z "$expected" ]]; then
+	echo "Mintfile pins no $package" >&2
+	exit 2
+fi
 
 if command -v mint >/dev/null 2>&1; then
 	exec mint run --silent "$tool" "$@"

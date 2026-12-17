@@ -1127,7 +1127,7 @@ final class GitXSwiftFeatureTests: XCTestCase {
                 try runGit(["init", "--quiet"], in: folder)
                 let here = folder.resolvingSymlinksInPath().path
                 let source = "https://example.invalid/shop.git"
-                /// The folder a dry-run clone names, with symbolic links resolved as `here` has them.
+                // The folder a dry-run clone names, with symbolic links resolved as `here` has them.
                 func clonedInto(_ output: String) -> String? {
                     guard output.hasPrefix("clone \(source) -> "), output.hasSuffix("\n") else { return nil }
                     let path = output.dropFirst("clone \(source) -> ".count).dropLast()

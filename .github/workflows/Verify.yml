@@ -136,6 +136,10 @@ jobs:
             -xzf "$RUNNER_TEMP/apollo-ios-cli-2.3.0.tar.gz" \
             -C "$RUNNER_TEMP/apollo-ios-cli-2.3.0"
           test "$("$RUNNER_TEMP/apollo-ios-cli-2.3.0/apollo-ios-cli" --version)" = "2.3.0"
+      - name: Resolve pinned actions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/check_action_pins.py .github/workflows/*.yml
       - name: Run static checks
         env:
           APOLLO_IOS_CLI: ${{ runner.temp }}/apollo-ios-cli-2.3.0/apollo-ios-cli

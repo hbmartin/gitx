@@ -1454,7 +1454,7 @@ nonisolated struct RepositoryPullRequestLocalPreparationSource:
         for candidate in candidates {
             if let value = try optionalRun(["rev-parse", "--verify", candidate])?
                 .trimmingCharacters(in: .whitespacesAndNewlines),
-                let commit = try? ForgeCommitID(value)
+               let commit = try? ForgeCommitID(value)
             {
                 return commit
             }

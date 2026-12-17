@@ -311,7 +311,6 @@ final class ForgeWorkflowChecksView: NSView, NSOutlineViewDataSource, NSOutlineV
         showStatus(nil, busy: false)
         onChecksAvailability?(!roots.isEmpty && !inspection.isPartial)
         // Swift's logger interpolation captures these values in an escaping autoclosure.
-        // swiftformat:disable:next redundantSelf
         Self.logger.info("Showing workflow checks suites=\(self.roots.count)")
     }
 

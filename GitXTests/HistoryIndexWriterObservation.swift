@@ -1,5 +1,5 @@
-@testable import GitX
 import Foundation
+@testable import GitX
 import XCTest
 
 /// Observe the real shared writer without constructing a mutation service or scheduling work.

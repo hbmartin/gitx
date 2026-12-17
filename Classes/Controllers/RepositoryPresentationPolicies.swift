@@ -146,14 +146,15 @@ final class RepositoryRemoteURLCoordinator: NSObject {
               let url = firstHTTPURL(in: output) else { return }
         if settings.bool(forKey: RepositorySettingsStore.requireHostMatchKey, defaultValue: true) {
             guard let remoteURL = remoteURL(
-                for: remoteName(for: remote, repository: repository),
-                repository: repository
-            ), let parsed = try? ForgeRemoteParser.parse(remoteURL),
-            ForgeWebURLPolicy.postPushURL(
-                url,
-                matchesRemote: parsed.repository,
-                requireHostMatch: true
-            ) else {
+                      for: remoteName(for: remote, repository: repository),
+                      repository: repository
+                  ), let parsed = try? ForgeRemoteParser.parse(remoteURL),
+                  ForgeWebURLPolicy.postPushURL(
+                      url,
+                      matchesRemote: parsed.repository,
+                      requireHostMatch: true
+                  )
+            else {
                 logger.info("Ignored pushed URL because its host did not match the Git remote")
                 return
             }

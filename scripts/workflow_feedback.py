@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 
+import swift_format_inputs
 import workflow_session as session
 
 FILE_LOCAL_RULES = {
@@ -245,7 +246,9 @@ def static_feedback(root, reference=None):
         return
     existing = [path for path in paths if (root / path).is_file()]
     objc = [path for path in existing if path.endswith((".m", ".mm", ".h")) and path.startswith(("Classes/", "GitXTests/", "GitXUITests/")) and "iTerm2Generated" not in path]
-    swift = [path for path in existing if path.endswith(".swift") and path.startswith(("Classes/", "GitXTests/", "GitXUITests/", "GitXCore/", "ForgeKit/")) and not path.startswith("ForgeKit/Sources/GitHubForgeAdapter/Generated/")]
+    # A new SwiftFormat pin or configuration can flag files this change does not touch.
+    tracked = swift_format_inputs.tracked_paths(root) if swift_format_inputs.formatter_changed(paths) else []
+    swift = [path for path in swift_format_inputs.select(existing, tracked) if (root / path).is_file()]
     if objc:
         execute([sys.executable, "scripts/check_changed_format.py", base, *objc], root)
     tool = str(root / "scripts/run_pinned_tool.sh")

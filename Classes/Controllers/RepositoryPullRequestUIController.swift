@@ -317,11 +317,11 @@ final class RepositoryPullRequestUIController {
                     throw RepositoryPullRequestServiceError.noLocalBranch
                 }
                 guard let effectiveRemote = effectiveRemote(
-                    for: branch,
-                    requestedRemote: nil,
-                    repositoryOverride: preparation.head.repository
-                ),
-                    effectiveRemote.repository == preparation.head.repository
+                          for: branch,
+                          requestedRemote: nil,
+                          repositoryOverride: preparation.head.repository
+                      ),
+                      effectiveRemote.repository == preparation.head.repository
                 else {
                     throw RepositoryPullRequestServiceError.repositoryUnavailable
                 }

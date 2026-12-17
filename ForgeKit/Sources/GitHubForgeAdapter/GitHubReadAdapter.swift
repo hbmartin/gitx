@@ -632,13 +632,13 @@ private extension GitHubReadAdapter {
             throw GitHubReadError.rateLimited(Self.cooldownMetadata(until: until))
         }
         guard let authentication = try await credentialAuthority.currentAuthentication(
-            for: expectedCredential
-        ),
-            authentication.account.currentCredential == authentication.credential,
-            authentication.credential.reference == expectedCredential,
-            authentication.account.id == authentication.credential.reference.accountID,
-            authentication.credential.reference.accountID.forge == repository.forge,
-            authentication.credential.expiresAt.map({ $0 > evaluationDate }) ?? true
+                  for: expectedCredential
+              ),
+              authentication.account.currentCredential == authentication.credential,
+              authentication.credential.reference == expectedCredential,
+              authentication.account.id == authentication.credential.reference.accountID,
+              authentication.credential.reference.accountID.forge == repository.forge,
+              authentication.credential.expiresAt.map({ $0 > evaluationDate }) ?? true
         else {
             throw GitHubReadError.authenticationRequired
         }
