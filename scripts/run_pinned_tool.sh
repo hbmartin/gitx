@@ -29,10 +29,17 @@ case "$tool" in
 esac
 
 # Mintfile pins each version once: Mint installs it, and without Mint the
-# installed tool must report it.
-expected=$(sed -n "s|^${package}@||p" Mintfile)
-if [[ -z "$expected" ]]; then
-	echo "Mintfile pins no $package" >&2
+# installed tool must report it. Read it as Mint does, ignoring comments,
+# surrounding whitespace and the package name's case, and refuse anything but
+# one numeric version, which would leave Mint to choose a release.
+expected=$(awk -v package="$package" '
+	{ sub(/#.*/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, "") }
+	$0 == "" { next }
+	{ at = index($0, "@"); name = at ? substr($0, 1, at - 1) : $0 }
+	tolower(name) == tolower(package) { print at ? substr($0, at + 1) : "" }
+' Mintfile)
+if [[ ! "$expected" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
+	echo "Mintfile must pin one numeric version of $package, such as $package@1.2.3; it pins: ${expected:-nothing}" >&2
 	exit 2
 fi
 
