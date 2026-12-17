@@ -169,7 +169,7 @@ public enum HistoryFlowGoModules {
     /// The folders that hold `path`, from its own up, without the repository root.
     private static func foldersAbove(_ path: String) -> [String] {
         var folders: [String] = []
-        var folder = path[...]
+        var folder = Substring(path)
         while let slash = folder.lastIndex(of: "/") {
             folder = folder[..<slash]
             folders.append(String(folder))
