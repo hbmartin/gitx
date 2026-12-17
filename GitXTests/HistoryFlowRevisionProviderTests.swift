@@ -1089,6 +1089,49 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(loaded.diagnostics.count, 1, "The conflicted file is reported: \(loaded.diagnostics)")
     }
 
+    /// Flow's analysis tells the two spellings of a folder apart too. Each
+    /// spelling's a.go is a file of its own in the report, and a call
+    /// through the package that the go.mod in one spelling declares reaches
+    /// the function in that folder, and not the function of the same name in
+    /// the other spelling, which no module owns.
+    func testACallThroughAGoPackageReachesOnlyItsOwnSpellingOfAFolder() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        // Git reads each spelling as written only without precomposing.
+        try fixture.git(["config", "core.precomposeUnicode", "false"])
+        let decomposed = "cafe\u{301}"
+        let precomposed = "caf\u{e9}"
+        try fixture.stage("module example.com/cafe\n", at: "\(decomposed)/go.mod")
+        try fixture.stage("package cafe\nfunc A() {}\n", at: "\(decomposed)/a.go")
+        try fixture.stage("package other\nfunc A() {}\n", at: "\(precomposed)/a.go")
+        try fixture.stage("package main\nfunc Run() {}\n", at: "main.go")
+        try fixture.git(["commit", "-q", "-m", "base"])
+        try fixture.stage("package cafe\nfunc A() { println(1) }\n", at: "\(decomposed)/a.go")
+        try fixture.stage("package other\nfunc A() { println(2) }\n", at: "\(precomposed)/a.go")
+        try fixture.stage("package main\nimport \"example.com/cafe\"\nfunc Run() { cafe.A() }\n", at: "main.go")
+        try fixture.git(["commit", "-q", "-m", "target"])
+
+        let comparison = try await successfulComparison(repositoryURL: fixture.url)
+        let report = try FlowDeltaAnalyzer().analyze(comparison)
+        let graph = try XCTUnwrap(report.callGraph)
+        let nodes = Dictionary(graph.nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let callees = graph.edges.compactMap { edge -> [UInt8]? in
+            guard nodes[edge.caller]?.name.hasPrefix("Run") == true else { return nil }
+            return nodes[edge.callee]?.path.map { Array($0.utf8) }
+        }
+
+        XCTAssertEqual(
+            Set(report.files.compactMap { $0.comparison.new.map { Array($0.path.utf8) } }),
+            Set(["\(decomposed)/a.go", "\(precomposed)/a.go", "main.go"].map { Array($0.utf8) }),
+            "Each spelling's a.go is a file of the report"
+        )
+        XCTAssertEqual(
+            report.files.map { $0.functionDeltas.count }, [1, 1, 1],
+            "Each file's changed function has its delta"
+        )
+        XCTAssertEqual(callees, [Array("\(decomposed)/a.go".utf8)], "Run calls the A of the imported package")
+    }
+
     /// Inherited pathspec settings do not change which go.mod files a side
     /// has: Git refuses the literal pathspecs of a commit's lookup with icase
     /// or glob, and with icase the index lookup's exclusion of what lies
