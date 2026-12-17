@@ -130,7 +130,10 @@ class PinnedToolsTests(unittest.TestCase):
         ]:
             self.assertNotIn(mutable_tag, verify_workflow)
 
-    def test_workflows_pin_every_action_to_a_full_commit(self) -> None:
+    def test_workflow_action_pins_name_their_release(self) -> None:
+        # check_workflow_security.py requires a full commit SHA and check_action_pins.py that GitHub can find it.
+        # Dependabot rewrites the comment to the most specific tag of the SHA it pins, so v7, v7.0 and v7.0.1 all
+        # name a release.
         for name in ("Verify.yml", "BuildPR.yml"):
             workflow = (ROOT / ".github" / "workflows" / name).read_text()
             actions = [
@@ -141,9 +144,18 @@ class PinnedToolsTests(unittest.TestCase):
             self.assertTrue(actions, name)
             for action in actions:
                 with self.subTest(workflow=name, action=action):
-                    reference, _, comment = action.partition(" # ")
-                    self.assertRegex(reference, r"^[\w.-]+/[\w.-]+@[0-9a-f]{40}$")
-                    self.assertRegex(comment, r"^v[0-9]+$")
+                    _, separator, comment = action.partition(" # ")
+                    self.assertTrue(separator, "the pin names its release in a comment")
+                    self.assertRegex(comment, r"^v[0-9]+(\.[0-9]+){0,2}$")
+
+    def test_static_ci_resolves_every_pinned_action(self) -> None:
+        verify_workflow = (ROOT / ".github" / "workflows" / "Verify.yml").read_text()
+        static_job = verify_workflow.split(
+            "\n  static:\n", maxsplit=1
+        )[1].split("\n  worktree-contracts:\n", maxsplit=1)[0]
+
+        self.assertIn("python3 scripts/check_action_pins.py .github/workflows/*.yml", static_job)
+        self.assertIn("GH_TOKEN: ${{ github.token }}", static_job)
 
     def test_performance_suite_keeps_trusted_scheduled_and_manual_execution(self) -> None:
         verify_workflow = (ROOT / ".github" / "workflows" / "Verify.yml").read_text()
