@@ -925,6 +925,70 @@ final class GitHubReadCompositionTests: XCTestCase {
         XCTAssertEqual(issue.value.summary.number, number)
     }
 
+    /// The overlay reader returns a commit's history overlay as the adapter
+    /// mapped it, stamped with the reader's clock. Its completeness names the
+    /// history badges when the response leaves part of the overlay out.
+    func testOverlayReaderStampsACommitsHistoryOverlayWithItsClockAndCompleteness() async throws {
+        let accountStore = ForgeAccountStore(keychain: ReadCompositionKeychain())
+        let account = try await accountStore.addPersonalAccessToken(
+            accountID: makeAccountID("overlay-history"),
+            login: "octocat",
+            credentialID: ForgeCredentialID("overlay-history-pat"),
+            kind: .fineGrained,
+            token: Data("overlay-history-access".utf8),
+            expiresAt: nil
+        )
+        let adapter = try ForgeGitHubReadAdapterFactory(
+            credentialAuthority: ForgeGitHubReadCredentialAuthority(accountStore: accountStore)
+        ).makeAdapter(
+            for: account.currentCredential.reference,
+            sessionConfiguration: stubConfiguration()
+        )
+        let repository = try makeRepository()
+        let fetchedAt = Date(timeIntervalSince1970: 1_800_000_000)
+        let reader = GitHubRepositoryForgeOverlayReader(
+            repository: repository,
+            adapter: adapter,
+            now: { fetchedAt }
+        )
+        let commit = try ForgeCommitID("abcdef12")
+        let request = RepositoryForgeOverlayRemoteRequest(reason: .manual, cycle: 1)
+
+        CompositionGitHubURLProtocol.setHandler { _ in
+            CompositionStubResponse(
+                status: 200,
+                body: Self.historyOverlayResponse(
+                    associatedPullRequests: Self.emptyConnection("PullRequestConnection")
+                )
+            )
+        }
+        let complete = try await reader.historyOverlay(commit: commit, request: request)
+        XCTAssertEqual(complete.value.repository, repository)
+        XCTAssertEqual(complete.value.commit, commit)
+        XCTAssertEqual(complete.value.checkRollup, .available(.succeeded))
+        guard case let .available(pullRequests) = complete.value.pullRequests else {
+            return XCTFail("A returned connection gives the commit's pull requests: \(complete.value.pullRequests)")
+        }
+        XCTAssertEqual(pullRequests.items, [])
+        XCTAssertEqual(complete.fetchedAt, fetchedAt)
+        XCTAssertEqual(complete.completeness, .complete)
+        XCTAssertFalse(complete.isPartial)
+        XCTAssertNil(complete.cooldownDeadline, "A 200 response without quota headers sets no cooldown")
+
+        CompositionGitHubURLProtocol.setHandler { _ in
+            CompositionStubResponse(
+                status: 200,
+                body: Self.historyOverlayResponse(associatedPullRequests: NSNull())
+            )
+        }
+        let partial = try await reader.historyOverlay(commit: commit, request: request)
+        XCTAssertEqual(partial.value.pullRequests, .unavailable(.partialResponse))
+        XCTAssertEqual(partial.completeness, .partial(unavailableSections: [.historyBadges]))
+        XCTAssertTrue(partial.isPartial)
+        XCTAssertEqual(partial.fetchedAt, fetchedAt)
+        XCTAssertNil(partial.cooldownDeadline)
+    }
+
     func testReadSurfaceResultWrapperPreservesCompleteAndPartialEvidence() throws {
         let repository = try makeRepository()
         let credential = try makeCredentialReference(
@@ -1031,6 +1095,19 @@ final class GitHubReadCompositionTests: XCTestCase {
             data.append(buffer, count: count)
         }
         return data
+    }
+
+    private static func historyOverlayResponse(associatedPullRequests: Any) -> Data {
+        try! JSONSerialization.data(withJSONObject: ["data": ["repository": [
+            "__typename": "Repository",
+            "id": "repository",
+            "object": [
+                "__typename": "Commit",
+                "oid": "abcdef12",
+                "statusCheckRollup": ["__typename": "StatusCheckRollup", "state": "SUCCESS"],
+                "associatedPullRequests": associatedPullRequests,
+            ],
+        ]]])
     }
 
     private static func readSurfaceResponse(for operation: String) -> Data {
