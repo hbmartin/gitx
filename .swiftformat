@@ -1,9 +1,9 @@
 --swiftversion 5.0
---minversion 0.62.1
+--minversion 0.64.8
 --indent 4
 --indentcase false
 --linebreaks lf
 --maxwidth none
 --self remove
 --stripunusedargs closure-only
---disable andOperator,strongOutlets
+--disable andOperator,repeatedGuard,strongOutlets

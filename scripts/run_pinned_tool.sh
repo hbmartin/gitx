@@ -15,11 +15,11 @@ shift
 
 case "$tool" in
 	swiftformat)
-		expected=0.62.1
+		expected=0.64.8
 		version_arguments=(--version)
 		;;
 	swiftlint)
-		expected=0.63.2
+		expected=0.65.1
 		version_arguments=(version)
 		;;
 	*)

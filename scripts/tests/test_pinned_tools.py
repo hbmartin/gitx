@@ -15,13 +15,23 @@ class PinnedToolsTests(unittest.TestCase):
             if line.strip() and not line.lstrip().startswith("#")
         }
 
-        self.assertIn("realm/SwiftLint@0.63.2", entries)
-        self.assertIn("nicklockwood/SwiftFormat@0.62.1", entries)
+        self.assertIn("realm/SwiftLint@0.65.1", entries)
+        self.assertIn("nicklockwood/SwiftFormat@0.64.8", entries)
 
     def test_swiftformat_rejects_older_binaries(self) -> None:
         configuration = (ROOT / ".swiftformat").read_text()
 
-        self.assertIn("--minversion 0.62.1", configuration)
+        self.assertIn("--minversion 0.64.8", configuration)
+
+    def test_swiftformat_keeps_one_condition_per_guard(self) -> None:
+        disabled = {
+            rule
+            for line in (ROOT / ".swiftformat").read_text().splitlines()
+            if line.startswith("--disable ")
+            for rule in line.removeprefix("--disable ").split(",")
+        }
+
+        self.assertIn("repeatedGuard", disabled)
 
     def test_swiftlint_configuration_keeps_analyzer_rules_in_ci(self) -> None:
         configuration = (ROOT / ".swiftlint.yml").read_text()
