@@ -34,7 +34,17 @@ class SwiftFormatInputsTests(unittest.TestCase):
         )
 
     def test_a_formatter_change_checks_every_first_party_swift_file(self) -> None:
-        for formatter_input in sorted(inputs.FORMATTER_INPUTS):
+        # SwiftFormat reads a .swiftformat and a .swift-version in any folder above a file it formats.
+        formatter_inputs = [
+            "Mintfile",
+            "scripts/run_pinned_tool.sh",
+            ".swiftformat",
+            "Classes/.swiftformat",
+            "GitXCore/Sources/GitXCore/.swiftformat",
+            ".swift-version",
+            "Classes/.swift-version",
+        ]
+        for formatter_input in formatter_inputs:
             with self.subTest(formatter_input):
                 self.assertEqual(
                     inputs.select([formatter_input, "Classes/New.swift"], self.TRACKED),
@@ -87,6 +97,92 @@ class SwiftFormatInputsTests(unittest.TestCase):
                 result.stdout.splitlines(), ["Classes/Old one.swift", "GitXCore/Core.swift", "GitXTests/New.swift"]
             )
             self.assertIn("checking every first-party Swift file", result.stderr)
+
+
+    def test_command_sees_nested_deleted_and_retyped_configuration(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            environment = fixture_git_environment()
+
+            def git(*arguments: str) -> None:
+                subprocess.run(["git", "-C", directory, *arguments], check=True, capture_output=True, env=environment)
+
+            def write(name: str, text: str) -> None:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+
+            def listed() -> list[str]:
+                command = [sys.executable, str(ROOT / "scripts" / "swift_format_inputs.py"), "HEAD", "--root", directory]
+                result = subprocess.run(command, capture_output=True, text=True, env=environment)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return result.stdout.splitlines()
+
+            def commit() -> None:
+                git("add", "-A")
+                git("commit", "-qm", "Fixture")
+
+            git("init", "-q")
+            git("config", "user.name", "Fixture")
+            git("config", "user.email", "fixture@example.invalid")
+            for name in ("Classes/A.swift", "GitXCore/B.swift", "Classes/Gone.swift", ".swiftformat"):
+                write(name, "let value = 1\n")
+            write("Classes/.swift-version", "6.2\n")
+            commit()
+            everything = ["Classes/A.swift", "Classes/Gone.swift", "GitXCore/B.swift"]
+
+            write("Classes/.swiftformat", "--indent 2\n")
+            self.assertEqual(listed(), everything, "an added nested .swiftformat changes the rules")
+            commit()
+
+            (root / "Classes/.swiftformat").unlink()
+            self.assertEqual(listed(), everything, "a deleted nested .swiftformat changes the rules")
+            git("checkout", "--", "Classes/.swiftformat")
+
+            write("Classes/.swift-version", "5.10\n")
+            self.assertEqual(listed(), everything)
+            git("checkout", "--", "Classes/.swift-version")
+
+            (root / ".swiftformat").rename(root / "shared.swiftformat")
+            (root / ".swiftformat").symlink_to("shared.swiftformat")
+            (root / "Classes/Gone.swift").unlink()
+            self.assertEqual(
+                listed(),
+                ["Classes/A.swift", "GitXCore/B.swift"],
+                "a root configuration that became a symlink changes the rules; a deleted Swift file is not listed",
+            )
+
+    def test_null_output_keeps_a_name_holding_a_newline_whole(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            environment = fixture_git_environment()
+
+            def git(*arguments: str) -> None:
+                subprocess.run(["git", "-C", directory, *arguments], check=True, capture_output=True, env=environment)
+
+            name = "Classes/Two\nlines.swift"
+            (root / "Classes").mkdir()
+            (root / name).write_text("let value = 1\n")
+            git("init", "-q")
+            git("config", "user.name", "Fixture")
+            git("config", "user.email", "fixture@example.invalid")
+            git("add", ".")
+            git("commit", "-qm", "Fixture")
+            (root / name).write_text("let value = 2\n")
+
+            command = [sys.executable, str(ROOT / "scripts" / "swift_format_inputs.py"), "-z", "HEAD", "--root", directory]
+            result = subprocess.run(command, capture_output=True, env=environment)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, name.encode() + b"\0")
+
+    def test_static_verification_keeps_the_selected_paths_null_delimited(self) -> None:
+        # The shell reads the selection as NUL-delimited names, as feedback passes them, so the two agree.
+        script = (ROOT / "scripts" / "verify_static.sh").read_text()
+
+        self.assertIn('python3 scripts/swift_format_inputs.py -z "$merge_base" >', script)
+        self.assertIn("while IFS= read -r -d '' file; do", script)
+        self.assertNotIn('swift_list=$(python3 scripts/swift_format_inputs.py', script)
 
 
 if __name__ == "__main__":

@@ -52,12 +52,14 @@ while IFS= read -r file; do
 done <<< "$changed_files"
 # A new SwiftFormat pin or configuration can flag files this change does not
 # touch, so swift_format_inputs.py then lists every first-party Swift file.
-swift_list=$(python3 scripts/swift_format_inputs.py "$merge_base")
-while IFS= read -r file; do
-	if [[ -n "$file" ]]; then
-		swift_files+=("$file")
-	fi
-done <<< "$swift_list"
+# The list stays NUL-delimited, so a name holding a newline stays one path, and
+# goes through a file, so a failure of the selector still stops this script.
+swift_list=$(mktemp "${TMPDIR:-/tmp}/gitx-swift-format-inputs.XXXXXX")
+trap 'rm -f "$swift_list"' EXIT
+python3 scripts/swift_format_inputs.py -z "$merge_base" > "$swift_list"
+while IFS= read -r -d '' file; do
+	swift_files+=("$file")
+done < "$swift_list"
 
 if (( ${#objc_files[@]} )); then
 	python3 scripts/check_changed_format.py "$merge_base" "${objc_files[@]}"
@@ -81,8 +83,8 @@ find Resources -name '*.xib' -print0 | while IFS= read -r -d '' xib; do
     xcrun ibtool --warnings --errors --output-format human-readable-text "$root/$xib" >/dev/null
 done
 find GitXTests -maxdepth 1 -name '*.xctestplan' -print0 | xargs -0 -n1 jq empty
-find .github -name '*.yml' -print0 | xargs -0 ruby -e 'require "yaml"; ARGV.each { |path| YAML.safe_load_file(path, aliases: true) }'
-python3 scripts/check_workflow_security.py .github/workflows/*.yml
+find .github \( -name '*.yml' -o -name '*.yaml' \) -print0 | xargs -0 ruby -e 'require "yaml"; ARGV.each { |path| YAML.safe_load_file(path, aliases: true) }'
+python3 scripts/check_workflow_security.py
 
 PYTHONPYCACHEPREFIX="${TMPDIR:-/tmp}/gitx-pycache" python3 -m py_compile scripts/*.py scripts/tests/*.py
 PYTHONPYCACHEPREFIX="${TMPDIR:-/tmp}/gitx-pycache" python3 -m unittest discover -s scripts/tests -v

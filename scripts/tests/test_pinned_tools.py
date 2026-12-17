@@ -66,6 +66,62 @@ class PinnedToolsTests(unittest.TestCase):
                     moved = run(tool, "9.9.9", mintfile.replace(f"@{version}", "@9.9.9"))
                     self.assertEqual((moved.returncode, moved.stdout), (0, "ran --lint a.swift\n"), moved.stderr)
 
+    def test_wrapper_reads_mintfile_as_mint_does_on_both_paths(self) -> None:
+        # Mint ignores comments and indentation, so the wrapper must read the same pin, and it must refuse a
+        # Mintfile that leaves Mint free to choose a version.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "scripts").mkdir()
+            shutil.copy2(ROOT / "scripts" / "run_pinned_tool.sh", root / "scripts" / "run_pinned_tool.sh")
+            with_mint = root / "with-mint"
+            without_mint = root / "without-mint"
+            for folder in (with_mint, without_mint):
+                folder.mkdir()
+                fake = folder / "swiftformat"
+                fake.write_text('#!/bin/bash\nif [[ "$*" == "--version" ]]; then echo 0.64.8; else echo "ran $*"; fi\n')
+                fake.chmod(0o755)
+            mint = with_mint / "mint"
+            mint.write_text('#!/bin/bash\necho "mint $*"\n')
+            mint.chmod(0o755)
+
+            def run(pins: str, tools: Path) -> subprocess.CompletedProcess[str]:
+                (root / "Mintfile").write_text(pins)
+                return subprocess.run(
+                    ["/bin/bash", str(root / "scripts" / "run_pinned_tool.sh"), "swiftformat", "--lint", "a.swift"],
+                    capture_output=True,
+                    text=True,
+                    env={"PATH": f"{tools}:/usr/bin:/bin"},
+                )
+
+            accepted = {
+                "plain": "nicklockwood/SwiftFormat@0.64.8\n",
+                "inline comment": "# Formatter\nnicklockwood/SwiftFormat@0.64.8 # pinned for CI\n",
+                "indented": "  nicklockwood/SwiftFormat@0.64.8\t\n",
+                "other case": "NickLockwood/swiftformat@0.64.8\n",
+            }
+            for name, pins in accepted.items():
+                with self.subTest(name, path="mint"):
+                    result = run(pins, with_mint)
+                    self.assertEqual((result.returncode, result.stdout), (0, "mint run --silent swiftformat --lint a.swift\n"), result.stderr)
+                with self.subTest(name, path="no mint"):
+                    result = run(pins, without_mint)
+                    self.assertEqual((result.returncode, result.stdout), (0, "ran --lint a.swift\n"), result.stderr)
+
+            refused = {
+                "empty version and a comment": "nicklockwood/SwiftFormat@ # latest\n",
+                "no version": "nicklockwood/SwiftFormat\n",
+                "a branch": "nicklockwood/SwiftFormat@main\n",
+                "two pins": "nicklockwood/SwiftFormat@0.64.8\nnicklockwood/SwiftFormat@0.64.6\n",
+                "commented out": "# nicklockwood/SwiftFormat@0.64.8\n",
+            }
+            for name, pins in refused.items():
+                for path, tools in (("mint", with_mint), ("no mint", without_mint)):
+                    with self.subTest(name, path=path):
+                        result = run(pins, tools)
+                        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                        self.assertEqual(result.stdout, "", "neither Mint nor the tool runs")
+                        self.assertIn("Mintfile must pin one numeric version of nicklockwood/SwiftFormat", result.stderr)
+
     def test_swiftformat_rejects_older_binaries(self) -> None:
         configuration = (ROOT / ".swiftformat").read_text()
 
@@ -202,7 +258,8 @@ class PinnedToolsTests(unittest.TestCase):
             "\n  static:\n", maxsplit=1
         )[1].split("\n  worktree-contracts:\n", maxsplit=1)[0]
 
-        self.assertIn("python3 scripts/check_action_pins.py .github/workflows/*.yml", static_job)
+        # With no paths, the resolver reads every .yml and .yaml workflow.
+        self.assertIn("run: python3 scripts/check_action_pins.py\n", static_job)
         self.assertIn("GH_TOKEN: ${{ github.token }}", static_job)
 
     def test_performance_suite_keeps_trusted_scheduled_and_manual_execution(self) -> None:
