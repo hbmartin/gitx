@@ -88,6 +88,18 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
             try contents.write(to: destination, atomically: true, encoding: .utf8)
         }
 
+        /// Puts `contents` on the index at `path` without writing it to the working tree, which may not hold two
+        /// paths that differ only in case or in the spelling of a name. The path goes to Git on standard input,
+        /// because `Process` decomposes the arguments it passes.
+        func stage(_ contents: String, at path: String) throws {
+            let file = url.appendingPathComponent(".git/staged-\(UUID().uuidString)")
+            try contents.write(to: file, atomically: false, encoding: .utf8)
+            defer { try? FileManager.default.removeItem(at: file) }
+            let blob = try git(["hash-object", "-w", file.path]).trimmingCharacters(in: .whitespacesAndNewlines)
+            try "100644 \(blob)\t\(path)\n".write(to: file, atomically: false, encoding: .utf8)
+            try git(["update-index", "--index-info"], standardInput: file)
+        }
+
         @discardableResult
         func commit(_ message: String) throws -> String {
             _ = try git(["add", "-A"])
@@ -913,6 +925,40 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(files.keys.sorted(), ["deep/a.go", "deep/go.mod/b/c.go"])
         XCTAssertEqual(files["deep/go.mod/b/c.go"]?.new?.goPackageImportPath, "example.com/deep")
         XCTAssertEqual(files["deep/a.go"]?.new?.goPackageImportPath, "example.com/root/deep")
+    }
+
+    /// Inherited pathspec settings do not change which go.mod files a side
+    /// has: Git refuses the literal pathspecs of a commit's lookup with icase
+    /// or glob, and with icase the index lookup's exclusion of what lies
+    /// below x/go.mod would also drop X/go.mod/nested/go.mod.
+    func testInheritedPathspecSettingsDoNotChangeTheGoModsFound() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        // Git keeps x and X apart on the index only when it does not ignore case.
+        try fixture.git(["config", "core.ignorecase", "false"])
+        try fixture.stage("module example.com/root\n", at: "go.mod")
+        try fixture.stage("package x\n", at: "x/a.go")
+        try fixture.stage("module example.com/nested\n", at: "X/go.mod/nested/go.mod")
+        try fixture.stage("package nested\n", at: "X/go.mod/nested/c.go")
+        try fixture.git(["commit", "-q", "-m", "base"])
+        try fixture.stage("package x\nfunc A() {}\n", at: "x/a.go")
+        try fixture.stage("package nested\nfunc C() {}\n", at: "X/go.mod/nested/c.go")
+        try fixture.git(["commit", "-q", "-m", "target"])
+        try fixture.stage("package x\nfunc A() int { return 1 }\n", at: "x/a.go")
+        try fixture.stage("package nested\nfunc C() int { return 1 }\n", at: "X/go.mod/nested/c.go")
+
+        let (committed, staged) = try await withEnvironment(["GIT_ICASE_PATHSPECS": "1", "GIT_GLOB_PATHSPECS": "1"]) {
+            let committed = try await successfulComparison(repositoryURL: fixture.url)
+            let staged = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "INDEX")
+            return (committed, staged.comparison)
+        }
+
+        for (side, comparison) in [("commit", committed), ("index", staged)] {
+            let files = Dictionary(uniqueKeysWithValues: comparison.files.map { ($0.path, $0) })
+            XCTAssertEqual(files.keys.sorted(), ["X/go.mod/nested/c.go", "x/a.go"], side)
+            XCTAssertEqual(files["X/go.mod/nested/c.go"]?.new?.goPackageImportPath, "example.com/nested", side)
+            XCTAssertEqual(files["x/a.go"]?.new?.goPackageImportPath, "example.com/root/x", side)
+        }
     }
 
     /// Go files carry their package's import path, from the nearest go.mod at

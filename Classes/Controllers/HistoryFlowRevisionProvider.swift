@@ -807,7 +807,16 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         // it, which could take a folder named go.mod past the output limit, so
         // on the index each candidate's pathspecs leave those out; they need
         // pathspec magic, which an inherited GIT_LITERAL_PATHSPECS would turn off.
+        // Other inherited pathspec settings would change what both lookups
+        // match: Git refuses literal pathspecs with icase or glob, and with
+        // icase the index's exclusion of what lies below x/go.mod would also
+        // drop X/go.mod/nested/go.mod. So the lookups clear them all, as the
+        // history previews do.
         let isIndex = side == .index
+        var environment = ["GIT_ICASE_PATHSPECS": "0", "GIT_GLOB_PATHSPECS": "0", "GIT_NOGLOB_PATHSPECS": "0"]
+        if isIndex {
+            environment["GIT_LITERAL_PATHSPECS"] = "0"
+        }
         let batches = HistoryFlowGoModules.batches(
             of: candidates,
             maximumBytes: HistoryFlowGoModules.maximumArgumentBytes,
@@ -827,7 +836,7 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
                 in: repositoryURL,
                 context: "Go module list",
                 maximumOutputBytes: Self.maximumNameStatusOutputBytes,
-                environment: isIndex ? ["GIT_LITERAL_PATHSPECS": "0"] : [:]
+                environment: environment
             )
             for entry in listing.split(separator: 0) {
                 switch Self.manifestEntry(entry) {
