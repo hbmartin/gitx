@@ -2056,7 +2056,7 @@ final class HistoryControllerTests: XCTestCase, @unchecked Sendable {
         let wrapper = testArtifactDirectory.appendingPathComponent("git-flow-excessive-stderr")
         let script = """
         #!/bin/bash
-        if [[ "$*" == *" show "* && "$*" == *":Stderr.swift"* ]]; then
+        if [[ "$*" == *" cat-file blob "* && "$*" == *":Stderr.swift"* ]]; then
             exec /usr/bin/head -c 65537 /dev/zero >&2
         fi
         exec /usr/bin/git "$@"

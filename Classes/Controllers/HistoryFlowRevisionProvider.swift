@@ -1023,8 +1023,10 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             )
         }
         do {
+            // `cat-file` takes one object name. `show` parses revisions, so it would read `<commit>:New..swift` as the
+            // range from the folder `New` to a branch `swift`, when both exist.
             return try await runGit(
-                ["show", object],
+                ["cat-file", "blob", object],
                 in: repositoryURL,
                 context: "blob \(path)",
                 maximumOutputBytes: limits.maximumBlobBytes

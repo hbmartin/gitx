@@ -965,6 +965,26 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    /// A path with two dots in a row names a file, not a range of
+    /// revisions, though the part before the dots names a folder and the
+    /// part after them a branch.
+    func testAPathWithTwoDotsIsReadAsAPathNotARange() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("let folder = 1\n", to: "New/Inside.swift")
+        try fixture.write("let value = 1\n", to: "New..swift")
+        try fixture.commit("base")
+        try fixture.git(["branch", "swift"])
+        try fixture.write("let value = 2\n", to: "New..swift")
+        try fixture.commit("target")
+
+        let comparison = try await successfulComparison(repositoryURL: fixture.url)
+        let file = try XCTUnwrap(comparison.files.first { $0.path == "New..swift" })
+
+        XCTAssertEqual(file.old?.text, "let value = 1\n")
+        XCTAssertEqual(file.new?.text, "let value = 2\n")
+    }
+
     /// Inherited pathspec settings do not change which go.mod files a side
     /// has: Git refuses the literal pathspecs of a commit's lookup with icase
     /// or glob, and with icase the index lookup's exclusion of what lies
@@ -1240,7 +1260,7 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
 
         let invalidBlobSize = try makeGitShim(
             in: fixture, name: "invalid-blob-size-git", diffCommand: Self.rawDiff("M", "File.swift"),
-            catFileCommand: "printf '\\377'"
+            sizeCommand: "printf '\\377'"
         )
         let sizeMessage = await failedComparison(repositoryURL: fixture.url, gitExecutableURL: invalidBlobSize)
         XCTAssertEqual(sizeMessage, "Git returned non-UTF-8 data for blob size for File.swift.")
@@ -1495,14 +1515,14 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         let invalidSizeGit = try makeGitShim(
             in: fixture,
             diffCommand: Self.rawDiff("M", "File.swift"),
-            catFileCommand: "printf 'not-a-size\\n'"
+            sizeCommand: "printf 'not-a-size\\n'"
         )
         let invalidBlobGit = try makeGitShim(
             in: fixture,
             name: "invalid-blob-git",
             diffCommand: Self.rawDiff("M", "File.swift"),
-            catFileCommand: "printf '1\\n'",
-            showCommand: "printf '\\377'"
+            sizeCommand: "printf '1\\n'",
+            blobCommand: "printf '\\377'"
         )
 
         let invalidSizeMessage = await failedComparison(
@@ -1524,8 +1544,8 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         let executable = try makeGitShim(
             in: fixture,
             diffCommand: Self.rawDiff("M", "File.swift"),
-            catFileCommand: "printf '1\\n'",
-            showCommand: "printf 'too-large'"
+            sizeCommand: "printf '1\\n'",
+            blobCommand: "printf 'too-large'"
         )
 
         let message = await failedComparison(
@@ -1543,8 +1563,8 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         let executable = try makeGitShim(
             in: fixture,
             diffCommand: Self.rawDiff("M", "File.swift"),
-            catFileCommand: "printf '1\\n'",
-            showCommand: "/usr/bin/head -c 65537 /dev/zero >&2"
+            sizeCommand: "printf '1\\n'",
+            blobCommand: "/usr/bin/head -c 65537 /dev/zero >&2"
         )
 
         let message = await failedComparison(
@@ -1600,8 +1620,8 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
                 in: fixture,
                 name: "boundary-git-\(byteCount)",
                 diffCommand: Self.rawDiff("M", "File.swift"),
-                catFileCommand: "printf '\(byteCount + 4)\\n'",
-                showCommand: """
+                sizeCommand: "printf '\(byteCount + 4)\\n'",
+                blobCommand: """
                 /usr/bin/head -c 65536 /dev/zero >&2 &
                 errorProducer=$!
                 \(byteCount == 0 ? ":" : "/usr/bin/head -c \(byteCount) /dev/zero")
@@ -2013,18 +2033,21 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         in fixture: RepositoryFixture,
         name: String = "git-shim",
         diffCommand: String,
-        catFileCommand: String = "printf '0\\n'",
-        showCommand: String = "printf ''"
+        sizeCommand: String = "printf '0\\n'",
+        blobCommand: String = "printf ''"
     ) throws -> URL {
+        // The command follows `-C <path>`, and one `-c <setting>` when the provider names a path.
         try makeExecutableScript(
             in: fixture,
             name: name,
             body: """
-            case "$3" in
+            command=$3
+            detail=${4-}
+            if [ "$3" = -c ]; then command=$5; detail=${6-}; fi
+            case "$command" in
               rev-parse) printf '1111111111111111111111111111111111111111\\n' ;;
               diff) \(diffCommand) ;;
-              cat-file) \(catFileCommand) ;;
-              show) \(showCommand) ;;
+              cat-file) if [ "$detail" = blob ]; then \(blobCommand); else \(sizeCommand); fi ;;
               *) printf 'unexpected command: %s\\n' "$*" >&2; exit 9 ;;
             esac
             """
