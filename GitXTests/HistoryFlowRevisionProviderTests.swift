@@ -100,6 +100,31 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
             try git(["update-index", "--index-info"], standardInput: file)
         }
 
+        /// Drops `path` from the index without touching the working tree, naming it on standard input as `stage` does.
+        func unstage(_ path: String) throws {
+            try updateIndex("0 \(String(repeating: "0", count: 40))\t\(path)\n")
+        }
+
+        /// Replaces the index entry at `path` with the three stages of an unresolved conflict.
+        func conflict(at path: String) throws {
+            var entries = "0 \(String(repeating: "0", count: 40))\t\(path)\n"
+            for stage in 1 ... 3 {
+                let file = url.appendingPathComponent(".git/conflict-\(UUID().uuidString)")
+                try "let side = \(stage)\n".write(to: file, atomically: false, encoding: .utf8)
+                defer { try? FileManager.default.removeItem(at: file) }
+                let blob = try git(["hash-object", "-w", file.path]).trimmingCharacters(in: .whitespacesAndNewlines)
+                entries += "100644 \(blob) \(stage)\t\(path)\n"
+            }
+            try updateIndex(entries)
+        }
+
+        private func updateIndex(_ entries: String) throws {
+            let file = url.appendingPathComponent(".git/index-info-\(UUID().uuidString)")
+            try entries.write(to: file, atomically: false, encoding: .utf8)
+            defer { try? FileManager.default.removeItem(at: file) }
+            try git(["update-index", "--index-info"], standardInput: file)
+        }
+
         @discardableResult
         func commit(_ message: String) throws -> String {
             _ = try git(["add", "-A"])
@@ -1016,6 +1041,52 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(file?.old?.goPackageImportPath, "example.com/cafe", "\(label), base")
             XCTAssertEqual(file?.new?.goPackageImportPath, "example.com/cafe", "\(label), target")
         }
+    }
+
+    /// An untracked file is a file of its own, though Swift spells its path
+    /// as it does a file the index no longer has: Git, not precomposing,
+    /// tells the two spellings apart, and the deleted file stays deleted.
+    func testAnUntrackedFileIsNotTakenForADeletedFileOfTheOtherSpelling() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.git(["config", "core.precomposeUnicode", "false"])
+        let precomposed = "caf\u{e9}.swift"
+        let decomposed = "cafe\u{301}.swift"
+        try fixture.stage("let tracked = 1\n", at: precomposed)
+        try fixture.git(["commit", "-q", "-m", "base"])
+        try fixture.unstage(precomposed)
+        try fixture.write("let untracked = 1\n", to: decomposed)
+
+        let comparison = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "WORKTREE")
+            .comparison
+
+        XCTAssertEqual(
+            comparison.files.map { [$0.old.map { Array($0.path.utf8) }, $0.new.map { Array($0.path.utf8) }] },
+            [[Array(precomposed.utf8), nil], [nil, Array(decomposed.utf8)]]
+        )
+        XCTAssertEqual(comparison.files.map { $0.old?.text ?? $0.new?.text }, ["let tracked = 1\n", "let untracked = 1\n"])
+    }
+
+    /// A file with unresolved conflicts is left out alone. A file whose path
+    /// is spelled otherwise is still compared, though Swift takes the two
+    /// paths for one.
+    func testAConflictLeavesOutOnlyItsOwnSpellingOfAPath() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.git(["config", "core.precomposeUnicode", "false"])
+        let precomposed = "caf\u{e9}.swift"
+        let decomposed = "cafe\u{301}.swift"
+        try fixture.stage("let conflicted = 1\n", at: precomposed)
+        try fixture.stage("let staged = 1\n", at: decomposed)
+        try fixture.git(["commit", "-q", "-m", "base"])
+        try fixture.stage("let staged = 2\n", at: decomposed)
+        try fixture.conflict(at: precomposed)
+
+        let loaded = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "INDEX")
+
+        XCTAssertEqual(loaded.comparison.files.map { Array($0.path.utf8) }, [Array(decomposed.utf8)])
+        XCTAssertEqual(loaded.comparison.files.first?.new?.text, "let staged = 2\n")
+        XCTAssertEqual(loaded.diagnostics.count, 1, "The conflicted file is reported: \(loaded.diagnostics)")
     }
 
     /// Inherited pathspec settings do not change which go.mod files a side

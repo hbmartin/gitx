@@ -188,6 +188,12 @@ A review of #203 found seven problems. Each one is fixed here or in FlowDelta.
 - **Import paths by file, byte for byte.** The import paths found for a side are now keyed by the bytes of each file's path through to building its snapshot. Before, they were keyed by `String`, so with a `go.mod` in `cafe\u{301}/`, the file `caf\u{e9}/a.go`, outside that module, also took `example.com/cafe`. FlowDelta's call resolution still keys files by `String`, including its own map of Go package paths, so two files whose paths differ only in normalization can still share one package there.
 - **Possible owners.** `HistoryFlowGoModules.possibleOwners` returns `PossibleOwner`, either a present or an undetermined `go.mod`, so the provider no longer handles an outside-every-module case it can never get.
 
+## Provider reads after #211
+
+- **Blob text through `cat-file`.** The provider read a file's text with `git show <commit>:<path>`. `show` parses revisions, so it read `<commit>:New..swift` as the range from the folder `New` to a branch `swift` when both existed, and Flow showed a commit log as the file. It now reads with `cat-file blob`, which takes one object name.
+- **Paths named as their bytes.** `git init` on macOS sets `core.precomposeUnicode`, and Git then composes each decomposed accent in the paths it's given. So a path committed decomposed couldn't be read, and its go.mod wasn't found. The commands that name a path (blob size and text, a go.mod's module, the go.mod listings) now pass `-c core.precomposeUnicode=false`, as GitX's other readers do. Commands that list the working tree keep Git's setting, so a decomposed file on disk still matches its precomposed index entry.
+- **Untracked and unmerged paths by their bytes.** These were `Set<String>`, which treats a precomposed and a decomposed accent as equal. So an untracked file could take the place of a deleted file of the other spelling, and a conflict could hide a file of the other spelling. They're now keyed by `HistoryFlowGoModules.ExactPath`, and so is `HistoryFlowChangeSet.reconciling`'s untracked set.
+
 ## Validation
 
 Before this note was first written (the current pin is in the latest follow-ups section):

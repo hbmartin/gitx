@@ -183,13 +183,15 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         var diagnostics: [HistoryFlowDiagnosticInput] = []
         let comparesUncommittedTarget = targetSide == .index || targetSide == .workingTree
         let unmerged = comparesUncommittedTarget ? try await unmergedPaths(in: repositoryURL) : []
-        for path in unmerged.sorted() where SourceLanguage(path: path) != nil {
+        for path in unmerged.map(\.path).sorted(by: { $0.utf8.lexicographicallyPrecedes($1.utf8) })
+            where SourceLanguage(path: path) != nil
+        {
             Self.logger.notice("Leaving out \(path, privacy: .private): it has unresolved merge conflicts")
             diagnostics.append(.init(severity: .warning, path: path, message: Self.unmergedPathMessage))
         }
         var changedFiles = try await changedFiles(from: baseSide, to: targetSide, in: repositoryURL)
-            .filter { file in ![file.oldPath, file.newPath].contains { $0.map(unmerged.contains) ?? false } }
-        var untracked: Set<String> = []
+            .filter { file in ![file.oldPath, file.newPath].contains { $0.map { unmerged.contains(.init($0)) } ?? false } }
+        var untracked: Set<HistoryFlowGoModules.ExactPath> = []
         if targetSide == .workingTree, case .object = baseSide {
             untracked = try await untrackedPaths(in: repositoryURL).subtracting(unmerged)
             changedFiles = HistoryFlowChangeSet.reconciling(untracked: untracked, with: changedFiles) { path in
@@ -230,7 +232,7 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
                         in: repositoryURL, limits: limits
                     )
                 }
-                if let old, let new, untracked.contains(old.path), old.path == new.path,
+                if let old, let new, untracked.contains(.init(old.path)), old.path.utf8.elementsEqual(new.path.utf8),
                    old.text.utf8.elementsEqual(new.text.utf8)
                 {
                     // An untracked file back on disk unchanged, as a restored rename source, changes nothing. Bytes
@@ -376,7 +378,7 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
     }
 
     /// Paths with unresolved conflicts, which have no single side to compare.
-    private func unmergedPaths(in repositoryURL: URL) async throws -> Set<String> {
+    private func unmergedPaths(in repositoryURL: URL) async throws -> Set<HistoryFlowGoModules.ExactPath> {
         let data = try await runGit(
             ["diff", "--name-only", "-z", "--diff-filter=U"],
             in: repositoryURL,
@@ -387,7 +389,7 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
     }
 
     /// Untracked files that are not ignored, which a comparison with the working tree adds.
-    private func untrackedPaths(in repositoryURL: URL) async throws -> Set<String> {
+    private func untrackedPaths(in repositoryURL: URL) async throws -> Set<HistoryFlowGoModules.ExactPath> {
         let data = try await runGit(
             ["ls-files", "--others", "--exclude-standard", "-z"],
             in: repositoryURL,
@@ -399,13 +401,15 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         return paths
     }
 
-    private static func paths(in data: Data, context: String) throws -> Set<String> {
-        var paths: Set<String> = []
+    /// The paths of a NUL-separated listing, by their bytes: Git lists a path with a precomposed accent apart from
+    /// one with it decomposed, which a `Set<String>` would take for one.
+    private static func paths(in data: Data, context: String) throws -> Set<HistoryFlowGoModules.ExactPath> {
+        var paths: Set<HistoryFlowGoModules.ExactPath> = []
         for field in data.split(separator: 0) {
             guard let path = String(data: field, encoding: .utf8) else {
                 throw GitRevisionProviderError.invalidUTF8(context: context)
             }
-            paths.insert(path)
+            paths.insert(.init(path))
         }
         return paths
     }
@@ -500,9 +504,9 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
                 names.insert(Substring(name))
             }
         }
-        let listed = try Self.paths(in: listing, context: "working tree file list")
+        let listed = try Self.paths(in: listing, context: "working tree file list").map(\.path)
             .filter { SourceLanguage(path: $0) != nil && coverageNames.contains(HistoryFlowCoverageBinding.fileName(ofRepositoryPath: $0)) }
-            .sorted()
+            .sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }
         // Git lists tracked files that are not on disk: one deleted, even without staging the deletion, and one
         // outside a sparse checkout, which `ls-files --deleted` does not name. Such a file has no text for coverage
         // to describe, and counting it would make a coverage path look ambiguous.
