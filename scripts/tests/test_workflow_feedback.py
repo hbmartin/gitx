@@ -116,6 +116,20 @@ class FeedbackTests(unittest.TestCase):
         self.assertIsNotNone(swiftformat, "a wrapper change format-checks Swift files it does not touch")
         self.assertEqual(swiftformat[3:], ["Classes/Old.swift"])
 
+    def test_static_feedback_format_checks_every_swift_file_when_a_nested_configuration_is_deleted(self):
+        feedback = self.feedback()
+        self.write("Classes/Old.swift", "let a = 1\n")
+        self.write("Classes/Views/View.swift", "let b = 2\n")
+        self.write("Classes/.swiftformat", "--indent 2\n")
+        self.commit()
+        (self.root / "Classes/.swiftformat").unlink()
+        calls = []
+        with mock.patch.object(feedback, "execute", side_effect=lambda command, root, env=None: calls.append(command)):
+            feedback.static_feedback(self.root, "HEAD")
+        swiftformat = next((command for command in calls if "swiftformat" in command), None)
+        self.assertIsNotNone(swiftformat, "deleting a nested .swiftformat changes the rules for files it covered")
+        self.assertEqual(swiftformat[3:], ["Classes/Old.swift", "Classes/Views/View.swift"])
+
     def test_feedback_dry_run_does_not_write_receipts_or_bytecode(self):
         for path in (ROOT / "scripts").glob("*.py"):
             self.write("scripts/" + path.name, path.read_text())

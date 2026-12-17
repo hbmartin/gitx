@@ -155,7 +155,7 @@ def build_input_path(name):
     return not generated_input_path(name) and (name.startswith(("Classes/", "GitXTests/", "GitXUITests/",
         "GitXCore/", "ForgeKit/", "Resources/", "External/", "scripts/", ".agents/skills/", ".github/",
         "GitX.xcodeproj/", "GitX.xcworkspace/")) or name in {"AGENTS.md", "Mintfile", ".gitmodules",
-        ".swiftlint.yml", ".swiftformat"} or name.endswith((".xcconfig", ".entitlements")))
+        ".swiftlint.yml", ".swiftformat", ".swift-version"} or name.endswith((".xcconfig", ".entitlements")))
 
 
 def command_identity(command):
