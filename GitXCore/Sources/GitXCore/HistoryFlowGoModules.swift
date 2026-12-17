@@ -112,11 +112,22 @@ public enum HistoryFlowGoModules {
         present: Set<ExactPath>,
         undetermined: Set<ExactPath>
     ) -> ModulePlacement {
-        possibleOwners(of: path, present: present, undetermined: undetermined).first ?? .outsideEveryModule
+        switch possibleOwners(of: path, present: present, undetermined: undetermined).first {
+        case let .present(manifest)?: .module(manifest: manifest)
+        case let .undetermined(manifest)?: .undetermined(manifest: manifest)
+        case nil: .outsideEveryModule
+        }
     }
 
-    /// Each `go.mod` that may own `path`, nearest first, as `placement` would
-    /// place the file were the nearer ones not there: every one whose
+    /// A `go.mod` that may own a file.
+    public enum PossibleOwner: Equatable, Sendable {
+        /// The revision has this one, which owns the file when no nearer one exists.
+        case present(manifest: String)
+        /// Whether the revision has this one could not be learned.
+        case undetermined(manifest: String)
+    }
+
+    /// Each `go.mod` that may own `path`, nearest first: every one whose
     /// presence could not be learned, up to and with the nearest present one,
     /// which owns the file when none nearer exists. A `go.mod` farther up
     /// than that one owns no file below it. Empty when the file is outside
@@ -125,12 +136,12 @@ public enum HistoryFlowGoModules {
         of path: String,
         present: Set<ExactPath>,
         undetermined: Set<ExactPath>
-    ) -> [ModulePlacement] {
-        var owners: [ModulePlacement] = []
+    ) -> [PossibleOwner] {
+        var owners: [PossibleOwner] = []
         for manifest in manifestsAbove(path) {
             let candidate = ExactPath(manifest)
             if present.contains(candidate) {
-                owners.append(.module(manifest: manifest))
+                owners.append(.present(manifest: manifest))
                 break
             }
             if undetermined.contains(candidate) {

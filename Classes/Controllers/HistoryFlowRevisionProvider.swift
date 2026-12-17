@@ -755,14 +755,14 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             let owners = HistoryFlowGoModules.possibleOwners(
                 of: path, present: manifests.present, undetermined: manifests.undetermined
             )
-            switch owners.first ?? .outsideEveryModule {
-            case let .module(manifest):
+            switch owners.first {
+            case let .present(manifest)?:
                 if let module = try await module(declaredBy: manifest) {
                     packages.importPaths[.init(path)] = HistoryFlowGoModules.importPath(of: path, manifest: manifest, module: module)
                 } else {
                     packages.unknownModules[.init(path)] = [manifest]
                 }
-            case let .undetermined(manifest):
+            case let .undetermined(manifest)?:
                 // That go.mod may own the file, so neither a go.mod farther up nor GOPATH matching names its package.
                 // Each go.mod farther up to the nearest present one may own it too, so coverage any of them would give
                 // it may be its own, and no other file takes that: the path the nearest present one gives it, when
@@ -770,7 +770,7 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
                 var mayOwn = [manifest]
                 for owner in forCoverage ? owners.dropFirst() : [] {
                     switch owner {
-                    case let .module(above):
+                    case let .present(above):
                         if let module = try await module(declaredBy: above) {
                             packages.alternativeImportPaths[.init(path)] = HistoryFlowGoModules.importPath(
                                 of: path, manifest: above, module: module
@@ -780,15 +780,13 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
                         }
                     case let .undetermined(above):
                         mayOwn.append(above)
-                    case .outsideEveryModule:
-                        break
                     }
                 }
                 packages.unknownModules[.init(path)] = mayOwn
                 Self.logger.debug(
                     "The module of \(path, privacy: .private) is unknown: whether \(manifest, privacy: .private) exists could not be checked; \(mayOwn.count) go.mod files whose module GitX cannot read may own it"
                 )
-            case .outsideEveryModule:
+            case nil:
                 packages.outsideModules.insert(.init(path))
             }
         }
