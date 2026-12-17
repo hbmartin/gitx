@@ -206,7 +206,7 @@
     "Classes/git/PBGitLane.mm": 1.0,
     "Classes/git/PBGitRef.m": 0.9021,
     "Classes/git/PBGitRepository+ServiceForwarding.m": 1.0,
-    "Classes/git/PBGitRepository.m": 0.9963,
+    "Classes/git/PBGitRepository.m": 0.9962,
     "Classes/git/PBGitRepositoryWatcher.m": 0.9767,
     "Classes/git/PBGitRepository_PBGitBinarySupport.m": 0.3857,
     "Classes/git/PBGitRevList.m": 0.9814,
