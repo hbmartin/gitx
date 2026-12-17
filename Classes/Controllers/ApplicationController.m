@@ -29,6 +29,8 @@
 @interface ApplicationController () <SPUUpdaterDelegate, NSMenuItemValidation>
 @property (nonatomic, strong, readwrite, nullable) SPUStandardUpdaterController *updaterController;
 @property (nonatomic, strong) PBApplicationComposition *composition;
+// Whether a profile Sparkle sends with the current check includes GitX's Git versions.
+@property (nonatomic) BOOL addsGitVersionsToProfile;
 - (void)applyAppearancePreference;
 - (void)openUITestRepositoryFromEnvironment:(NSDictionary<NSString *, NSString *> *)environment
 							 documentSource:(id<PBApplicationDocumentSource>)documentSource;
@@ -47,6 +49,8 @@
 	if (!(self = [super init]))
 		return nil;
 
+	// A scheduled check adds GitX's Git versions to Sparkle's profile; see updater:mayPerformUpdateCheck:error:.
+	_addsGitVersionsToProfile = YES;
 	self.composition = [[PBApplicationComposition alloc] initWithUserDefaults:[PBApplicationComposition startupUserDefaults]];
 	[PBApplicationComposition setSharedComposition:self.composition];
 
@@ -381,13 +385,25 @@
 
 #pragma mark Sparkle delegate methods
 
+// Sparkle asks this before it builds each check's feed URL. Check for Updates and Check Now reached updaters in the
+// nibs, which had no delegate, until this updater took them over, so a check the user starts sends Sparkle's weekly
+// profile without GitX's Git versions, as it did then. Only a scheduled check, which this updater always made, adds
+// them.
+- (BOOL)updater:(SPUUpdater *)updater mayPerformUpdateCheck:(SPUUpdateCheck)updateCheck error:(NSError *__autoreleasing *)error
+{
+	self.addsGitVersionsToProfile = updateCheck == SPUUpdateCheckUpdatesInBackground;
+	NSLog(@"Sparkle update check %ld may proceed; a profile sent with it %@ GitX's Git versions",
+		  (long)updateCheck, self.addsGitVersionsToProfile ? @"includes" : @"omits");
+	return YES;
+}
+
 - (NSArray *)feedParametersForUpdater:(SPUUpdater *)updater sendingSystemProfile:(BOOL)sendingProfile
 {
 	NSArray *keys = [NSArray arrayWithObjects:@"key", @"displayKey", @"value", @"displayValue", nil];
 	NSMutableArray *feedParameters = [NSMutableArray array];
 
-	// only add parameters if the profile is being sent this time
-	if (sendingProfile) {
+	// only add parameters if the profile is being sent this time, by a scheduled check
+	if (sendingProfile && self.addsGitVersionsToProfile) {
 		NSString *CFBundleGitVersion = [[[NSBundle mainBundle] infoDictionary] valueForKey:@"CFBundleGitVersion"];
 		if (CFBundleGitVersion)
 			[feedParameters addObject:[NSDictionary dictionaryWithObjects:[NSArray arrayWithObjects:@"CFBundleGitVersion", @"Full Version", CFBundleGitVersion, CFBundleGitVersion, nil]
