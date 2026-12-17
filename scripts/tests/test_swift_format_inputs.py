@@ -152,6 +152,38 @@ class SwiftFormatInputsTests(unittest.TestCase):
                 "a root configuration that became a symlink changes the rules; a deleted Swift file is not listed",
             )
 
+    def test_null_output_keeps_a_name_holding_a_newline_whole(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            environment = fixture_git_environment()
+
+            def git(*arguments: str) -> None:
+                subprocess.run(["git", "-C", directory, *arguments], check=True, capture_output=True, env=environment)
+
+            name = "Classes/Two\nlines.swift"
+            (root / "Classes").mkdir()
+            (root / name).write_text("let value = 1\n")
+            git("init", "-q")
+            git("config", "user.name", "Fixture")
+            git("config", "user.email", "fixture@example.invalid")
+            git("add", ".")
+            git("commit", "-qm", "Fixture")
+            (root / name).write_text("let value = 2\n")
+
+            command = [sys.executable, str(ROOT / "scripts" / "swift_format_inputs.py"), "-z", "HEAD", "--root", directory]
+            result = subprocess.run(command, capture_output=True, env=environment)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, name.encode() + b"\0")
+
+    def test_static_verification_keeps_the_selected_paths_null_delimited(self) -> None:
+        # The shell reads the selection as NUL-delimited names, as feedback passes them, so the two agree.
+        script = (ROOT / "scripts" / "verify_static.sh").read_text()
+
+        self.assertIn('python3 scripts/swift_format_inputs.py -z "$merge_base" >', script)
+        self.assertIn("while IFS= read -r -d '' file; do", script)
+        self.assertNotIn('swift_list=$(python3 scripts/swift_format_inputs.py', script)
+
 
 if __name__ == "__main__":
     unittest.main()

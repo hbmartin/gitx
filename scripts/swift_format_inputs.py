@@ -73,11 +73,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base", help="the commit the change starts from")
     parser.add_argument("--root", type=pathlib.Path, default=pathlib.Path(__file__).resolve().parents[1])
+    parser.add_argument("-z", "--null", action="store_true", help="end each path with NUL rather than a newline")
     args = parser.parse_args(argv)
     if formatter_changed(changed_paths(args.root, args.base)):
         print("The formatter's pin or configuration changed: checking every first-party Swift file", file=sys.stderr)
+    terminator = b"\0" if args.null else b"\n"
     for path in paths(args.root, args.base):
-        print(path)
+        sys.stdout.buffer.write(os.fsencode(path) + terminator)
+    sys.stdout.buffer.flush()
     return 0
 
 
