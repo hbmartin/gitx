@@ -1076,6 +1076,28 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(lcov.bound.files["src/win.swift"]?.lines, [LineCoverage(line: 0, hits: 1)])
     }
 
+    /// Go builds a file whose name starts with a combining mark, and its profile names the file by the module whose
+    /// go.mod is in the file's own folder. Swift takes the slash before the name and the mark for one Character;
+    /// GitX splits the path at the slash's byte, as Go does, so the file's coverage binds.
+    func testAGoFileWhoseNameStartsWithACombiningMarkBindsInItsFoldersModule() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        let file = "lib/\u{301}a.go"
+        let checkout = try makeCheckout(in: directory, files: [
+            "go.mod": "module example.com/root\n",
+            "lib/go.mod": "module example.com/lib\n",
+            file: "package lib\n\nfunc A() int { return 1 }\n",
+        ])
+        let profile = directory.appendingPathComponent("cover.out")
+        try "mode: set\nexample.com/lib/\u{301}a.go:3.16,3.26 1 1\n".write(to: profile, atomically: true, encoding: .utf8)
+
+        let go = try await FlowDeltaAdapterView.readCoverage(
+            at: profile, workingDirectory: checkout, gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git")
+        )
+
+        XCTAssertEqual(go.bound.files.keys.map { Array($0.utf8) }, [Array(file.utf8)])
+        XCTAssertEqual(go.bound.binding.unmatchedCoveragePathCount, 0)
+    }
+
     /// Only a Go file no go.mod owns falls back to GOPATH suffix matching. A file under a go.mod that declares no
     /// valid module, is larger than a blob may be, or cannot be read has a module GitX could not name, so a profile
     /// path from another module that ends with the file's path is not its coverage.

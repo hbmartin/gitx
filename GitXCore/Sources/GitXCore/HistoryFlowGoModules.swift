@@ -220,9 +220,7 @@ public enum HistoryFlowGoModules {
     /// The import path of the package holding `path`, a file below the
     /// `go.mod` at `manifest` that declares `module`.
     public static func importPath(of path: String, manifest: String, module: String) -> String {
-        let manifestFolder = String(manifest.dropLast("go.mod".count)).trimmingSuffix("/")
-        let fileFolder = path.split(separator: "/", omittingEmptySubsequences: false).dropLast().joined(separator: "/")
-        let relative = manifestFolder.isEmpty ? fileFolder : String(fileFolder.dropFirst(manifestFolder.count + 1))
+        let relative = names(of: path).dropLast().dropFirst(names(of: manifest).count - 1).joined(separator: "/")
         return relative.isEmpty ? module : module + "/" + relative
     }
 
@@ -230,23 +228,23 @@ public enum HistoryFlowGoModules {
     /// is above it: a Go profile names the file by the module's path and then
     /// this.
     public static func path(of path: String, below manifest: String) -> String {
-        String(path.dropFirst(manifest.count - "go.mod".count))
+        names(of: path).dropFirst(names(of: manifest).count - 1).joined(separator: "/")
     }
 
     /// The folders that hold `path`, from its own up, without the repository root.
     private static func foldersAbove(_ path: String) -> [String] {
-        var folders: [String] = []
-        var folder = Substring(path)
-        while let slash = folder.lastIndex(of: "/") {
-            folder = folder[..<slash]
-            folders.append(String(folder))
+        var folders = names(of: path).dropLast()
+        var above: [String] = []
+        while !folders.isEmpty {
+            above.append(folders.joined(separator: "/"))
+            folders.removeLast()
         }
-        return folders
+        return above
     }
 
     /// The `go.mod` paths from `path`'s own folder up to the repository root, nearest first.
     private static func manifestsAbove(_ path: String) -> [String] {
-        var folders = path.split(separator: "/", omittingEmptySubsequences: false).dropLast()
+        var folders = names(of: path).dropLast()
         var manifests = [manifest(in: folders.joined(separator: "/"))]
         while !folders.isEmpty {
             folders.removeLast()
@@ -258,11 +256,12 @@ public enum HistoryFlowGoModules {
     private static func manifest(in folder: String) -> String {
         folder.isEmpty ? "go.mod" : folder + "/go.mod"
     }
-}
 
-private extension String {
-    func trimmingSuffix(_ suffix: String) -> String {
-        hasSuffix(suffix) ? String(dropLast(suffix.count)) : self
+    /// The names in `path`, split at each `/` byte, as Git and the Go command
+    /// split a path. Swift takes a `/` and a combining mark after it for one
+    /// Character, so splitting the String itself would miss that slash.
+    private static func names(of path: String) -> [String] {
+        path.unicodeScalars.split(separator: "/", omittingEmptySubsequences: false).map { String($0) }
     }
 }
 
