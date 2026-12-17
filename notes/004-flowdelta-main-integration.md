@@ -194,6 +194,15 @@ A review of #203 found seven problems. Each one is fixed here or in FlowDelta.
 - **Paths named as their bytes.** `git init` on macOS sets `core.precomposeUnicode`, and Git then composes each decomposed accent in the paths it's given. So a path committed decomposed couldn't be read, and its go.mod wasn't found. The commands that name a path (blob size and text, a go.mod's module, the go.mod listings) now pass `-c core.precomposeUnicode=false`, as GitX's other readers do. Commands that list the working tree keep Git's setting, so a decomposed file on disk still matches its precomposed index entry.
 - **Untracked and unmerged paths by their bytes.** These were `Set<String>`, which treats a precomposed and a decomposed accent as equal. So an untracked file could take the place of a deleted file of the other spelling, and a conflict could hide a file of the other spelling. They're now keyed by `HistoryFlowGoModules.ExactPath`, and so is `HistoryFlowChangeSet.reconciling`'s untracked set.
 
+## FlowDelta pin after #107
+
+- **FlowDelta pin.** GitX pins FlowDelta at [#107](https://github.com/hbmartin/FlowDelta/pull/107)'s merge, `4edc26c1`, up from `14df32d8`.
+  - #107 tells files apart by the bytes of their paths. Before it, FlowDelta took `caf\u{e9}/a.go` for a repeat of `cafe\u{301}/a.go` and left it out of the report, even though GitX gives each spelling its own Go import path.
+  - The re-pin also brings #102–#106: Rust resolution and sizing fixes, and fixes to FlowDeltaGit's own index copy, rename detection and path naming.
+  - #108, merged after #107, isn't included.
+  - No FlowDelta API that GitX calls changed. GitX's provider has none of FlowDeltaGit's index-copy or rename code. The one Git read the two shared, `show <commit>:<path>`, is fixed in #212.
+- **End-to-end test.** `testACallThroughAGoPackageReachesOnlyItsOwnSpellingOfAFolder` compares a real repository holding both spellings through GitX's provider and FlowDelta's analyzer. It checks that each `a.go` is a file of the report, with its own delta, and that the call through `example.com/cafe` reaches only the decomposed folder's `A`.
+
 ## Validation
 
 Before this note was first written (the current pin is in the latest follow-ups section):
