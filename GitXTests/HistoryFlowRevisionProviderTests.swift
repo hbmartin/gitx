@@ -985,6 +985,39 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(file.new?.text, "let value = 2\n")
     }
 
+    /// Where Git precomposes the paths it is given, as `git init` sets it to
+    /// on macOS, a path committed with its accent decomposed is still read as
+    /// it is written: its text on a commit and on the index, and the go.mod
+    /// that names its package.
+    func testAPathCommittedDecomposedIsReadWhereGitPrecomposesPaths() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.git(["config", "core.precomposeUnicode", "true"])
+        let folder = "cafe\u{301}"
+        try fixture.stage("module example.com/cafe\n", at: "\(folder)/go.mod")
+        try fixture.stage("package cafe\n", at: "\(folder)/a.go")
+        try fixture.git(["commit", "-q", "-m", "base"])
+        try fixture.stage("package cafe\nfunc A() {}\n", at: "\(folder)/a.go")
+        try fixture.git(["commit", "-q", "-m", "target"])
+        try fixture.stage("package cafe\nfunc A() { println(1) }\n", at: "\(folder)/a.go")
+
+        let committed = try await successfulComparison(repositoryURL: fixture.url)
+        let staged = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "INDEX").comparison
+        let sides = [
+            ("commit", committed, "package cafe\n", "package cafe\nfunc A() {}\n"),
+            ("index", staged, "package cafe\nfunc A() {}\n", "package cafe\nfunc A() { println(1) }\n"),
+        ]
+
+        for (label, comparison, old, new) in sides {
+            XCTAssertEqual(comparison.files.map { Array($0.path.utf8) }, [Array("\(folder)/a.go".utf8)], label)
+            let file = comparison.files.first
+            XCTAssertEqual(file?.old?.text, old, "\(label), base")
+            XCTAssertEqual(file?.new?.text, new, "\(label), target")
+            XCTAssertEqual(file?.old?.goPackageImportPath, "example.com/cafe", "\(label), base")
+            XCTAssertEqual(file?.new?.goPackageImportPath, "example.com/cafe", "\(label), target")
+        }
+    }
+
     /// Inherited pathspec settings do not change which go.mod files a side
     /// has: Git refuses the literal pathspecs of a commit's lookup with icase
     /// or glob, and with icase the index lookup's exclusion of what lies

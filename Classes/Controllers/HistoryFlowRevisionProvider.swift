@@ -119,6 +119,11 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
     }
 
     private static let logger = Logger(subsystem: "com.gitx.gitx", category: "FlowDelta")
+    /// Comes before a command that names a path, so Git reads the path as its bytes, as GitX's other readers do.
+    /// `git init` on macOS sets `core.precomposeUnicode`, and Git then composes each decomposed accent in the paths it
+    /// is given, so it would miss a path committed with an accent decomposed. GitX passes arguments as they are, so
+    /// a path Git listed names the same entry here.
+    private static let exactPathOptions = ["-c", "core.precomposeUnicode=false"]
     private static let maximumRevisionOutputBytes = 4 * 1024
     static let maximumNameStatusOutputBytes = 8 * 1024 * 1024
     /// The most bytes `git diff --raw` may print for the changed-file list. A raw record adds 17 bytes of modes and
@@ -847,9 +852,9 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             // Both listings start each entry with its mode, and end it with a tab and its path.
             let arguments: [String]
             if case let .object(id) = side {
-                arguments = ["--literal-pathspecs", "ls-tree", "-z", id, "--"] + batch
+                arguments = Self.exactPathOptions + ["--literal-pathspecs", "ls-tree", "-z", id, "--"] + batch
             } else {
-                arguments = ["ls-files", "-z", "--stage", "--"] + batch
+                arguments = Self.exactPathOptions + ["ls-files", "-z", "--stage", "--"] + batch
             }
             let listing = try await runGit(
                 arguments,
@@ -924,7 +929,7 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         do {
             if let object = side.objectName(for: manifest) {
                 text = try await runGit(
-                    ["cat-file", "blob", object],
+                    Self.exactPathOptions + ["cat-file", "blob", object],
                     in: repositoryURL,
                     context: "Go module \(manifest)",
                     maximumOutputBytes: limits.maximumBlobBytes
@@ -1000,7 +1005,7 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
 
     private func blob(_ object: String, path: String, in repositoryURL: URL, limits: AnalysisLimits) async throws -> Data {
         let sizeData = try await runGit(
-            ["cat-file", "-s", object],
+            Self.exactPathOptions + ["cat-file", "-s", object],
             in: repositoryURL,
             context: "blob size for \(path)",
             maximumOutputBytes: Self.maximumRevisionOutputBytes
@@ -1026,7 +1031,7 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             // `cat-file` takes one object name. `show` parses revisions, so it would read `<commit>:New..swift` as the
             // range from the folder `New` to a branch `swift`, when both exist.
             return try await runGit(
-                ["cat-file", "blob", object],
+                Self.exactPathOptions + ["cat-file", "blob", object],
                 in: repositoryURL,
                 context: "blob \(path)",
                 maximumOutputBytes: limits.maximumBlobBytes
