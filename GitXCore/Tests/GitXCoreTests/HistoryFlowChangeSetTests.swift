@@ -128,6 +128,32 @@ final class HistoryFlowChangeSetTests: XCTestCase {
         )
     }
 
+    /// An untracked file reconciles only with a listed file whose path has
+    /// its bytes, as Git compares paths, and not with one that Swift spells
+    /// alike, whose accent is composed otherwise.
+    func testUntrackedFilesReconcileOnlyWithTheirOwnSpelling() {
+        let precomposed = "caf\u{e9}.swift"
+        let decomposed = "cafe\u{301}.swift"
+        func bytes(_ files: [HistoryFlowChangedFile]) -> [[[UInt8]?]] {
+            files.map { [$0.oldPath.map { Array($0.utf8) }, $0.newPath.map { Array($0.utf8) }] }
+        }
+
+        let deletion = HistoryFlowChangeSet.reconciling(
+            untracked: [.init(decomposed)],
+            with: [HistoryFlowChangedFile(oldPath: precomposed, newPath: nil)],
+            isAnalyzable: { _ in true }
+        )
+        // A rename that only composes the accent otherwise, whose source is back on disk.
+        let rename = HistoryFlowChangeSet.reconciling(
+            untracked: [.init(precomposed)],
+            with: [HistoryFlowChangedFile(oldPath: precomposed, newPath: decomposed)],
+            isAnalyzable: { _ in true }
+        )
+
+        XCTAssertEqual(bytes(deletion), [[Array(precomposed.utf8), nil], [nil, Array(decomposed.utf8)]])
+        XCTAssertEqual(bytes(rename), [[nil, Array(decomposed.utf8)], [Array(precomposed.utf8), Array(precomposed.utf8)]])
+    }
+
     /// Git compares the working tree through the index, so files on disk at
     /// paths the index dropped are reconciled with the listed changes.
     func testUntrackedFilesAreReconciledWithTheChangesGitListed() {

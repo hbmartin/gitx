@@ -109,18 +109,23 @@ public extension HistoryFlowChangeSet {
     ///   rename's target is an addition: in the working tree the source was
     ///   never moved, only copied.
     /// - Any other analyzable untracked file is an addition.
+    ///
+    /// Paths compare by their bytes, as Git compares them: an untracked path
+    /// with an accent precomposed is no deleted path with it decomposed.
     static func reconciling(
-        untracked: Set<String>,
+        untracked: Set<HistoryFlowGoModules.ExactPath>,
         with files: [HistoryFlowChangedFile],
         isAnalyzable: (String) -> Bool
     ) -> [HistoryFlowChangedFile] {
         var files = files
-        for path in untracked.sorted() where isAnalyzable(path) {
-            guard let index = files.firstIndex(where: { $0.oldPath == path }) else {
+        for path in untracked.map(\.path).sorted(by: { $0.utf8.lexicographicallyPrecedes($1.utf8) })
+            where isAnalyzable(path)
+        {
+            guard let index = files.firstIndex(where: { $0.oldPath?.utf8.elementsEqual(path.utf8) == true }) else {
                 files.append(HistoryFlowChangedFile(oldPath: nil, newPath: path))
                 continue
             }
-            if let target = files[index].newPath, target != path {
+            if let target = files[index].newPath, !target.utf8.elementsEqual(path.utf8) {
                 files[index] = HistoryFlowChangedFile(oldPath: nil, newPath: target)
                 files.append(HistoryFlowChangedFile(oldPath: path, newPath: path))
             } else {

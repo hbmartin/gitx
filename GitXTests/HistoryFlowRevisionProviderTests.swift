@@ -100,6 +100,31 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
             try git(["update-index", "--index-info"], standardInput: file)
         }
 
+        /// Drops `path` from the index without touching the working tree, naming it on standard input as `stage` does.
+        func unstage(_ path: String) throws {
+            try updateIndex("0 \(String(repeating: "0", count: 40))\t\(path)\n")
+        }
+
+        /// Replaces the index entry at `path` with the three stages of an unresolved conflict.
+        func conflict(at path: String) throws {
+            var entries = "0 \(String(repeating: "0", count: 40))\t\(path)\n"
+            for stage in 1 ... 3 {
+                let file = url.appendingPathComponent(".git/conflict-\(UUID().uuidString)")
+                try "let side = \(stage)\n".write(to: file, atomically: false, encoding: .utf8)
+                defer { try? FileManager.default.removeItem(at: file) }
+                let blob = try git(["hash-object", "-w", file.path]).trimmingCharacters(in: .whitespacesAndNewlines)
+                entries += "100644 \(blob) \(stage)\t\(path)\n"
+            }
+            try updateIndex(entries)
+        }
+
+        private func updateIndex(_ entries: String) throws {
+            let file = url.appendingPathComponent(".git/index-info-\(UUID().uuidString)")
+            try entries.write(to: file, atomically: false, encoding: .utf8)
+            defer { try? FileManager.default.removeItem(at: file) }
+            try git(["update-index", "--index-info"], standardInput: file)
+        }
+
         @discardableResult
         func commit(_ message: String) throws -> String {
             _ = try git(["add", "-A"])
@@ -965,6 +990,105 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    /// A path with two dots in a row names a file, not a range of
+    /// revisions, though the part before the dots names a folder and the
+    /// part after them a branch.
+    func testAPathWithTwoDotsIsReadAsAPathNotARange() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("let folder = 1\n", to: "New/Inside.swift")
+        try fixture.write("let value = 1\n", to: "New..swift")
+        try fixture.commit("base")
+        try fixture.git(["branch", "swift"])
+        try fixture.write("let value = 2\n", to: "New..swift")
+        try fixture.commit("target")
+
+        let comparison = try await successfulComparison(repositoryURL: fixture.url)
+        let file = try XCTUnwrap(comparison.files.first { $0.path == "New..swift" })
+
+        XCTAssertEqual(file.old?.text, "let value = 1\n")
+        XCTAssertEqual(file.new?.text, "let value = 2\n")
+    }
+
+    /// Where Git precomposes the paths it is given, as `git init` sets it to
+    /// on macOS, a path committed with its accent decomposed is still read as
+    /// it is written: its text on a commit and on the index, and the go.mod
+    /// that names its package.
+    func testAPathCommittedDecomposedIsReadWhereGitPrecomposesPaths() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.git(["config", "core.precomposeUnicode", "true"])
+        let folder = "cafe\u{301}"
+        try fixture.stage("module example.com/cafe\n", at: "\(folder)/go.mod")
+        try fixture.stage("package cafe\n", at: "\(folder)/a.go")
+        try fixture.git(["commit", "-q", "-m", "base"])
+        try fixture.stage("package cafe\nfunc A() {}\n", at: "\(folder)/a.go")
+        try fixture.git(["commit", "-q", "-m", "target"])
+        try fixture.stage("package cafe\nfunc A() { println(1) }\n", at: "\(folder)/a.go")
+
+        let committed = try await successfulComparison(repositoryURL: fixture.url)
+        let staged = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "INDEX").comparison
+        let sides = [
+            ("commit", committed, "package cafe\n", "package cafe\nfunc A() {}\n"),
+            ("index", staged, "package cafe\nfunc A() {}\n", "package cafe\nfunc A() { println(1) }\n"),
+        ]
+
+        for (label, comparison, old, new) in sides {
+            XCTAssertEqual(comparison.files.map { Array($0.path.utf8) }, [Array("\(folder)/a.go".utf8)], label)
+            let file = comparison.files.first
+            XCTAssertEqual(file?.old?.text, old, "\(label), base")
+            XCTAssertEqual(file?.new?.text, new, "\(label), target")
+            XCTAssertEqual(file?.old?.goPackageImportPath, "example.com/cafe", "\(label), base")
+            XCTAssertEqual(file?.new?.goPackageImportPath, "example.com/cafe", "\(label), target")
+        }
+    }
+
+    /// An untracked file is a file of its own, though Swift spells its path
+    /// as it does a file the index no longer has: Git, not precomposing,
+    /// tells the two spellings apart, and the deleted file stays deleted.
+    func testAnUntrackedFileIsNotTakenForADeletedFileOfTheOtherSpelling() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.git(["config", "core.precomposeUnicode", "false"])
+        let precomposed = "caf\u{e9}.swift"
+        let decomposed = "cafe\u{301}.swift"
+        try fixture.stage("let tracked = 1\n", at: precomposed)
+        try fixture.git(["commit", "-q", "-m", "base"])
+        try fixture.unstage(precomposed)
+        try fixture.write("let untracked = 1\n", to: decomposed)
+
+        let comparison = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "WORKTREE")
+            .comparison
+
+        XCTAssertEqual(
+            comparison.files.map { [$0.old.map { Array($0.path.utf8) }, $0.new.map { Array($0.path.utf8) }] },
+            [[Array(precomposed.utf8), nil], [nil, Array(decomposed.utf8)]]
+        )
+        XCTAssertEqual(comparison.files.map { $0.old?.text ?? $0.new?.text }, ["let tracked = 1\n", "let untracked = 1\n"])
+    }
+
+    /// A file with unresolved conflicts is left out alone. A file whose path
+    /// is spelled otherwise is still compared, though Swift takes the two
+    /// paths for one.
+    func testAConflictLeavesOutOnlyItsOwnSpellingOfAPath() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.git(["config", "core.precomposeUnicode", "false"])
+        let precomposed = "caf\u{e9}.swift"
+        let decomposed = "cafe\u{301}.swift"
+        try fixture.stage("let conflicted = 1\n", at: precomposed)
+        try fixture.stage("let staged = 1\n", at: decomposed)
+        try fixture.git(["commit", "-q", "-m", "base"])
+        try fixture.stage("let staged = 2\n", at: decomposed)
+        try fixture.conflict(at: precomposed)
+
+        let loaded = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "INDEX")
+
+        XCTAssertEqual(loaded.comparison.files.map { Array($0.path.utf8) }, [Array(decomposed.utf8)])
+        XCTAssertEqual(loaded.comparison.files.first?.new?.text, "let staged = 2\n")
+        XCTAssertEqual(loaded.diagnostics.count, 1, "The conflicted file is reported: \(loaded.diagnostics)")
+    }
+
     /// Inherited pathspec settings do not change which go.mod files a side
     /// has: Git refuses the literal pathspecs of a commit's lookup with icase
     /// or glob, and with icase the index lookup's exclusion of what lies
@@ -1240,7 +1364,7 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
 
         let invalidBlobSize = try makeGitShim(
             in: fixture, name: "invalid-blob-size-git", diffCommand: Self.rawDiff("M", "File.swift"),
-            catFileCommand: "printf '\\377'"
+            sizeCommand: "printf '\\377'"
         )
         let sizeMessage = await failedComparison(repositoryURL: fixture.url, gitExecutableURL: invalidBlobSize)
         XCTAssertEqual(sizeMessage, "Git returned non-UTF-8 data for blob size for File.swift.")
@@ -1495,14 +1619,14 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         let invalidSizeGit = try makeGitShim(
             in: fixture,
             diffCommand: Self.rawDiff("M", "File.swift"),
-            catFileCommand: "printf 'not-a-size\\n'"
+            sizeCommand: "printf 'not-a-size\\n'"
         )
         let invalidBlobGit = try makeGitShim(
             in: fixture,
             name: "invalid-blob-git",
             diffCommand: Self.rawDiff("M", "File.swift"),
-            catFileCommand: "printf '1\\n'",
-            showCommand: "printf '\\377'"
+            sizeCommand: "printf '1\\n'",
+            blobCommand: "printf '\\377'"
         )
 
         let invalidSizeMessage = await failedComparison(
@@ -1524,8 +1648,8 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         let executable = try makeGitShim(
             in: fixture,
             diffCommand: Self.rawDiff("M", "File.swift"),
-            catFileCommand: "printf '1\\n'",
-            showCommand: "printf 'too-large'"
+            sizeCommand: "printf '1\\n'",
+            blobCommand: "printf 'too-large'"
         )
 
         let message = await failedComparison(
@@ -1543,8 +1667,8 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         let executable = try makeGitShim(
             in: fixture,
             diffCommand: Self.rawDiff("M", "File.swift"),
-            catFileCommand: "printf '1\\n'",
-            showCommand: "/usr/bin/head -c 65537 /dev/zero >&2"
+            sizeCommand: "printf '1\\n'",
+            blobCommand: "/usr/bin/head -c 65537 /dev/zero >&2"
         )
 
         let message = await failedComparison(
@@ -1600,8 +1724,8 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
                 in: fixture,
                 name: "boundary-git-\(byteCount)",
                 diffCommand: Self.rawDiff("M", "File.swift"),
-                catFileCommand: "printf '\(byteCount + 4)\\n'",
-                showCommand: """
+                sizeCommand: "printf '\(byteCount + 4)\\n'",
+                blobCommand: """
                 /usr/bin/head -c 65536 /dev/zero >&2 &
                 errorProducer=$!
                 \(byteCount == 0 ? ":" : "/usr/bin/head -c \(byteCount) /dev/zero")
@@ -2013,18 +2137,21 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         in fixture: RepositoryFixture,
         name: String = "git-shim",
         diffCommand: String,
-        catFileCommand: String = "printf '0\\n'",
-        showCommand: String = "printf ''"
+        sizeCommand: String = "printf '0\\n'",
+        blobCommand: String = "printf ''"
     ) throws -> URL {
+        // The command follows `-C <path>`, and one `-c <setting>` when the provider names a path.
         try makeExecutableScript(
             in: fixture,
             name: name,
             body: """
-            case "$3" in
+            command=$3
+            detail=${4-}
+            if [ "$3" = -c ]; then command=$5; detail=${6-}; fi
+            case "$command" in
               rev-parse) printf '1111111111111111111111111111111111111111\\n' ;;
               diff) \(diffCommand) ;;
-              cat-file) \(catFileCommand) ;;
-              show) \(showCommand) ;;
+              cat-file) if [ "$detail" = blob ]; then \(blobCommand); else \(sizeCommand); fi ;;
               *) printf 'unexpected command: %s\\n' "$*" >&2; exit 9 ;;
             esac
             """
