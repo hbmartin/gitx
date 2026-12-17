@@ -297,14 +297,14 @@ class PinnedToolsTests(unittest.TestCase):
 
         self.assertIn(
             "https://github.com/apollographql/apollo-ios/releases/download/"
-            "2.3.0/apollo-ios-cli.tar.gz",
+            "2.6.0/apollo-ios-cli.tar.gz",
             static_job,
         )
         self.assertIn(
-            "99ab549c51f802e76bcae751afd02dca2b2c02934b437dc885251e1c08bc65c2",
+            "b545c83f1fd606fa4e74e45bc243fbb82f31b05bc583ddf7000a287be9062f90",
             static_job,
         )
-        self.assertIn('apollo-ios-cli" --version)" = "2.3.0"', static_job)
+        self.assertIn('apollo-ios-cli" --version)" = "2.6.0"', static_job)
         self.assertIn("APOLLO_IOS_CLI:", static_job)
         self.assertIn("scripts/verify_static.sh", static_job)
 

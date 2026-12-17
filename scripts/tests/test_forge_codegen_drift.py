@@ -33,7 +33,7 @@ def prepare_repository(root: pathlib.Path, generator_body: str) -> None:
     generator = write(
         root,
         str(checker.GENERATOR),
-        "#!/bin/bash\nset -euo pipefail\n# Apollo 2.3.0\n" + generator_body,
+        f"#!/bin/bash\nset -euo pipefail\n# Apollo {checker.APOLLO_CLI_VERSION}\n" + generator_body,
     )
     generator.chmod(generator.stat().st_mode | 0o111)
     updater = write(
@@ -389,12 +389,12 @@ class ForgeCodegenDriftTests(unittest.TestCase):
             prepare_repository(
                 root,
                 '[[ "${APOLLO_IOS_CLI:-}" == /* ]]\n'
-                '[[ "$("$APOLLO_IOS_CLI" --version)" == "2.3.0" ]]\n',
+                '[[ "$("$APOLLO_IOS_CLI" --version)" == "2.6.0" ]]\n',
             )
             archived_cli = write(
                 root,
                 "archive-source/apollo-ios-cli",
-                "#!/bin/bash\nprintf '2.3.0\\n'\n",
+                "#!/bin/bash\nprintf '2.6.0\\n'\n",
             )
             archived_cli.chmod(archived_cli.stat().st_mode | 0o111)
             archive = (
@@ -473,7 +473,7 @@ class ForgeCodegenDriftTests(unittest.TestCase):
                 "fake-apollo-ios-cli",
                 "#!/bin/bash\n"
                 "if [[ \"$1\" == \"--version\" ]]; then\n"
-                "  printf '2.3.0\\n'\n"
+                "  printf '2.6.0\\n'\n"
                 "  exit 0\n"
                 "fi\n"
                 "exit 7\n",
@@ -524,7 +524,7 @@ class ForgeCodegenDriftTests(unittest.TestCase):
                 "fake-apollo-ios-cli",
                 "#!/bin/bash\n"
                 "if [[ \"$1\" == \"--version\" ]]; then\n"
-                "  printf '2.3.0\\n'\n"
+                "  printf '2.6.0\\n'\n"
                 "  exit 0\n"
                 "fi\n"
                 "exit 7\n",

@@ -21,6 +21,8 @@ SCHEMA = pathlib.PurePosixPath("ForgeKit/GraphQL/schema.graphqls")
 CONFIG = pathlib.PurePosixPath("ForgeKit/apollo-codegen-config.json")
 GENERATOR = pathlib.PurePosixPath("ForgeKit/scripts/generate_graphql.sh")
 UPDATER = pathlib.PurePosixPath("ForgeKit/scripts/update_github_graphql.sh")
+# The Apollo iOS CLI the generator requires; ForgeKit/Package.swift pins the same apollo-ios release.
+APOLLO_CLI_VERSION = "2.6.0"
 OPERATIONS_ROOT = pathlib.PurePosixPath("ForgeKit/GraphQL/Operations")
 GENERATED_ROOT = pathlib.PurePosixPath(
     "ForgeKit/Sources/GitHubForgeAdapter/Generated"
@@ -607,8 +609,8 @@ def tooling_policy_failures(repository_root: pathlib.Path) -> list[str]:
         generator = generator_path.read_text(errors="replace")
         if NETWORKING_CODEGEN.search(generator):
             failures.append(f"{GENERATOR}: offline generator contains a network command")
-        if "2.3.0" not in generator:
-            failures.append(f"{GENERATOR}: Apollo CLI version 2.3.0 is not enforced")
+        if APOLLO_CLI_VERSION not in generator:
+            failures.append(f"{GENERATOR}: Apollo CLI version {APOLLO_CLI_VERSION} is not enforced")
 
     updater_path = repository_root / pathlib.Path(UPDATER)
     if updater_path.is_file():
@@ -693,7 +695,7 @@ def available_apollo_cli(repository_root: pathlib.Path) -> pathlib.Path | None:
     forgekit_root = repository_root / pathlib.Path(FORGEKIT_ROOT)
     candidates = (
         forgekit_root / "apollo-ios-cli",
-        forgekit_root / ".build/gitx-apollo-cli-2.3.0/apollo-ios-cli",
+        forgekit_root / f".build/gitx-apollo-cli-{APOLLO_CLI_VERSION}/apollo-ios-cli",
     )
     for candidate in candidates:
         if candidate.is_file() and os.access(candidate, os.X_OK):
