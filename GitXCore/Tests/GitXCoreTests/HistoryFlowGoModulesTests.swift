@@ -280,4 +280,27 @@ final class HistoryFlowGoModulesTests: XCTestCase {
         XCTAssertEqual(HistoryFlowGoModules.path(of: "a/b.go", below: "a/go.mod"), "b.go")
         XCTAssertEqual(HistoryFlowGoModules.path(of: "cmd/main.go", below: "go.mod"), "cmd/main.go")
     }
+
+    /// Git and the Go command split a path at each `/` byte, but Swift takes a `/` and a combining mark after it for
+    /// one Character. A file whose name starts with one is still in the folder before that slash, and Go builds it:
+    /// lib/go.mod owns lib/\u{301}a.go, and a folder named go.mod that holds such a file is no go.mod.
+    func testANameStartingWithACombiningMarkIsStillBelowItsSlash() {
+        let name = "\u{301}a.go"
+        func bytes(_ paths: [String]) -> [[UInt8]] {
+            paths.map { Array($0.utf8) }
+        }
+        XCTAssertEqual(bytes(HistoryFlowGoModules.manifestCandidates(for: ["lib/\(name)"])), bytes(["go.mod", "lib/go.mod"]))
+        XCTAssertEqual(bytes(HistoryFlowGoModules.manifestCandidates(for: ["go.mod/\(name)"])), bytes(["go.mod/go.mod"]))
+        let present: Set<HistoryFlowGoModules.ExactPath> = [.init("go.mod"), .init("lib/go.mod")]
+        XCTAssertEqual(
+            HistoryFlowGoModules.placement(of: "lib/\(name)", present: present, undetermined: []),
+            .module(manifest: "lib/go.mod")
+        )
+        XCTAssertEqual(bytes([HistoryFlowGoModules.path(of: "lib/\(name)", below: "lib/go.mod")]), bytes([name]))
+        // Go refuses a combining mark in an import path, but a folder's package is still named by its bytes.
+        XCTAssertEqual(
+            bytes([HistoryFlowGoModules.importPath(of: "lib/\u{301}x/a.go", manifest: "lib/go.mod", module: "example.com/lib")]),
+            bytes(["example.com/lib/\u{301}x"])
+        )
+    }
 }

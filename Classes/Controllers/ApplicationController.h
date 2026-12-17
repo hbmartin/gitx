@@ -12,6 +12,7 @@
 NS_ASSUME_NONNULL_BEGIN
 
 @class PBCloneRepositoryPanel;
+@class SPUStandardUpdaterController;
 
 @interface ApplicationController : NSObject <NSApplicationDelegate> {
 	IBOutlet NSWindow *_Nullable window;
@@ -20,6 +21,11 @@ NS_ASSUME_NONNULL_BEGIN
 	PBCloneRepositoryPanel *_Nullable cloneRepositoryPanel;
 	bool started;
 }
+
+/// The one Sparkle updater, which Release builds start at launch. Nil in
+/// Debug builds, which have no key to verify an update with. Key-value
+/// observable, so the Updates preferences bind through it.
+@property (nonatomic, strong, readonly, nullable) SPUStandardUpdaterController *updaterController;
 
 - (IBAction)openPreferencesWindow:(nullable id)sender;
 - (IBAction)showAboutPanel:(nullable id)sender;
@@ -31,6 +37,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (IBAction)reportAProblem:(nullable id)sender;
 
 - (IBAction)showCloneRepository:(nullable id)sender;
+
+/// Checks for updates with `updaterController`; does nothing without one.
+- (IBAction)checkForUpdates:(nullable id)sender;
 @end
 
 NS_ASSUME_NONNULL_END

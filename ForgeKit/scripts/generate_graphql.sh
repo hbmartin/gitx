@@ -6,7 +6,7 @@ SCRIPT_DIRECTORY="$(cd "$(dirname "$0")" && pwd)"
 readonly SCRIPT_DIRECTORY
 FORGEKIT_DIRECTORY="$(cd "$SCRIPT_DIRECTORY/.." && pwd)"
 readonly FORGEKIT_DIRECTORY
-readonly EXPECTED_APOLLO_VERSION="2.3.0"
+readonly EXPECTED_APOLLO_VERSION="2.6.0"
 readonly CODEGEN_CONFIG="$FORGEKIT_DIRECTORY/apollo-codegen-config.json"
 readonly GENERATED_DIRECTORY="$FORGEKIT_DIRECTORY/Sources/GitHubForgeAdapter/Generated"
 GENERATED_PARENT_DIRECTORY="$(dirname "$GENERATED_DIRECTORY")"
@@ -100,7 +100,7 @@ if [[ "$ACTUAL_APOLLO_VERSION" != "$EXPECTED_APOLLO_VERSION" ]]; then
   exit 65
 fi
 
-# Apollo 2.3.0's pruning can alternate the namespace file when regenerating in
+# Apollo's pruning (seen in 2.3.0) can alternate the namespace file when regenerating in
 # place. Generate into an adjacent staging tree, then swap only after Apollo and
 # normalization succeed. A failed run therefore leaves checked-in output intact.
 mkdir -p "$GENERATED_PARENT_DIRECTORY"

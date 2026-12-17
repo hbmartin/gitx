@@ -3,16 +3,16 @@
 
 import ApolloAPI
 
-nonisolated protocol GitHubAPI_SelectionSet: ApolloAPI.SelectionSet & ApolloAPI.RootSelectionSet
+nonisolated protocol GitHubAPI_SelectionSet: ApolloAPI.SelectionSet & ApolloAPI.RootSelectionSet & Swift.CustomDebugStringConvertible
 where Schema == GitHubAPI.SchemaMetadata {}
 
-nonisolated protocol GitHubAPI_InlineFragment: ApolloAPI.SelectionSet & ApolloAPI.InlineFragment
+nonisolated protocol GitHubAPI_InlineFragment: ApolloAPI.SelectionSet & ApolloAPI.InlineFragment & Swift.CustomDebugStringConvertible
 where Schema == GitHubAPI.SchemaMetadata {}
 
-nonisolated protocol GitHubAPI_MutableSelectionSet: ApolloAPI.MutableRootSelectionSet
+nonisolated protocol GitHubAPI_MutableSelectionSet: ApolloAPI.MutableRootSelectionSet & Swift.CustomDebugStringConvertible
 where Schema == GitHubAPI.SchemaMetadata {}
 
-nonisolated protocol GitHubAPI_MutableInlineFragment: ApolloAPI.MutableSelectionSet & ApolloAPI.InlineFragment
+nonisolated protocol GitHubAPI_MutableInlineFragment: ApolloAPI.MutableSelectionSet & ApolloAPI.InlineFragment & Swift.CustomDebugStringConvertible
 where Schema == GitHubAPI.SchemaMetadata {}
 
 extension GitHubAPI {

@@ -203,6 +203,15 @@ A review of #203 found seven problems. Each one is fixed here or in FlowDelta.
   - No FlowDelta API that GitX calls changed. GitX's provider has none of FlowDeltaGit's index-copy or rename code. The one Git read the two shared, `show <commit>:<path>`, is fixed in #212.
 - **End-to-end test.** `testACallThroughAGoPackageReachesOnlyItsOwnSpellingOfAFolder` compares a real repository holding both spellings through GitX's provider and FlowDelta's analyzer. It checks that each `a.go` is a file of the report, with its own delta, and that the call through `example.com/cafe` reaches only the decomposed folder's `A`.
 
+## FlowDelta pin after #112
+
+- **Why it moved.** Upstream deleted the SwiftTreeSitter `0.25.0` tag that FlowDelta required exactly, between 2026-12-15 and 2026-12-17. Builds that trusted the lockfile (`scripts/xcodebuild.sh` passes `-onlyUsePackageVersionsFromResolvedFile`) kept working. Any fresh resolution failed: a new clone opened in Xcode, `mise-tasks/release --check`, Dependabot, and every re-pin of a workspace package.
+- **FlowDelta pin.** GitX pins FlowDelta at [#112](https://github.com/hbmartin/FlowDelta/pull/112)'s merge, `2c42ef90`, up from `4edc26c1`.
+  - #112 requires SwiftTreeSitter `0.10.0`: the old pinned commit plus additive API. Every grammar and tree-sitter 0.25.10 stay as they were, so GitX and FlowDelta resolve the same tree-sitter graph. [#100](https://github.com/hbmartin/FlowDelta/pull/100)'s tree-sitter-swift 0.7.4 was closed unmerged, because it parses `a + f(2)` as `(a + f)(2)`.
+  - The re-pin also brings #108–#111: Rust root globs, aliases and alternates, Python NFKC module lookup, FlowDeltaGit's glob-scoped diffs, and the review view showing a call node's own side of its file. Their only public API change is an added `==` and `hash` pair. GitX's provider passes only literal pathspecs, so FlowDeltaGit's glob changes have no counterpart in GitX.
+  - swift-argument-parser stays at 0.5.0. Sparkle's project, a subproject of GitX's, allows only 0.4.3 to below 1.0.
+- **Shared Go path bug.** The audit of #108–#110 found one bug that GitX's provider shares with FlowDelta. Splitting a path by Swift Character misses a `/` that a combining mark follows. GitX now splits Go paths at their `/` bytes. FlowDelta's `CoveragePathResolver` still splits by Character; GitX's coverage prefilter mirrors it on purpose, so that is left for a FlowDelta change rather than diverging here.
+
 ## Validation
 
 Before this note was first written (the current pin is in the latest follow-ups section):

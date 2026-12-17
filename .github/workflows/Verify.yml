@@ -120,7 +120,7 @@ jobs:
           mint bootstrap
       - name: Install pinned Apollo iOS codegen CLI
         run: |
-          mkdir -p "$RUNNER_TEMP/apollo-ios-cli-2.3.0"
+          mkdir -p "$RUNNER_TEMP/apollo-ios-cli-2.6.0"
           curl \
             --fail \
             --proto '=https' \
@@ -128,21 +128,21 @@ jobs:
             --location \
             --silent \
             --show-error \
-            https://github.com/apollographql/apollo-ios/releases/download/2.3.0/apollo-ios-cli.tar.gz \
-            --output "$RUNNER_TEMP/apollo-ios-cli-2.3.0.tar.gz"
-          echo "99ab549c51f802e76bcae751afd02dca2b2c02934b437dc885251e1c08bc65c2  $RUNNER_TEMP/apollo-ios-cli-2.3.0.tar.gz" \
+            https://github.com/apollographql/apollo-ios/releases/download/2.6.0/apollo-ios-cli.tar.gz \
+            --output "$RUNNER_TEMP/apollo-ios-cli-2.6.0.tar.gz"
+          echo "b545c83f1fd606fa4e74e45bc243fbb82f31b05bc583ddf7000a287be9062f90  $RUNNER_TEMP/apollo-ios-cli-2.6.0.tar.gz" \
             | shasum -a 256 --check
           tar \
-            -xzf "$RUNNER_TEMP/apollo-ios-cli-2.3.0.tar.gz" \
-            -C "$RUNNER_TEMP/apollo-ios-cli-2.3.0"
-          test "$("$RUNNER_TEMP/apollo-ios-cli-2.3.0/apollo-ios-cli" --version)" = "2.3.0"
+            -xzf "$RUNNER_TEMP/apollo-ios-cli-2.6.0.tar.gz" \
+            -C "$RUNNER_TEMP/apollo-ios-cli-2.6.0"
+          test "$("$RUNNER_TEMP/apollo-ios-cli-2.6.0/apollo-ios-cli" --version)" = "2.6.0"
       - name: Resolve pinned actions
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/check_action_pins.py .github/workflows/*.yml
       - name: Run static checks
         env:
-          APOLLO_IOS_CLI: ${{ runner.temp }}/apollo-ios-cli-2.3.0/apollo-ios-cli
+          APOLLO_IOS_CLI: ${{ runner.temp }}/apollo-ios-cli-2.6.0/apollo-ios-cli
           BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: scripts/verify_static.sh "$BASE_REF"
 

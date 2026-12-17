@@ -35,7 +35,7 @@
                             <menuItem title="Check for Updates…" id="919">
                                 <modifierMask key="keyEquivalentModifierMask"/>
                                 <connections>
-                                    <action selector="checkForUpdates:" target="918" id="920"/>
+                                    <action selector="checkForUpdates:" target="-1" id="920"/>
                                 </connections>
                             </menuItem>
                             <menuItem isSeparatorItem="YES" id="143">
@@ -899,6 +899,5 @@ DQ
             </connections>
         </customObject>
         <userDefaultsController representsSharedInstance="YES" id="912"/>
-        <customObject id="918" customClass="SUUpdater"/>
     </objects>
 </document>

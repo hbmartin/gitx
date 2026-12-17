@@ -17,5 +17,5 @@ Explicitly refresh the schema with the authenticated GitHub CLI, then regenerate
 APOLLO_IOS_CLI=/path/to/apollo-ios-cli scripts/update_github_graphql.sh
 ```
 
-Both scripts require Apollo iOS CLI 2.3.0. The refresh script asks `gh` to make
+Both scripts require Apollo iOS CLI 2.6.0. The refresh script asks `gh` to make
 the authenticated request and never reads or prints the credential itself.

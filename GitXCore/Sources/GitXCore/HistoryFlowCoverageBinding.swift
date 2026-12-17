@@ -125,9 +125,12 @@ public struct HistoryFlowCoverageBinding: Equatable, Sendable {
         return path[path.index(after: separator)...]
     }
 
-    /// The path a Go cover profile names a file by: the import path of its package, then its file name.
+    /// The path a Go cover profile names a file by: the import path of its package, then its file name, which
+    /// follows the last `/` byte of its path. Swift takes that `/` and a combining mark that starts the name for one
+    /// Character, so the name is cut from the path's scalars.
     public static func goCoveragePath(forRepositoryPath path: String, packageImportPath: String) -> String {
-        let name = path.lastIndex(of: "/").map { String(path[path.index(after: $0)...]) } ?? path
+        let scalars = path.unicodeScalars
+        let name = scalars.lastIndex(of: "/").map { String(scalars[scalars.index(after: $0)...]) } ?? path
         return "\(packageImportPath)/\(name)"
     }
 
