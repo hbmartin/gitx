@@ -121,7 +121,7 @@ public struct HistoryFlowCoverageBinding: Equatable, Sendable {
     /// The part of `path`, a changed file's repository path, after its last `/` or `\`, without copying it: a
     /// working tree can list a million paths.
     public static func fileName(ofRepositoryPath path: String) -> Substring {
-        guard let separator = path.lastIndex(where: { $0 == "/" || $0 == "\\" }) else { return path[...] }
+        guard let separator = path.lastIndex(where: { $0 == "/" || $0 == "\\" }) else { return Substring(path) }
         return path[path.index(after: separator)...]
     }
 

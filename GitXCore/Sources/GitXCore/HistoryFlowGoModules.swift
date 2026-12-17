@@ -4,13 +4,48 @@ import Foundation
 /// `go.mod` declares, plus the file's folder below that `go.mod`. FlowDelta
 /// resolves calls between Go packages by these paths.
 public enum HistoryFlowGoModules {
+    /// A repository path that compares and hashes by its UTF-8 bytes, as Git
+    /// compares paths. Swift takes two spellings of one name, such as a
+    /// precomposed and a decomposed é, for one string, but a revision can hold
+    /// a file under one spelling and a folder under the other.
+    public struct ExactPath: Hashable, Sendable, ExpressibleByStringLiteral {
+        public let path: String
+
+        public init(_ path: String) {
+            self.path = path
+        }
+
+        public init(stringLiteral path: String) {
+            self.path = path
+        }
+
+        public static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.path.utf8.elementsEqual(rhs.path.utf8)
+        }
+
+        public func hash(into hasher: inout Hasher) {
+            for byte in path.utf8 {
+                hasher.combine(byte)
+            }
+        }
+    }
+
     /// Every `go.mod` that could own one of `paths`: one in each folder from
-    /// the file's own up to the repository root, sorted and without repeats.
-    /// A folder of one of `paths` is a folder on the revision that holds that
-    /// path, so it is no candidate, even when it is named go.mod.
+    /// the file's own up to the repository root, in Git's byte order and
+    /// without repeats. A folder of one of `paths` is a folder on the
+    /// revision that holds that path, so it is no candidate, even when it is
+    /// named go.mod. Paths compare by their bytes, so a folder does not rule
+    /// out a go.mod whose path only another spelling of its name shares.
     public static func manifestCandidates(for paths: [String]) -> [String] {
-        let folders = Set(paths.flatMap(foldersAbove))
-        return Set(paths.flatMap(manifestsAbove)).subtracting(folders).sorted()
+        let folders = Set(paths.flatMap(foldersAbove).map { ExactPath($0) })
+        var candidates = Set<ExactPath>()
+        for manifest in paths.flatMap(manifestsAbove) {
+            let candidate = ExactPath(manifest)
+            if !folders.contains(candidate) {
+                candidates.insert(candidate)
+            }
+        }
+        return candidates.map(\.path).sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }
     }
 
     /// The most argument bytes one manifest lookup passes Git: well within
@@ -72,16 +107,37 @@ public enum HistoryFlowGoModules {
     /// is present or undetermined decides: a present one nearer than an
     /// undetermined one still owns the file, and an undetermined one nearer
     /// than a present one leaves its module unknown.
-    public static func placement(of path: String, present: Set<String>, undetermined: Set<String>) -> ModulePlacement {
+    public static func placement(
+        of path: String,
+        present: Set<ExactPath>,
+        undetermined: Set<ExactPath>
+    ) -> ModulePlacement {
+        possibleOwners(of: path, present: present, undetermined: undetermined).first ?? .outsideEveryModule
+    }
+
+    /// Each `go.mod` that may own `path`, nearest first, as `placement` would
+    /// place the file were the nearer ones not there: every one whose
+    /// presence could not be learned, up to and with the nearest present one,
+    /// which owns the file when none nearer exists. A `go.mod` farther up
+    /// than that one owns no file below it. Empty when the file is outside
+    /// every module.
+    public static func possibleOwners(
+        of path: String,
+        present: Set<ExactPath>,
+        undetermined: Set<ExactPath>
+    ) -> [ModulePlacement] {
+        var owners: [ModulePlacement] = []
         for manifest in manifestsAbove(path) {
-            if present.contains(manifest) {
-                return .module(manifest: manifest)
+            let candidate = ExactPath(manifest)
+            if present.contains(candidate) {
+                owners.append(.module(manifest: manifest))
+                break
             }
-            if undetermined.contains(manifest) {
-                return .undetermined(manifest: manifest)
+            if undetermined.contains(candidate) {
+                owners.append(.undetermined(manifest: manifest))
             }
         }
-        return .outsideEveryModule
+        return owners
     }
 
     /// The module path a `go.mod` declares, read as the Go command reads it:
@@ -169,7 +225,7 @@ public enum HistoryFlowGoModules {
     /// The folders that hold `path`, from its own up, without the repository root.
     private static func foldersAbove(_ path: String) -> [String] {
         var folders: [String] = []
-        var folder = path[...]
+        var folder = Substring(path)
         while let slash = folder.lastIndex(of: "/") {
             folder = folder[..<slash]
             folders.append(String(folder))

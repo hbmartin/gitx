@@ -1271,6 +1271,59 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(bound.binding.unmatchedCoveragePathCount, 2)
     }
 
+    /// A Go file whose module GitX cannot name may own a profile path that ends with its path below any go.mod that
+    /// may own it: each one GitX cannot check, and the nearest present one above them when GitX cannot read its
+    /// module. Here nested/team/routes/http/go.mod cannot be checked, and nested/team/go.mod, which GitX cannot read
+    /// now, declared example.org/services when the profile was written; and neither alpha/beta/gamma/delta/go.mod nor
+    /// alpha/beta/go.mod can be checked. A go.mod farther up than the nearest present one owns nothing below it: far/go.mod
+    /// does not keep a path from near/mid/pkg/z.go, outside every module, though far/near/mid/pkg/z.go is below it.
+    func testCoverageAFileOfAModuleGitXCannotNameMayOwnEndsWithItsPathBelowAnyGoModThatMayOwnIt() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        let source = "package app\n\nfunc App() int { return 1 }\n"
+        let checkout = try makeCheckout(in: directory, files: [
+            "nested/team/go.mod": "module example.org/services\n",
+            "nested/team/routes/http/app.go": source,
+            "http/app.go": source,
+            "alpha/beta/gamma/delta/x.go": source,
+            "delta/x.go": source,
+            "far/near/go.mod": "module example.com/near\n",
+            "far/near/mid/pkg/z.go": source,
+            "near/mid/pkg/z.go": source,
+        ])
+        let unreadable = ["nested/team/go.mod", "far/near/go.mod"].map { checkout.appendingPathComponent($0) }
+        for file in unreadable {
+            XCTAssertEqual(chmod(file.path, 0), 0)
+        }
+        addTeardownBlock {
+            for file in unreadable {
+                chmod(file.path, 0o644)
+            }
+        }
+        let locked = try makeUnsearchableGoMod(in: directory)
+        for folder in ["nested/team/routes/http", "alpha/beta/gamma/delta", "alpha/beta", "far/near/mid", "far"] {
+            try FileManager.default.createSymbolicLink(
+                atPath: checkout.appendingPathComponent(folder).appendingPathComponent("go.mod").path,
+                withDestinationPath: locked.path
+            )
+        }
+        let coverage = try CoverageFormat.parse(
+            detecting: """
+            mode: set
+            example.org/services/routes/http/app.go:3.18,3.30 1 1
+            example.net/ab/gamma/delta/x.go:3.18,3.30 1 1
+            github.com/legacy/near/mid/pkg/z.go:3.18,3.30 1 1
+
+            """,
+            limits: CoverageParseLimits(maximumEntries: HistoryFlowCoveragePolicy.maximumEntries)
+        )
+
+        let bound = try await HistoryFlowRevisionProvider(gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git"))
+            .bindCoverage(coverage, isGoProfile: true, writtenAt: Date().addingTimeInterval(60), in: checkout)
+
+        XCTAssertEqual(bound.files.keys.sorted(), ["near/mid/pkg/z.go"])
+        XCTAssertEqual(bound.binding.unmatchedCoveragePathCount, 2)
+    }
+
     /// A go.mod in a folder outside `directory`'s checkout that cannot be searched until the test ends, so a link
     /// to it cannot be followed.
     private func makeUnsearchableGoMod(in directory: URL) throws -> URL {

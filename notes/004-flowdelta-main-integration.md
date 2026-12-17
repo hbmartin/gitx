@@ -177,6 +177,12 @@ A review of #203 found seven problems. Each one is fixed here or in FlowDelta.
 - **Reads only coverage needs.** Comparing commits or the index no longer reads the `go.mod` above an undetermined one, whose module only coverage uses. In a partial clone that read could fetch it from the remote.
 - **Coverage eligibility.** The overlay finds the files coverage can speak for in the report it has already filtered for the noise policy, instead of filtering it again, which repeated FlowDelta's statement-order calculation under Hide Formatting and Hide Cosmetic Changes. The coverage report still names the selected policy.
 
+## Follow-ups after #208
+
+- **Two spellings of one name.** Git tells a precomposed `é` from a decomposed one, but Swift takes the two for one string. The `go.mod` lookup now compares paths by their bytes. A folder named `go.mod` in `caf\u{e9}/` no longer rules out the `go.mod` in `cafe\u{301}/`, each spelling's `go.mod` is looked up, and a `go.mod` names the package only of files below its own spelling of its folder. Before, `cafe\u{301}/a.go` lost its import path whenever `caf\u{e9}/go.mod/nested/b.go` took part in the same comparison. With `core.precomposeUnicode` on, which macOS repositories have by default, Git rewrites a decomposed name it is given to the precomposed one, so Flow still cannot read files named the decomposed way there.
+- **Every go.mod that may own a file.** When GitX cannot name a file's module, the file now competes in GOPATH suffix matching with its path below each `go.mod` that may own it, not only the nearest: each one up to the nearest present one whose presence GitX cannot check, and the nearest present one when GitX cannot read its module. Before, with `nested/team/routes/http/go.mod` unchecked and `nested/team/go.mod` unreadable, a moduleless `http/app.go` took `example.org/services/routes/http/app.go`. A `go.mod` farther up than the nearest present one owns nothing below it, and the path a readable one gives the file is still withheld whole.
+- **Inherited pathspec settings.** Both `go.mod` lookups clear `GIT_ICASE_PATHSPECS`, `GIT_GLOB_PATHSPECS` and `GIT_NOGLOB_PATHSPECS`, as the history previews do. With icase or glob inherited, Git refused the literal pathspecs of a commit's lookup, which cost every Go file there its import path, and with icase the index lookup's exclusion of what lies below `x/go.mod` also dropped `X/go.mod/nested/go.mod`.
+
 ## Validation
 
 Before this note was first written (the current pin is in the latest follow-ups section):

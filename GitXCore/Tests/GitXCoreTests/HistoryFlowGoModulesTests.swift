@@ -19,9 +19,80 @@ final class HistoryFlowGoModulesTests: XCTestCase {
         )
     }
 
+    /// Git tells two spellings of one name apart, as a precomposed and a decomposed é, though Swift takes them for
+    /// one string: a revision can hold a go.mod in a folder spelled one way and a folder named go.mod in a folder
+    /// spelled the other. So the folder does not rule out the go.mod, and each spelling's go.mod is a candidate.
+    func testCandidatesCompareByTheirBytes() {
+        let decomposed = "cafe\u{301}"
+        let precomposed = "caf\u{e9}"
+        XCTAssertEqual(decomposed, precomposed)
+        func bytes(_ paths: [String]) -> [[UInt8]] {
+            paths.map { Array($0.utf8) }
+        }
+        XCTAssertEqual(
+            bytes(HistoryFlowGoModules.manifestCandidates(for: ["\(decomposed)/a.go", "\(precomposed)/go.mod/nested/b.go"])),
+            bytes([
+                "\(decomposed)/go.mod", "\(precomposed)/go.mod/go.mod", "\(precomposed)/go.mod/nested/go.mod", "go.mod",
+            ])
+        )
+        XCTAssertEqual(
+            bytes(HistoryFlowGoModules.manifestCandidates(for: ["\(precomposed)/b.go", "\(decomposed)/a.go"])),
+            bytes(["\(decomposed)/go.mod", "\(precomposed)/go.mod", "go.mod"])
+        )
+        typealias ExactPath = HistoryFlowGoModules.ExactPath
+        XCTAssertNotEqual(ExactPath(decomposed), ExactPath(precomposed))
+        XCTAssertEqual(Set([ExactPath(decomposed), ExactPath(precomposed), ExactPath(decomposed)]).count, 2)
+    }
+
+    /// A go.mod whose path differs from a folder's only by the spelling of a name is not in that folder.
+    func testAGoModOwnsOnlyFilesBelowItsOwnSpellingOfAFolder() {
+        let decomposed = "cafe\u{301}"
+        let precomposed = "caf\u{e9}"
+        let present: Set<HistoryFlowGoModules.ExactPath> = [.init("\(decomposed)/go.mod")]
+        XCTAssertEqual(
+            HistoryFlowGoModules.placement(of: "\(precomposed)/go.mod/nested/b.go", present: present, undetermined: []),
+            .outsideEveryModule
+        )
+        XCTAssertEqual(
+            HistoryFlowGoModules.placement(of: "\(precomposed)/b.go", present: [], undetermined: present), .outsideEveryModule
+        )
+        guard case let .module(manifest) = HistoryFlowGoModules.placement(of: "\(decomposed)/a.go", present: present, undetermined: [])
+        else {
+            return XCTFail("\(decomposed)/go.mod owns \(decomposed)/a.go")
+        }
+        XCTAssertEqual(Array(manifest.utf8), Array("\(decomposed)/go.mod".utf8))
+    }
+
+    /// A go.mod whose presence could not be learned may own the files below it, and so may each farther up, until
+    /// the nearest present one, which owns them if no nearer one exists. A go.mod farther up than that owns none.
+    func testEachGoModUpToTheNearestPresentOneMayOwnAFile() {
+        typealias Placement = HistoryFlowGoModules.ModulePlacement
+        func owners(_ path: String, present: Set<HistoryFlowGoModules.ExactPath>, undetermined: Set<HistoryFlowGoModules.ExactPath>)
+            -> [Placement]
+        {
+            HistoryFlowGoModules.possibleOwners(of: path, present: present, undetermined: undetermined)
+        }
+        XCTAssertEqual(
+            owners(
+                "far/near/mid/pkg/z.go",
+                present: ["far/near/go.mod", "go.mod"],
+                undetermined: ["far/near/mid/go.mod", "far/go.mod"]
+            ),
+            [.undetermined(manifest: "far/near/mid/go.mod"), .module(manifest: "far/near/go.mod")]
+        )
+        XCTAssertEqual(
+            owners("alpha/beta/gamma/delta/x.go", present: [], undetermined: ["alpha/beta/gamma/delta/go.mod", "alpha/beta/go.mod"]),
+            [.undetermined(manifest: "alpha/beta/gamma/delta/go.mod"), .undetermined(manifest: "alpha/beta/go.mod")]
+        )
+        XCTAssertEqual(
+            owners("known/app.go", present: ["known/go.mod"], undetermined: ["go.mod"]), [.module(manifest: "known/go.mod")]
+        )
+        XCTAssertEqual(owners("lone/app.go", present: ["other/go.mod"], undetermined: ["other/inner/go.mod"]), [])
+    }
+
     func testTheNearestModuleOwnsAFile() {
         typealias Placement = HistoryFlowGoModules.ModulePlacement
-        let present: Set = ["go.mod", "tools/go.mod"]
+        let present: Set<HistoryFlowGoModules.ExactPath> = ["go.mod", "tools/go.mod"]
         func placement(_ path: String) -> Placement {
             HistoryFlowGoModules.placement(of: path, present: present, undetermined: [])
         }
@@ -40,7 +111,11 @@ final class HistoryFlowGoModulesTests: XCTestCase {
     /// holds one. A go.mod nearer than such a folder still owns its files.
     func testTheNearestFolderThatMayHoldAGoModPlacesAFile() {
         typealias Placement = HistoryFlowGoModules.ModulePlacement
-        func placement(_ path: String, present: Set<String>, undetermined: Set<String>) -> Placement {
+        func placement(
+            _ path: String,
+            present: Set<HistoryFlowGoModules.ExactPath>,
+            undetermined: Set<HistoryFlowGoModules.ExactPath>
+        ) -> Placement {
             HistoryFlowGoModules.placement(of: path, present: present, undetermined: undetermined)
         }
         XCTAssertEqual(
