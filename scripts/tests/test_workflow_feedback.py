@@ -103,6 +103,19 @@ class FeedbackTests(unittest.TestCase):
         self.assertFalse(any("unittest" in command for command, _ in calls))
         self.assertFalse(any("analyze" in command for command, _ in calls))
 
+    def test_static_feedback_format_checks_every_swift_file_when_the_wrapper_changes(self):
+        feedback = self.feedback()
+        self.write("Classes/Old.swift", "let a = 1\n")
+        self.write("scripts/run_pinned_tool.sh", "#!/bin/bash\n")
+        self.commit()
+        self.write("scripts/run_pinned_tool.sh", "#!/bin/bash\nexit 0\n")
+        calls = []
+        with mock.patch.object(feedback, "execute", side_effect=lambda command, root, env=None: calls.append(command)):
+            feedback.static_feedback(self.root, "HEAD")
+        swiftformat = next((command for command in calls if "swiftformat" in command), None)
+        self.assertIsNotNone(swiftformat, "a wrapper change format-checks Swift files it does not touch")
+        self.assertEqual(swiftformat[3:], ["Classes/Old.swift"])
+
     def test_feedback_dry_run_does_not_write_receipts_or_bytecode(self):
         for path in (ROOT / "scripts").glob("*.py"):
             self.write("scripts/" + path.name, path.read_text())

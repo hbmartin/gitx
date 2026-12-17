@@ -18,11 +18,11 @@ class ForgeKitVerificationIntegrationTests(unittest.TestCase):
             self.assertIn(f"python3 scripts/{script}", verifier)
 
     def test_generated_graphql_is_exactly_excluded_from_source_tools(self) -> None:
-        verifier = (ROOT / "scripts" / "verify_static.sh").read_text()
+        format_inputs = (ROOT / "scripts" / "swift_format_inputs.py").read_text()
         swiftlint = (ROOT / ".swiftlint.yml").read_text()
         generated_root = "ForgeKit/Sources/GitHubForgeAdapter/Generated"
 
-        self.assertIn(f"{generated_root}/*.swift)", verifier)
+        self.assertIn(f'GENERATED = "{generated_root}/"', format_inputs)
         self.assertIn(f"- {generated_root}", swiftlint)
         self.assertIn("- ForgeKit", swiftlint)
 

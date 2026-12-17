@@ -48,13 +48,16 @@ while IFS= read -r file; do
 		Classes/*.m|Classes/*.mm|GitXTests/*.m|GitXUITests/*.m)
             objc_files+=("$file")
             ;;
-		ForgeKit/Sources/GitHubForgeAdapter/Generated/*.swift)
-			;;
-		Classes/*.swift|GitXTests/*.swift|GitXUITests/*.swift|GitXCore/*.swift|ForgeKit/*.swift)
-            swift_files+=("$file")
-            ;;
     esac
 done <<< "$changed_files"
+# A new SwiftFormat pin or configuration can flag files this change does not
+# touch, so swift_format_inputs.py then lists every first-party Swift file.
+swift_list=$(python3 scripts/swift_format_inputs.py "$merge_base")
+while IFS= read -r file; do
+	if [[ -n "$file" ]]; then
+		swift_files+=("$file")
+	fi
+done <<< "$swift_list"
 
 if (( ${#objc_files[@]} )); then
 	python3 scripts/check_changed_format.py "$merge_base" "${objc_files[@]}"
