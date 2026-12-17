@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 
 from support import ROOT
 
@@ -17,6 +21,50 @@ class PinnedToolsTests(unittest.TestCase):
 
         self.assertIn("realm/SwiftLint@0.65.1", entries)
         self.assertIn("nicklockwood/SwiftFormat@0.64.8", entries)
+
+    def test_wrapper_without_mint_runs_only_the_version_mintfile_pins(self) -> None:
+        mintfile = (ROOT / "Mintfile").read_text()
+        versions = {}
+        for line in mintfile.splitlines():
+            package, _, version = line.strip().partition("@")
+            if version and not line.lstrip().startswith("#"):
+                versions[package.rsplit("/", 1)[-1].lower()] = version
+        self.assertEqual(set(versions), {"swiftformat", "swiftlint"})
+        self.assertFalse(any(Path(folder, "mint").exists() for folder in ("/usr/bin", "/bin")))
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "scripts").mkdir()
+            shutil.copy2(ROOT / "scripts" / "run_pinned_tool.sh", root / "scripts" / "run_pinned_tool.sh")
+            tools = root / "bin"
+            tools.mkdir()
+            for tool, version_argument in (("swiftformat", "--version"), ("swiftlint", "version")):
+                fake = tools / tool
+                fake.write_text(
+                    f'#!/bin/bash\nif [[ "$*" == "{version_argument}" ]]; then echo "$FAKE_VERSION"; '
+                    'else echo "ran $*"; fi\n'
+                )
+                fake.chmod(0o755)
+
+            def run(tool: str, installed: str, pins: str) -> subprocess.CompletedProcess[str]:
+                (root / "Mintfile").write_text(pins)
+                return subprocess.run(
+                    ["/bin/bash", str(root / "scripts" / "run_pinned_tool.sh"), tool, "--lint", "a.swift"],
+                    capture_output=True,
+                    text=True,
+                    env={"PATH": f"{tools}:/usr/bin:/bin", "FAKE_VERSION": installed},
+                )
+
+            for tool, version in versions.items():
+                with self.subTest(tool=tool):
+                    result = run(tool, version, mintfile)
+                    self.assertEqual((result.returncode, result.stdout), (0, "ran --lint a.swift\n"), result.stderr)
+                    result = run(tool, "0.1.0", mintfile)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(f"{tool} 0.1.0 is installed, but GitX pins {version}", result.stderr)
+                    # The wrapper reads the pin from Mintfile, so the two cannot drift apart.
+                    moved = run(tool, "9.9.9", mintfile.replace(f"@{version}", "@9.9.9"))
+                    self.assertEqual((moved.returncode, moved.stdout), (0, "ran --lint a.swift\n"), moved.stderr)
 
     def test_swiftformat_rejects_older_binaries(self) -> None:
         configuration = (ROOT / ".swiftformat").read_text()
