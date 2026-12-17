@@ -202,7 +202,8 @@ class PinnedToolsTests(unittest.TestCase):
             "\n  static:\n", maxsplit=1
         )[1].split("\n  worktree-contracts:\n", maxsplit=1)[0]
 
-        self.assertIn("python3 scripts/check_action_pins.py .github/workflows/*.yml", static_job)
+        # With no paths, the resolver reads every .yml and .yaml workflow.
+        self.assertIn("run: python3 scripts/check_action_pins.py\n", static_job)
         self.assertIn("GH_TOKEN: ${{ github.token }}", static_job)
 
     def test_performance_suite_keeps_trusted_scheduled_and_manual_execution(self) -> None:

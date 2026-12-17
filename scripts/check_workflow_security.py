@@ -9,6 +9,9 @@ import sys
 from pathlib import Path
 
 
+ROOT = Path(__file__).resolve().parents[1]
+# GitHub runs workflows with either extension, and only those directly in .github/workflows.
+WORKFLOW_SUFFIXES = (".yml", ".yaml")
 PINNED_ACTION = re.compile(r"^[0-9a-f]{40}$")
 USES_LINE = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)")
 
@@ -114,6 +117,14 @@ def check_workflow(contents: str, display_path: str = "workflow") -> list[str]:
     return failures
 
 
+def workflow_paths(root: Path = ROOT) -> list[Path]:
+    """Every workflow GitHub runs in the repository at `root`."""
+    folder = root / ".github" / "workflows"
+    if not folder.is_dir():
+        return []
+    return sorted(path for path in folder.iterdir() if path.suffix in WORKFLOW_SUFFIXES and path.is_file())
+
+
 def check_paths(paths: list[Path]) -> list[str]:
     failures: list[str] = []
     for path in paths:
@@ -121,15 +132,17 @@ def check_paths(paths: list[Path]) -> list[str]:
     return failures
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("paths", nargs="+", type=Path)
-    args = parser.parse_args()
-    failures = check_paths(args.paths)
+    parser.add_argument("paths", nargs="*", type=Path, help="workflows to check; every workflow by default")
+    parser.add_argument("--root", type=Path, default=ROOT, help="the repository whose workflows to check")
+    args = parser.parse_args(argv)
+    paths = args.paths or workflow_paths(args.root)
+    failures = check_paths(paths)
     if failures:
         print("\n".join(failures), file=sys.stderr)
         return 1
-    print(f"Workflow security policy passed for {len(args.paths)} file(s).")
+    print(f"Workflow security policy passed for {len(paths)} file(s).")
     return 0
 
 

@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import io
+import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 
 from support import ROOT, load_script
 
@@ -89,9 +93,40 @@ jobs:
         self.assertTrue(any("persists Git credentials" in failure for failure in failures))
 
     def test_repository_workflows_satisfy_security_policy(self) -> None:
-        workflow_paths = sorted((ROOT / ".github" / "workflows").glob("*.yml"))
+        workflow_paths = self.module.workflow_paths(ROOT)
 
+        self.assertIn(ROOT / ".github" / "workflows" / "Verify.yml", workflow_paths)
         self.assertEqual(self.module.check_paths(workflow_paths), [])
+
+    def test_yaml_workflows_are_checked_like_yml_workflows(self) -> None:
+        # GitHub runs both extensions, so a .yaml workflow must not escape the policy.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workflows = root / ".github" / "workflows"
+            (workflows / "nested").mkdir(parents=True)
+            pinned = f"""permissions: {{}}
+jobs:
+  test:
+    steps:
+      - uses: actions/checkout@{PIN}
+        with:
+          persist-credentials: false
+"""
+            (workflows / "Verify.yml").write_text(pinned)
+            (workflows / "Release.yaml").write_text(pinned.replace(f"@{PIN}", "@v7"))
+            (workflows / "notes.md").write_text("uses: actions/checkout@v7\n")
+            (workflows / "nested" / "Ignored.yml").write_text("uses: actions/checkout@v7\n")
+
+            paths = self.module.workflow_paths(root)
+            self.assertEqual(paths, [workflows / "Release.yaml", workflows / "Verify.yml"])
+            self.assertEqual(
+                self.module.check_paths(paths),
+                [f"{workflows / 'Release.yaml'}: action is not pinned to a full commit SHA: actions/checkout@v7"],
+            )
+            stderr = io.StringIO()
+            with redirect_stderr(stderr), redirect_stdout(io.StringIO()):
+                self.assertEqual(self.module.main(["--root", directory]), 1)
+            self.assertIn("Release.yaml", stderr.getvalue())
 
 
 if __name__ == "__main__":

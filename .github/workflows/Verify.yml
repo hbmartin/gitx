@@ -139,7 +139,7 @@ jobs:
       - name: Resolve pinned actions
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/check_action_pins.py .github/workflows/*.yml
+        run: python3 scripts/check_action_pins.py
       - name: Run static checks
         env:
           APOLLO_IOS_CLI: ${{ runner.temp }}/apollo-ios-cli-2.6.0/apollo-ios-cli

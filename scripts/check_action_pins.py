@@ -19,7 +19,7 @@ import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 
-from check_workflow_security import PINNED_ACTION, USES_LINE
+from check_workflow_security import PINNED_ACTION, ROOT, USES_LINE, workflow_paths
 
 API = "https://api.github.com"
 # GitHub answers 404 for a repository it cannot find and 422 for a commit it cannot find in one it can.
@@ -87,19 +87,21 @@ def check_paths(paths: list[Path], resolve: Resolver) -> list[str]:
 
 def main(argv: list[str] | None = None, resolve: Resolver | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("paths", nargs="+", type=Path)
+    parser.add_argument("paths", nargs="*", type=Path, help="workflows to check; every workflow by default")
+    parser.add_argument("--root", type=Path, default=ROOT, help="the repository whose workflows to check")
     args = parser.parse_args(argv)
+    paths = args.paths or workflow_paths(args.root)
     if resolve is None:
         resolve = github_resolver(os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN"))
     try:
-        failures = check_paths(args.paths, resolve)
+        failures = check_paths(paths, resolve)
     except (urllib.error.URLError, OSError) as error:
         print(f"Could not ask GitHub about pinned actions: {error}", file=sys.stderr)
         return 2
     if failures:
         print("\n".join(failures), file=sys.stderr)
         return 1
-    print(f"Every pinned action resolves, in {len(args.paths)} workflow(s).")
+    print(f"Every pinned action resolves, in {len(paths)} workflow(s).")
     return 0
 
 

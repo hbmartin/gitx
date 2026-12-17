@@ -109,6 +109,21 @@ class ActionPinTests(unittest.TestCase):
         self.assertEqual(status, 2)
         self.assertIn("Could not ask GitHub about pinned actions", stderr.getvalue())
 
+    def test_main_reads_yml_and_yaml_workflows_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            workflows = pathlib.Path(directory, ".github", "workflows")
+            workflows.mkdir(parents=True)
+            (workflows / "Verify.yml").write_text(WORKFLOW)
+            (workflows / "Release.yaml").write_text(
+                f"jobs:\n  release:\n    steps:\n      - uses: softprops/action-gh-release@{MISSING} # v3\n"
+            )
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                status = pins.main(["--root", directory], resolve=lambda repository, commit: commit != MISSING)
+
+        self.assertEqual(status, 1)
+        self.assertIn(f"Release.yaml: softprops/action-gh-release@{MISSING}", stderr.getvalue())
+
     def test_main_fails_on_a_missing_pin_and_passes_when_every_pin_resolves(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = pathlib.Path(directory, "Verify.yml")
