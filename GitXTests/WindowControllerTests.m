@@ -4116,7 +4116,8 @@ static PBRepositoryDocumentController *PBWindowInstalledDocumentController;
 		XCTAssertFalse(intervalLabel.isEnabled);
 		XCTAssertFalse(checkNow.isEnabled);
 #endif
-		[self attachScreenshotOfView:preferences.window.contentView name:@"Updates preferences without an updater"];
+		[self attachScreenshotOfView:preferences.window.contentView
+								name:@"Updates preferences without an updater"];
 	} @finally {
 		[preferences close];
 		if (previousViewIdentifier)
