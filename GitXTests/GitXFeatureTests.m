@@ -1126,6 +1126,15 @@ static void PBFeatureSwapClassMethods(Class cls, SEL original, SEL replacement)
 	XCTAssertTrue([controller respondsToSelector:@selector(updater:mayPerformUpdateCheck:error:)]);
 	if (![controller respondsToSelector:@selector(updater:mayPerformUpdateCheck:error:)])
 		return;
+	// The Git version is unknown until discovery finishes, which a cold run may not have done yet.
+	XCTestExpectation *discovered = [self expectationWithDescription:@"Git discovery finished"];
+	[PBGitBinary whenAvailable:^(NSString *path, NSError *error) {
+		XCTAssertNotNil(path);
+		XCTAssertNil(error);
+		[discovered fulfill];
+	}];
+	[self waitForExpectations:@[ discovered ] timeout:10];
+	XCTAssertNotNil(PBGitBinary.version);
 	NSArray * (^keys)(NSArray<NSDictionary *> *) = ^NSArray *(NSArray<NSDictionary *> *parameters) {
 		return [parameters valueForKey:@"key"];
 	};
