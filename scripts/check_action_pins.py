@@ -19,7 +19,7 @@ import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 
-from check_workflow_security import PINNED_ACTION, ROOT, USES_LINE, workflow_paths
+from check_workflow_security import PINNED_ACTION, ROOT, WorkflowParseError, parse_workflow, workflow_paths, workflow_uses
 
 API = "https://api.github.com"
 # GitHub answers 404 for a repository it cannot find and 422 for a commit it cannot find in one it can.
@@ -29,18 +29,14 @@ Resolver = Callable[[str, str], bool]
 
 
 def pinned_actions(contents: str) -> list[tuple[str, str]]:
-    """Each repository and commit the workflow's actions are pinned to, in order, once each.
+    """Each repository and commit the workflow's actions and reusable workflows are pinned to, in order, once each.
 
-    An action in a subfolder of its repository, such as `github/codeql-action/upload-sarif`, is looked up in that
-    repository. Local and Docker actions, and actions not pinned to a full SHA, which the security policy reports,
-    are skipped.
+    An action in a subfolder of its repository, such as `github/codeql-action/upload-sarif`, or a reusable
+    workflow, such as `octo/workflows/.github/workflows/build.yml`, is looked up in that repository. Local and
+    Docker actions, and actions not pinned to a full SHA, which the security policy reports, are skipped.
     """
     pins: list[tuple[str, str]] = []
-    for line in contents.splitlines():
-        match = USES_LINE.match(line)
-        if not match:
-            continue
-        action = match.group(1)
+    for action in workflow_uses(parse_workflow(contents)):
         if action.startswith(("./", "docker://")) or "@" not in action:
             continue
         path, reference = action.rsplit("@", 1)
@@ -76,7 +72,12 @@ def check_paths(paths: list[Path], resolve: Resolver) -> list[str]:
     failures: list[str] = []
     found: dict[tuple[str, str], bool] = {}
     for path in paths:
-        for pin in pinned_actions(path.read_text()):
+        try:
+            workflow_pins = pinned_actions(path.read_text())
+        except WorkflowParseError as error:
+            failures.append(f"{path}: not a YAML workflow: {error}")
+            continue
+        for pin in workflow_pins:
             if pin not in found:
                 found[pin] = resolve(*pin)
             if not found[pin]:

@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -13,7 +15,50 @@ ROOT = Path(__file__).resolve().parents[1]
 # GitHub runs workflows with either extension, and only those directly in .github/workflows.
 WORKFLOW_SUFFIXES = (".yml", ".yaml")
 PINNED_ACTION = re.compile(r"^[0-9a-f]{40}$")
-USES_LINE = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)")
+# verify_static.sh already parses every workflow with Ruby's YAML; reading the parsed document finds a step in any
+# YAML style, and never takes text inside a run script for a step.
+PARSE_WORKFLOW = "puts JSON.dump(YAML.safe_load($stdin.read, aliases: true))"
+
+
+class WorkflowParseError(ValueError):
+    """A workflow Ruby's YAML cannot read."""
+
+
+def parse_workflow(contents: str) -> object:
+    """The workflow as JSON-compatible data."""
+    try:
+        result = subprocess.run(
+            ["ruby", "-ryaml", "-rjson", "-e", PARSE_WORKFLOW], input=contents, capture_output=True, text=True
+        )
+    except FileNotFoundError as error:
+        raise WorkflowParseError("reading workflows needs Ruby") from error
+    if result.returncode != 0:
+        raise WorkflowParseError(result.stderr.strip())
+    return json.loads(result.stdout)
+
+
+def _steps(workflow: object) -> list[dict]:
+    jobs = workflow.get("jobs") if isinstance(workflow, dict) else None
+    steps: list[dict] = []
+    for job in jobs.values() if isinstance(jobs, dict) else []:
+        if isinstance(job, dict) and isinstance(job.get("steps"), list):
+            steps.extend(step for step in job["steps"] if isinstance(step, dict))
+    return steps
+
+
+def workflow_uses(workflow: object) -> list[str]:
+    """Each action a step uses and each reusable workflow a job calls, in document order."""
+    jobs = workflow.get("jobs") if isinstance(workflow, dict) else None
+    uses: list[str] = []
+    for job in jobs.values() if isinstance(jobs, dict) else []:
+        if not isinstance(job, dict):
+            continue
+        if isinstance(job.get("uses"), str):
+            uses.append(job["uses"])
+        for step in job.get("steps") if isinstance(job.get("steps"), list) else []:
+            if isinstance(step, dict) and isinstance(step.get("uses"), str):
+                uses.append(step["uses"])
+    return uses
 
 
 def _top_level_block(contents: str, key: str) -> list[str]:
@@ -67,25 +112,6 @@ def _trusted_self_hosted_condition(job: list[str]) -> bool:
     )
 
 
-def _checkout_blocks(contents: str) -> list[list[str]]:
-    lines = contents.splitlines()
-    blocks: list[list[str]] = []
-    for index, line in enumerate(lines):
-        match = USES_LINE.match(line)
-        if not match or not match.group(1).startswith("actions/checkout@"):
-            continue
-        indent = len(line) - len(line.lstrip())
-        block = [line]
-        for following in lines[index + 1 :]:
-            following_indent = len(following) - len(following.lstrip())
-            starts_next_step = following.lstrip().startswith("- ") and following_indent <= indent
-            if following.strip() and (following_indent < indent or starts_next_step):
-                break
-            block.append(following)
-        blocks.append(block)
-    return blocks
-
-
 def check_workflow(contents: str, display_path: str = "workflow") -> list[str]:
     failures: list[str] = []
     if not re.search(r"(?m)^permissions:\s*(?:\{\})?\s*$", contents):
@@ -99,19 +125,23 @@ def check_workflow(contents: str, display_path: str = "workflow") -> list[str]:
                     f"{display_path}: pull-request workflow job '{name}' uses an untrusted self-hosted runner"
                 )
 
-    for line in contents.splitlines():
-        match = USES_LINE.match(line)
-        if not match:
-            continue
-        action = match.group(1)
+    try:
+        workflow = parse_workflow(contents)
+    except WorkflowParseError:
+        return [*failures, f"{display_path}: not a YAML workflow"]
+
+    for action in workflow_uses(workflow):
         if action.startswith("./") or action.startswith("docker://"):
             continue
         reference = action.rsplit("@", 1)[-1]
         if not PINNED_ACTION.fullmatch(reference):
             failures.append(f"{display_path}: action is not pinned to a full commit SHA: {action}")
 
-    for block in _checkout_blocks(contents):
-        if not any("persist-credentials: false" in line for line in block):
+    for step in _steps(workflow):
+        if not str(step.get("uses", "")).startswith("actions/checkout@"):
+            continue
+        options = step.get("with") if isinstance(step.get("with"), dict) else {}
+        if options.get("persist-credentials") not in (False, "false"):
             failures.append(f"{display_path}: checkout persists Git credentials")
 
     return failures

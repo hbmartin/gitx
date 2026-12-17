@@ -13,6 +13,9 @@ import check_action_pins as pins
 
 CHECKOUT = "3d3c42e5aac5ba805825da76410c181273ba90b1"
 CODEQL = "0123456789abcdef0123456789abcdef01234567"
+SETUP_PYTHON = "fedcba9876543210fedcba9876543210fedcba98"
+REUSABLE = "00112233445566778899aabbccddeeff00112233"
+NOT_A_STEP = "ffffffffffffffffffffffffffffffffffffffff"
 # The action-gh-release pin GitX's release job once named, which GitHub cannot find.
 MISSING = "c12583777ecdfd3be55c69cf75464299dc01057e"
 
@@ -27,6 +30,13 @@ jobs:
       - name: Upload
         uses: github/codeql-action/upload-sarif@{CODEQL} # v4
       - uses: actions/checkout@{CHECKOUT} # v7
+      - {{ uses: "actions/setup-python@{SETUP_PYTHON}" }}
+      - run: |
+          cat <<'EXAMPLE'
+          - uses: example/not-a-step@{NOT_A_STEP}
+          EXAMPLE
+  reuse:
+    uses: octo/workflows/.github/workflows/build.yml@{REUSABLE}
 """
 
 
@@ -45,7 +55,12 @@ class ActionPinTests(unittest.TestCase):
     def test_each_pinned_repository_and_commit_is_listed_once(self) -> None:
         self.assertEqual(
             pins.pinned_actions(WORKFLOW),
-            [("actions/checkout", CHECKOUT), ("github/codeql-action", CODEQL)],
+            [
+                ("actions/checkout", CHECKOUT),
+                ("github/codeql-action", CODEQL),
+                ("actions/setup-python", SETUP_PYTHON),
+                ("octo/workflows", REUSABLE),
+            ],
         )
 
     def test_a_pin_github_cannot_find_fails_each_workflow_that_names_it(self) -> None:
@@ -56,7 +71,7 @@ class ActionPinTests(unittest.TestCase):
             return commit != MISSING
 
         with tempfile.TemporaryDirectory() as directory:
-            release = f"jobs:\n  release:\n    steps:\n      - uses: softprops/action-gh-release@{MISSING} # v3\n"
+            release = f"  release:\n    steps:\n      - uses: softprops/action-gh-release@{MISSING} # v3\n"
             paths = []
             for name in ("Verify.yml", "BuildPR.yml"):
                 path = pathlib.Path(directory, name)
@@ -71,7 +86,7 @@ class ActionPinTests(unittest.TestCase):
              "softprops/action-gh-release" for path in paths],
         )
         self.assertEqual(sorted(calls), sorted(set(calls)), "each pin is looked up once")
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(calls), 5)
 
     def test_github_answers_found_missing_or_an_error(self) -> None:
         requests: list[urllib.request.Request] = []

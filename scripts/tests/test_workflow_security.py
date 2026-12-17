@@ -92,6 +92,46 @@ jobs:
         self.assertTrue(any("full commit SHA" in failure for failure in failures))
         self.assertTrue(any("persists Git credentials" in failure for failure in failures))
 
+    def test_steps_are_read_from_the_parsed_workflow(self) -> None:
+        # A flow-style step is a step; a uses: line inside a run script is shell text, not a step.
+        workflow = f"""
+permissions: {{}}
+jobs:
+  test:
+    steps:
+      - {{ uses: actions/checkout@v7 }}
+      - {{ uses: actions/checkout@{PIN}, with: {{ persist-credentials: false }} }}
+      - run: |
+          cat <<'EXAMPLE'
+          - uses: actions/cache@v6
+          EXAMPLE
+  reuse:
+    uses: octo/workflows/.github/workflows/build.yml@main
+"""
+
+        self.assertEqual(
+            self.module.workflow_uses(self.module.parse_workflow(workflow)),
+            [
+                "actions/checkout@v7",
+                f"actions/checkout@{PIN}",
+                "octo/workflows/.github/workflows/build.yml@main",
+            ],
+        )
+        self.assertEqual(
+            self.module.check_workflow(workflow),
+            [
+                "workflow: action is not pinned to a full commit SHA: actions/checkout@v7",
+                "workflow: action is not pinned to a full commit SHA: octo/workflows/.github/workflows/build.yml@main",
+                "workflow: checkout persists Git credentials",
+            ],
+        )
+
+    def test_a_workflow_that_is_not_yaml_fails_the_policy(self) -> None:
+        self.assertEqual(
+            self.module.check_workflow("permissions: {}\njobs: [unclosed\n", "Broken.yml"),
+            ["Broken.yml: not a YAML workflow"],
+        )
+
     def test_repository_workflows_satisfy_security_policy(self) -> None:
         workflow_paths = self.module.workflow_paths(ROOT)
 
