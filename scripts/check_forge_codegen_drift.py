@@ -685,20 +685,21 @@ def prepare_isolated_codegen_root(
 
 
 def is_expected_apollo_cli(candidate: pathlib.Path) -> bool:
-    """Whether `candidate` is an executable file that reports APOLLO_CLI_VERSION."""
+    """Whether `candidate` is an executable file that reports APOLLO_CLI_VERSION. Its output is compared as bytes
+    and its diagnostics are discarded, so nothing a rejected CLI writes can stop the search for another."""
     if not (candidate.is_file() and os.access(candidate, os.X_OK)):
         return False
     try:
         result = subprocess.run(
             [str(candidate), "--version"],
-            capture_output=True,
-            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             check=False,
             timeout=60,
         )
     except (OSError, subprocess.SubprocessError):
         return False
-    return result.returncode == 0 and result.stdout.strip() == APOLLO_CLI_VERSION
+    return result.returncode == 0 and result.stdout.strip() == APOLLO_CLI_VERSION.encode()
 
 
 def available_apollo_cli(repository_root: pathlib.Path) -> pathlib.Path | None:
@@ -726,8 +727,8 @@ def available_apollo_cli(repository_root: pathlib.Path) -> pathlib.Path | None:
             extracted = pathlib.Path(directory) / "apollo-ios-cli"
             result = subprocess.run(
                 ["tar", "-xzf", str(archive), "-C", directory],
-                capture_output=True,
-                text=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
                 check=False,
             )
             if result.returncode == 0 and is_expected_apollo_cli(extracted):

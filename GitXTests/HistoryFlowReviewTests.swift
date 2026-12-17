@@ -1143,6 +1143,52 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(go.bound.binding.unmatchedCoveragePathCount, 1)
     }
 
+    /// Go and Git name a file by its bytes, so `\u{301}caf\u{e9}.go` and `\u{301}cafe\u{301}.go` are two names though
+    /// Swift takes them for one String. A profile naming one spelling binds to the file spelled that way, and the
+    /// other spelling in another module that declares the same path does not make it ambiguous.
+    func testAGoRecordBindsOnlyTheFileSpelledAsItNamesIt() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        let composed = "lib/\u{301}caf\u{e9}.go"
+        let checkout = try makeCheckout(in: directory, files: [
+            "go.mod": "module example.com/root\n",
+            "lib/go.mod": "module example.com/lib\n",
+            "other/go.mod": "module example.com/lib\n",
+        ])
+        try writeExactlyNamedFiles([
+            composed: "package lib\n\nfunc A() int { return 1 }\n",
+            "other/\u{301}cafe\u{301}.go": "package lib\n\nfunc A() int { return 2 }\n",
+        ], in: checkout)
+        let profile = directory.appendingPathComponent("cover.out")
+        try "mode: set\nexample.com/lib/\u{301}caf\u{e9}.go:3.16,3.26 1 1\n".write(to: profile, atomically: true, encoding: .utf8)
+
+        let go = try await FlowDeltaAdapterView.readCoverage(
+            at: profile, workingDirectory: checkout, gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git")
+        )
+
+        XCTAssertEqual(go.bound.files.keys.map { Array($0.utf8) }, [Array(composed.utf8)])
+        XCTAssertEqual(go.bound.binding.unmatchedCoveragePathCount, 0)
+    }
+
+    /// A file spelled differently from the one a Go record names is not that file, though Swift compares the two
+    /// names equal: the record binds nothing.
+    func testAGoRecordDoesNotBindAFileSpelledDifferently() async throws {
+        let directory = try XCTUnwrap(temporaryDirectory)
+        let checkout = try makeCheckout(in: directory, files: [
+            "go.mod": "module example.com/root\n",
+            "other/go.mod": "module example.com/lib\n",
+        ])
+        try writeExactlyNamedFiles(["other/\u{301}cafe\u{301}.go": "package lib\n\nfunc A() int { return 2 }\n"], in: checkout)
+        let profile = directory.appendingPathComponent("cover.out")
+        try "mode: set\nexample.com/lib/\u{301}caf\u{e9}.go:3.16,3.26 1 1\n".write(to: profile, atomically: true, encoding: .utf8)
+
+        let go = try await FlowDeltaAdapterView.readCoverage(
+            at: profile, workingDirectory: checkout, gitExecutableURL: URL(fileURLWithPath: "/usr/bin/git")
+        )
+
+        XCTAssertEqual(go.bound.files.keys.map { Array($0.utf8) }, [])
+        XCTAssertEqual(go.bound.binding.unmatchedCoveragePathCount, 1)
+    }
+
     /// Only a Go file no go.mod owns falls back to GOPATH suffix matching. A file under a go.mod that declares no
     /// valid module, is larger than a blob may be, or cannot be read has a module GitX could not name, so a profile
     /// path from another module that ends with the file's path is not its coverage.
@@ -2094,6 +2140,25 @@ final class HistoryFlowReviewTests: XCTestCase, @unchecked Sendable {
             try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-3600)], ofItemAtPath: url.path)
         }
         return checkout.resolvingSymlinksInPath()
+    }
+
+    /// Writes each file under `checkout` with its path's bytes as given, which APFS keeps; Foundation would decompose
+    /// them. The checkout stops Git composing the names it lists, so Git lists those bytes too.
+    private func writeExactlyNamedFiles(_ files: [String: String], in checkout: URL) throws {
+        try GitXTestGitFixture.run(["config", "core.precomposeunicode", "false"], in: checkout)
+        for (path, text) in files {
+            let url = checkout.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let descriptor = (checkout.path + "/" + path).withCString { open($0, O_WRONLY | O_CREAT | O_TRUNC, 0o644) }
+            guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            defer { close(descriptor) }
+            let bytes = Array(text.utf8)
+            guard write(descriptor, bytes, bytes.count) == bytes.count else { throw POSIXError(.EIO) }
+        }
+        let listed = try GitXTestGitFixture.run(["ls-files", "-z", "--others"], in: checkout).standardOutput
+        for path in files.keys {
+            XCTAssertTrue(listed.utf8.split(separator: 0).contains { $0.elementsEqual(path.utf8) }, "Git lists \(path) as written")
+        }
     }
 
     private func control<Control: NSView>(_: Control.Type, _ identifier: String, in root: NSView?) -> Control? {

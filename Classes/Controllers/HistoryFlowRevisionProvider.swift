@@ -500,7 +500,8 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         )
         // Only files named as a coverage path ends, read as FlowDelta reads it, can match it. A Go record names its
         // file by what follows its last `/` byte too, as a module's file does, so every file a record may describe
-        // reaches the check that leaves a record two files share unbound.
+        // reaches the check that leaves a record two files share unbound. Names compare as Swift compares them, which
+        // may keep a file whose name is spelled another way; which file a record names is decided by its bytes below.
         let coverageNames = coverage.files.reduce(into: Set<Substring>()) { names, file in
             for name in HistoryFlowCoverageBinding.fileNames(ofCoveragePath: file.path) {
                 names.insert(Substring(name))
@@ -536,34 +537,38 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         }
         try Task.checkCancellation()
         var files: [String: FileCoverage] = [:]
-        var matchedCoveragePaths = Set<String>()
+        // A coverage path is its bytes: Swift would take two spellings of one name for the same path.
+        var matchedCoveragePaths = Set<HistoryFlowGoModules.ExactPath>()
         if isGoProfile {
             let packages = try await goPackages(for: candidates, side: .workingTree, forCoverage: true, in: top, limits: limits)
-            // Two modules can declare one path, so a coverage path can name several files; it then matches none.
-            var pathsByCoveragePath: [String: [String]] = [:]
+            // Two modules can declare one path, so a coverage path can name several files; it then matches none. Go
+            // names a file by its bytes, so a record names only the files whose coverage path has its bytes.
+            var pathsByCoveragePath: [HistoryFlowGoModules.ExactPath: [String]] = [:]
             for (path, importPath) in packages.importPaths {
                 let coveragePath = HistoryFlowCoverageBinding.goCoveragePath(forRepositoryPath: path.path, packageImportPath: importPath)
-                pathsByCoveragePath[coveragePath, default: []].append(path.path)
+                pathsByCoveragePath[.init(coveragePath), default: []].append(path.path)
             }
             // A file below a go.mod that could not be checked has the path the go.mod above would give it, were that
             // go.mod not there, so coverage for that path may be its own, and is no other file's.
             let mayBeUnknownModules = Set(packages.alternativeImportPaths.map { path, importPath in
-                HistoryFlowCoverageBinding.goCoveragePath(forRepositoryPath: path.path, packageImportPath: importPath)
+                HistoryFlowGoModules.ExactPath(
+                    HistoryFlowCoverageBinding.goCoveragePath(forRepositoryPath: path.path, packageImportPath: importPath)
+                )
             })
             var records: [String: [FileCoverage]] = [:]
-            for record in coverage.files where !mayBeUnknownModules.contains(record.path) {
-                guard let paths = pathsByCoveragePath[record.path] else { continue }
+            for record in coverage.files where !mayBeUnknownModules.contains(.init(record.path)) {
+                guard let paths = pathsByCoveragePath[.init(record.path)] else { continue }
                 guard paths.count == 1, let path = paths.first else {
                     Self.logger.notice("Leaving a Go coverage path unmatched: \(paths.count) working tree files share it")
                     continue
                 }
                 records[path, default: []].append(record)
-                matchedCoveragePaths.insert(record.path)
+                matchedCoveragePaths.insert(.init(record.path))
             }
             for (path, matched) in records {
                 files[path] = FileCoverage(path: path, lines: matched.flatMap(\.lines), branches: matched.flatMap(\.branches))
             }
-            let withheld = coverage.files.count { mayBeUnknownModules.contains($0.path) }
+            let withheld = coverage.files.count { mayBeUnknownModules.contains(.init($0.path)) }
             if withheld > 0 {
                 Self.logger.notice("Withheld \(withheld) Go coverage paths that a file whose module is unknown may own")
             }
@@ -576,7 +581,7 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             // that ends with more of one than of any file outside every module binds nothing, as does one whose best
             // match is a file outside every module whose path is also such a tail.
             let unexplained = coverage.files.filter {
-                pathsByCoveragePath[$0.path] == nil && !mayBeUnknownModules.contains($0.path)
+                pathsByCoveragePath[.init($0.path)] == nil && !mayBeUnknownModules.contains(.init($0.path))
             }
             let moduleless = candidates.filter { packages.outsideModules.contains(.init($0)) }
             if !unexplained.isEmpty, !moduleless.isEmpty {
@@ -591,7 +596,7 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
                 let bound = resolution.matches.filter { packages.outsideModules.contains(.init($0.path)) && !tails.contains($0.path) }
                 for match in bound {
                     files[match.path] = resolution.coverage(for: match.path)
-                    matchedCoveragePaths.formUnion(match.coveragePaths)
+                    matchedCoveragePaths.formUnion(match.coveragePaths.map { HistoryFlowGoModules.ExactPath($0) })
                 }
                 Self.logger.info(
                     "Matched \(bound.count) Go files outside a module by suffix, and left \(resolution.matches.count - bound.count) paths that a file whose module is unknown may own; \(resolution.diagnostics.count) did not match"
@@ -606,7 +611,7 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             )
             for match in resolution.matches {
                 files[match.path] = resolution.coverage(for: match.path)
-                matchedCoveragePaths.formUnion(match.coveragePaths)
+                matchedCoveragePaths.formUnion(match.coveragePaths.map { HistoryFlowGoModules.ExactPath($0) })
             }
         }
         var states: [String: HistoryFlowCoverageBinding.FileState] = [:]
@@ -614,7 +619,7 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             try Task.checkCancellation()
             states[path] = try await coverageState(of: path, coverage: file, in: top, writtenAt: writtenAt, limits: limits)
         }
-        let unmatched = Set(coverage.files.map(\.path)).subtracting(matchedCoveragePaths).count
+        let unmatched = Set(coverage.files.map { HistoryFlowGoModules.ExactPath($0.path) }).subtracting(matchedCoveragePaths).count
         Self.logger.notice("Bound coverage to \(states.count) working tree files; \(unmatched) coverage files match none")
         return HistoryFlowBoundCoverage(
             files: files,
