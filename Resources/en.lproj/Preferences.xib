@@ -156,7 +156,8 @@ or drag it from the Finder.</string>
                         <font key="font" metaFont="smallSystem"/>
                     </buttonCell>
                     <connections>
-                        <action selector="checkForUpdates:" target="26" id="55"/>
+                        <action selector="checkForUpdates:" target="-1" id="55"/>
+                        <binding destination="-3" name="enabled" keyPath="delegate.updaterController.updater.canCheckForUpdates" id="Upd-Ck-Enb"/>
                     </connections>
                 </button>
                 <textField verticalHuggingPriority="750" fixedFrame="YES" translatesAutoresizingMaskIntoConstraints="NO" id="21">
@@ -181,7 +182,7 @@ or drag it from the Finder.</string>
                         <color key="backgroundColor" name="controlColor" catalog="System" colorSpace="catalog"/>
                     </textFieldCell>
                     <connections>
-                        <binding destination="26" name="enabled" keyPath="automaticallyChecksForUpdates" id="36"/>
+                        <binding destination="-3" name="enabled" keyPath="delegate.updaterController.updater.automaticallyChecksForUpdates" id="36"/>
                     </connections>
                 </textField>
                 <popUpButton verticalHuggingPriority="750" fixedFrame="YES" translatesAutoresizingMaskIntoConstraints="NO" id="13">
@@ -200,8 +201,8 @@ or drag it from the Finder.</string>
                         </menu>
                     </popUpButtonCell>
                     <connections>
-                        <binding destination="26" name="enabled" keyPath="automaticallyChecksForUpdates" id="33"/>
-                        <binding destination="26" name="selectedTag" keyPath="updateCheckInterval" id="31"/>
+                        <binding destination="-3" name="enabled" keyPath="delegate.updaterController.updater.automaticallyChecksForUpdates" id="33"/>
+                        <binding destination="-3" name="selectedTag" keyPath="delegate.updaterController.updater.updateCheckInterval" id="31"/>
                     </connections>
                 </popUpButton>
                 <button fixedFrame="YES" translatesAutoresizingMaskIntoConstraints="NO" id="11">
@@ -212,7 +213,12 @@ or drag it from the Finder.</string>
                         <font key="font" metaFont="system"/>
                     </buttonCell>
                     <connections>
-                        <binding destination="26" name="value" keyPath="automaticallyChecksForUpdates" id="27"/>
+                        <binding destination="-3" name="enabled" keyPath="delegate.updaterController" id="Upd-Au-Enb">
+                            <dictionary key="options">
+                                <string key="NSValueTransformerName">NSIsNotNil</string>
+                            </dictionary>
+                        </binding>
+                        <binding destination="-3" name="value" keyPath="delegate.updaterController.updater.automaticallyChecksForUpdates" id="27"/>
                     </connections>
                 </button>
                 <textField verticalHuggingPriority="750" fixedFrame="YES" translatesAutoresizingMaskIntoConstraints="NO" id="9">
@@ -245,7 +251,6 @@ or drag it from the Finder.</string>
             </subviews>
             <point key="canvasLocation" x="-102" y="-451"/>
         </customView>
-        <customObject id="26" customClass="SUUpdater"/>
         <userDefaultsController representsSharedInstance="YES" id="28"/>
         <customView id="87" userLabel="Integration">
             <rect key="frame" x="0.0" y="0.0" width="500" height="116"/>

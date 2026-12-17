@@ -47,6 +47,7 @@
 #import "PBTask.h"
 #import "PBTerminalUtil.h"
 #import "PBPrefsWindowController.h"
+#import "ApplicationController.h"
 #import "PBViewController.h"
 #import "PBWorkingTree.h"
 
@@ -4047,6 +4048,75 @@ static PBRepositoryDocumentController *PBWindowInstalledDocumentController;
 																 toView:preferences.window.contentView];
 		XCTAssertTrue(NSIntersectsRect(preferences.window.contentView.bounds, statusBarFrame));
 		XCTAssertEqual(generalPrefsView.frame.size.height, 258.0);
+	} @finally {
+		[preferences close];
+		if (previousViewIdentifier)
+			[defaults setObject:previousViewIdentifier forKey:@"PBGitXPreferenceViewIdentifier"];
+		else
+			[defaults removeObjectForKey:@"PBGitXPreferenceViewIdentifier"];
+	}
+}
+
+- (void)testUpdatePreferencesBindToTheApplicationDelegatesUpdater
+{
+	NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+	id previousViewIdentifier = [defaults objectForKey:@"PBGitXPreferenceViewIdentifier"];
+	PBPrefsWindowController *preferences = nil;
+	@try {
+		preferences = [[PBPrefsWindowController alloc] initWithWindowNibName:@"Preferences"];
+		[preferences showWindow:nil];
+		[preferences displayViewForIdentifier:@"Updates" animate:NO];
+		NSView *updatesView = [preferences valueForKey:@"updatesPrefsView"];
+		XCTAssertTrue([updatesView isDescendantOf:preferences.window.contentView]);
+		NSButton *automatic = nil;
+		NSButton *checkNow = nil;
+		NSPopUpButton *interval = nil;
+		NSTextField *intervalLabel = nil;
+		for (NSView *view in updatesView.subviews) {
+			if ([view isKindOfClass:NSPopUpButton.class]) {
+				interval = (NSPopUpButton *)view;
+			} else if ([view isKindOfClass:NSButton.class]) {
+				NSString *title = ((NSButton *)view).title;
+				if ([title isEqualToString:@"Automatically check for updates"]) automatic = (NSButton *)view;
+				if ([title isEqualToString:@"Check Now"]) checkNow = (NSButton *)view;
+			} else if ([view isKindOfClass:NSTextField.class] &&
+					   [((NSTextField *)view).stringValue isEqualToString:@"Interval:"]) {
+				intervalLabel = (NSTextField *)view;
+			}
+		}
+		XCTAssertNotNil(automatic);
+		XCTAssertNotNil(checkNow);
+		XCTAssertNotNil(interval);
+		XCTAssertNotNil(intervalLabel);
+
+		// Each control reaches the one updater the app delegate owns, through
+		// the application, rather than an updater the nib makes.
+		NSString *updater = @"delegate.updaterController.updater";
+		NSArray<NSArray *> *bindings = @[
+			@[ automatic ?: NSNull.null, NSValueBinding, [updater stringByAppendingString:@".automaticallyChecksForUpdates"] ],
+			@[ automatic ?: NSNull.null, NSEnabledBinding, @"delegate.updaterController" ],
+			@[ interval ?: NSNull.null, NSSelectedTagBinding, [updater stringByAppendingString:@".updateCheckInterval"] ],
+			@[ interval ?: NSNull.null, NSEnabledBinding, [updater stringByAppendingString:@".automaticallyChecksForUpdates"] ],
+			@[ intervalLabel ?: NSNull.null, NSEnabledBinding, [updater stringByAppendingString:@".automaticallyChecksForUpdates"] ],
+			@[ checkNow ?: NSNull.null, NSEnabledBinding, [updater stringByAppendingString:@".canCheckForUpdates"] ],
+		];
+		for (NSArray *binding in bindings) {
+			if (binding[0] == NSNull.null) continue;
+			NSDictionary<NSString *, id> *info = [binding[0] infoForBinding:binding[1]];
+			XCTAssertTrue(info[NSObservedObjectKey] == NSApp, @"%@ of %@", binding[1], binding[0]);
+			XCTAssertEqualObjects(info[NSObservedKeyPathKey], binding[2], @"%@ of %@", binding[1], binding[0]);
+		}
+		XCTAssertNil(checkNow.target);
+		XCTAssertEqual(checkNow.action, @selector(checkForUpdates:));
+#if DEBUG
+		// Debug builds start no updater, so every update control is off.
+		XCTAssertFalse(automatic.isEnabled);
+		XCTAssertEqual(automatic.state, NSControlStateValueOff);
+		XCTAssertFalse(interval.isEnabled);
+		XCTAssertFalse(intervalLabel.isEnabled);
+		XCTAssertFalse(checkNow.isEnabled);
+#endif
+		[self attachScreenshotOfView:preferences.window.contentView name:@"Updates preferences without an updater"];
 	} @finally {
 		[preferences close];
 		if (previousViewIdentifier)

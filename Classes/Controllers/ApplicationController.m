@@ -26,8 +26,8 @@
 @property (nonatomic, copy, readonly) NSArray<NSDocument *> *documents;
 @end
 
-@interface ApplicationController () <SPUUpdaterDelegate>
-@property (nonatomic, strong) SPUStandardUpdaterController *updaterController;
+@interface ApplicationController () <SPUUpdaterDelegate, NSMenuItemValidation>
+@property (nonatomic, strong, readwrite, nullable) SPUStandardUpdaterController *updaterController;
 @property (nonatomic, strong) PBApplicationComposition *composition;
 - (void)applyAppearancePreference;
 - (void)openUITestRepositoryFromEnvironment:(NSDictionary<NSString *, NSString *> *)environment
@@ -254,6 +254,22 @@
 																   NSLog(@"[UITest] Failed to open repo %@: %@", path, errors.firstObject);
 														   }];
 	});
+}
+
+- (IBAction)checkForUpdates:(id)sender
+{
+	NSLog(@"[Updates] Check for updates requested; updater %@",
+		  self.updaterController ? @"present" : @"absent, as in Debug builds");
+	[self.updaterController checkForUpdates:sender];
+}
+
+- (BOOL)validateMenuItem:(NSMenuItem *)menuItem
+{
+	// Check for Updates needs an updater that can check now. The other items
+	// the app delegate handles are always available.
+	if (menuItem.action == @selector(checkForUpdates:))
+		return self.updaterController.updater.canCheckForUpdates;
+	return YES;
 }
 
 - (void)applicationDidBecomeActive:(NSNotification *)notification

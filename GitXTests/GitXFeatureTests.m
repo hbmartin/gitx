@@ -1116,6 +1116,39 @@ static void PBFeatureSwapClassMethods(Class cls, SEL original, SEL replacement)
 	[controller applicationDidBecomeActive:nil];
 }
 
+- (void)testCheckForUpdatesGoesToTheApplicationDelegatesUpdater
+{
+	ApplicationController *controller = (ApplicationController *)NSApp.delegate;
+	NSMenu *applicationMenu = NSApp.mainMenu.itemArray.firstObject.submenu;
+	NSMenuItem *checkForUpdates = nil;
+	for (NSMenuItem *item in applicationMenu.itemArray) {
+		if (item.action == @selector(checkForUpdates:)) checkForUpdates = item;
+	}
+	XCTAssertNotNil(checkForUpdates);
+	if (!checkForUpdates) return;
+	// The item goes through the responder chain to the one updater the app
+	// delegate owns, rather than to an updater of its own.
+	XCTAssertNil(checkForUpdates.target);
+	XCTAssertTrue([NSApp targetForAction:@selector(checkForUpdates:) to:nil from:checkForUpdates] == controller);
+
+	[applicationMenu update];
+#if DEBUG
+	// Debug builds start no updater, so there is nothing to check with.
+	XCTAssertNil(controller.updaterController);
+	XCTAssertFalse(checkForUpdates.isEnabled);
+	// Sent anyway, the action reaches the app delegate and does nothing.
+	XCTAssertTrue([NSApp sendAction:@selector(checkForUpdates:) to:nil from:checkForUpdates]);
+#endif
+	BOOL canCheck = [[controller valueForKeyPath:@"updaterController.updater.canCheckForUpdates"] boolValue];
+	XCTAssertEqual(checkForUpdates.isEnabled, canCheck);
+	// The app delegate's other items stay enabled.
+	for (NSMenuItem *item in applicationMenu.itemArray) {
+		if (item.action == NULL || item.action == @selector(checkForUpdates:)) continue;
+		if ([NSApp targetForAction:item.action to:item.target from:item] != controller) continue;
+		XCTAssertTrue(item.isEnabled, @"%@", item.title);
+	}
+}
+
 - (void)testApplicationDelegateDebugRejectsPlainSharedDocumentController
 {
 #if DEBUG
