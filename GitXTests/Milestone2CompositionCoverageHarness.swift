@@ -1342,7 +1342,7 @@
                 CompositionCoverageURLProtocol.setHandler { request in
                     guard let url = request.url,
                           let page = URLComponents(url: url, resolvingAgainstBaseURL: false)?
-                          .queryItems?.first(where: { $0.name == "page" })?.value
+                              .queryItems?.first(where: { $0.name == "page" })?.value
                     else { throw CompositionCoverageError.expected }
                     let other = request.value(forHTTPHeaderField: "Authorization") == "Bearer clone-other-token"
                     guard page == "1" || (allowSecondPage && !other && page == "2") else {
@@ -1407,7 +1407,7 @@
                 CompositionCoverageURLProtocol.setHandler { request in
                     guard let url = request.url,
                           let page = URLComponents(url: url, resolvingAgainstBaseURL: false)?
-                          .queryItems?.first(where: { $0.name == "page" })?.value
+                              .queryItems?.first(where: { $0.name == "page" })?.value
                     else { throw CompositionCoverageError.expected }
                     let independent = request.value(forHTTPHeaderField: "Authorization") == "Bearer clone-other-token"
                     let failed = !independent && page == "2"

@@ -1,6 +1,10 @@
 import ForgeKit
 import Foundation
 
+// SwiftLint analyze misclassifies this import; Logger requires it at compile time.
+// swiftlint:disable:next unused_import
+import OSLog
+
 /// A passive metadata refresh can reuse even an unavailable result, provided
 /// its persisted binding, executable and verifiable config inputs still match.
 nonisolated struct RepositoryForgeQueryRevision: Equatable {
@@ -21,10 +25,6 @@ nonisolated struct RepositoryForgeQueryRefreshPolicy {
         prepared = revision
     }
 }
-
-// SwiftLint analyze misclassifies this import; Logger requires it at compile time.
-// swiftlint:disable:next unused_import
-import OSLog
 
 @objc(PBRepositoryForgeBindingResolutionKind)
 enum RepositoryForgeBindingResolutionKind: Int {
@@ -576,7 +576,7 @@ final class RepositoryForgeCoordinator: NSObject {
         ]
         if let rawCommonDirectory = try? String(contentsOf: commonDirectoryMarker, encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines),
-            !rawCommonDirectory.isEmpty
+           !rawCommonDirectory.isEmpty
         {
             let commonDirectory: URL = if NSString(string: rawCommonDirectory).isAbsolutePath {
                 URL(fileURLWithPath: rawCommonDirectory, isDirectory: true)

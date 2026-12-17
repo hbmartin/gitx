@@ -726,10 +726,10 @@
                 hostController: history
             )
             guard let createAfterPush = descendant(
-                "GitX.Staging.CreatePullRequestAfterPush",
-                in: staging.view
-            ) as? NSButton,
-                let pushAfterCommit = descendant("PushAfterCommit", in: staging.view) as? NSButton
+                      "GitX.Staging.CreatePullRequestAfterPush",
+                      in: staging.view
+                  ) as? NSButton,
+                  let pushAfterCommit = descendant("PushAfterCommit", in: staging.view) as? NSButton
             else {
                 NSLog("[M2ProductCoverage] sheet staging controls unavailable")
                 return false

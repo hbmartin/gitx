@@ -13,6 +13,7 @@ private final class AppModalRun {
     var hiddenSince: Date?
 }
 
+@MainActor
 extension XCTestCase {
     /// Runs `body`, which may enter an app-modal session, from a run-loop
     /// timer, as a click would, and waits until it returns. A modal loop
@@ -27,7 +28,6 @@ extension XCTestCase {
     /// test fails. Work that keeps the window up, however long, is not
     /// mistaken for that. Past `timeout`, the session is aborted and the
     /// test fails.
-    @MainActor
     func runAppModal(
         _ description: String,
         timeout: TimeInterval = 60,

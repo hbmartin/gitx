@@ -1,11 +1,11 @@
 import CryptoKit
 import Darwin
 import GitXCore
-import QuickLookUI
-import Synchronization
 
 // swiftlint:disable:next unused_import -- Logger interpolation requires OSLog.
 import OSLog
+import QuickLookUI
+import Synchronization
 
 nonisolated struct HistoryExternalPreviewRequest: Sendable {
     struct Key: Hashable, Sendable {

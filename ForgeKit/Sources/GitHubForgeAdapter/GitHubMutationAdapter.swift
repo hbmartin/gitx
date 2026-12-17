@@ -753,12 +753,12 @@ private extension GitHubMutationAdapter {
             throw GitHubMutationError.cooldown(until: until)
         }
         guard let authentication = try await credentialAuthority.currentAuthentication(
-            for: expectedCredential
-        ),
-            authentication.account.id == accountID,
-            authentication.account.currentCredential == authentication.credential,
-            authentication.credential.reference == expectedCredential,
-            authentication.credential.expiresAt.map({ $0 > now() }) ?? true
+                  for: expectedCredential
+              ),
+              authentication.account.id == accountID,
+              authentication.account.currentCredential == authentication.credential,
+              authentication.credential.reference == expectedCredential,
+              authentication.credential.expiresAt.map({ $0 > now() }) ?? true
         else {
             throw GitHubMutationError.authenticationRequired
         }

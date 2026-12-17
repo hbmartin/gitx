@@ -135,11 +135,6 @@ nonisolated struct GitDiscoveryMachine<Probe: Sendable, Reply: Sendable>: Sendab
     let gitPathVariable: String?
     let locations: [String]
 
-    init(gitPathVariable: String?, locations: [String]) {
-        self.gitPathVariable = gitPathVariable
-        self.locations = locations
-    }
-
     var validation: Validation? {
         if case let .validating(validation) = phase {
             validation

@@ -623,11 +623,10 @@ open class PBGitSidebarController: PBViewController, NSMenuDelegate, NSOutlineVi
         case .branchRoot:
             item = PBSourceViewItem(revSpec: revision)
             if simpleReference?.hasPrefix("refs/heads/") == true,
-               branchPresentation?.usesRecentSorting == true
+               branchPresentation?.usesRecentSorting == true,
+               let shortName = item?.ref()?.shortName()
             {
-                if let shortName = item?.ref()?.shortName() {
-                    item?.title = shortName
-                }
+                item?.title = shortName
             }
             branches?.addChild(item)
         case .branchPath:

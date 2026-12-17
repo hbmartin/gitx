@@ -988,7 +988,7 @@ final class RepositoryToolbarController: NSObject, NSToolbarDelegate, NSMenuDele
                     guard self.presentationOwnerIsCurrent(), !self.isForgeAccountSwitching, self.windowController?.repository === repository,
                           self.forgeAccountID == currentAccountID,
                           ApplicationComposition.shared.repositoryViewState(for: repository)
-                          .forgeRepositoryBinding == binding,
+                              .forgeRepositoryBinding == binding,
                           self.forgeAccountChoices.contains(where: { $0.id == accountID }),
                           let currentEnvelope,
                           currentEnvelope.account.currentCredential.reference == currentCredential
@@ -1013,7 +1013,7 @@ final class RepositoryToolbarController: NSObject, NSToolbarDelegate, NSMenuDele
                       self.presentationOwnerIsCurrent(), !self.isForgeAccountSwitching,
                       self.windowController?.repository === repository,
                       ApplicationComposition.shared.repositoryViewState(for: repository)
-                      .forgeRepositoryBinding == binding
+                          .forgeRepositoryBinding == binding
                 else { return }
                 let updated = try RepositoryForgeAccountSelection.updating(
                     binding,

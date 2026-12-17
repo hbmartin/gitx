@@ -1,10 +1,10 @@
 import ForgeKit
 import Foundation
-import Synchronization
 
 // SwiftLint analyze misclassifies this import; Logger requires it at compile time.
 // swiftlint:disable:next unused_import
 import OSLog
+import Synchronization
 
 nonisolated enum RepositoryViewStatePreferencesSynchronization {
     static let lock = NSLock()

@@ -1211,22 +1211,22 @@
 
         private static func offMainDecodeProof() async -> Bool {
             guard let bitmap = NSBitmapImageRep(
-                bitmapDataPlanes: nil,
-                pixelsWide: 4,
-                pixelsHigh: 3,
-                bitsPerSample: 8,
-                samplesPerPixel: 4,
-                hasAlpha: true,
-                isPlanar: false,
-                colorSpaceName: .deviceRGB,
-                bytesPerRow: 0,
-                bitsPerPixel: 0
-            ),
-                let data = bitmap.representation(using: .png, properties: [:]),
-                let decoded = try? await ForgeAvatarImageDecoder().decodeOffMain(
-                    ForgeAvatarPayload(data: data, mediaType: .png),
-                    maximumPixels: 12
-                )
+                      bitmapDataPlanes: nil,
+                      pixelsWide: 4,
+                      pixelsHigh: 3,
+                      bitsPerSample: 8,
+                      samplesPerPixel: 4,
+                      hasAlpha: true,
+                      isPlanar: false,
+                      colorSpaceName: .deviceRGB,
+                      bytesPerRow: 0,
+                      bitsPerPixel: 0
+                  ),
+                  let data = bitmap.representation(using: .png, properties: [:]),
+                  let decoded = try? await ForgeAvatarImageDecoder().decodeOffMain(
+                      ForgeAvatarPayload(data: data, mediaType: .png),
+                      maximumPixels: 12
+                  )
             else {
                 return false
             }
@@ -1240,14 +1240,14 @@
             configuration.protocolClasses = [HarnessAvatarURLProtocol.self]
             let transport = ForgeAvatarNetworkTransport(configuration: configuration)
             guard let successURL = try? ForgeAvatarURL(
-                "https://avatars.githubusercontent.com/u/81?result=success"
-            ),
-                let plainURL = try? ForgeAvatarURL(
-                    "https://avatars.githubusercontent.com/u/82?result=plain"
-                ),
-                let failureURL = try? ForgeAvatarURL(
-                    "https://avatars.githubusercontent.com/u/83?result=failure"
-                )
+                      "https://avatars.githubusercontent.com/u/81?result=success"
+                  ),
+                  let plainURL = try? ForgeAvatarURL(
+                      "https://avatars.githubusercontent.com/u/82?result=plain"
+                  ),
+                  let failureURL = try? ForgeAvatarURL(
+                      "https://avatars.githubusercontent.com/u/83?result=failure"
+                  )
             else {
                 return false
             }
@@ -1840,14 +1840,14 @@
                                                  ownerIsCurrent: windowController.repositoryPresentationValidation(for: repository))
             let toolbar = NSToolbar(identifier: "GitX.Repository.CredentialCooldownProof")
             guard let accountItem = toolbarController.toolbar(
-                toolbar,
-                itemForItemIdentifier: NSToolbarItem.Identifier("GitX.Toolbar.ForgeAccount"),
-                willBeInsertedIntoToolbar: true
-            ),
-                let accountStack = accountItem.view as? NSStackView,
-                let toolbarPopup = accountStack.arrangedSubviews.compactMap({ $0 as? NSPopUpButton }).first(where: {
-                    $0.accessibilityIdentifier() == "GitX.Toolbar.ForgeAccount"
-                })
+                      toolbar,
+                      itemForItemIdentifier: NSToolbarItem.Identifier("GitX.Toolbar.ForgeAccount"),
+                      willBeInsertedIntoToolbar: true
+                  ),
+                  let accountStack = accountItem.view as? NSStackView,
+                  let toolbarPopup = accountStack.arrangedSubviews.compactMap({ $0 as? NSPopUpButton }).first(where: {
+                      $0.accessibilityIdentifier() == "GitX.Toolbar.ForgeAccount"
+                  })
             else {
                 return (false, false)
             }
@@ -2306,19 +2306,19 @@
             )
             let windowPoint = view.textView.convert(textPoint, to: nil)
             guard let event = NSEvent.mouseEvent(
-                with: .rightMouseDown,
-                location: windowPoint,
-                modifierFlags: [],
-                timestamp: 0,
-                windowNumber: view.window?.windowNumber ?? 0,
-                context: nil,
-                eventNumber: 0,
-                clickCount: 1,
-                pressure: 1
-            ),
-                let item = view.markdownMenu(for: event, fallback: NSMenu())?
-                .item(withTitle: "Open in Browser"),
-                let action = item.action
+                      with: .rightMouseDown,
+                      location: windowPoint,
+                      modifierFlags: [],
+                      timestamp: 0,
+                      windowNumber: view.window?.windowNumber ?? 0,
+                      context: nil,
+                      eventNumber: 0,
+                      clickCount: 1,
+                      pressure: 1
+                  ),
+                  let item = view.markdownMenu(for: event, fallback: NSMenu())?
+                      .item(withTitle: "Open in Browser"),
+                  let action = item.action
             else {
                 return false
             }

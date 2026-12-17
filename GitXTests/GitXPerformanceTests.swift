@@ -331,8 +331,8 @@ final class GitXPerformanceTests: XCTestCase {
                 let bytes = Data(("path-\(number)-" + String(repeating: "x", count: 4096)).utf8)
                 return PBStagingDiffRequest(file: PBChangedFile(path: "diagnostic-\(number)", rawPath: bytes), staged: number % 2 == 0)
             }
-            /// Retain the previous copying strategy only as a diagnostic
-            /// benchmark reference. Correctness tests have no timing threshold.
+            // Retain the previous copying strategy only as a diagnostic
+            // benchmark reference. Correctness tests have no timing threshold.
             func legacyIdentity() -> [LegacyEntry] {
                 requests.map { LegacyEntry(staged: $0.staged, rawPath: $0.file.rawPath.withUnsafeBytes { Data($0) }) }
             }

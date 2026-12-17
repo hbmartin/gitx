@@ -327,7 +327,6 @@ import Foundation
                     var renderer = PBTaskDiagnosticUTF8Renderer()
                     let source = try source(stream: stream)
                     let renderedOutput: (Data) throws -> Void = { chunk in
-                        // swiftformat:disable:next redundantSelf
                         _ = try self.io.write(chunk, descriptor: reportDescriptor, operation: "redactionWrite")
                         preview.append(chunk)
                         excerpt.append(chunk)
@@ -346,7 +345,6 @@ import Foundation
                 readableStreams = (excerpts[0], excerpts[1])
                 summary = PBTaskDiagnosticPreview.bounded(sections.joined(separator: "\n\n"), maximumBytes: 16 * 1024)
                 // Swift's logger interpolation captures these values in an escaping autoclosure.
-                // swiftformat:disable:next redundantSelf
                 Self.logger.info("Sealed private push capture; complete=\(self.complete, privacy: .public), stdoutBytes=\(self.outputBytes, privacy: .public), stdoutEOF=\(self.outputEOF, privacy: .public), stderrBytes=\(self.errorBytes, privacy: .public), stderrEOF=\(self.errorEOF, privacy: .public)")
             } catch {
                 if reportDescriptor >= 0 {
