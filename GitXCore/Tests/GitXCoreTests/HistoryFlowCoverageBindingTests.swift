@@ -90,6 +90,20 @@ final class HistoryFlowCoverageBindingTests: XCTestCase {
 
     /// The Go command names a file after the last `/` byte of its path, though Swift takes that `/` and a combining
     /// mark that starts the file's name for one Character.
+    /// A Go record and a repository path name a file by what follows their last `/` byte, which a Character-based
+    /// cut misses when a combining mark starts the name.
+    func testGoFileNamesFollowTheLastSlashByte() {
+        func bytes(_ name: Substring) -> [UInt8] {
+            Array(name.utf8)
+        }
+        let name = Array("\u{301}a.go".utf8)
+        XCTAssertEqual(bytes(HistoryFlowCoverageBinding.goFileName(ofPath: "example.com/lib/\u{301}a.go")), name)
+        XCTAssertEqual(bytes(HistoryFlowCoverageBinding.goFileName(ofPath: "other/\u{301}a.go")), name)
+        XCTAssertEqual(bytes(HistoryFlowCoverageBinding.goFileName(ofPath: "\u{301}a.go")), name)
+        XCTAssertEqual(bytes(HistoryFlowCoverageBinding.goFileName(ofPath: "cmd/main.go")), Array("main.go".utf8))
+        XCTAssertEqual(bytes(HistoryFlowCoverageBinding.goFileName(ofPath: "dir\\main.go")), Array("dir\\main.go".utf8))
+    }
+
     func testAGoProfileNamesAFileStartingWithACombiningMarkAfterItsSlash() {
         let coveragePath = HistoryFlowCoverageBinding.goCoveragePath(
             forRepositoryPath: "lib/\u{301}a.go", packageImportPath: "example.com/lib"

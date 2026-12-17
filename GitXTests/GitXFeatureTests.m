@@ -664,6 +664,7 @@ static void PBFeatureSwapClassMethods(Class cls, SEL original, SEL replacement)
 
 @interface ApplicationController (GitXFeatureTests)
 - (NSArray *)feedParametersForUpdater:(nullable id)updater sendingSystemProfile:(BOOL)sendingSystemProfile;
+- (BOOL)updater:(nullable id)updater mayPerformUpdateCheck:(NSInteger)updateCheck error:(NSError **)error;
 - (void)applyAppearancePreference;
 - (void)appearancePreferenceChanged:(nullable NSNotification *)notification;
 - (void)applicationWillFinishLaunching:(nullable NSNotification *)notification;
@@ -1114,6 +1115,36 @@ static void PBFeatureSwapClassMethods(Class cls, SEL original, SEL replacement)
 	XCTAssertTrue([controller applicationOpenUntitledFile:NSApp]);
 	(void)[controller applicationShouldOpenUntitledFile:NSApp];
 	[controller applicationDidBecomeActive:nil];
+}
+
+- (void)testOnlyScheduledUpdateChecksAddGitVersionsToTheProfile
+{
+	// Sparkle's SPUUpdateCheck values, which these tests do not import.
+	const NSInteger userInitiatedCheck = 0;
+	const NSInteger backgroundCheck = 1;
+	ApplicationController *controller = (ApplicationController *)NSApp.delegate;
+	XCTAssertTrue([controller respondsToSelector:@selector(updater:mayPerformUpdateCheck:error:)]);
+	if (![controller respondsToSelector:@selector(updater:mayPerformUpdateCheck:error:)])
+		return;
+	NSArray * (^keys)(NSArray<NSDictionary *> *) = ^NSArray *(NSArray<NSDictionary *> *parameters) {
+		return [parameters valueForKey:@"key"];
+	};
+	NSError *error = nil;
+	@try {
+		// Check for Updates and Check Now used to reach the nib's own updater, which had no delegate, so a check
+		// the user starts sends Sparkle's weekly profile without GitX's Git versions, as it did then.
+		XCTAssertTrue([controller updater:nil mayPerformUpdateCheck:userInitiatedCheck error:&error]);
+		XCTAssertNil(error);
+		XCTAssertEqualObjects(keys([controller feedParametersForUpdater:nil sendingSystemProfile:YES]), @[]);
+
+		// A scheduled check, which only the app delegate's updater made, still adds them to that profile.
+		XCTAssertTrue([controller updater:nil mayPerformUpdateCheck:backgroundCheck error:&error]);
+		XCTAssertNil(error);
+		XCTAssertTrue([keys([controller feedParametersForUpdater:nil sendingSystemProfile:YES]) containsObject:@"gitVersion"]);
+		XCTAssertEqualObjects(keys([controller feedParametersForUpdater:nil sendingSystemProfile:NO]), @[]);
+	} @finally {
+		(void)[controller updater:nil mayPerformUpdateCheck:backgroundCheck error:NULL];
+	}
 }
 
 - (void)testCheckForUpdatesGoesToTheApplicationDelegatesUpdater
