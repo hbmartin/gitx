@@ -4,9 +4,6 @@
 [submodule "Sparkle"]
 	path = External/Sparkle
 	url = git@github.com:sparkle-project/Sparkle.git
-[submodule "SyntaxHighlighter"]
-	path = External/SyntaxHighlighter
-	url = git@github.com:syntaxhighlighter/syntaxhighlighter.git
 [submodule "External/MAKVONotificationCenter"]
 	path = External/MAKVONotificationCenter
 	url = git@github.com:mikeash/MAKVONotificationCenter
