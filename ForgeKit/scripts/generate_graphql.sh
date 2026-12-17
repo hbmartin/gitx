@@ -51,33 +51,49 @@ recover_interrupted_swap() {
 
 recover_interrupted_swap
 
+is_expected_apollo_cli() {
+  [[ -f "$1" && -x "$1" ]] && [[ "$("$1" --version 2>/dev/null)" == "$EXPECTED_APOLLO_VERSION" ]]
+}
+
+# An explicit APOLLO_IOS_CLI is used as given, so a wrong version is reported below.
+# Every CLI found otherwise must report the expected version: one left from an earlier
+# checkout, or extracted from a checkout not yet resolved again, is passed over, and
+# only an extracted CLI of that version enters the versioned cache.
 resolve_apollo_cli() {
   if [[ -n "${APOLLO_IOS_CLI:-}" ]]; then
     printf '%s\n' "$APOLLO_IOS_CLI"
     return
   fi
 
-  if [[ -x "$FORGEKIT_DIRECTORY/apollo-ios-cli" ]]; then
-    printf '%s\n' "$FORGEKIT_DIRECTORY/apollo-ios-cli"
-    return
-  fi
-
   local cached_cli="$FORGEKIT_DIRECTORY/.build/gitx-apollo-cli-$EXPECTED_APOLLO_VERSION/apollo-ios-cli"
-  if [[ -x "$cached_cli" ]]; then
-    printf '%s\n' "$cached_cli"
-    return
-  fi
+  local candidate
+  for candidate in "$FORGEKIT_DIRECTORY/apollo-ios-cli" "$cached_cli"; do
+    if is_expected_apollo_cli "$candidate"; then
+      printf '%s\n' "$candidate"
+      return
+    fi
+    if [[ -e "$candidate" ]]; then
+      echo "Passing over $candidate, which is not Apollo iOS CLI $EXPECTED_APOLLO_VERSION." >&2
+    fi
+  done
 
   local archive="$FORGEKIT_DIRECTORY/.build/checkouts/apollo-ios/CLI/apollo-ios-cli.tar.gz"
   if [[ -f "$archive" ]]; then
-    mkdir -p "$(dirname "$cached_cli")"
-    tar -xzf "$archive" -C "$(dirname "$cached_cli")"
-    printf '%s\n' "$cached_cli"
-    return
+    local extracted
+    extracted="$(mktemp -d "$FORGEKIT_DIRECTORY/.build/.gitx-apollo-cli.XXXXXX")"
+    if tar -xzf "$archive" -C "$extracted" && is_expected_apollo_cli "$extracted/apollo-ios-cli"; then
+      mkdir -p "$(dirname "$cached_cli")"
+      mv -f "$extracted/apollo-ios-cli" "$cached_cli"
+      rm -rf -- "$extracted"
+      printf '%s\n' "$cached_cli"
+      return
+    fi
+    rm -rf -- "$extracted"
+    echo "The resolved apollo-ios checkout's CLI is not $EXPECTED_APOLLO_VERSION; resolve ForgeKit's packages again." >&2
   fi
 
-  if command -v apollo-ios-cli >/dev/null 2>&1; then
-    command -v apollo-ios-cli
+  if candidate="$(command -v apollo-ios-cli)" && is_expected_apollo_cli "$candidate"; then
+    printf '%s\n' "$candidate"
     return
   fi
 

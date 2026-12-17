@@ -684,7 +684,27 @@ def prepare_isolated_codegen_root(
     return isolated_root
 
 
+def is_expected_apollo_cli(candidate: pathlib.Path) -> bool:
+    """Whether `candidate` is an executable file that reports APOLLO_CLI_VERSION."""
+    if not (candidate.is_file() and os.access(candidate, os.X_OK)):
+        return False
+    try:
+        result = subprocess.run(
+            [str(candidate), "--version"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0 and result.stdout.strip() == APOLLO_CLI_VERSION
+
+
 def available_apollo_cli(repository_root: pathlib.Path) -> pathlib.Path | None:
+    """An explicit APOLLO_IOS_CLI, as given; otherwise the first CLI found that reports APOLLO_CLI_VERSION. One
+    left from an earlier checkout, or extracted from a checkout not yet resolved again, is passed over, and only an
+    extracted CLI of that version enters the versioned cache."""
     configured = os.environ.get("APOLLO_IOS_CLI")
     if configured:
         candidate = pathlib.Path(configured).expanduser()
@@ -693,33 +713,32 @@ def available_apollo_cli(repository_root: pathlib.Path) -> pathlib.Path | None:
         return candidate.resolve()
 
     forgekit_root = repository_root / pathlib.Path(FORGEKIT_ROOT)
-    candidates = (
-        forgekit_root / "apollo-ios-cli",
-        forgekit_root / f".build/gitx-apollo-cli-{APOLLO_CLI_VERSION}/apollo-ios-cli",
-    )
-    for candidate in candidates:
-        if candidate.is_file() and os.access(candidate, os.X_OK):
+    cached_cli = forgekit_root / f".build/gitx-apollo-cli-{APOLLO_CLI_VERSION}/apollo-ios-cli"
+    for candidate in (forgekit_root / "apollo-ios-cli", cached_cli):
+        if is_expected_apollo_cli(candidate):
             return candidate.resolve()
 
     archive = forgekit_root / ".build/checkouts/apollo-ios/CLI/apollo-ios-cli.tar.gz"
-    cached_cli = candidates[1]
     if archive.is_file():
-        cached_cli.parent.mkdir(parents=True, exist_ok=True)
-        result = subprocess.run(
-            ["tar", "-xzf", str(archive), "-C", str(cached_cli.parent)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if (
-            result.returncode == 0
-            and cached_cli.is_file()
-            and os.access(cached_cli, os.X_OK)
-        ):
-            return cached_cli.resolve()
+        with tempfile.TemporaryDirectory(
+            prefix=".gitx-apollo-cli.", dir=forgekit_root / ".build"
+        ) as directory:
+            extracted = pathlib.Path(directory) / "apollo-ios-cli"
+            result = subprocess.run(
+                ["tar", "-xzf", str(archive), "-C", directory],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if result.returncode == 0 and is_expected_apollo_cli(extracted):
+                cached_cli.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(extracted, cached_cli)
+                return cached_cli.resolve()
 
     path_cli = shutil.which("apollo-ios-cli")
-    return pathlib.Path(path_cli).resolve() if path_cli else None
+    if path_cli and is_expected_apollo_cli(pathlib.Path(path_cli)):
+        return pathlib.Path(path_cli).resolve()
+    return None
 
 
 def codegen_drift_failures(repository_root: pathlib.Path) -> list[str]:

@@ -5,6 +5,7 @@ import pathlib
 import shutil
 import subprocess
 import tarfile
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -49,6 +50,37 @@ def prepare_repository(root: pathlib.Path, generator_body: str) -> None:
         checker.ROOT / checker.OPERATIONS_ROOT,
         root / checker.OPERATIONS_ROOT,
     )
+
+
+def fake_apollo_cli(path: pathlib.Path, version: str) -> pathlib.Path:
+    """A CLI that reports `version` and, asked to generate, writes one Swift file where the configuration says."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "#!/bin/bash\n"
+        "set -euo pipefail\n"
+        f"if [[ \"$1\" == --version ]]; then printf '{version}\\n'; exit 0; fi\n"
+        '[[ "$1" == generate && "$2" == --path ]]\n'
+        'output=$(python3 -c \'import json, sys; print(json.load(open(sys.argv[1]))["output"]["schemaTypes"]["path"])\' "$3")\n'
+        'mkdir -p "$output"\n'
+        f"printf 'struct Schema {{}} // {version}\\n' > \"$output/Schema.swift\"\n"
+    )
+    path.chmod(0o755)
+    return path
+
+
+def archive_apollo_cli(forgekit: pathlib.Path, version: str) -> pathlib.Path:
+    """Replaces the resolved apollo-ios checkout's CLI archive with one holding a CLI of `version`."""
+    with tempfile.TemporaryDirectory() as source:
+        cli = fake_apollo_cli(pathlib.Path(source) / "apollo-ios-cli", version)
+        archive = forgekit / ".build/checkouts/apollo-ios/CLI/apollo-ios-cli.tar.gz"
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(archive, "w:gz") as tar:
+            tar.add(cli, arcname="apollo-ios-cli")
+    return archive
+
+
+def cli_version(path: pathlib.Path) -> str:
+    return subprocess.run([str(path), "--version"], capture_output=True, text=True, check=True).stdout.strip()
 
 
 class ForgeCodegenDriftTests(unittest.TestCase):
@@ -753,6 +785,89 @@ class ForgeCodegenDriftTests(unittest.TestCase):
             self.assertFalse((generated.parent / "Partial.swift").exists())
             self.assertEqual(list((root / "ForgeKit").glob(".github-schema-backup.*")), [])
 
+
+    def test_an_archived_cli_of_another_version_never_enters_the_cache(self) -> None:
+        # The checkout still holds 2.3, as it does until ForgeKit's packages resolve again.
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            forgekit = root / checker.FORGEKIT_ROOT
+            cache = forgekit / f".build/gitx-apollo-cli-{checker.APOLLO_CLI_VERSION}/apollo-ios-cli"
+            empty = root / "empty-path"
+            empty.mkdir()
+            archive_apollo_cli(forgekit, "2.3.0")
+            with mock.patch.dict(os.environ, {"APOLLO_IOS_CLI": "", "PATH": f"{empty}:/usr/bin:/bin"}):
+                before_resolving = checker.available_apollo_cli(root)
+                cached_before_resolving = cache.exists()
+                archive_apollo_cli(forgekit, checker.APOLLO_CLI_VERSION)
+                after_resolving = checker.available_apollo_cli(root)
+                version = cli_version(cache)
+            expected = cache.resolve()
+            leftovers = sorted(path.name for path in (forgekit / ".build").glob(".gitx-apollo-cli.*"))
+
+        self.assertIsNone(before_resolving)
+        self.assertFalse(cached_before_resolving)
+        self.assertEqual(after_resolving, expected)
+        self.assertEqual(version, checker.APOLLO_CLI_VERSION)
+        self.assertEqual(leftovers, [])
+
+    def test_found_clis_of_another_version_are_passed_over(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            forgekit = root / checker.FORGEKIT_ROOT
+            cache = forgekit / f".build/gitx-apollo-cli-{checker.APOLLO_CLI_VERSION}/apollo-ios-cli"
+            path_directory = root / "bin"
+            fake_apollo_cli(forgekit / "apollo-ios-cli", "2.3.0")
+            # What the earlier resolver cached from a checkout that still held 2.3.
+            fake_apollo_cli(cache, "2.3.0")
+            fake_apollo_cli(path_directory / "apollo-ios-cli", "2.3.0")
+            with mock.patch.dict(os.environ, {"APOLLO_IOS_CLI": "", "PATH": f"{path_directory}:/usr/bin:/bin"}):
+                without_archive = checker.available_apollo_cli(root)
+                archive_apollo_cli(forgekit, checker.APOLLO_CLI_VERSION)
+                with_archive = checker.available_apollo_cli(root)
+                version = cli_version(cache)
+            expected = cache.resolve()
+
+        self.assertIsNone(without_archive)
+        self.assertEqual(with_archive, expected)
+        self.assertEqual(version, checker.APOLLO_CLI_VERSION)
+
+    def test_generator_resolves_only_the_cli_version_it_requires(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            forgekit = root / "ForgeKit"
+            generator = forgekit / "scripts/generate_graphql.sh"
+            generator.parent.mkdir(parents=True)
+            shutil.copy2(checker.ROOT / checker.GENERATOR, generator)
+            (forgekit / "apollo-codegen-config.json").write_text('{"output": {"schemaTypes": {"path": "unused"}}}\n')
+            cache = forgekit / f".build/gitx-apollo-cli-{checker.APOLLO_CLI_VERSION}/apollo-ios-cli"
+            path_directory = root / "bin"
+            fake_apollo_cli(path_directory / "apollo-ios-cli", "2.3.0")
+            fake_apollo_cli(forgekit / "apollo-ios-cli", "2.3.0")
+            archive_apollo_cli(forgekit, "2.3.0")
+            environment = {name: value for name, value in os.environ.items() if name != "APOLLO_IOS_CLI"}
+            environment["PATH"] = f"{path_directory}:{pathlib.Path(sys.executable).parent}:/usr/bin:/bin"
+
+            def generate() -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [str(generator), "--offline"], env=environment, capture_output=True, text=True, check=False
+                )
+
+            before_resolving = generate()
+            cached_before_resolving = cache.exists()
+            # What the earlier resolver cached from a checkout that still held 2.3.
+            fake_apollo_cli(cache, "2.3.0")
+            archive_apollo_cli(forgekit, checker.APOLLO_CLI_VERSION)
+            after_resolving = generate()
+            version = cli_version(cache)
+            schema = forgekit / "Sources/GitHubForgeAdapter/Generated/Schema.swift"
+            generated = schema.read_text() if schema.exists() else ""
+
+        self.assertEqual(before_resolving.returncode, 69, before_resolving.stderr)
+        self.assertIn(f"Apollo iOS CLI {checker.APOLLO_CLI_VERSION} is unavailable", before_resolving.stderr)
+        self.assertFalse(cached_before_resolving)
+        self.assertEqual(after_resolving.returncode, 0, after_resolving.stderr)
+        self.assertEqual(version, checker.APOLLO_CLI_VERSION)
+        self.assertIn(checker.APOLLO_CLI_VERSION, generated)
 
 if __name__ == "__main__":
     unittest.main()
