@@ -248,8 +248,19 @@ final class HistoryFilePreview: NSObject {
         )
     }
 
+    /// PBGitTree owns the synchronous Cocoa API. Resolve its path exactly
+    /// as the external preview worker does, without interpreting display text.
+    @objc(blobArgumentsForTree:sizeOnly:)
+    nonisolated static func blobArguments(for tree: PBGitTree, sizeOnly: Bool) -> [String]? {
+        guard let revision = tree.sha,
+              let bytes = (tree as? HistoryCommittedTreeNode)?.rawPath ?? fullTreePath(for: tree),
+              let reader = GitBlobReader(source: .commit(revision), path: GitPath(bytes: bytes))
+        else { return nil }
+        return reader.arguments(for: sizeOnly ? .size : .contents)
+    }
+
     /// Full-tree nodes carry one Git name per level. Join the names without filesystem normalization.
-    private static func fullTreePath(for tree: PBGitTree) -> Data? {
+    private nonisolated static func fullTreePath(for tree: PBGitTree) -> Data? {
         var components: [String] = []
         var node = tree
         while let parent = node.parent {
@@ -282,8 +293,8 @@ private extension PBGitTree {
 
 /// Preserve Git's identity independently of Swift String equivalence. Unsafe
 /// byte paths remain visible but never become an unrelated escaped argv path.
-private final nonisolated class HistoryCommittedTreeNode: PBGitTree {
-    private let gitPath: GitPath
+private final nonisolated class HistoryCommittedTreeNode: PBGitTree, CommittedPathProviding {
+    let gitPath: GitPath
     @objc var rawPath: Data { gitPath.bytes }
 
     init(rawPath: Data) {

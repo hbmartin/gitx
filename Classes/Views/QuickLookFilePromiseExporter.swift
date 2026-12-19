@@ -31,6 +31,12 @@ nonisolated enum QuickLookExportSource: Sendable {
     case unavailable(String)
 }
 
+/// A changed-file leaf can have a diagnostic label that is also the name
+/// of another file. Only the original Git path may authorize its export.
+nonisolated protocol CommittedPathProviding {
+    var gitPath: GitPath { get }
+}
+
 nonisolated struct QuickLookExportDescriptor: Sendable {
     let fileName: String
     let isDirectory: Bool
@@ -38,7 +44,12 @@ nonisolated struct QuickLookExportDescriptor: Sendable {
 
     @MainActor
     static func make(tree: PBGitTree) -> QuickLookExportDescriptor {
-        let fullPath = tree.value(forKey: "fullPath") as? String ?? ""
+        let fullPath: String
+        if let leaf = tree as? any CommittedPathProviding {
+            fullPath = leaf.gitPath.argument ?? ""
+        } else {
+            fullPath = tree.value(forKey: "fullPath") as? String ?? ""
+        }
         let fileName = ((tree.value(forKey: "path") as? String ?? "") as NSString).lastPathComponent
         let isDirectory = !tree.leaf
         guard !fileName.isEmpty else {
@@ -475,7 +486,7 @@ final nonisolated class QuickLookFilePromiseExporter: @unchecked Sendable {
         case let .committedFile(repository, revision, path):
             try validate(path: path)
             let entries = try parseTreeEntries(runGit(
-                repository: repository, arguments: ["ls-tree", "-z", revision, "--", path], path: path
+                repository: repository, arguments: GitBlobReader.exactPathOptions + ["ls-tree", "-z", revision, "--", path], path: path
             ))
             guard let entry = entries.first(where: { $0.path.utf8.elementsEqual(path.utf8) }) else {
                 throw QuickLookExportError.missingTree(path)
@@ -489,14 +500,14 @@ final nonisolated class QuickLookFilePromiseExporter: @unchecked Sendable {
             try writer.createDirectory(outputPath)
             let treeData = try runGit(
                 repository: repository,
-                arguments: ["ls-tree", "-r", "-z", revision, "--", path],
+                arguments: GitBlobReader.exactPathOptions + ["ls-tree", "-r", "-z", revision, "--", path],
                 path: path
             )
             let entries = try parseTreeEntries(treeData)
             if entries.isEmpty {
                 let selectedEntries = try parseTreeEntries(runGit(
                     repository: repository,
-                    arguments: ["ls-tree", "-z", revision, "--", path],
+                    arguments: GitBlobReader.exactPathOptions + ["ls-tree", "-z", revision, "--", path],
                     path: path
                 ))
                 if selectedEntries.contains(where: { $0.type == "commit" }) {
@@ -517,7 +528,7 @@ final nonisolated class QuickLookFilePromiseExporter: @unchecked Sendable {
                 }
                 let pathBytes = Array(entry.path.utf8)
                 guard pathBytes.starts(with: prefix),
-                      let relativePath = String(bytes: pathBytes.dropFirst(prefix.count), encoding: .utf8)
+                      let relativePath = GitPath(bytes: Data(pathBytes.dropFirst(prefix.count))).argument
                 else { throw QuickLookExportError.unsafePath(entry.path) }
                 try validate(path: relativePath)
                 return GitBatchBlobWriter.Target(
@@ -539,15 +550,15 @@ final nonisolated class QuickLookFilePromiseExporter: @unchecked Sendable {
                 }
             }
             let lfsTracked = try lfsTrackedPaths(targets.filter { $0.mode != "120000" }.map(\.path), repository: repository)
-            let candidates = targets.filter { $0.mode != "120000" && lfsTracked.contains($0.path) }
+            let candidates = targets.filter { $0.mode != "120000" && lfsTracked.contains(GitPath($0.path)) }
             let pointerSized = try pointerSizedBlobs(candidates, repository: repository, path: path)
             var regular: [GitBatchBlobWriter.Target] = []
             for target in targets where target.mode != "120000" {
-                guard lfsTracked.contains(target.path), pointerSized.contains(target.objectIdentifier) else {
+                guard lfsTracked.contains(GitPath(target.path)), pointerSized.contains(target.objectIdentifier) else {
                     regular.append(target)
                     continue
                 }
-                let data = try runGit(repository: repository, arguments: ["cat-file", "blob", target.objectIdentifier], path: target.path)
+                let data = try readBlob(target.objectIdentifier, repository: repository, path: target.path)
                 try writeLFSContent(
                     data, path: target.path, repository: repository, trackedByLFS: true,
                     writer: writer, outputPath: target.outputPath, permissions: target.mode == "100755" ? 0o755 : 0o644
@@ -727,7 +738,7 @@ final nonisolated class QuickLookFilePromiseExporter: @unchecked Sendable {
     }
 
     /// The paths Git LFS tracks, from one `check-attr` for the whole set.
-    private func lfsTrackedPaths(_ paths: [String], repository: QuickLookGitRepositoryDescriptor) throws -> Set<String> {
+    private func lfsTrackedPaths(_ paths: [String], repository: QuickLookGitRepositoryDescriptor) throws -> Set<GitPath> {
         guard !paths.isEmpty else { return [] }
         let task = makeGitTask(repository: repository, arguments: ["check-attr", "-z", "--stdin", "filter"])
         var input = Data()
@@ -742,11 +753,11 @@ final nonisolated class QuickLookFilePromiseExporter: @unchecked Sendable {
             throw QuickLookExportError.commandFailed(path: paths[0], detail: commandFailureDetail(task, error: error))
         }
         let fields = task.standardOutputData.split(separator: 0, omittingEmptySubsequences: false)
-        var tracked = Set<String>()
+        var tracked = Set<GitPath>()
         var index = 0
         while index + 2 < fields.count {
-            if fields[index + 2].elementsEqual("lfs".utf8), let path = String(data: Data(fields[index]), encoding: .utf8) {
-                tracked.insert(path)
+            if fields[index + 2].elementsEqual("lfs".utf8) {
+                tracked.insert(GitPath(bytes: fields[index]))
             }
             index += 3
         }
@@ -867,16 +878,19 @@ final nonisolated class QuickLookFilePromiseExporter: @unchecked Sendable {
         return false
     }
 
+    private func readBlob(_ id: String, repository: QuickLookGitRepositoryDescriptor, path: String) throws -> Data {
+        guard let reader = GitBlobReader(objectID: id) else { throw QuickLookExportError.malformedTreeEntry }
+        return try runGit(repository: repository, arguments: reader.arguments(for: .contents), path: path)
+    }
+
     private func writeBlob(
         _ entry: GitTreeEntry,
         repository: QuickLookGitRepositoryDescriptor,
         writer: StagedFileWriter,
         outputPath: String
     ) throws {
-        guard entry.type == "blob", ["100644", "100755", "120000"].contains(entry.mode),
-              validObjectIdentifier(entry.objectIdentifier.utf8)
-        else { throw QuickLookExportError.malformedTreeEntry }
-        let data = try runGit(repository: repository, arguments: ["cat-file", "blob", entry.objectIdentifier], path: entry.path)
+        guard entry.type == "blob", ["100644", "100755", "120000"].contains(entry.mode) else { throw QuickLookExportError.malformedTreeEntry }
+        let data = try readBlob(entry.objectIdentifier, repository: repository, path: entry.path)
         if entry.mode == "120000" {
             guard !data.isEmpty, data.count <= 4096, !data.contains(0),
                   let destination = String(data: data, encoding: .utf8)
@@ -1015,7 +1029,7 @@ final nonisolated class QuickLookFilePromiseExporter: @unchecked Sendable {
             guard let tab = rawRecord.firstIndex(of: 9),
                   let header = String(data: Data(rawRecord[..<tab]), encoding: .utf8)
             else { throw QuickLookExportError.malformedTreeEntry }
-            guard let path = String(data: Data(rawRecord[rawRecord.index(after: tab)...]), encoding: .utf8)
+            guard let path = GitPath(bytes: rawRecord[rawRecord.index(after: tab)...]).argument
             else { throw QuickLookExportError.unrepresentablePath }
             let headerComponents = header.split(separator: " ")
             guard headerComponents.count == 3 else { throw QuickLookExportError.malformedTreeEntry }

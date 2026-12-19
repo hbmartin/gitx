@@ -136,12 +136,19 @@
       "id": "PATH-001",
       "family": "Byte identity",
       "invariant": "Git path identity is exact bytes, distinct from display strings and Unicode equivalence. Symbolic worktree HEAD references retain exact UTF-8 identity and remain complete inventory records; only refs/heads/ targets project local-branch behavior, while non-local targets browse the captured commit.",
-      "rootCause": "Lossy decoding, BOM stripping and Swift String equality collapse or redirect paths. Restricting porcelain branch fields to local branches rejects valid tag, remote and custom symbolic HEADs; reconstructing from the local projection loses their reference identity.",
+      "rootCause": "Lossy decoding, BOM stripping and Swift String equality collapse or redirect paths. Revision-range parsing can turn a file name into commit history. Restricting porcelain branch fields to local branches rejects valid tag, remote and custom symbolic HEADs. Reconstructing from the local projection loses their reference identity.",
       "sourcePaths": [
         "Classes/git/IndexSnapshot.swift",
         "Classes/PBChangedFile*",
         "Classes/git/PBWorkingTree*",
         "Classes/Controllers/HistoryTreePresentation.swift",
+        "Classes/Controllers/HistoryFlowRevisionProvider.swift",
+        "Classes/git/PBGitTree.m",
+        "Classes/Views/QuickLookFilePromiseExporter.swift",
+        "GitXCore/Sources/GitXCore/GitPath.swift",
+        "GitXCore/Sources/GitXCore/GitBlobReader.swift",
+        "GitXCore/Sources/GitXCore/HistoryFlowChangeSet.swift",
+        "GitXCore/Sources/GitXCore/HistoryFlowGoModules.swift",
         "GitXCore/Sources/GitXCore/Worktree.swift",
         "GitXCore/Sources/GitXCore/WorktreeLinks.swift",
         "GitXCore/Sources/GitXCore/WorktreePolicy.swift",
@@ -153,6 +160,51 @@
         "core"
       ],
       "tests": [
+        {
+          "source": "GitXCore/Tests/GitXCoreTests/GitPathTests.swift",
+          "identifier": "GitXCoreTests/GitPathTests/testByteKeysSurviveStringEquivalenceAndNonzeroSliceOffsets",
+          "check": "core",
+          "role": "boundary",
+          "oracle": "A sliced byte key matches its exact spelling and remains distinct from its canonical equivalent."
+        },
+        {
+          "source": "GitXCore/Tests/GitXCoreTests/HistoryFlowChangeSetTests.swift",
+          "identifier": "GitXCoreTests/HistoryFlowChangeSetTests/testLeadingBOMIsPartOfTheFilename",
+          "check": "core",
+          "role": "boundary",
+          "oracle": "Require the original bytes of both changed paths, including a leading byte order mark."
+        },
+        {
+          "source": "GitXCore/Tests/GitXCoreTests/GitBlobReaderTests.swift",
+          "identifier": "GitXCoreTests/GitBlobReaderTests/testOnlyExactObjectNamesAreAdmitted",
+          "check": "core",
+          "role": "failure",
+          "oracle": "Reject an unsafe path or unresolved reference before starting a blob command."
+        },
+        {
+          "source": "GitXTests/HistoryFlowRevisionProviderTests.swift",
+          "identifier": "GitXTests/HistoryFlowRevisionProviderTests/testCommittedSourceBytesMatchTheHistoryFixture",
+          "role": "valid",
+          "oracle": "Match every source by exact bytes including the leading BOM and both Unicode spellings, then compare its committed contents to the fixture."
+        },
+        {
+          "source": "GitXTests/HistoryFileIdentityTests.swift",
+          "identifier": "GitXTests/HistoryFileIdentityTests/testChangedFileDisplayAndPreparedBytesMatchCommittedFiles",
+          "role": "boundary",
+          "oracle": "The selected file New..swift retains its bytes even when New is a directory and swift is a branch."
+        },
+        {
+          "source": "GitXTests/HistoryFileIdentityTests.swift",
+          "identifier": "GitXTests/HistoryFileIdentityTests/testFullTreeReadsTheFileNamedLikeARevisionRange",
+          "role": "boundary",
+          "oracle": "Require identical file contents in the full tree, its temporary file and directory export."
+        },
+        {
+          "source": "GitXTests/HistoryFileIdentityTests.swift",
+          "identifier": "GitXTests/HistoryFileIdentityTests/testExternalPreviewAndFilePromiseReadEachExactCommittedPath",
+          "role": "boundary",
+          "oracle": "Compare Quick Look and promised files with the original blob bytes independently of display text."
+        },
         {
           "source": "GitXTests/IndexSnapshotTests.swift",
           "identifier": "GitXTests/IndexSnapshotTests/testFilenameDecodingPreservesBOMAndRoundTripsExactly",
