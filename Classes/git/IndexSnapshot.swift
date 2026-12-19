@@ -1,4 +1,5 @@
 import Foundation
+import GitXCore
 import OSLog // swiftlint:disable:this unused_import
 
 // Objective-C callers are not visible to SwiftLint's analyzer.
@@ -36,8 +37,7 @@ final nonisolated class IndexStatusEntry: NSObject {
 /// decoding must preserve every byte, including a BOM-only name.
 nonisolated enum IndexFilenameUTF8 {
     static func decode(_ bytes: Data) -> String? {
-        let value = String(decoding: bytes, as: UTF8.self)
-        return Data(value.utf8) == bytes ? value : nil
+        GitPath(bytes: bytes).string
     }
 }
 
@@ -376,8 +376,7 @@ final nonisolated class IndexFilePresentation: NSObject {
 
     @objc(safePathForRawPath:)
     static func safePath(rawPath: Data) -> String? {
-        guard !rawPath.isEmpty, !rawPath.contains(0) else { return nil }
-        return IndexFilenameUTF8.decode(rawPath)
+        GitPath(bytes: rawPath).argument
     }
 
     @objc(rawPathsFromData:)

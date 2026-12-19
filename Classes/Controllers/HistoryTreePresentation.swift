@@ -196,7 +196,7 @@ final class HistoryTreePresentation: NSObject {
         }
         let leftBytes = metadata[ObjectIdentifier(left)]?.rawPath ?? Data(left.fullPath.utf8)
         let rightBytes = metadata[ObjectIdentifier(right)]?.rawPath ?? Data(right.fullPath.utf8)
-        return leftBytes.lexicographicallyPrecedes(rightBytes)
+        return GitPath(bytes: leftBytes) < GitPath(bytes: rightBytes)
     }
 
     private func sorted(_ nodes: [PBGitTree]) -> [PBGitTree] {
@@ -283,9 +283,12 @@ private extension PBGitTree {
 /// Preserve Git's identity independently of Swift String equivalence. Unsafe
 /// byte paths remain visible but never become an unrelated escaped argv path.
 private final nonisolated class HistoryCommittedTreeNode: PBGitTree {
-    @objc let rawPath: Data
+    private let gitPath: GitPath
+    @objc var rawPath: Data { gitPath.bytes }
+
     init(rawPath: Data) {
-        self.rawPath = rawPath; super.init()
+        gitPath = GitPath(bytes: rawPath)
+        super.init()
     }
 
     override var fullPath: String! {
@@ -293,7 +296,7 @@ private final nonisolated class HistoryCommittedTreeNode: PBGitTree {
     }
 
     private var canPreview: Bool {
-        IndexFilePresentation.safePath(rawPath: rawPath) != nil
+        gitPath.argument != nil
     }
 
     private var previewPath: String?

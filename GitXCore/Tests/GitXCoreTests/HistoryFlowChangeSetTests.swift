@@ -88,6 +88,12 @@ final class HistoryFlowChangeSetTests: XCTestCase {
         }
     }
 
+    func testLeadingBOMIsPartOfTheFilename() throws {
+        let name = "\u{FEFF}File.swift"
+        let changes = try HistoryFlowChangeSet.changedFiles(raw: raw(["A", name, "A", "File.swift"]), isAnalyzable: isSwift)
+        XCTAssertEqual(changes.compactMap { $0.newPath.map { Data($0.utf8) } }, [Data(name.utf8), Data("File.swift".utf8)])
+    }
+
     func testEmptyOutputYieldsNoFiles() throws {
         XCTAssertEqual(try HistoryFlowChangeSet.changedFiles(raw: Data(), isAnalyzable: isSwift), [])
     }

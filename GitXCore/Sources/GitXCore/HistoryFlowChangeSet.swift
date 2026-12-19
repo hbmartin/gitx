@@ -50,7 +50,7 @@ public enum HistoryFlowChangeSet {
         isAnalyzable: (String) -> Bool
     ) throws -> [HistoryFlowChangedFile] {
         let fields = try data.split(separator: 0, omittingEmptySubsequences: true).map { field in
-            guard let text = String(data: field, encoding: .utf8) else {
+            guard let text = GitPath(bytes: field).string else {
                 throw HistoryFlowChangeSetError.invalidUTF8
             }
             return text
