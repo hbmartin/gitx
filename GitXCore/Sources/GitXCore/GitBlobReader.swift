@@ -38,7 +38,7 @@ public struct GitBlobReader: Sendable {
         }
     }
 
-    /// A caller which already verified the tree entry can stream by object ID.
+    /// Callers that verified the tree entry can stream by object identifier.
     public init?(objectID: String) {
         guard ReflogParser.isObjectID(objectID) else { return nil }
         options = []
