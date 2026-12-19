@@ -252,11 +252,18 @@ final class HistoryFilePreview: NSObject {
     /// as the external preview worker does, without interpreting display text.
     @objc(blobArgumentsForTree:sizeOnly:)
     nonisolated static func blobArguments(for tree: PBGitTree, sizeOnly: Bool) -> [String]? {
+        let part: GitBlobReader.Part = sizeOnly ? .size : .contents
+        // PBWorkingTree delegates missing checkout files to the inherited
+        // temporary-file writer. Only that subclass may read stage zero.
+        if let working = tree as? PBWorkingTree {
+            guard working.leaf, let bytes = working.rawPath else { return nil }
+            return GitBlobReader(source: .index, path: GitPath(bytes: bytes))?.arguments(for: part)
+        }
         guard let revision = tree.sha,
               let bytes = (tree as? HistoryCommittedTreeNode)?.rawPath ?? fullTreePath(for: tree),
               let reader = GitBlobReader(source: .commit(revision), path: GitPath(bytes: bytes))
         else { return nil }
-        return reader.arguments(for: sizeOnly ? .size : .contents)
+        return reader.arguments(for: part)
     }
 
     /// Full-tree nodes carry one Git name per level. Join the names without filesystem normalization.

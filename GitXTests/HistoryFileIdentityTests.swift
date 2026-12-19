@@ -106,6 +106,23 @@ final class HistoryFileIdentityTests: XCTestCase {
         }
     }
 
+    func testMissingWorkingFilePreviewUsesTheExactStagedBlob() throws {
+        try fixture { directory in
+            try CommittedFileFixture.install(in: directory)
+            let path = CommittedFileFixture.range.path
+            let staged = "staged only\0\n"
+            try put([(Data(path.utf8), blob(staged, directory: directory))], directory: directory)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent(path).path))
+            let repository = try XCTUnwrap(GitXTestGitRepository(url: directory))
+            defer { repository.revisionList?.cleanup() }
+            let root = PBWorkingTree.root(for: repository)
+            let children = try XCTUnwrap(root.children as? [PBWorkingTree])
+            let file = try XCTUnwrap(children.first { $0.rawPath == Data(path.utf8) })
+            let preview = try XCTUnwrap(file.tmpFileNameForContents())
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: preview)), Data(staged.utf8))
+        }
+    }
+
     func testFullTreeReadsTheFileNamedLikeARevisionRange() throws {
         try fixture { directory in
             try CommittedFileFixture.install(in: directory)

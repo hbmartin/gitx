@@ -201,6 +201,12 @@
         },
         {
           "source": "GitXTests/HistoryFileIdentityTests.swift",
+          "identifier": "GitXTests/HistoryFileIdentityTests/testMissingWorkingFilePreviewUsesTheExactStagedBlob",
+          "role": "boundary",
+          "oracle": "When the checkout file is missing, the temporary preview contains the exact staged bytes for the selected path even when its committed content differs."
+        },
+        {
+          "source": "GitXTests/HistoryFileIdentityTests.swift",
           "identifier": "GitXTests/HistoryFileIdentityTests/testExternalPreviewAndFilePromiseReadEachExactCommittedPath",
           "role": "boundary",
           "oracle": "Compare Quick Look and promised files with the original blob bytes independently of display text."
