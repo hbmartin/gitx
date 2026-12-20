@@ -3,6 +3,18 @@ import GitXCore
 import XCTest
 
 final class GitPathTests: XCTestCase {
+    func testEqualLengthPathsHashBytesBeyondALongCommonPrefix() {
+        let prefix = "services/payments/src/main/java/com/example/payments/gateway/internal/generated/model/"
+        XCTAssertGreaterThan(prefix.utf8.count, 80)
+        let names = (1000 ..< 1256).map { "\(prefix)Record\($0).java" }
+        let keys = names.map { GitPath(bytes: Data("root/\($0)".utf8).dropFirst(5)) }
+        let flowKeys = names.map { HistoryFlowGoModules.ExactPath($0) }
+
+        // Allow ordinary collisions, but catch a whole directory hashing to one value.
+        XCTAssertGreaterThan(Set(keys.map(\.hashValue)).count, names.count / 2)
+        XCTAssertGreaterThan(Set(flowKeys.map(\.hashValue)).count, names.count / 2)
+    }
+
     func testByteKeysSurviveStringEquivalenceAndNonzeroSliceOffsets() {
         let composed = GitPath("caf\u{E9}")
         let decomposed = GitPath("cafe\u{301}")
