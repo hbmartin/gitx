@@ -1,7 +1,7 @@
 import Foundation
 
 /// A name from Git. Keep the bytes even when no Swift string can name the entry.
-/// Equality and hashing are synthesized over those bytes, including any leading BOM.
+/// Equality and hashing use those bytes, including any leading BOM.
 public struct GitPath: Hashable, Comparable, Sendable {
     public let bytes: Data
 
@@ -11,6 +11,13 @@ public struct GitPath: Hashable, Comparable, Sendable {
 
     public init(_ path: String) {
         bytes = Data(path.utf8)
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        // Older Foundation versions hash only the length and first 80 bytes of Data.
+        // Paths in a deep directory can differ only in the final filename bytes.
+        hasher.combine(bytes.count)
+        bytes.withUnsafeBytes { hasher.combine(bytes: $0) }
     }
 
     public static func < (lhs: Self, rhs: Self) -> Bool {

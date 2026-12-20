@@ -168,6 +168,13 @@
           "oracle": "A sliced byte key matches its exact spelling and remains distinct from its canonical equivalent."
         },
         {
+          "source": "GitXCore/Tests/GitXCoreTests/GitPathTests.swift",
+          "identifier": "GitXCoreTests/GitPathTests/testEqualLengthPathsHashBytesBeyondALongCommonPrefix",
+          "check": "core",
+          "role": "boundary",
+          "oracle": "GitPath and Flow keys distinguish filename suffixes when equal-length paths share more than 80 leading bytes."
+        },
+        {
           "source": "GitXCore/Tests/GitXCoreTests/HistoryFlowChangeSetTests.swift",
           "identifier": "GitXCoreTests/HistoryFlowChangeSetTests/testLeadingBOMIsPartOfTheFilename",
           "check": "core",
