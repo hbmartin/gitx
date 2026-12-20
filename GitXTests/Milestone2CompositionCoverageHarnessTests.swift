@@ -3,9 +3,17 @@ import XCTest
 // The app intentionally includes these product harnesses only in Debug.
 #if DEBUG
     @testable import class GitX.Milestone2CompositionCoverageHarness
+    @testable import class GitX.Milestone2ProductCoverageHarness
 
     @MainActor
     final class Milestone2CompositionCoverageHarnessTests: XCTestCase {
+        func testRepositoryFactsSurviveCapabilityFailureWithoutRetainingWriteAccess() async throws {
+            let result = try await Milestone2ProductCoverageHarness.repositoryFactsProof()
+            XCTAssertTrue(result.loaded, "Successful facts and capability reads enable creation")
+            XCTAssertTrue(result.cancelled, "A cancelled refresh preserves the published controls without an alert")
+            XCTAssertTrue(result.degraded, "A permissions failure publishes the new fork parent and keeps reads available while disabling creation")
+        }
+
         func testCreateEditAndSyncUseTheSharedCredentialCooldown() async {
             let proof = await withCheckedContinuation { continuation in
                 PBMilestone2ProductCoverageHarness.sharedMutationCooldownProof { proof in

@@ -15,6 +15,45 @@
     final class Milestone2ProductCoverageHarness: NSObject {
         private static var retainedObjects: [AnyObject] = []
 
+        // Swift XCTest calls into the app to keep the repository, UI and Forge types in one module.
+        // swiftlint:disable:next unused_declaration
+        static func repositoryFactsProof() async throws -> (loaded: Bool, cancelled: Bool, degraded: Bool) {
+            let fixture = try HarnessPullRequestFixture()
+            let local = try HarnessLocalRepository(remoteURL: "https://github.com/contributor/gitx.git")
+            defer { local.cleanup() }
+            let owner = HarnessDialogWindowController(window: nil)
+            guard let controller = RepositoryForgeCollaborationController(repository: local.repository, superController: owner)
+            else { throw HarnessError.expected }
+            defer { controller.closeView() }
+            let account = try fixture.account()
+            let binding = try fixture.forkBinding()
+            func facts(_ relationship: ForgeForkRelationship) throws -> ForgeRepositoryFacts {
+                try ForgeRepositoryFacts(
+                    repository: binding.primaryRepository,
+                    defaultBranch: .available(ForgeRefName("trunk")),
+                    description: .available("Local repository facts"),
+                    topics: .available([]),
+                    visibility: .available(.public),
+                    isArchived: .available(false),
+                    forkRelationship: .available(relationship)
+                )
+            }
+            let standalone = try facts(.standalone)
+            let fork = try facts(.fork(parent: fixture.repository))
+            await controller.refreshFactsForTesting(account: account, binding: binding, service: HarnessSyncService()) { standalone }
+            let loaded = owner.createPullRequestControl.isEnabled
+                && controller.sidebarRepositories.contains { $0.isPrimary && !$0.relationships.contains(.fork) }
+            await controller.refreshFactsForTesting(account: account, binding: binding, service: HarnessSyncService()) {
+                throw CancellationError()
+            }
+            let cancelled = owner.createPullRequestControl.isEnabled && owner.errorCount == 0
+            await controller.refreshFactsForTesting(account: account, binding: binding, service: HarnessSyncService(failCapabilities: true)) { fork }
+            let degraded = !owner.createPullRequestControl.isEnabled
+                && controller.availableSidebarSurfaces == [.pullRequests, .issues]
+                && controller.sidebarRepositories.contains { !$0.isPrimary && $0.relationships.contains(.parent) }
+            return (loaded, cancelled, degraded)
+        }
+
         @objc static func synchronousProof() -> UInt64 {
             let fixture: HarnessPullRequestFixture
             do {
@@ -3055,12 +3094,15 @@
     }
 
     private struct HarnessSyncService: RepositoryPullRequestMutationServing {
+        var failCapabilities = false
+
         func capabilities(
             accountID _: ForgeAccountID,
             repository _: ForgeRepositoryIdentity,
             operations: Set<ForgeOperation>
         ) async throws -> [ForgeOperation: ForgeOperationCapability] {
-            Dictionary(uniqueKeysWithValues: operations.map { ($0, .verified(.knownAuthority)) })
+            if failCapabilities { throw HarnessError.expected }
+            return Dictionary(uniqueKeysWithValues: operations.map { ($0, .verified(.knownAuthority)) })
         }
 
         func prepareCreation(
