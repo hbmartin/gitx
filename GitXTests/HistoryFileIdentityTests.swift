@@ -14,6 +14,7 @@ nonisolated enum CommittedFileFixture {
 
     static let range = Entry(path: "New..swift", text: "let value = 2\n")
     static let ordinary = [
+        Entry(path: "\u{FEFF}Plain.swift", text: "// leading BOM\n"),
         Entry(path: "Plain.swift", text: "let plain = true\n"),
         Entry(path: "caf\u{E9}.swift", text: "// composed\n"),
         Entry(path: "cafe\u{301}.swift", text: "// decomposed\n"),

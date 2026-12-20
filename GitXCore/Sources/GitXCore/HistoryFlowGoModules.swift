@@ -9,24 +9,17 @@ public enum HistoryFlowGoModules {
     /// precomposed and a decomposed é, for one string, but a revision can hold
     /// a file under one spelling and a folder under the other.
     public struct ExactPath: Hashable, Sendable, ExpressibleByStringLiteral {
-        public let path: String
+        private let identity: GitPath
+
+        /// Both initializers accept only a String, so the bytes are valid UTF-8.
+        public var path: String { String(decoding: identity.bytes, as: UTF8.self) }
 
         public init(_ path: String) {
-            self.path = path
+            identity = GitPath(path)
         }
 
         public init(stringLiteral path: String) {
-            self.path = path
-        }
-
-        public static func == (lhs: Self, rhs: Self) -> Bool {
-            lhs.path.utf8.elementsEqual(rhs.path.utf8)
-        }
-
-        public func hash(into hasher: inout Hasher) {
-            for byte in path.utf8 {
-                hasher.combine(byte)
-            }
+            self.init(path)
         }
     }
 

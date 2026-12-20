@@ -1,4 +1,5 @@
 import Foundation
+import GitXCore
 import OSLog // swiftlint:disable:this unused_import
 
 // Objective-C callers are not visible to SwiftLint's analyzer.
@@ -36,8 +37,7 @@ final nonisolated class IndexStatusEntry: NSObject {
 /// decoding must preserve every byte, including a BOM-only name.
 nonisolated enum IndexFilenameUTF8 {
     static func decode(_ bytes: Data) -> String? {
-        let value = String(decoding: bytes, as: UTF8.self)
-        return Data(value.utf8) == bytes ? value : nil
+        GitPath(bytes: bytes).string
     }
 }
 
@@ -46,27 +46,29 @@ nonisolated enum IndexFilenameUTF8 {
 @objc(PBWorkingTreePaths)
 final nonisolated class WorkingTreePaths: NSObject {
     @objc private(set) var rawPaths: [Data] = []
-    private var seen = Set<Data>()
-    private var files: [Data: PBChangedFile] = [:]
+    private var seen = Set<GitPath>()
+    private var files: [GitPath: PBChangedFile] = [:]
 
     @objc(initWithFiles:)
     init(files: [PBChangedFile]) {
         super.init()
         for file in files {
-            self.files[file.rawPath] = file
+            self.files[GitPath(bytes: file.rawPath)] = file
         }
     }
 
     @objc(appendData:)
     func append(data: Data) {
-        for path in IndexFilePresentation.rawPaths(data: data) where seen.insert(path).inserted {
-            rawPaths.append(path)
+        for bytes in IndexFilePresentation.rawPaths(data: data) {
+            let path = GitPath(bytes: bytes)
+            guard seen.insert(path).inserted else { continue }
+            rawPaths.append(path.bytes)
         }
     }
 
     @objc(fileForRawPath:)
     func file(for rawPath: Data) -> PBChangedFile? {
-        files[rawPath]
+        files[GitPath(bytes: rawPath)]
     }
 
     @objc(validatedHierarchyPath:)
@@ -376,8 +378,7 @@ final nonisolated class IndexFilePresentation: NSObject {
 
     @objc(safePathForRawPath:)
     static func safePath(rawPath: Data) -> String? {
-        guard !rawPath.isEmpty, !rawPath.contains(0) else { return nil }
-        return IndexFilenameUTF8.decode(rawPath)
+        GitPath(bytes: rawPath).argument
     }
 
     @objc(rawPathsFromData:)
@@ -388,8 +389,10 @@ final nonisolated class IndexFilePresentation: NSObject {
 
     @objc(pathMatchesRawPath:fullPath:)
     static func pathMatches(rawPath: Data?, fullPath: String?) -> Bool {
-        guard let rawPath, let fullPath, let decoded = safePath(rawPath: rawPath) else { return false }
-        return decoded == fullPath && Data(fullPath.utf8) == rawPath
+        guard let rawPath, let fullPath else { return false }
+        let path = GitPath(bytes: rawPath)
+        guard path.argument != nil else { return false }
+        return path == GitPath(fullPath)
     }
 
     @objc(imageNameForStatus:)

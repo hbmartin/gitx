@@ -406,7 +406,7 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
     private static func paths(in data: Data, context: String) throws -> Set<HistoryFlowGoModules.ExactPath> {
         var paths: Set<HistoryFlowGoModules.ExactPath> = []
         for field in data.split(separator: 0) {
-            guard let path = String(data: field, encoding: .utf8) else {
+            guard let path = GitPath(bytes: field).string else {
                 throw GitRevisionProviderError.invalidUTF8(context: context)
             }
             paths.insert(.init(path))
