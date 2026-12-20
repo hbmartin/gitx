@@ -714,38 +714,46 @@ final class RepositoryForgeCollaborationController: PBViewController {
         binding: ForgeRepositoryBinding,
         resolution: ForgeCollaborationAccessResolution
     ) {
+        loadRepositoryFacts(binding: binding, resolution: resolution) { [services] in
+            switch resolution {
+            case let .authenticated(account):
+                guard let services else { return nil }
+                let adapter = try services.githubReadAdapterFactory.makeAdapter(
+                    for: account.currentCredential.reference
+                )
+                return try await adapter.repositoryFacts(repository: binding.primaryRepository).value
+            case .publicAccess:
+                return try await ForgeAnonymousRESTProcessRuntime.adapter.repositoryFacts(
+                    repository: binding.primaryRepository,
+                    reason: .repositoryOpened
+                ).value
+            case .requiresExplicitChoice, .browserOnly:
+                return nil
+            }
+        }
+    }
+
+    private func loadRepositoryFacts(
+        binding: ForgeRepositoryBinding,
+        resolution: ForgeCollaborationAccessResolution,
+        fetch: @escaping @MainActor () async throws -> ForgeRepositoryFacts?
+    ) {
         repositoryFactsTask?.cancel()
-        repositoryFactsTask = Task { [weak self, services, pullRequestMutationService] in
+        repositoryFactsTask = Task { [weak self, pullRequestMutationService] in
             do {
-                let facts: ForgeRepositoryFacts
+                guard let facts = try await fetch(), !Task.isCancelled else { return }
                 var capabilities: [ForgeOperation: ForgeOperationCapability] = [:]
                 var capabilityError: Error?
-                switch resolution {
-                case let .authenticated(account):
-                    guard let services else { return }
-                    let adapter = try services.githubReadAdapterFactory.makeAdapter(
-                        for: account.currentCredential.reference
-                    )
-                    facts = try await adapter.repositoryFacts(repository: binding.primaryRepository).value
-                    guard !Task.isCancelled else { return }
-                    if let pullRequestMutationService {
-                        do {
-                            capabilities = try await pullRequestMutationService.capabilities(
-                                accountID: account.id,
-                                repository: binding.primaryRepository,
-                                operations: Self.collaborationCapabilityOperations
-                            )
-                        } catch {
-                            capabilityError = error
-                        }
+                if case let .authenticated(account) = resolution, let pullRequestMutationService {
+                    do {
+                        capabilities = try await pullRequestMutationService.capabilities(
+                            accountID: account.id,
+                            repository: binding.primaryRepository,
+                            operations: Self.collaborationCapabilityOperations
+                        )
+                    } catch {
+                        capabilityError = error
                     }
-                case .publicAccess:
-                    facts = try await ForgeAnonymousRESTProcessRuntime.adapter.repositoryFacts(
-                        repository: binding.primaryRepository,
-                        reason: .repositoryOpened
-                    ).value
-                case .requiresExplicitChoice, .browserOnly:
-                    return
                 }
                 guard let self,
                       self.binding == binding,
@@ -883,6 +891,19 @@ final class RepositoryForgeCollaborationController: PBViewController {
     }
 
     #if DEBUG
+        func refreshFactsForTesting(
+            account: ForgeAccount,
+            binding: ForgeRepositoryBinding,
+            service: any RepositoryPullRequestMutationServing,
+            fetch: @escaping @MainActor () async throws -> ForgeRepositoryFacts?
+        ) async {
+            self.binding = binding
+            accessResolution = .authenticated(account)
+            pullRequestMutationService = service
+            loadRepositoryFacts(binding: binding, resolution: .authenticated(account), fetch: fetch)
+            await repositoryFactsTask?.value
+        }
+
         func installReviewOverlayHostForCloseTesting(
             _ host: any RepositoryPullRequestReviewOverlayHosting
         ) {

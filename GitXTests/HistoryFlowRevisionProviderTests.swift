@@ -990,6 +990,20 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    func testCommittedSourceBytesMatchTheHistoryFixture() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try CommittedFileFixture.install(in: fixture.url)
+
+        let comparison = try await successfulComparison(repositoryURL: fixture.url)
+        let entries = CommittedFileFixture.ordinary + [CommittedFileFixture.range]
+        XCTAssertEqual(comparison.files.count, entries.count)
+        for entry in entries {
+            let file = try XCTUnwrap(comparison.files.first { $0.path.utf8.elementsEqual(entry.path.utf8) })
+            XCTAssertEqual(try Data(XCTUnwrap(file.new).text.utf8), entry.bytes, entry.path)
+        }
+    }
+
     /// A path with two dots in a row names a file, not a range of
     /// revisions, though the part before the dots names a folder and the
     /// part after them a branch.
@@ -1060,11 +1074,13 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         let comparison = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "WORKTREE")
             .comparison
 
+        // RevisionComparison breaks string-equivalent ties by raw bytes.
+        // The decomposed name has 0x65 where the composed one has 0xC3.
         XCTAssertEqual(
             comparison.files.map { [$0.old.map { Array($0.path.utf8) }, $0.new.map { Array($0.path.utf8) }] },
-            [[Array(precomposed.utf8), nil], [nil, Array(decomposed.utf8)]]
+            [[nil, Array(decomposed.utf8)], [Array(precomposed.utf8), nil]]
         )
-        XCTAssertEqual(comparison.files.map { $0.old?.text ?? $0.new?.text }, ["let tracked = 1\n", "let untracked = 1\n"])
+        XCTAssertEqual(comparison.files.map { $0.old?.text ?? $0.new?.text }, ["let untracked = 1\n", "let tracked = 1\n"])
     }
 
     /// A file with unresolved conflicts is left out alone. A file whose path

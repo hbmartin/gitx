@@ -341,6 +341,52 @@ private final class WorktreeTaskRecorder {
     }
 }
 
+/// A Settings edit alone cannot switch the active Git in Release. Publish a
+/// validated executable before delivering preference changes, including changes
+/// made synchronously from an availability observer.
+@MainActor
+private struct WorktreeGitSelection {
+    private let original: String
+    private let preference: Any?
+    private let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("gitx-selection-" + UUID().uuidString)
+    var replacement: URL { directory.appendingPathComponent("replacement") }
+    var latest: URL { directory.appendingPathComponent("latest") }
+
+    init() async throws {
+        original = try await PBGitBinary.whenAvailable()
+        preference = UserDefaults.standard.object(forKey: "gitExecutable")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        do {
+            try install(at: replacement)
+            try install(at: latest)
+        } catch {
+            try? FileManager.default.removeItem(at: directory)
+            throw error
+        }
+    }
+
+    func install(at url: URL, revision: String = "initial") throws {
+        try "#!/bin/sh\n# \(revision)\nexec /usr/bin/git \"$@\"\n".write(to: url, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+    }
+
+    func select(_ executable: URL) {
+        UserDefaults.standard.set(executable.path, forKey: "gitExecutable")
+        XCTAssertTrue(PBGitBinary.accept(executable.path))
+        XCTAssertEqual(PBGitBinary.path(), executable.path)
+        NotificationCenter.default.post(name: UserDefaults.didChangeNotification, object: UserDefaults.standard)
+    }
+
+    func cleanup() {
+        UserDefaults.standard.set(preference, forKey: "gitExecutable")
+        XCTAssertTrue(PBGitBinary.accept(original))
+        NotificationCenter.default.post(name: UserDefaults.didChangeNotification, object: UserDefaults.standard)
+        if GitBinaryTestIsolation.prepareToRemove(directory) {
+            try? FileManager.default.removeItem(at: directory)
+        }
+    }
+}
+
 @MainActor
 private final class WorktreeMutationFixture {
     struct Service {
@@ -887,19 +933,9 @@ final class WorktreeServiceTests: XCTestCase {
     }
 
     func testExecutableReplacementDuringRemovalPreflightRejectsWithoutWriting() async throws {
-        let defaults = UserDefaults.standard
-        let previous = defaults.object(forKey: "gitExecutable")
-        let proxy = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("gitx-removal-probe-" + UUID().uuidString)
-        defer {
-            defaults.set(previous, forKey: "gitExecutable")
-            NotificationCenter.default.post(name: UserDefaults.didChangeNotification, object: defaults)
-            if GitBinaryTestIsolation.prepareToRemove(proxy) {
-                try? FileManager.default.removeItem(at: proxy)
-            }
-        }
-        try "#!/bin/sh\nexec /usr/bin/git \"$@\"\n".write(to: proxy, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: proxy.path)
-        defaults.set(proxy.path, forKey: "gitExecutable")
+        let git = try await WorktreeGitSelection()
+        defer { git.cleanup() }
+        git.select(git.replacement)
         let fixture = try WorktreeFacadeFixture()
         defer { fixture.cleanup() }
         let installed = fixture.makeService()
@@ -910,8 +946,7 @@ final class WorktreeServiceTests: XCTestCase {
             XCTAssertNotNil(error); rejected.fulfill()
         }
         let read = try installed.tasks.task(discoveryArguments, occurrence: 1)
-        try "#!/bin/sh\n# replaced while reading\nexec /usr/bin/git \"$@\"\n".write(to: proxy, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: proxy.path)
+        try git.install(at: git.replacement, revision: "upgraded in place")
         try read.finish(fixture.listing())
         await fulfillment(of: [rejected], timeout: 5)
         XCTAssertTrue(installed.tasks.mutations.isEmpty)
@@ -1293,19 +1328,9 @@ final class WorktreeServiceTests: XCTestCase {
     }
 
     func testQueuedExecutableReplacementReprobesOnceWithoutReplayingRejectedWrites() async throws {
-        let defaults = UserDefaults.standard
-        let previous = defaults.object(forKey: "gitExecutable")
-        let proxy = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("gitx-queued-probe-" + UUID().uuidString)
-        defer {
-            defaults.set(previous, forKey: "gitExecutable")
-            NotificationCenter.default.post(name: UserDefaults.didChangeNotification, object: defaults)
-            if GitBinaryTestIsolation.prepareToRemove(proxy) {
-                try? FileManager.default.removeItem(at: proxy)
-            }
-        }
-        try "#!/bin/sh\nexec /usr/bin/git \"$@\"\n".write(to: proxy, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: proxy.path)
-        defaults.set(proxy.path, forKey: "gitExecutable")
+        let git = try await WorktreeGitSelection()
+        defer { git.cleanup() }
+        git.select(git.replacement)
         let fixture = try WorktreeMutationFixture()
         defer { fixture.cleanup() }
         let blocker = fixture.makeService()
@@ -1324,8 +1349,7 @@ final class WorktreeServiceTests: XCTestCase {
             XCTAssertNotNil(error)
             refused.fulfill()
         }
-        try "#!/bin/sh\n# upgraded in place\nexec /usr/bin/git \"$@\"\n".write(to: proxy, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: proxy.path)
+        try git.install(at: git.replacement, revision: "upgraded in place")
         let reprobe = target.tasks.expect(["--version"])
         try blocker.tasks.task(["worktree", "lock", "--reason", "held", "/linked"]).finish(Data())
         await fulfillment(of: [held, refused, reprobe], timeout: 5)
@@ -1906,14 +1930,10 @@ final class WorktreeServiceTests: XCTestCase {
     }
 
     func testCapabilityChangePublishesInputsBeforeCancellingAnAdmittedReadAndUsesItsOwnTaskFlags() async throws {
-        let defaults = UserDefaults.standard
-        let previous = defaults.object(forKey: "gitExecutable")
-        defer {
-            defaults.set(previous, forKey: "gitExecutable")
-            NotificationCenter.default.post(name: UserDefaults.didChangeNotification, object: defaults)
-        }
+        let git = try await WorktreeGitSelection()
+        defer { git.cleanup() }
         for clipped in [(output: false, error: false), (output: true, error: false), (output: false, error: true)] {
-            defaults.set("/usr/bin/git", forKey: "gitExecutable")
+            git.select(URL(fileURLWithPath: "/usr/bin/git"))
             let fixture = try WorktreeMutationFixture()
             defer { fixture.cleanup() }
             let installed = fixture.makeService()
@@ -1949,8 +1969,7 @@ final class WorktreeServiceTests: XCTestCase {
                 queuedCancelled.fulfill()
             }
             XCTAssertTrue(installed.tasks.mutations.isEmpty)
-            defaults.set("/usr/bin/true", forKey: "gitExecutable")
-            NotificationCenter.default.post(name: UserDefaults.didChangeNotification, object: defaults)
+            git.select(git.replacement)
             let terminated = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in oldRead.wasCancelled }, object: nil)
             await fulfillment(of: [readCancelled, queuedCancelled, terminated], timeout: 5)
             await drainMainQueue()
@@ -1988,13 +2007,9 @@ final class WorktreeServiceTests: XCTestCase {
     }
 
     func testAvailabilityObserverChangingThePreferenceAgainDoesNotTerminateOrSupersedeTheNewestProbe() async throws {
-        let defaults = UserDefaults.standard
-        let previous = defaults.object(forKey: "gitExecutable")
-        defer {
-            defaults.set(previous, forKey: "gitExecutable")
-            NotificationCenter.default.post(name: UserDefaults.didChangeNotification, object: defaults)
-        }
-        defaults.set("/usr/bin/git", forKey: "gitExecutable")
+        let git = try await WorktreeGitSelection()
+        defer { git.cleanup() }
+        git.select(URL(fileURLWithPath: "/usr/bin/git"))
         let fixture = try WorktreeMutationFixture()
         defer { fixture.cleanup() }
         let installed = fixture.makeService()
@@ -2033,14 +2048,13 @@ final class WorktreeServiceTests: XCTestCase {
             MainActor.assumeIsolated {
                 guard observed.gitVersion == nil, reentry.names.isEmpty else { return }
                 reentry.names.append("changed-once")
-                UserDefaults.standard.set("/usr/bin/false", forKey: "gitExecutable")
+                git.select(git.latest)
                 service.refresh() // Synchronous existing entry point starts C before B returns.
                 changedAgain.fulfill()
             }
         }
         defer { observation.invalidate() }
-        defaults.set("/usr/bin/true", forKey: "gitExecutable")
-        NotificationCenter.default.post(name: UserDefaults.didChangeNotification, object: defaults)
+        git.select(git.replacement)
         let terminated = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in oldRead.wasCancelled }, object: nil)
         await fulfillment(of: [changedAgain, readCancelled, queuedCancelled, terminated], timeout: 5)
         await drainMainQueue()
@@ -2069,13 +2083,9 @@ final class WorktreeServiceTests: XCTestCase {
     }
 
     func testAvailabilityObserverClosingTheServiceCancelsReadsWithoutLaunchingAnotherProbe() async throws {
-        let defaults = UserDefaults.standard
-        let previous = defaults.object(forKey: "gitExecutable")
-        defer {
-            defaults.set(previous, forKey: "gitExecutable")
-            NotificationCenter.default.post(name: UserDefaults.didChangeNotification, object: defaults)
-        }
-        defaults.set("/usr/bin/git", forKey: "gitExecutable")
+        let git = try await WorktreeGitSelection()
+        defer { git.cleanup() }
+        git.select(URL(fileURLWithPath: "/usr/bin/git"))
         let fixture = try WorktreeMutationFixture()
         defer { fixture.cleanup() }
         let installed = fixture.makeService()
@@ -2113,8 +2123,7 @@ final class WorktreeServiceTests: XCTestCase {
             }
         }
         defer { observation.invalidate() }
-        defaults.set("/usr/bin/true", forKey: "gitExecutable")
-        NotificationCenter.default.post(name: UserDefaults.didChangeNotification, object: defaults)
+        git.select(git.replacement)
         // Task termination runs on a utility queue; a main-queue drain cannot
         // establish that cancellation has reached the admitted process.
         let terminated = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in oldRead.wasCancelled }, object: nil)
@@ -2419,13 +2428,9 @@ final class WorktreeServiceTests: XCTestCase {
     }
 
     private func characterizeSuccessfulCapabilityPublicationReentry(observeSupported: Bool) async throws {
-        let defaults = UserDefaults.standard
-        let previous = defaults.object(forKey: "gitExecutable")
-        defer {
-            defaults.set(previous, forKey: "gitExecutable")
-            NotificationCenter.default.post(name: UserDefaults.didChangeNotification, object: defaults)
-        }
-        defaults.set("/usr/bin/git", forKey: "gitExecutable")
+        let git = try await WorktreeGitSelection()
+        defer { git.cleanup() }
+        git.select(URL(fileURLWithPath: "/usr/bin/git"))
         let fixture = try WorktreeMutationFixture()
         defer { fixture.cleanup() }
         let installed = fixture.makeService()
@@ -2436,8 +2441,7 @@ final class WorktreeServiceTests: XCTestCase {
         let versionB = "git version 2.50.2"
         let versionC = "git version 2.50.3"
         let requestedB = installed.tasks.expect(["--version"])
-        defaults.set("/usr/bin/true", forKey: "gitExecutable")
-        NotificationCenter.default.post(name: UserDefaults.didChangeNotification, object: defaults)
+        git.select(git.replacement)
         await fulfillment(of: [requestedB], timeout: 5)
         let b = try installed.tasks.task(["--version"], occurrence: 1)
         let lateB = try XCTUnwrap(b.retainedCallback())
@@ -2455,7 +2459,7 @@ final class WorktreeServiceTests: XCTestCase {
                 MainActor.assumeIsolated {
                     guard observed.isSupported, reentry.names.isEmpty else { return }
                     reentry.names.append("C")
-                    UserDefaults.standard.set("/usr/bin/false", forKey: "gitExecutable")
+                    git.select(git.latest)
                     service.refresh()
                     changedAgain.fulfill()
                 }
@@ -2466,7 +2470,7 @@ final class WorktreeServiceTests: XCTestCase {
                 MainActor.assumeIsolated {
                     guard observed.gitVersion == versionB, reentry.names.isEmpty else { return }
                     reentry.names.append("C")
-                    UserDefaults.standard.set("/usr/bin/false", forKey: "gitExecutable")
+                    git.select(git.latest)
                     service.refresh()
                     changedAgain.fulfill()
                 }

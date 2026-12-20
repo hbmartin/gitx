@@ -2,6 +2,49 @@ import AppKit
 @testable import GitX
 import XCTest
 
+/// Both consumers see the very same tree. Build it through the index because
+/// a macOS working directory cannot hold both spellings of café.swift.
+nonisolated enum CommittedFileFixture {
+    struct Entry: Sendable {
+        let path: String
+        let text: String
+
+        var bytes: Data { Data(text.utf8) }
+    }
+
+    static let range = Entry(path: "New..swift", text: "let value = 2\n")
+    static let ordinary = [
+        Entry(path: "Plain.swift", text: "let plain = true\n"),
+        Entry(path: "caf\u{E9}.swift", text: "// composed\n"),
+        Entry(path: "cafe\u{301}.swift", text: "// decomposed\n"),
+        Entry(path: "a[1].swift", text: "// literal\n"),
+        Entry(path: "a1.swift", text: "// decoy\n"),
+        Entry(path: "Empty.swift", text: ""),
+        Entry(path: "Binary.swift", text: "a\0b\n"),
+    ]
+
+    static func install(in directory: URL) throws {
+        func commit(_ entries: [Entry], _ message: String) throws {
+            var index = Data()
+            for entry in entries {
+                let blob = try GitXTestGitFixture.run(["hash-object", "-w", "--stdin"], in: directory, standardInput: entry.bytes)
+                let oid = blob.standardOutput.trimmingCharacters(in: .newlines)
+                index.append(contentsOf: "100644 \(oid)\t\(entry.path)\0".utf8)
+            }
+            try GitXTestGitFixture.run(["update-index", "-z", "--index-info"], in: directory, standardInput: index)
+            try GitXTestGitFixture.run(["commit", "-q", "-m", message], in: directory)
+        }
+
+        try GitXTestGitFixture.run(["config", "core.precomposeUnicode", "true"], in: directory)
+        try commit([
+            Entry(path: "New/Inside.swift", text: "let folder = 1\n"),
+            Entry(path: range.path, text: "let value = 1\n"),
+        ], "base")
+        try GitXTestGitFixture.run(["branch", "swift"], in: directory)
+        try commit(ordinary + [range], "target")
+    }
+}
+
 @MainActor
 final class HistoryFileIdentityTests: XCTestCase {
     private func fixture(_ body: (URL) throws -> Void) throws {
@@ -32,6 +75,34 @@ final class HistoryFileIdentityTests: XCTestCase {
             input.append(Data("100644 \(oid)\t".utf8)); input.append(path); input.append(0)
         }
         try GitXTestGitFixture.run(["update-index", "-z", "--index-info"], in: directory, standardInput: input)
+    }
+
+    func testChangedFileDisplayAndPreparedBytesMatchCommittedFiles() throws {
+        try fixture { directory in
+            try CommittedFileFixture.install(in: directory)
+            let repository = try XCTUnwrap(GitXTestGitRepository(url: directory))
+            defer { repository.revisionList?.cleanup() }
+            let commit = try headCommit(in: repository)
+            let root = PBHistoryTreePresentation(repository: repository).tree(for: commit)
+            let nodes = try XCTUnwrap(root.children as? [PBGitTree])
+            for entry in CommittedFileFixture.ordinary {
+                let node = try XCTUnwrap(nodes.first { $0.fullPath.utf8.elementsEqual(entry.path.utf8) })
+                XCTAssertEqual(node.fileSize(), Int64(entry.bytes.count), entry.path)
+                XCTAssertEqual(node.contents, String(entry.text.dropLast()), entry.path)
+                let file = try XCTUnwrap(node.tmpFileNameForContents())
+                defer { try? FileManager.default.removeItem(at: URL(fileURLWithPath: file).deletingLastPathComponent()) }
+                XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: file)), entry.bytes, entry.path)
+            }
+
+            let fullTree = try XCTUnwrap(commit.tree)
+            defer { withExtendedLifetime(fullTree) {} }
+            let children = try XCTUnwrap(fullTree.children as? [PBGitTree])
+            let leaf = try XCTUnwrap(children.first { $0.path == "Plain.swift" })
+            XCTAssertEqual(leaf.contents, "let plain = true")
+            XCTAssertEqual(leaf.fileSize(), Int64("let plain = true\n".utf8.count))
+            let preview = try XCTUnwrap(leaf.tmpFileNameForContents())
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: preview)), Data("let plain = true\n".utf8))
+        }
     }
 
     func testCommittedPathspecMetacharactersKeepTheirOwnHistoryAndObjectContents() throws {
