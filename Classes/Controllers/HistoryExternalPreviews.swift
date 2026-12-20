@@ -257,7 +257,7 @@ private final nonisolated class HistoryExternalPreviewGitRead: @unchecked Sendab
     init(_ arguments: [String], repository: QuickLookGitRepositoryDescriptor) {
         task = PBTask(
             launchPath: repository.executablePath,
-            arguments: ["--git-dir=\(repository.gitDirectoryPath)", "-c", "core.precomposeUnicode=false"] + arguments,
+            arguments: ["--git-dir=\(repository.gitDirectoryPath)"] + GitBlobReader.exactPathOptions + arguments,
             inDirectory: repository.workingDirectoryPath
         )
         task.separatesStandardError = true
@@ -355,7 +355,7 @@ private nonisolated struct HistoryFilterAttribute {
 }
 
 private nonisolated enum HistoryPreviewTreeEntry {
-    case blob(String, Int64)
+    case blob(GitBlobReader, Int64)
     case submodule(String)
 
     init(_ data: Data, path: Data) throws {
@@ -364,16 +364,16 @@ private nonisolated enum HistoryPreviewTreeEntry {
               let header = String(data: data[..<tab], encoding: .utf8)
         else { throw HistoryExternalPreviewError.invalidBlob }
         let fields = header.split(separator: " ")
-        guard fields.count == 4, ReflogParser.isObjectID(String(fields[2])) else { throw HistoryExternalPreviewError.invalidBlob }
+        guard fields.count == 4 else { throw HistoryExternalPreviewError.invalidBlob }
         let object = String(fields[2])
-        if fields[0] == "160000", fields[1] == "commit", fields[3] == "-" {
+        if fields[0] == "160000", fields[1] == "commit", fields[3] == "-", ReflogParser.isObjectID(object) {
             self = .submodule(object)
             return
         }
         guard fields[1] == "blob", ["100644", "100755", "120000"].contains(fields[0]),
-              let size = Int64(fields[3]), size >= 0
+              let reader = GitBlobReader(objectID: object), let size = Int64(fields[3]), size >= 0
         else { throw HistoryExternalPreviewError.invalidBlob }
-        self = .blob(object, size)
+        self = .blob(reader, size)
     }
 }
 
@@ -406,13 +406,13 @@ nonisolated struct HistoryExternalPreviewWorker: Sendable {
             return try HistoryExternalPreviewFile.statusFile(
                 title: "Submodule: \(request.path)", message: "Recorded commit: \(commit)", submodulePath: request.path
             )
-        case let .blob(object, size):
-            return try materializeBlob(object, size: size, request: request, cancellation: cancellation, budget: budget)
+        case let .blob(reader, size):
+            return try materializeBlob(reader, size: size, request: request, cancellation: cancellation, budget: budget)
         }
     }
 
     private func materializeBlob(
-        _ object: String, size: Int64, request: HistoryExternalPreviewRequest, cancellation: StagingReadCancellation, budget: HistoryGitReadBudget
+        _ reader: GitBlobReader, size: Int64, request: HistoryExternalPreviewRequest, cancellation: StagingReadCancellation, budget: HistoryGitReadBudget
     ) throws -> HistoryExternalPreviewFile {
         let repository = request.repository
         let directory = try HistoryExternalPreviewFile.makeDirectory()
@@ -421,7 +421,7 @@ nonisolated struct HistoryExternalPreviewWorker: Sendable {
             let stagedName = UUID().uuidString
             let output = try writer.openFile(stagedName, permissions: 0o600)
             defer { try? output.close() }
-            let blob = HistoryExternalPreviewGitRead(["cat-file", "blob", object], repository: repository)
+            let blob = HistoryExternalPreviewGitRead(reader.arguments(for: .contents), repository: repository)
             if size < LFSPointer.maximumSize {
                 let bytes = try blob.read(cancellation: cancellation, budget: budget, limit: Int(LFSPointer.maximumSize))
                 guard bytes.count == size else { throw HistoryExternalPreviewError.invalidBlob }

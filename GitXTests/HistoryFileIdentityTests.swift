@@ -106,6 +106,70 @@ final class HistoryFileIdentityTests: XCTestCase {
         }
     }
 
+    func testMissingWorkingFilePreviewUsesTheExactStagedBlob() throws {
+        try fixture { directory in
+            try CommittedFileFixture.install(in: directory)
+            let path = CommittedFileFixture.range.path
+            let staged = "staged only\0\n"
+            try put([(Data(path.utf8), blob(staged, directory: directory))], directory: directory)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent(path).path))
+            let repository = try XCTUnwrap(GitXTestGitRepository(url: directory))
+            defer { repository.revisionList?.cleanup() }
+            let root = PBWorkingTree.root(for: repository)
+            let children = try XCTUnwrap(root.children as? [PBWorkingTree])
+            let file = try XCTUnwrap(children.first { $0.rawPath == Data(path.utf8) })
+            let preview = try XCTUnwrap(file.tmpFileNameForContents())
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: preview)), Data(staged.utf8))
+        }
+    }
+
+    func testFullTreeReadsTheFileNamedLikeARevisionRange() throws {
+        try fixture { directory in
+            try CommittedFileFixture.install(in: directory)
+            let repository = try XCTUnwrap(GitXTestGitRepository(url: directory))
+            defer { repository.revisionList?.cleanup() }
+            let commit = try headCommit(in: repository)
+            let root = try XCTUnwrap(commit.tree)
+            defer { withExtendedLifetime(root) {} }
+            let children = try XCTUnwrap(root.children as? [PBGitTree])
+            let entry = CommittedFileFixture.range
+            let file = try XCTUnwrap(children.first { $0.path == entry.path })
+            XCTAssertEqual(file.contents, "let value = 2")
+            XCTAssertEqual(file.fileSize(), Int64(entry.bytes.count))
+            let preview = try XCTUnwrap(file.tmpFileNameForContents())
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: preview)), entry.bytes)
+            let export = try XCTUnwrap(root.tmpFileNameForContents())
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: export).appendingPathComponent(entry.path)), entry.bytes)
+        }
+    }
+
+    func testExternalPreviewAndFilePromiseReadEachExactCommittedPath() async throws {
+        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXCommittedExports-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try GitXTestGitFixture.run(["init", "-q", "-b", "main"], in: directory)
+        try CommittedFileFixture.install(in: directory)
+        let repository = try XCTUnwrap(GitXTestGitRepository(url: directory))
+        defer { repository.revisionList?.cleanup() }
+        let commit = try headCommit(in: repository)
+        let root = try XCTUnwrap(commit.tree)
+        defer { withExtendedLifetime(root) {} }
+        let children = try XCTUnwrap(root.children as? [PBGitTree])
+        let worker = GitX.HistoryExternalPreviewWorker()
+        let exporter = GitX.QuickLookFilePromiseExporter()
+        for entry in CommittedFileFixture.ordinary + [CommittedFileFixture.range] {
+            let leaf = try XCTUnwrap(children.first { $0.path.utf8.elementsEqual(entry.path.utf8) }, entry.path)
+            let request = try GitX.HistoryFilePreview.externalRequest(for: leaf)
+            XCTAssertEqual(request.rawPath, Data(entry.path.utf8))
+            let prepared = try await worker.prepare(request, cancellation: GitX.StagingReadCancellation())
+            XCTAssertEqual(try Data(contentsOf: prepared.url), entry.bytes, entry.path)
+            let destination = directory.appendingPathComponent(UUID().uuidString)
+            let descriptor = GitX.QuickLookExportDescriptor.make(tree: leaf)
+            try exporter.export(descriptor, to: destination)
+            XCTAssertEqual(try Data(contentsOf: destination), entry.bytes, entry.path)
+        }
+    }
+
     func testCommittedPathspecMetacharactersKeepTheirOwnHistoryAndObjectContents() throws {
         try fixture { directory in
             let decoy = try blob("decoy\n", directory: directory)
@@ -251,12 +315,19 @@ final class HistoryFileIdentityTests: XCTestCase {
             XCTAssertEqual(nodes.count, 2)
             let unsafe = try XCTUnwrap(nodes.first { ($0.value(forKey: "rawPath") as? Data) == invalid })
             let safe = try XCTUnwrap(nodes.first { ($0.value(forKey: "rawPath") as? Data) == literal })
+            let fullTree = try XCTUnwrap(headCommit(in: repository).tree)
+            let children = try XCTUnwrap(fullTree.children as? [PBGitTree])
+            XCTAssertEqual(children.map { Data($0.path.utf8) }, [literal])
             XCTAssertTrue(unsafe.contents.contains("cannot be represented"))
             XCTAssertEqual(unsafe.textContents(), unsafe.contents)
             XCTAssertEqual(unsafe.blame(), unsafe.contents)
             XCTAssertEqual(unsafe.log("%s"), unsafe.contents)
             XCTAssertEqual(unsafe.fileSize(), 0)
             XCTAssertNil(unsafe.perform(NSSelectorFromString("tmpFileNameForContents")))
+            let promise = GitX.QuickLookExportDescriptor.make(tree: unsafe)
+            guard case .unavailable = promise.source else {
+                return XCTFail("The escaped diagnostic name must never select the literal file for export")
+            }
             XCTAssertNil(PBHistoryFilePreview.url(for: unsafe))
             XCTAssertFalse(PBHistoryFileOpening.open(tree: unsafe, outline: nil, item: nil, opener: { _ in XCTFail("Unsafe leaf reached opener"); return true }))
             let previews = GitX.HistoryExternalPreviews { _, _ in

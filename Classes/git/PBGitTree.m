@@ -12,6 +12,16 @@
 #import "PBGitCommit.h"
 #import "NSFileHandleExt.h"
 #import "PBEasyFS.h"
+#import "GitX-Swift.h"
+
+// NSString's UTF-8 initializer can consume the BOM at the start of a
+// component. Copy the libgit2 name while ObjectiveGit owns the entry.
+static NSString *PBTreeEntryName(GTTreeEntry *entry)
+{
+	const char *name = git_tree_entry_name(entry.git_tree_entry);
+	NSData *bytes = [NSData dataWithBytes:name length:strlen(name)];
+	return [PBIndexFilePresentation safePathForRawPath:bytes];
+}
 
 @implementation PBGitTree
 
@@ -117,8 +127,10 @@
 		return string;
 	}
 
-	NSError *error;
-	NSString *output = [repository outputOfTaskWithArguments:@[ @"show", self.refSpec ] error:&error];
+	NSArray<NSString *> *arguments = [PBHistoryFilePreview blobArgumentsForTree:self sizeOnly:NO];
+	if (!arguments) return nil;
+	NSError *error = nil;
+	NSString *output = [repository outputOfTaskWithArguments:arguments error:&error];
 	if (!output) {
 		return error.userInfo[PBTaskTerminationOutputKey];
 	}
@@ -183,7 +195,8 @@
 		if (_fileSize)
 			return _fileSize;
 
-		NSString *sizeString = [repository outputOfTaskWithArguments:@[ @"cat-file", @"-s", self.refSpec ] error:NULL];
+		NSArray<NSString *> *arguments = [PBHistoryFilePreview blobArgumentsForTree:self sizeOnly:YES];
+		NSString *sizeString = arguments ? [repository outputOfTaskWithArguments:arguments error:NULL] : nil;
 
 		if (!sizeString)
 			_fileSize = -1;
@@ -213,16 +226,26 @@
 	return contents;
 }
 
+- (BOOL)writeBlobToFile:(NSString *)destination
+{
+	NSArray<NSString *> *arguments = [PBHistoryFilePreview blobArgumentsForTree:self sizeOnly:NO];
+	if (!arguments) return NO;
+	PBTask *task = [repository taskWithArguments:arguments];
+	task.separatesStandardError = YES;
+	NSError *error = nil;
+	if (![task launchTask:&error] || ![task.standardOutputData writeToFile:destination options:NSDataWritingAtomic error:&error]) {
+		PBLogError(error);
+		return NO;
+	}
+	return YES;
+}
+
 - (void)saveToFolder:(NSString *)dir
 {
 	NSString *newName = [dir stringByAppendingPathComponent:path];
 
 	if (leaf) {
-		PBTask *task = [repository taskWithArguments:@[ @"show", self.refSpec ]];
-
-		[task launchTask:NULL];
-
-		[task.standardOutputData writeToFile:newName atomically:YES];
+		[self writeBlobToFile:newName];
 	} else { // Directory
 		NSError *error = nil;
 		if (![[NSFileManager defaultManager] createDirectoryAtPath:newName withIntermediateDirectories:YES attributes:nil error:&error]) {
@@ -262,11 +285,7 @@
 		localFileName = [[PBEasyFS tmpDirWithPrefix:sha] stringByAppendingPathComponent:path];
 
 
-	PBTask *task = [repository taskWithArguments:@[ @"show", self.refSpec ]];
-
-	[task launchTask:NULL];
-
-	[task.standardOutputData writeToFile:localFileName atomically:YES];
+	if (![self writeBlobToFile:localFileName]) return nil;
 
 	NSFileManager *fs = [NSFileManager defaultManager];
 	localMtime = [[fs attributesOfItemAtPath:localFileName error:nil] objectForKey:NSFileModificationDate];
@@ -315,7 +334,12 @@
 	BOOL success = [actualTree enumerateEntriesWithOptions:GTTreeEnumerationOptionPre
 													 error:&error
 													 block:^BOOL(GTTreeEntry *_Nonnull entry, NSString *_Nonnull root, BOOL *_Nonnull stop) {
-														 PBGitTree *child = [PBGitTree treeForTree:self andPath:entry.name];
+														 NSString *name = PBTreeEntryName(entry);
+														 if (!name) {
+															 NSLog(@"[GitX] Skipping an unrepresentable full-tree filename");
+															 return NO;
+														 }
+														 PBGitTree *child = [PBGitTree treeForTree:self andPath:name];
 														 child.leaf = entry.type != GTObjectTypeTree;
 														 [c addObject:child];
 														 return NO;

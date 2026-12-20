@@ -20,12 +20,14 @@ public struct GitBlobReader: Sendable {
     }
 
     public static let exactPathOptions = ["-c", "core.precomposeUnicode=false"]
+    private let options: [String]
     private let object: String
 
     public init?(source: Source, path: GitPath) {
         guard let name = path.argument,
               path.components.allSatisfy({ !$0.bytes.isEmpty && $0 != GitPath(".") && $0 != GitPath("..") })
         else { return nil }
+        options = Self.exactPathOptions
         switch source {
         case let .commit(id):
             guard ReflogParser.isObjectID(id) else { return nil }
@@ -39,12 +41,13 @@ public struct GitBlobReader: Sendable {
     /// Callers that verified the tree entry can stream by object identifier.
     public init?(objectID: String) {
         guard ReflogParser.isObjectID(objectID) else { return nil }
+        options = []
         object = objectID
     }
 
     public func arguments(for part: Part) -> [String] {
         // Unlike show, cat-file never parses <commit>:New..swift as a range.
-        Self.exactPathOptions + ["cat-file", part == .size ? "-s" : "blob", object]
+        options + ["cat-file", part == .size ? "-s" : "blob", object]
     }
 
     public static func size(from data: Data) throws -> Int {
