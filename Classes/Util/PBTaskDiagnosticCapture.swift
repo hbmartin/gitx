@@ -555,7 +555,7 @@ import Foundation
         }
     }
 
-    private nonisolated struct PBTaskDiagnosticPreview {
+    nonisolated struct PBTaskDiagnosticPreview {
         private var head = Data()
         private var tail = Data()
         private var byteCount: Int64 = 0

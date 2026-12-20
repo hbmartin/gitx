@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+@testable import struct GitX.PBTaskDiagnosticPreview
 import ObjectiveC
 import XCTest
 
@@ -782,6 +783,16 @@ final class PBTaskDiagnosticCaptureTests: XCTestCase {
         XCTAssertTrue(report.contains("Standard output: 0 bytes; EOF: yes"))
         XCTAssertTrue(report.contains("Standard error: 10000 bytes; EOF: yes"))
         XCTAssertTrue(report.contains(payload))
+    }
+
+    func testSummaryBudgetDropsOnlyIncompleteUTF8Scalars() {
+        let text = "ok🟢end"
+        for budget in 2 ... 5 {
+            XCTAssertEqual(PBTaskDiagnosticPreview.bounded(text, maximumBytes: budget), "ok")
+        }
+        XCTAssertEqual(PBTaskDiagnosticPreview.bounded(text, maximumBytes: 6), "ok🟢")
+        XCTAssertEqual(PBTaskDiagnosticPreview.bounded(text, maximumBytes: 0), "")
+        XCTAssertEqual(PBTaskDiagnosticPreview.bounded(text, maximumBytes: text.utf8.count), text)
     }
 
     func testCoreSummaryCutsValidUnicodeOnlyAtScalarBoundaries() throws {

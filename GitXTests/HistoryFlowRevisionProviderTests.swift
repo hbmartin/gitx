@@ -1074,11 +1074,13 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         let comparison = try await uncommittedComparison(repositoryURL: fixture.url, base: "HEAD", target: "WORKTREE")
             .comparison
 
+        // RevisionComparison breaks string-equivalent ties by raw bytes.
+        // The decomposed name has 0x65 where the composed one has 0xC3.
         XCTAssertEqual(
             comparison.files.map { [$0.old.map { Array($0.path.utf8) }, $0.new.map { Array($0.path.utf8) }] },
-            [[Array(precomposed.utf8), nil], [nil, Array(decomposed.utf8)]]
+            [[nil, Array(decomposed.utf8)], [Array(precomposed.utf8), nil]]
         )
-        XCTAssertEqual(comparison.files.map { $0.old?.text ?? $0.new?.text }, ["let tracked = 1\n", "let untracked = 1\n"])
+        XCTAssertEqual(comparison.files.map { $0.old?.text ?? $0.new?.text }, ["let untracked = 1\n", "let tracked = 1\n"])
     }
 
     /// A file with unresolved conflicts is left out alone. A file whose path
