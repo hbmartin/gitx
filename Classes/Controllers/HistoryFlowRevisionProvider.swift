@@ -107,23 +107,23 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             }
         }
 
-        /// How `git cat-file` names `path` on this side; the working tree has no object.
-        func objectName(for path: String) -> String? {
+        /// Only the working tree reads from disk. A rejected object name must
+        /// never fall through to the file currently in the checkout.
+        func reader(for path: String) throws -> GitBlobReader? {
+            let source: GitBlobReader.Source
             switch self {
-            case let .object(id): "\(id):\(path)"
-            // Stage 0 names the merged entry; ":path" would read a leading "/" or "!" as search syntax.
-            case .index: ":0:\(path)"
-            case .workingTree: nil
+            case let .object(id): source = .commit(id)
+            case .index: source = .index
+            case .workingTree: return nil
             }
+            guard let reader = GitBlobReader(source: source, path: GitPath(path)) else {
+                throw HistoryFlowRevisionProviderError.malformedChangedFileList
+            }
+            return reader
         }
     }
 
     private static let logger = Logger(subsystem: "com.gitx.gitx", category: "FlowDelta")
-    /// Comes before a command that names a path, so Git reads the path as its bytes, as GitX's other readers do.
-    /// `git init` on macOS sets `core.precomposeUnicode`, and Git then composes each decomposed accent in the paths it
-    /// is given, so it would miss a path committed with an accent decomposed. GitX passes arguments as they are, so
-    /// a path Git listed names the same entry here.
-    private static let exactPathOptions = ["-c", "core.precomposeUnicode=false"]
     private static let maximumRevisionOutputBytes = 4 * 1024
     static let maximumNameStatusOutputBytes = 8 * 1024 * 1024
     /// The most bytes `git diff --raw` may print for the changed-file list. A raw record adds 17 bytes of modes and
@@ -870,9 +870,9 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
             // Both listings start each entry with its mode, and end it with a tab and its path.
             let arguments: [String]
             if case let .object(id) = side {
-                arguments = Self.exactPathOptions + ["--literal-pathspecs", "ls-tree", "-z", id, "--"] + batch
+                arguments = GitBlobReader.exactPathOptions + ["--literal-pathspecs", "ls-tree", "-z", id, "--"] + batch
             } else {
-                arguments = Self.exactPathOptions + ["ls-files", "-z", "--stage", "--"] + batch
+                arguments = GitBlobReader.exactPathOptions + ["ls-files", "-z", "--stage", "--"] + batch
             }
             let listing = try await runGit(
                 arguments,
@@ -945,9 +945,9 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
     ) async throws -> String? {
         let text: Data
         do {
-            if let object = side.objectName(for: manifest) {
+            if let reader = try side.reader(for: manifest) {
                 text = try await runGit(
-                    Self.exactPathOptions + ["cat-file", "blob", object],
+                    reader.arguments(for: .contents),
                     in: repositoryURL,
                     context: "Go module \(manifest)",
                     maximumOutputBytes: limits.maximumBlobBytes
@@ -1005,8 +1005,8 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         }
         let data: Data
         var times: WorkingTreeFileTimes?
-        if let object = side.objectName(for: path) {
-            data = try await blob(object, path: path, in: repositoryURL, limits: limits)
+        if let reader = try side.reader(for: path) {
+            data = try await blob(reader, path: path, in: repositoryURL, limits: limits)
         } else {
             (data, times) = try Self.workingTreeRead(path: path, in: repositoryURL, limit: limits.maximumBlobBytes)
         }
@@ -1021,45 +1021,24 @@ nonisolated struct HistoryFlowRevisionProvider: RevisionProvider {
         return (snapshot, times)
     }
 
-    private func blob(_ object: String, path: String, in repositoryURL: URL, limits: AnalysisLimits) async throws -> Data {
-        let sizeData = try await runGit(
-            Self.exactPathOptions + ["cat-file", "-s", object],
-            in: repositoryURL,
-            context: "blob size for \(path)",
-            maximumOutputBytes: Self.maximumRevisionOutputBytes
-        )
-        guard let sizeText = String(data: sizeData, encoding: .utf8) else {
-            throw GitRevisionProviderError.invalidUTF8(context: "blob size for \(path)")
-        }
-        let trimmedSize = sizeText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let blobSize = Int(trimmedSize), blobSize >= 0 else {
-            throw HistoryFlowRevisionProviderError.invalidBlobSize(path: path, value: trimmedSize)
-        }
-        guard blobSize <= limits.maximumBlobBytes else {
-            Self.logger.error(
-                "Refused \(path, privacy: .private) at \(blobSize) bytes; Flow limit is \(limits.maximumBlobBytes)"
-            )
-            throw GitRevisionProviderError.blobLimitExceeded(
-                path: path,
-                limit: limits.maximumBlobBytes,
-                actual: blobSize
-            )
-        }
+    private func blob(_ reader: GitBlobReader, path: String, in repositoryURL: URL, limits: AnalysisLimits) async throws -> Data {
+        let limit = limits.maximumBlobBytes
         do {
-            // `cat-file` takes one object name. `show` parses revisions, so it would read `<commit>:New..swift` as the
-            // range from the folder `New` to a branch `swift`, when both exist.
-            return try await runGit(
-                Self.exactPathOptions + ["cat-file", "blob", object],
-                in: repositoryURL,
-                context: "blob \(path)",
-                maximumOutputBytes: limits.maximumBlobBytes
-            )
-        } catch HistoryFlowRevisionProviderError.outputLimitExceeded {
-            throw GitRevisionProviderError.blobLimitExceeded(
-                path: path,
-                limit: limits.maximumBlobBytes,
-                actual: max(blobSize, limits.maximumBlobBytes + 1)
-            )
+            return try await reader.read(maximumBytes: limit) { part, arguments, bound in
+                let context = part == .size ? "blob size for \(path)" : "blob \(path)"
+                do {
+                    return try await runGit(arguments, in: repositoryURL, context: context, maximumOutputBytes: bound)
+                } catch HistoryFlowRevisionProviderError.outputLimitExceeded where part == .contents {
+                    throw GitBlobReader.ReadError.exceedsLimit(actual: limit + 1)
+                }
+            }
+        } catch GitBlobReader.ReadError.invalidSizeEncoding {
+            throw GitRevisionProviderError.invalidUTF8(context: "blob size for \(path)")
+        } catch let GitBlobReader.ReadError.invalidSize(value) {
+            throw HistoryFlowRevisionProviderError.invalidBlobSize(path: path, value: value)
+        } catch let GitBlobReader.ReadError.exceedsLimit(actual) {
+            Self.logger.error("Refused \(path, privacy: .private) at \(actual) bytes; Flow limit is \(limit)")
+            throw GitRevisionProviderError.blobLimitExceeded(path: path, limit: limit, actual: actual)
         }
     }
 

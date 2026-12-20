@@ -3,6 +3,7 @@ import Darwin
 import FlowDeltaAnalysis
 import FlowDeltaCore
 import Foundation
+import GitXCore
 import XCTest
 
 // swift6-safety-justification: XCTest owns the case lifetime; cross-task result state lives in the locked ResultBox.
@@ -988,6 +989,35 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(file?.old?.goPackageImportPath, importPath, "\(label), base")
             XCTAssertEqual(file?.new?.goPackageImportPath, importPath, "\(label), target")
         }
+    }
+
+    func testReaderReturnsTheRawCommittedBytesEvenWhenTheWorkingTreeDiffers() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try CommittedFileFixture.install(in: fixture.url)
+        let id = try fixture.git(["rev-parse", "HEAD"]).trimmingCharacters(in: .newlines)
+        try fixture.write("decoy\n", to: CommittedFileFixture.range.path)
+
+        for entry in CommittedFileFixture.ordinary + [CommittedFileFixture.range] {
+            let reader = try XCTUnwrap(GitBlobReader(source: .commit(id), path: GitPath(entry.path)))
+            let bytes = try await reader.read(maximumBytes: entry.bytes.count) { _, arguments, _ in
+                let task = PBTask(launchPath: "/usr/bin/git", arguments: arguments, inDirectory: fixture.url.path)
+                GitXTestGitFixture.prepare(task)
+                task.separatesStandardError = true
+                try task.launch()
+                return task.standardOutputData
+            }
+            XCTAssertEqual(bytes, entry.bytes, entry.path)
+        }
+    }
+
+    func testInvalidObjectPathDoesNotFallBackToTheCheckout() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try fixture.write("let decoy = true\n", to: "File.swift")
+        let executable = try makeGitShim(in: fixture, diffCommand: Self.rawDiff("A", "./File.swift"))
+        let failure = await failedComparison(repositoryURL: fixture.url, gitExecutableURL: executable)
+        XCTAssertEqual(failure, "Git returned a malformed changed-file list.")
     }
 
     func testCommittedSourceBytesMatchTheHistoryFixture() async throws {

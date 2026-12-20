@@ -5,6 +5,7 @@
   "files": {
     "ApplicationPreferencesPolicy.swift": 1.0,
     "CommitPolicy.swift": 1.0,
+    "GitBlobReader.swift": 1.0,
     "GitPath.swift": 1.0,
     "HistoryFlowChangeSet.swift": 0.989,
     "HistoryFlowCoverageBinding.swift": 1.0,
