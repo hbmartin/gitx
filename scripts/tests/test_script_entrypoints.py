@@ -3522,9 +3522,9 @@ class VerificationWorkflowTests(unittest.TestCase):
 
     def test_native_ci_keeps_complete_check_commands_and_budgets(self):
         checks = {
-            'unit-tests': ('verify-correctness', 'test correctness', 75),
+            'unit-tests': ('verify-correctness', 'test correctness', 120),
             'analyzer': ('verify-analyze', 'analyze', 120),
-            'ui': ('verify-ui', 'test ui', 60),
+            'ui': ('verify-ui', 'test ui', 120),
         }
         jobs = self.jobs()
         for name, (run_id, invocation, minutes) in checks.items():
@@ -3560,7 +3560,7 @@ class VerificationWorkflowTests(unittest.TestCase):
         job = self.jobs()['worktree-contracts']
         step = job.split('- name: Repeat the stabilized native CI regressions five times', 1)[1].split('- name:', 1)[0]
         self.assertIn('test correctness -test-iterations 5', step)
-        self.assert_job_budget(job, 75)
+        self.assert_job_budget(job, 120)
         for selector in [
             'WorktreeAppKitTests/testFailedWorktreeRefreshShowsAccessibleWarningAndEqualSnapshotRecoveryClearsIt',
             'WorktreeAppKitTests/testClosedSidebarPreservesSortAndSuppressesRemoteResponderRouting',
