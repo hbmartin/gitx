@@ -86,7 +86,7 @@ final class HistoryFileIdentityTests: XCTestCase {
             let commit = try headCommit(in: repository)
             let root = PBHistoryTreePresentation(repository: repository).tree(for: commit)
             let nodes = try XCTUnwrap(root.children as? [PBGitTree])
-            for entry in CommittedFileFixture.ordinary {
+            for entry in CommittedFileFixture.ordinary + [CommittedFileFixture.range] {
                 let node = try XCTUnwrap(nodes.first { $0.fullPath.utf8.elementsEqual(entry.path.utf8) })
                 XCTAssertEqual(node.fileSize(), Int64(entry.bytes.count), entry.path)
                 XCTAssertEqual(node.contents, String(entry.text.dropLast()), entry.path)
@@ -325,6 +325,10 @@ final class HistoryFileIdentityTests: XCTestCase {
             XCTAssertTrue(normal.contents.contains("fatal"))
             XCTAssertEqual(normal.fileSize(), -1)
             XCTAssertNil(normal.perform(NSSelectorFromString("tmpFileNameForContents")))
+            normal.sha = "HEAD"
+            XCTAssertNil(normal.contents, "A moving ref cannot replace the selected commit")
+            XCTAssertEqual(normal.fileSize(), -1)
+            XCTAssertNil(normal.tmpFileNameForContents())
         }
     }
 

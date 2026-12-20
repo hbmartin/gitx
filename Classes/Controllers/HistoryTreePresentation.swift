@@ -309,14 +309,8 @@ private final nonisolated class HistoryCommittedTreeNode: PBGitTree {
         return modificationDate == previewModificationDate
     }
 
-    private func task(_ arguments: [String]) -> PBTask? {
-        // Git on macOS can precompose argv even when the committed tree keeps
-        // both spellings. This leaf's immutable bytes must select its own blob.
-        repository?.task(withArguments: ["-c", "core.precomposeUnicode=false"] + arguments)
-    }
-
     private func output(_ arguments: [String], diagnosticOnFailure: Bool = true) -> String? {
-        guard let command = task(arguments) else { return nil }
+        guard let command = repository?.task(withArguments: arguments) else { return nil }
         command.separatesStandardError = true
         do { try command.launch() } catch { return diagnosticOnFailure ? String(data: command.standardErrorData, encoding: .utf8) : nil }
         guard var text = command.standardOutputString() else { return nil }
@@ -334,16 +328,19 @@ private final nonisolated class HistoryCommittedTreeNode: PBGitTree {
             NSLog("[GitX] History path operation unavailable: %@", error?.localizedDescription ?? "Unsupported filename")
             return diagnosticOnFailure ? error?.localizedDescription : nil
         }
-        return output(command, diagnosticOnFailure: diagnosticOnFailure)
+        return output(GitBlobReader.exactPathOptions + command, diagnosticOnFailure: diagnosticOnFailure)
     }
 
-    private var objectSpec: String {
-        "\(sha ?? ""):\(fullPath ?? "")"
+    /// Never send the escaped display string back to Git. The synchronous
+    /// AppKit adapter keeps PBTask and the repository's execution context.
+    private var reader: GitBlobReader? {
+        guard let sha else { return nil }
+        return GitBlobReader(source: .commit(sha), path: gitPath)
     }
 
     /// The object's LFS resolution, read once per object: a blob too large to be a pointer costs one size query.
     private let lfsCacheLock = NSLock()
-    private var lfsCache: (objectSpec: String, size: Int64, resolution: LFSPointerInspector.Resolution)?
+    private var lfsCache: (revision: String, size: Int64, resolution: LFSPointerInspector.Resolution)?
 
     private var lfs: (size: Int64, resolution: LFSPointerInspector.Resolution) {
         inspectLFS(limit: LFSObjectStore.previewByteLimit)
@@ -352,7 +349,8 @@ private final nonisolated class HistoryCommittedTreeNode: PBGitTree {
     private func inspectLFS(limit: Int64?) -> (size: Int64, resolution: LFSPointerInspector.Resolution) {
         lfsCacheLock.lock()
         defer { lfsCacheLock.unlock() }
-        if let lfsCache, lfsCache.objectSpec == objectSpec {
+        guard let sha, let reader else { return (-1, .ordinary) }
+        if let lfsCache, lfsCache.revision == sha {
             switch lfsCache.resolution {
             case let .stored(pointer, _) where limit.map { pointer.size > $0 } == true:
                 return (lfsCache.size, .pointer(pointer, .tooLargeToPreview))
@@ -362,22 +360,24 @@ private final nonisolated class HistoryCommittedTreeNode: PBGitTree {
                 break
             }
         }
-        let size = output(["cat-file", "-s", objectSpec]).flatMap(Int64.init) ?? -1
+        let size = output(reader.arguments(for: .size)).flatMap(Int64.init) ?? -1
         var resolution = LFSPointerInspector.Resolution.ordinary
         if size >= 0, size < LFSPointer.maximumSize, let repository,
-           let inspector = LFSPointerInspector(repository: repository), let command = task(["cat-file", "blob", objectSpec])
+           let inspector = LFSPointerInspector(repository: repository)
         {
+            let command = repository.task(withArguments: reader.arguments(for: .contents))
             command.separatesStandardError = true
             if (try? command.launch()) != nil {
                 resolution = inspector.resolve(command.standardOutputData, path: fullPath ?? "", maximumObjectBytes: limit)
             }
         }
-        lfsCache = (objectSpec, size, resolution)
+        lfsCache = (sha, size, resolution)
         return (size, resolution)
     }
 
     override var contents: String! {
         guard canPreview else { return "This filename cannot be represented for preview." }
+        guard let reader else { return nil }
         let resolution = lfs.resolution
         if case .pointer(_, .tooLargeToPreview) = resolution {
             return resolution.placeholder
@@ -387,10 +387,10 @@ private final nonisolated class HistoryCommittedTreeNode: PBGitTree {
         }
         switch resolution {
         case .ordinary:
-            return output(["show", objectSpec])
+            return output(reader.arguments(for: .contents))
         case let .stored(_, url):
             guard var text = (try? Data(contentsOf: url)).flatMap({ String(data: $0, encoding: .utf8) ?? String(data: $0, encoding: .isoLatin1) }) else {
-                return output(["show", objectSpec])
+                return output(reader.arguments(for: .contents))
             }
             if text.utf16.count > 1, text.hasSuffix("\n") {
                 text.removeLast()
@@ -440,7 +440,7 @@ private final nonisolated class HistoryCommittedTreeNode: PBGitTree {
     }
 
     override func tmpFileNameForContents() -> String! {
-        guard canPreview, repository != nil else { return nil }
+        guard canPreview, let repository, let reader else { return nil }
         if hasCurrentPreview, let previewPath {
             return previewPath
         }
@@ -469,7 +469,7 @@ private final nonisolated class HistoryCommittedTreeNode: PBGitTree {
                     try manager.moveItem(at: temporary, to: destination)
                 }
             } else {
-                guard let command = task(["show", objectSpec]) else { return nil }
+                let command = repository.task(withArguments: reader.arguments(for: .contents))
                 command.separatesStandardError = true
                 try command.launch()
                 try command.standardOutputData.write(to: destination, options: .atomic)
