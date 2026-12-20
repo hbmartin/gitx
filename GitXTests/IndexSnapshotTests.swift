@@ -117,6 +117,23 @@ final class IndexSnapshotTests: XCTestCase {
         XCTAssertTrue(tree.children.isEmpty)
     }
 
+    func testWorkingTreeMatchesEachUnicodeSpellingToItsOwnRow() {
+        let composed = "caf\u{E9}.swift"
+        let decomposed = "cafe\u{301}.swift"
+        let first = PBChangedFile(path: composed, rawPath: Data(composed.utf8))
+        let second = PBChangedFile(path: decomposed, rawPath: Data(decomposed.utf8))
+        let paths = PBWorkingTreePaths(files: [first, second])
+        paths.append(data: Data("\(decomposed)\0\(composed)\0\(decomposed)\0".utf8))
+
+        XCTAssertEqual(paths.rawPaths, [second.rawPath, first.rawPath])
+        XCTAssertTrue(paths.file(for: first.rawPath) === first)
+        XCTAssertTrue(paths.file(for: second.rawPath) === second)
+        XCTAssertTrue(PBIndexFilePresentation.pathMatchesRawPath(first.rawPath, fullPath: composed))
+        XCTAssertFalse(PBIndexFilePresentation.pathMatchesRawPath(first.rawPath, fullPath: decomposed))
+        XCTAssertFalse(PBIndexFilePresentation.pathMatchesRawPath(Data(), fullPath: ""))
+        XCTAssertFalse(PBIndexFilePresentation.pathMatchesRawPath(Data([0]), fullPath: "\0"))
+    }
+
     func testWorkingTreePathCollectionUsesExactBytesAndPreservesFirstSeenOrder() {
         let literal = PBChangedFile(path: "f\\xFF", rawPath: Data("f\\xFF".utf8))
         let invalid = PBChangedFile(path: "f\\xFF", rawPath: Data([0x66, 0xFF]))
