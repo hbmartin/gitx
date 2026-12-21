@@ -1,4 +1,3 @@
-import CryptoKit
 import Darwin
 import FlowDeltaAnalysis
 import FlowDeltaCore
@@ -93,12 +92,7 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         /// paths that differ only in case or in the spelling of a name. The path goes to Git on standard input,
         /// because `Process` decomposes the arguments it passes.
         func stage(_ contents: String, at path: String) throws {
-            let file = url.appendingPathComponent(".git/staged-\(UUID().uuidString)")
-            try contents.write(to: file, atomically: false, encoding: .utf8)
-            defer { try? FileManager.default.removeItem(at: file) }
-            let blob = try git(["hash-object", "-w", file.path]).trimmingCharacters(in: .whitespacesAndNewlines)
-            try "100644 \(blob)\t\(path)\n".write(to: file, atomically: false, encoding: .utf8)
-            try git(["update-index", "--index-info"], standardInput: file)
+            try FilePreparationFixture.stage([.init(path: path, text: contents)], in: url)
         }
 
         /// Drops `path` from the index without touching the working tree, naming it on standard input as `stage` does.
@@ -994,11 +988,10 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
     func testReaderReturnsTheRawCommittedBytesEvenWhenTheWorkingTreeDiffers() async throws {
         let fixture = try RepositoryFixture()
         defer { fixture.remove() }
-        try CommittedFileFixture.install(in: fixture.url)
+        try FilePreparationFixture.install(in: fixture.url)
         let id = try fixture.git(["rev-parse", "HEAD"]).trimmingCharacters(in: .newlines)
-        try fixture.write("decoy\n", to: CommittedFileFixture.range.path)
 
-        for entry in CommittedFileFixture.ordinary + [CommittedFileFixture.range] {
+        for entry in FilePreparationFixture.committed {
             let reader = try XCTUnwrap(GitBlobReader(source: .commit(id), path: GitPath(entry.path)))
             let bytes = try await reader.read(maximumBytes: entry.bytes.count) { _, arguments, _ in
                 let task = PBTask(launchPath: "/usr/bin/git", arguments: arguments, inDirectory: fixture.url.path)
@@ -1023,10 +1016,10 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
     func testCommittedSourceBytesMatchTheHistoryFixture() async throws {
         let fixture = try RepositoryFixture()
         defer { fixture.remove() }
-        try CommittedFileFixture.install(in: fixture.url)
+        try FilePreparationFixture.install(in: fixture.url)
 
         let comparison = try await successfulComparison(repositoryURL: fixture.url)
-        let entries = CommittedFileFixture.ordinary + [CommittedFileFixture.range]
+        let entries = FilePreparationFixture.committed
         XCTAssertEqual(comparison.files.count, entries.count)
         for entry in entries {
             let file = try XCTUnwrap(comparison.files.first { $0.path.utf8.elementsEqual(entry.path.utf8) })
@@ -1040,18 +1033,40 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
     func testAPathWithTwoDotsIsReadAsAPathNotARange() async throws {
         let fixture = try RepositoryFixture()
         defer { fixture.remove() }
-        try fixture.write("let folder = 1\n", to: "New/Inside.swift")
-        try fixture.write("let value = 1\n", to: "New..swift")
-        try fixture.commit("base")
-        try fixture.git(["branch", "swift"])
-        try fixture.write("let value = 2\n", to: "New..swift")
-        try fixture.commit("target")
+        try FilePreparationFixture.install(in: fixture.url)
 
         let comparison = try await successfulComparison(repositoryURL: fixture.url)
-        let file = try XCTUnwrap(comparison.files.first { $0.path == "New..swift" })
+        let file = try XCTUnwrap(comparison.files.first { $0.path == FilePreparationFixture.range.path })
 
-        XCTAssertEqual(file.old?.text, "let value = 1\n")
-        XCTAssertEqual(file.new?.text, "let value = 2\n")
+        XCTAssertEqual(file.old?.text, FilePreparationFixture.prior.text)
+        XCTAssertEqual(file.new?.text, FilePreparationFixture.range.text)
+    }
+
+    func testFilePreparationKeepsStagedAndWorkingSourcesDistinctAcrossDeletion() async throws {
+        let fixture = try RepositoryFixture()
+        defer { fixture.remove() }
+        try FilePreparationFixture.install(in: fixture.url)
+        let committed = FilePreparationFixture.range
+        let staged = FilePreparationFixture.staged
+        let checkout = FilePreparationFixture.checkout
+
+        func check(_ base: String, _ target: String, from old: FilePreparationFixture.Entry, to new: FilePreparationFixture.Entry?) async throws {
+            let result = try await uncommittedComparison(repositoryURL: fixture.url, base: base, target: target)
+            let matching = result.comparison.files.filter { Data($0.path.utf8) == old.rawPath }
+            let label = "\(base) to \(target)"
+            XCTAssertEqual(matching.count, 1, label)
+            let file = try XCTUnwrap(matching.first, label)
+            XCTAssertEqual(file.old.map { Data($0.text.utf8) }, old.bytes, label)
+            XCTAssertEqual(file.new.map { Data($0.text.utf8) }, new?.bytes, label)
+        }
+
+        try await check("HEAD", "INDEX", from: committed, to: staged)
+        try await check("INDEX", "WORKTREE", from: staged, to: checkout)
+        try await check("HEAD", "WORKTREE", from: committed, to: checkout)
+        try FileManager.default.removeItem(at: fixture.url.appendingPathComponent(checkout.path))
+        // Flow models a deletion here. A working preview can still offer the staged file.
+        try await check("INDEX", "WORKTREE", from: staged, to: nil)
+        try await check("HEAD", "INDEX", from: committed, to: staged)
     }
 
     /// Where Git precomposes the paths it is given, as `git init` sets it to
@@ -1328,13 +1343,7 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
             "version https://git-lfs.github.com/spec/v1\noid sha256:\(String(repeating: digit, count: 64))\nsize 4096\n"
         }
         func store(_ source: String) throws -> String {
-            let content = Data(source.utf8)
-            let oid = SHA256.hash(data: content).map { String(format: "%02x", $0) }.joined()
-            let objects = fixture.url
-                .appendingPathComponent(".git/lfs/objects/\(oid.prefix(2))/\(oid.dropFirst(2).prefix(2))", isDirectory: true)
-            try FileManager.default.createDirectory(at: objects, withIntermediateDirectories: true)
-            try content.write(to: objects.appendingPathComponent(oid))
-            return "version https://git-lfs.github.com/spec/v1\noid sha256:\(oid)\nsize \(content.count)\n"
+            try FilePreparationFixture.storeLFS(Data(source.utf8), in: fixture.url)
         }
         try fixture.write("*.swift filter=lfs diff=lfs merge=lfs -text\n", to: ".gitattributes")
         try fixture.write(pointer("a"), to: "Generated.swift")
@@ -1358,7 +1367,7 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
     func testPointerTextGitLFSDoesNotTrackIsSourceAndAnOversizedObjectIsOmitted() async throws {
         let fixture = try RepositoryFixture()
         defer { fixture.remove() }
-        let pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:\(String(repeating: "a", count: 64))\nsize 4096\n"
+        let pointer = FilePreparationFixture.missingPointer
         try fixture.write("let notes = 1\n", to: "Notes.swift")
         let base = try fixture.commit("base")
         try fixture.write(pointer, to: "Notes.swift")
@@ -1368,13 +1377,8 @@ final class HistoryFlowRevisionProviderTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(ordinary.files.first?.new?.text, pointer, "Without the lfs filter attribute the blob is source")
 
         let content = Data(String(repeating: "let large = 1\n", count: 32).utf8)
-        let oid = SHA256.hash(data: content).map { String(format: "%02x", $0) }.joined()
-        let objects = fixture.url
-            .appendingPathComponent(".git/lfs/objects/\(oid.prefix(2))/\(oid.dropFirst(2).prefix(2))", isDirectory: true)
-        try FileManager.default.createDirectory(at: objects, withIntermediateDirectories: true)
-        try content.write(to: objects.appendingPathComponent(oid))
         try fixture.write("*.swift filter=lfs diff=lfs merge=lfs -text\n", to: ".gitattributes")
-        try fixture.write("version https://git-lfs.github.com/spec/v1\noid sha256:\(oid)\nsize \(content.count)\n", to: "Notes.swift")
+        try fixture.write(FilePreparationFixture.storeLFS(content, in: fixture.url), to: "Notes.swift")
         let stored = try fixture.commit("stored object")
 
         let oversized = try await successfulComparison(repositoryURL: fixture.url, base: base, target: stored, maximumBlobBytes: 256)

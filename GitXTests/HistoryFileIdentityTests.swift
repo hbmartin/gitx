@@ -1,19 +1,27 @@
 import AppKit
+import CryptoKit
 @testable import GitX
 import XCTest
 
-/// Both consumers see the very same tree. Build it through the index because
-/// a macOS working directory cannot hold both spellings of café.swift.
-nonisolated enum CommittedFileFixture {
+/// One source of expected bytes for History, Flow, Quick Look and file promises.
+/// Install through the index because a macOS checkout cannot hold both spellings of café.swift.
+nonisolated enum FilePreparationFixture {
     struct Entry: Sendable {
         let path: String
         let text: String
 
+        var rawPath: Data { Data(path.utf8) }
         var bytes: Data { Data(text.utf8) }
+        var displayText: String { text.hasSuffix("\n") ? String(text.dropLast()) : text }
     }
 
-    static let range = Entry(path: "New..swift", text: "let value = 2\n")
-    static let ordinary = [
+    // "New" is also a directory and "swift" is a branch. Use the same
+    // ambiguous path for all four versions so a wrong source cannot pass.
+    static let prior = Entry(path: "New..swift", text: "let value = 1\n")
+    static let range = Entry(path: prior.path, text: "let value = 2\n")
+    static let staged = Entry(path: prior.path, text: "staged only\0\n")
+    static let checkout = Entry(path: prior.path, text: "let value = 4\n")
+    static let committed = [
         Entry(path: "\u{FEFF}Plain.swift", text: "// leading BOM\n"),
         Entry(path: "Plain.swift", text: "let plain = true\n"),
         Entry(path: "caf\u{E9}.swift", text: "// composed\n"),
@@ -22,37 +30,63 @@ nonisolated enum CommittedFileFixture {
         Entry(path: "a1.swift", text: "// decoy\n"),
         Entry(path: "Empty.swift", text: ""),
         Entry(path: "Binary.swift", text: "a\0b\n"),
+        Entry(path: "-Leading.swift", text: "// no final newline"),
+        range,
     ]
 
-    static func install(in directory: URL) throws {
-        func commit(_ entries: [Entry], _ message: String) throws {
-            var index = Data()
-            for entry in entries {
-                let blob = try GitXTestGitFixture.run(["hash-object", "-w", "--stdin"], in: directory, standardInput: entry.bytes)
-                let oid = blob.standardOutput.trimmingCharacters(in: .newlines)
-                index.append(contentsOf: "100644 \(oid)\t\(entry.path)\0".utf8)
-            }
-            try GitXTestGitFixture.run(["update-index", "-z", "--index-info"], in: directory, standardInput: index)
-            try GitXTestGitFixture.run(["commit", "-q", "-m", message], in: directory)
-        }
-
-        try GitXTestGitFixture.run(["config", "core.precomposeUnicode", "true"], in: directory)
-        try commit([
-            Entry(path: "New/Inside.swift", text: "let folder = 1\n"),
-            Entry(path: range.path, text: "let value = 1\n"),
-        ], "base")
-        try GitXTestGitFixture.run(["branch", "swift"], in: directory)
-        try commit(ordinary + [range], "target")
+    static func blob(_ contents: String, directory: URL) throws -> String {
+        try GitXTestGitFixture.run(["hash-object", "-w", "--stdin"], in: directory, standardInput: Data(contents.utf8)).standardOutput.trimmingCharacters(in: .newlines)
     }
+
+    static func put(_ entries: [(Data, String)], directory: URL) throws {
+        var input = Data()
+        for (path, oid) in entries {
+            input.append(Data("100644 \(oid)\t".utf8)); input.append(path); input.append(0)
+        }
+        try GitXTestGitFixture.run(["update-index", "-z", "--index-info"], in: directory, standardInput: input)
+    }
+
+    static func stage(_ entries: [Entry], in directory: URL) throws {
+        try put(entries.map { try ($0.rawPath, blob($0.text, directory: directory)) }, directory: directory)
+    }
+
+    static func install(in directory: URL, withCheckout: Bool = true) throws {
+        try GitXTestGitFixture.run(["config", "core.precomposeUnicode", "true"], in: directory)
+        try stage([Entry(path: "New/Inside.swift", text: "let folder = 1\n"), prior], in: directory)
+        try GitXTestGitFixture.run(["commit", "-q", "-m", "base"], in: directory)
+        try GitXTestGitFixture.run(["branch", "swift"], in: directory)
+        try stage(committed, in: directory)
+        try GitXTestGitFixture.run(["commit", "-q", "-m", "target"], in: directory)
+        try stage([staged], in: directory)
+        if withCheckout {
+            try checkout.bytes.write(to: directory.appendingPathComponent(checkout.path))
+        }
+    }
+
+    /// Writes the local object and returns the exact Git LFS pointer stored in Git.
+    static func storeLFS(_ content: Data, in directory: URL) throws -> String {
+        let oid = SHA256.hash(data: content).map { String(format: "%02x", $0) }.joined()
+        let objects = directory.appendingPathComponent(".git/lfs/objects/\(oid.prefix(2))/\(oid.dropFirst(2).prefix(2))", isDirectory: true)
+        try FileManager.default.createDirectory(at: objects, withIntermediateDirectories: true)
+        try content.write(to: objects.appendingPathComponent(oid))
+        return "version https://git-lfs.github.com/spec/v1\noid sha256:\(oid)\nsize \(content.count)\n"
+    }
+
+    static let missingPointer = "version https://git-lfs.github.com/spec/v1\noid sha256:28720365c5e7476a011e4f43ac003ee5f16247a263b9d623aa85ed311d73bf39\nsize 12400000\n"
 }
 
 @MainActor
 final class HistoryFileIdentityTests: XCTestCase {
-    private func fixture(_ body: (URL) throws -> Void) throws {
+    private func makeRepository() throws -> URL {
         let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXHistoryIdentity-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
         try GitXTestGitFixture.run(["init", "-q", "-b", "main"], in: directory)
+        return directory
+    }
+
+    private func fixture(_ body: (URL) throws -> Void) throws {
+        let directory = try makeRepository()
         let previousOnly = PBApplicationSettings.changedFilesOnly
         let previousSort = PBApplicationSettings.changedFilesSort
         PBApplicationSettings.changedFilesOnly = true
@@ -66,73 +100,124 @@ final class HistoryFileIdentityTests: XCTestCase {
         return PBGitCommit(repository: repository, andCommit: object)
     }
 
-    private func blob(_ contents: String, directory: URL) throws -> String {
-        try GitXTestGitFixture.run(["hash-object", "-w", "--stdin"], in: directory, standardInput: Data(contents.utf8)).standardOutput.trimmingCharacters(in: .newlines)
+    private func committedTrees(_ repository: PBGitRepository) throws -> [PBGitTree] {
+        let commit = try headCommit(in: repository)
+        let previous = PBApplicationSettings.changedFilesOnly
+        PBApplicationSettings.changedFilesOnly = true
+        defer { PBApplicationSettings.changedFilesOnly = previous }
+        let changed = PBHistoryTreePresentation(repository: repository).tree(for: commit)
+        return try [changed, XCTUnwrap(commit.tree)]
     }
 
-    private func put(_ entries: [(Data, String)], directory: URL) throws {
-        var input = Data()
-        for (path, oid) in entries {
-            input.append(Data("100644 \(oid)\t".utf8)); input.append(path); input.append(0)
+    private func committedLeaves(in root: PBGitTree) throws -> [(FilePreparationFixture.Entry, PBGitTree)] {
+        let nodes = try XCTUnwrap(root.children as? [PBGitTree])
+        return try FilePreparationFixture.committed.map { entry in
+            let node = try XCTUnwrap(nodes.first { $0.fullPath.utf8.elementsEqual(entry.path.utf8) }, entry.path)
+            return (entry, node)
         }
-        try GitXTestGitFixture.run(["update-index", "-z", "--index-info"], in: directory, standardInput: input)
     }
 
     func testChangedFileDisplayAndPreparedBytesMatchCommittedFiles() throws {
-        try fixture { directory in
-            try CommittedFileFixture.install(in: directory)
-            let repository = try XCTUnwrap(GitXTestGitRepository(url: directory))
-            defer { repository.revisionList?.cleanup() }
-            let commit = try headCommit(in: repository)
-            let root = PBHistoryTreePresentation(repository: repository).tree(for: commit)
-            let nodes = try XCTUnwrap(root.children as? [PBGitTree])
-            for entry in CommittedFileFixture.ordinary + [CommittedFileFixture.range] {
-                let node = try XCTUnwrap(nodes.first { $0.fullPath.utf8.elementsEqual(entry.path.utf8) })
+        let directory = try makeRepository()
+        try FilePreparationFixture.install(in: directory)
+        let repository = try XCTUnwrap(GitXTestGitRepository(url: directory))
+        defer { repository.revisionList?.cleanup() }
+        for root in try committedTrees(repository) {
+            defer { withExtendedLifetime(root) {} }
+            for (entry, node) in try committedLeaves(in: root) {
                 XCTAssertEqual(node.fileSize(), Int64(entry.bytes.count), entry.path)
-                XCTAssertEqual(node.contents, String(entry.text.dropLast()), entry.path)
-                let file = try XCTUnwrap(node.tmpFileNameForContents())
-                defer { try? FileManager.default.removeItem(at: URL(fileURLWithPath: file).deletingLastPathComponent()) }
-                XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: file)), entry.bytes, entry.path)
+                XCTAssertEqual(node.contents, entry.displayText, entry.path)
+                let display = entry.bytes.contains(0) ? "\(entry.path) appears to be a binary file of \(entry.bytes.count) bytes" : entry.displayText
+                XCTAssertEqual(node.textContents(), display, entry.path)
+                let preview = try XCTUnwrap(PBHistoryFilePreview.url(for: node), entry.path)
+                defer { try? FileManager.default.removeItem(at: preview.deletingLastPathComponent()) }
+                XCTAssertEqual(try Data(contentsOf: preview), entry.bytes, entry.path)
             }
+        }
+    }
 
-            let fullTree = try XCTUnwrap(commit.tree)
-            defer { withExtendedLifetime(fullTree) {} }
-            let children = try XCTUnwrap(fullTree.children as? [PBGitTree])
-            let leaf = try XCTUnwrap(children.first { $0.path == "Plain.swift" })
-            XCTAssertEqual(leaf.contents, "let plain = true")
-            XCTAssertEqual(leaf.fileSize(), Int64("let plain = true\n".utf8.count))
-            let preview = try XCTUnwrap(leaf.tmpFileNameForContents())
-            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: preview)), Data("let plain = true\n".utf8))
+    private func assertPromise(_ node: PBGitTree, matches entry: FilePreparationFixture.Entry, in directory: URL) throws {
+        let destination = directory.appendingPathComponent(UUID().uuidString)
+        let descriptor = GitX.QuickLookExportDescriptor.make(tree: node)
+        try GitX.QuickLookFilePromiseExporter().export(descriptor, to: destination)
+        XCTAssertEqual(try Data(contentsOf: destination), entry.bytes, entry.path)
+    }
+
+    private func workingFixture(
+        withCheckout: Bool, _ body: (URL, PBWorkingTree, FilePreparationFixture.Entry) throws -> Void
+    ) throws {
+        let directory = try makeRepository()
+        try FilePreparationFixture.install(in: directory, withCheckout: withCheckout)
+        let expected = withCheckout ? FilePreparationFixture.checkout : FilePreparationFixture.staged
+        let path = directory.appendingPathComponent(expected.path)
+        XCTAssertEqual(FileManager.default.fileExists(atPath: path.path), withCheckout)
+        let repository = try XCTUnwrap(GitXTestGitRepository(url: directory))
+        defer { repository.revisionList?.cleanup() }
+        let root = PBWorkingTree.root(for: repository)
+        defer { withExtendedLifetime(root) {} }
+        let children = try XCTUnwrap(root.children as? [PBWorkingTree])
+        let file = try XCTUnwrap(children.first { $0.rawPath == expected.rawPath })
+        try body(directory, file, expected)
+        XCTAssertEqual(FileManager.default.fileExists(atPath: path.path), withCheckout)
+        if withCheckout {
+            XCTAssertEqual(try Data(contentsOf: path), expected.bytes)
+        }
+    }
+
+    private func assertWorkingPreparation(withCheckout: Bool) throws {
+        try workingFixture(withCheckout: withCheckout) { directory, file, expected in
+            let previews = GitX.HistoryExternalPreviews()
+            defer { previews.close() }
+            previews.updateSelection([file], reload: nil)
+            let preview = try XCTUnwrap(previews.previewItem(at: 0)?.previewItemURL)
+            XCTAssertEqual(try Data(contentsOf: preview), expected.bytes)
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: XCTUnwrap(file.tmpFileNameForContents()))), expected.bytes)
+            try assertPromise(file, matches: expected, in: directory)
         }
     }
 
     func testMissingWorkingFilePreviewUsesTheExactStagedBlob() throws {
-        try fixture { directory in
-            try CommittedFileFixture.install(in: directory)
-            let path = CommittedFileFixture.range.path
-            let staged = "staged only\0\n"
-            try put([(Data(path.utf8), blob(staged, directory: directory))], directory: directory)
-            XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent(path).path))
-            let repository = try XCTUnwrap(GitXTestGitRepository(url: directory))
-            defer { repository.revisionList?.cleanup() }
-            let root = PBWorkingTree.root(for: repository)
-            let children = try XCTUnwrap(root.children as? [PBWorkingTree])
-            let file = try XCTUnwrap(children.first { $0.rawPath == Data(path.utf8) })
-            let preview = try XCTUnwrap(file.tmpFileNameForContents())
-            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: preview)), Data(staged.utf8))
+        try assertWorkingPreparation(withCheckout: false)
+    }
+
+    func testWorkingPreviewAndPromisePreferCheckoutOverStageZero() throws {
+        try assertWorkingPreparation(withCheckout: true)
+    }
+
+    func testWorkingPreparationCannotSubstituteHEADAfterLosingBothSources() throws {
+        try workingFixture(withCheckout: false) { directory, file, entry in
+            let descriptor = GitX.QuickLookExportDescriptor.make(tree: file)
+            let previews = GitX.HistoryExternalPreviews()
+            defer { previews.close() }
+            previews.updateSelection([file], reload: nil)
+
+            // Lose stage zero after selection but before either reader starts.
+            try GitXTestGitFixture.run(["update-index", "--force-remove", "--", entry.path], in: directory)
+            XCTAssertNil(previews.previewItem(at: 0))
+            XCTAssertNil(PBHistoryFilePreview.url(for: file))
+            let destination = directory.appendingPathComponent("export")
+            XCTAssertThrowsError(try GitX.QuickLookFilePromiseExporter().export(descriptor, to: destination)) { error in
+                guard case let GitX.QuickLookExportError.filesystem(path, code) = error else {
+                    return XCTFail("Expected a missing working file, got \(error)")
+                }
+                XCTAssertEqual(path, entry.path)
+                XCTAssertEqual(code, ENOENT)
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+            XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: directory.path).contains { $0.hasPrefix(".gitx-file-promise-") })
         }
     }
 
     func testFullTreeReadsTheFileNamedLikeARevisionRange() throws {
         try fixture { directory in
-            try CommittedFileFixture.install(in: directory)
+            try FilePreparationFixture.install(in: directory)
             let repository = try XCTUnwrap(GitXTestGitRepository(url: directory))
             defer { repository.revisionList?.cleanup() }
             let commit = try headCommit(in: repository)
             let root = try XCTUnwrap(commit.tree)
             defer { withExtendedLifetime(root) {} }
             let children = try XCTUnwrap(root.children as? [PBGitTree])
-            let entry = CommittedFileFixture.range
+            let entry = FilePreparationFixture.range
             let file = try XCTUnwrap(children.first { $0.path == entry.path })
             XCTAssertEqual(file.contents, "let value = 2")
             XCTAssertEqual(file.fileSize(), Int64(entry.bytes.count))
@@ -144,40 +229,34 @@ final class HistoryFileIdentityTests: XCTestCase {
     }
 
     func testExternalPreviewAndFilePromiseReadEachExactCommittedPath() async throws {
-        let directory = GitXTestGitEnvironment.temporaryDirectory.appendingPathComponent("GitXCommittedExports-\(UUID())")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        try GitXTestGitFixture.run(["init", "-q", "-b", "main"], in: directory)
-        try CommittedFileFixture.install(in: directory)
+        let directory = try makeRepository()
+        try FilePreparationFixture.install(in: directory)
         let repository = try XCTUnwrap(GitXTestGitRepository(url: directory))
         defer { repository.revisionList?.cleanup() }
-        let commit = try headCommit(in: repository)
-        let root = try XCTUnwrap(commit.tree)
-        defer { withExtendedLifetime(root) {} }
-        let children = try XCTUnwrap(root.children as? [PBGitTree])
         let worker = GitX.HistoryExternalPreviewWorker()
-        let exporter = GitX.QuickLookFilePromiseExporter()
-        for entry in CommittedFileFixture.ordinary + [CommittedFileFixture.range] {
-            let leaf = try XCTUnwrap(children.first { $0.path.utf8.elementsEqual(entry.path.utf8) }, entry.path)
-            let request = try GitX.HistoryFilePreview.externalRequest(for: leaf)
-            XCTAssertEqual(request.rawPath, Data(entry.path.utf8))
-            let prepared = try await worker.prepare(request, cancellation: GitX.StagingReadCancellation())
-            XCTAssertEqual(try Data(contentsOf: prepared.url), entry.bytes, entry.path)
-            let destination = directory.appendingPathComponent(UUID().uuidString)
-            let descriptor = GitX.QuickLookExportDescriptor.make(tree: leaf)
-            try exporter.export(descriptor, to: destination)
-            XCTAssertEqual(try Data(contentsOf: destination), entry.bytes, entry.path)
+        for root in try committedTrees(repository) {
+            defer { withExtendedLifetime(root) {} }
+            for (entry, leaf) in try committedLeaves(in: root) {
+                let request = try GitX.HistoryFilePreview.externalRequest(for: leaf)
+                XCTAssertEqual(request.rawPath, entry.rawPath)
+                let prepared = try await worker.prepare(request, cancellation: GitX.StagingReadCancellation())
+                XCTAssertEqual(try Data(contentsOf: prepared.url), entry.bytes, entry.path)
+                let item = prepared.quickLookItem()
+                let preview = try XCTUnwrap(item.previewItemURL)
+                XCTAssertEqual(try Data(contentsOf: preview), entry.bytes, entry.path)
+                try assertPromise(leaf, matches: entry, in: directory)
+            }
         }
     }
 
     func testCommittedPathspecMetacharactersKeepTheirOwnHistoryAndObjectContents() throws {
         try fixture { directory in
-            let decoy = try blob("decoy\n", directory: directory)
-            try put([(Data("a1.txt".utf8), decoy), (Data("decoy.txt".utf8), decoy)], directory: directory)
+            let decoy = try FilePreparationFixture.blob("decoy\n", directory: directory)
+            try FilePreparationFixture.put([(Data("a1.txt".utf8), decoy), (Data("decoy.txt".utf8), decoy)], directory: directory)
             try GitXTestGitFixture.run(["commit", "-q", "-m", "decoy history"], in: directory)
-            let literal = try blob("literal contents\n", directory: directory)
+            let literal = try FilePreparationFixture.blob("literal contents\n", directory: directory)
             let paths = ["a[1].txt", "*.txt", ":(glob)*.txt"]
-            try put(paths.map { (Data($0.utf8), literal) }, directory: directory)
+            try FilePreparationFixture.put(paths.map { (Data($0.utf8), literal) }, directory: directory)
             try GitXTestGitFixture.run(["commit", "-q", "-m", "literal history"], in: directory)
             let repository = try XCTUnwrap(GitXTestGitRepository(url: directory))
             defer { repository.revisionList?.cleanup() }
@@ -198,12 +277,12 @@ final class HistoryFileIdentityTests: XCTestCase {
             let nfc = Data("caf\u{00E9}.txt".utf8)
             let nfd = Data("cafe\u{0301}.txt".utf8)
             XCTAssertNotEqual(nfc, nfd)
-            let old = try blob("old NFC\n", directory: directory)
-            try put([(nfc, old)], directory: directory)
+            let old = try FilePreparationFixture.blob("old NFC\n", directory: directory)
+            try FilePreparationFixture.put([(nfc, old)], directory: directory)
             try GitXTestGitFixture.run(["commit", "-q", "-m", "initial NFC"], in: directory)
-            let changed = try blob("changed NFC\n", directory: directory)
-            let added = try blob("added NFD\n", directory: directory)
-            try put([(nfc, changed), (nfd, added)], directory: directory)
+            let changed = try FilePreparationFixture.blob("changed NFC\n", directory: directory)
+            let added = try FilePreparationFixture.blob("added NFD\n", directory: directory)
+            try FilePreparationFixture.put([(nfc, changed), (nfd, added)], directory: directory)
             try GitXTestGitFixture.run(["commit", "-q", "-m", "distinct canonical paths"], in: directory)
             let repository = try XCTUnwrap(GitXTestGitRepository(url: directory))
             defer { repository.revisionList?.cleanup() }
@@ -237,8 +316,8 @@ final class HistoryFileIdentityTests: XCTestCase {
             PBApplicationSettings.changedFilesOnly = false
             let names = ["folder/caf\u{00E9}.txt", "folder/cafe\u{0301}.txt"]
             let paths = names.map { Data($0.utf8) }
-            let blobs = try names.map { try blob($0, directory: directory) }
-            try put(Array(zip(paths, blobs)), directory: directory)
+            let blobs = try names.map { try FilePreparationFixture.blob($0, directory: directory) }
+            try FilePreparationFixture.put(Array(zip(paths, blobs)), directory: directory)
             try GitXTestGitFixture.run(["commit", "-q", "-m", "byte-distinct nested paths"], in: directory)
             let repository = try XCTUnwrap(GitXTestGitRepository(url: directory))
             defer { repository.revisionList?.cleanup() }
@@ -276,12 +355,12 @@ final class HistoryFileIdentityTests: XCTestCase {
 
     func testRenamedCommittedFilesRetainTheirOriginAndStatusSortOrdersCurrentPaths() throws {
         try fixture { directory in
-            let contents = try blob("renamed contents\n", directory: directory)
-            try put([(Data("old.txt".utf8), contents)], directory: directory)
+            let contents = try FilePreparationFixture.blob("renamed contents\n", directory: directory)
+            try FilePreparationFixture.put([(Data("old.txt".utf8), contents)], directory: directory)
             try GitXTestGitFixture.run(["commit", "-q", "-m", "original path"], in: directory)
-            let added = try blob("added contents\n", directory: directory)
-            try put([(Data("folder/new.txt".utf8), contents), (Data("file10.txt".utf8), added),
-                     (Data("file2.txt".utf8), added)], directory: directory)
+            let added = try FilePreparationFixture.blob("added contents\n", directory: directory)
+            try FilePreparationFixture.put([(Data("folder/new.txt".utf8), contents), (Data("file10.txt".utf8), added),
+                                            (Data("file2.txt".utf8), added)], directory: directory)
             try GitXTestGitFixture.run(["update-index", "--force-remove", "--", "old.txt"], in: directory)
             try GitXTestGitFixture.run(["commit", "-q", "-m", "rename and additions"], in: directory)
             let repository = try XCTUnwrap(GitXTestGitRepository(url: directory))
@@ -305,8 +384,8 @@ final class HistoryFileIdentityTests: XCTestCase {
         try fixture { directory in
             let invalid = Data([0x66, 0xFF])
             let literal = Data("f\\xFF".utf8)
-            let contents = try blob("literal contents\n", directory: directory)
-            try put([(invalid, contents), (literal, contents)], directory: directory)
+            let contents = try FilePreparationFixture.blob("literal contents\n", directory: directory)
+            try FilePreparationFixture.put([(invalid, contents), (literal, contents)], directory: directory)
             try GitXTestGitFixture.run(["commit", "-q", "-m", "raw display collision"], in: directory)
             let repository = try XCTUnwrap(GitXTestGitRepository(url: directory))
             defer { repository.revisionList?.cleanup() }
@@ -355,12 +434,12 @@ final class HistoryFileIdentityTests: XCTestCase {
 
     func testCommittedPreviewPreservesBinarySizeAndFailedReadDiagnostics() throws {
         try fixture { directory in
-            let ordinary = try blob("plain\n", directory: directory)
-            let binary = try blob("a\0b\n", directory: directory)
-            let large = try blob(String(repeating: "x", count: 52_428_801), directory: directory)
+            let ordinary = try FilePreparationFixture.blob("plain\n", directory: directory)
+            let binary = try FilePreparationFixture.blob("a\0b\n", directory: directory)
+            let large = try FilePreparationFixture.blob(String(repeating: "x", count: 52_428_801), directory: directory)
             let entries = [("ordinary.txt", ordinary), ("image.png", ordinary), (".png", ordinary), ("forced.txt", ordinary),
                            ("text.png", ordinary), ("nul.txt", binary), ("large.txt", large)]
-            try put(entries.map { (Data($0.0.utf8), $0.1) }, directory: directory)
+            try FilePreparationFixture.put(entries.map { (Data($0.0.utf8), $0.1) }, directory: directory)
             try "forced.txt binary\ntext.png -binary\n".write(to: directory.appendingPathComponent(".gitattributes"), atomically: true, encoding: .utf8)
             try GitXTestGitFixture.run(["commit", "-q", "-m", "preview decisions"], in: directory)
             let repository = try XCTUnwrap(GitXTestGitRepository(url: directory))
