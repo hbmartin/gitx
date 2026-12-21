@@ -5652,18 +5652,22 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         try await waitForBoundedExpectations([presented])
         let picker = try XCTUnwrap(pickers().first)
         XCTAssertTrue(picker.sheetParent === parent)
-        let initiallyFocused = expectation(for: NSPredicate { _, _ in NSApp.isActive && picker.isKeyWindow }, evaluatedWith: nil)
-        try await waitForBoundedExpectations([initiallyFocused])
+        // Only setup can restore the host. Reopening must restore focus on its own.
+        let initiallyFocused = await waitForWorktreeTestCondition(
+            { NSApp.isActive && picker.isKeyWindow && picker.sheetParent === parent }, restoreForegroundFor: parent, timeout: .seconds(10)
+        )
+        _ = try XCTUnwrap(initiallyFocused ? picker : nil, "The original clone picker must have focus before switching windows")
 
         func parentIsFrontmost() -> Bool {
             NSApp.orderedWindows.first { $0 === parent || $0 === other } === parent
         }
 
         other.makeKeyAndOrderFront(nil)
-        let focusMoved = expectation(for: NSPredicate { _, _ in
-            other.isKeyWindow && !picker.isKeyWindow && !parentIsFrontmost()
-        }, evaluatedWith: nil)
-        try await waitForBoundedExpectations([focusMoved])
+        let focusMoved = await waitForWorktreeTestCondition(
+            { NSApp.isActive && other.isKeyWindow && !picker.isKeyWindow && !parentIsFrontmost() },
+            restoreForegroundFor: other, timeout: .seconds(10)
+        )
+        _ = try XCTUnwrap(focusMoved ? other : nil, "The other window must be frontmost before reopening the picker")
         controller.present(using: service) { XCTFail("Unexpected clone catalog error: \($0)") }
         let focused = expectation(for: NSPredicate { _, _ in
             NSApp.isActive && picker.isKeyWindow && parentIsFrontmost()
@@ -5674,7 +5678,7 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         // The open picker stays owned, so its buttons still work.
         let cancel = try XCTUnwrap(descendant("GitX.Clone.Cancel", in: XCTUnwrap(picker.contentView)) as? NSButton)
         cancel.performClick(nil)
-        let closed = expectation(for: NSPredicate { _, _ in pickers().isEmpty }, evaluatedWith: nil)
+        let closed = expectation(for: NSPredicate { _, _ in pickers().isEmpty && parent.attachedSheet == nil }, evaluatedWith: nil)
         try await waitForBoundedExpectations([closed])
         XCTAssertEqual(service.calls, 1, "Reopening focuses the open picker without loading catalogs again")
 

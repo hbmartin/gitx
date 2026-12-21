@@ -397,19 +397,32 @@ final class ReflogBrowserTests: XCTestCase {
         await waitUntil { (repository.revisionList?.commits.firstObject as? PBGitCommit)?.sha == previous }
         let gate = try ReflogResetExecutionGate(repository: repository, fixture: fixture, command: mode == nil ? "branch" : "reset")
         defer { try? gate.open() }
-        var controller = try XCTUnwrap(ReflogBrowserController.make(repository: repository, serviceFactory: {
-            try RepositoryReflogService(repository: $0, context: gate.context)
-        })) as ReflogBrowserController?
-        weak let released = controller
-        var fixtureWindow: NSWindow? = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 900, height: 600), styleMask: [.titled], backing: .buffered, defer: false
-        )
-        fixtureWindow?.isReleasedWhenClosed = false
-        defer { controller?.closeView(); fixtureWindow?.close() }
         let branchName = "recovery/detached-browser"
-        do {
-            let window = try XCTUnwrap(fixtureWindow)
-            let owner = try XCTUnwrap(controller)
+        // Keep strong AppKit and Swift locals inside the presentation lifetime.
+        // The admitted task and a weak observation are all the caller keeps.
+        @MainActor final class Lifetime {
+            weak var browser: ReflogBrowserController?
+        }
+        let lifetime = Lifetime()
+        func beginDetachedMutation() async throws -> Task<Void, Never> {
+            let owner = try autoreleasepool {
+                try XCTUnwrap(ReflogBrowserController.make(repository: repository, serviceFactory: {
+                    try RepositoryReflogService(repository: $0, context: gate.context)
+                }))
+            }
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 900, height: 600), styleMask: [.titled], backing: .buffered, defer: false
+            )
+            window.isReleasedWhenClosed = false
+            defer {
+                autoreleasepool {
+                    owner.closeView()
+                    window.makeFirstResponder(nil)
+                    window.initialFirstResponder = nil
+                    window.contentView = nil
+                    window.close()
+                }
+            }
             window.contentView = owner.view
             window.makeKeyAndOrderFront(nil)
             owner.updateView()
@@ -428,8 +441,13 @@ final class ReflogBrowserTests: XCTestCase {
                 try sheetControl("BranchName", window: window, as: NSTextField.self).stringValue = branchName
                 try dismissSheet(window, response: .alertFirstButtonReturn)
             }
+            await waitUntil {
+                FileManager.default.fileExists(atPath: gate.started.path) && window.attachedSheet == nil && window.sheets.isEmpty
+            }
+            lifetime.browser = owner
+            return try XCTUnwrap(owner.operation)
         }
-        await waitUntil { FileManager.default.fileExists(atPath: gate.started.path) }
+        let admitted = try await beginDetachedMutation()
         if failing {
             if mode != nil {
                 try fixture.write(".git/index.lock", "hold the index")
@@ -441,15 +459,6 @@ final class ReflogBrowserTests: XCTestCase {
             XCTAssertTrue(GitX.RepositoryLocalMutationRegistry.shared.hasActivity, "Quit must retain the started mutation through original-repository reconciliation")
         }
         defer { reconciliation.invalidate() }
-        let admitted = try XCTUnwrap(controller?.operation)
-        autoreleasepool {
-            controller?.closeView()
-            fixtureWindow?.makeFirstResponder(nil)
-            fixtureWindow?.contentView = nil
-            fixtureWindow?.close()
-            fixtureWindow = nil
-            controller = nil
-        }
         try gate.open()
         await admitted.value
         reconciliation.invalidate()
@@ -463,8 +472,8 @@ final class ReflogBrowserTests: XCTestCase {
         }
         XCTAssertTrue(repository.branches.contains { $0.description?.hasPrefix("recovery/") == true }, "The surviving repository publishes refs even after browser closure or mutation failure")
         await waitUntil { (repository.revisionList?.commits.firstObject as? PBGitCommit)?.sha == expectedHead }
-        await waitUntil { released == nil }
-        XCTAssertNil(released)
+        await waitUntil { lifetime.browser == nil }
+        XCTAssertNil(lifetime.browser)
     }
 
     func testUnsafeResetDisplaysTheObservedHeadAndValidatedBackup() async throws {

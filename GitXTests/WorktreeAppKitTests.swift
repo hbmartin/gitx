@@ -100,9 +100,9 @@ private func restoreWorktreeTestForeground(_ owner: NSWindow) {
 @MainActor
 func waitForWorktreeTestCondition(
     _ condition: @escaping @MainActor () -> Bool, restoreForegroundFor window: NSWindow? = nil,
-    file: StaticString = #filePath, line: UInt = #line
+    timeout: Duration = .seconds(15), file: StaticString = #filePath, line: UInt = #line
 ) async -> Bool {
-    let deadline = ContinuousClock.now + .seconds(15)
+    let deadline = ContinuousClock.now + timeout
     var nextAttempt = ContinuousClock.now
     var activation: Task<Void, Never>?
     var activating = false

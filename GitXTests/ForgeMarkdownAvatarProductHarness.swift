@@ -716,6 +716,7 @@
                         backing: .buffered,
                         defer: false
                     )
+                    defer { window.orderOut(nil) }
                     let madeController = PBGitWindowController(window: window)
                     controller = madeController
                     let repository = try GitXTestGitRepository(url: repositoryURL)
@@ -739,11 +740,11 @@
                         revealedRecoveryCopy = url
                     }
                     guard let discoverySheet = await waitForAttachedSheet(on: window) else { return proof }
-                    await respond(
+                    guard await respond(
                         to: discoverySheet,
                         on: window,
                         with: recoveryResponse(offset: 3)
-                    )
+                    ) else { return 0 }
                     if await waitForNoAttachedSheet(on: window),
                        await waitForCondition({
                            revealedRecoveryCopy?.resolvingSymlinksInPath()
@@ -767,10 +768,10 @@
                         recoveryCopyOverride: retainedRecoveryCopy
                     )
                     if let retrySheet = await waitForAttachedSheet(on: window) {
-                        await respond(to: retrySheet, on: window, with: recoveryResponse(offset: 0))
+                        guard await respond(to: retrySheet, on: window, with: recoveryResponse(offset: 0)) else { return 0 }
                         if let failure = await waitForAttachedSheet(on: window, excluding: retrySheet) {
                             proof |= 1 << 1
-                            await dismiss(failure, from: window)
+                            guard await respond(to: failure, on: window) else { return 0 }
                         }
                     }
 
@@ -780,14 +781,15 @@
                         backing: .buffered,
                         defer: false
                     )
+                    defer { sessionlessWindow.orderOut(nil) }
                     let sessionlessController = PBGitWindowController(window: sessionlessWindow)
                     sessionlessController.presentForgeStatusDetails(.recoverForgeData)
                     if let missingCopySheet = await waitForAttachedSheet(on: sessionlessWindow) {
-                        await respond(
+                        guard await respond(
                             to: missingCopySheet,
                             on: sessionlessWindow,
                             with: recoveryResponse(offset: 4)
-                        )
+                        ) else { return 0 }
                         if await waitForNoAttachedSheet(on: sessionlessWindow) {
                             proof |= 1 << 2
                         }
@@ -798,9 +800,9 @@
                         recoveryCopyOverride: retainedRecoveryCopy
                     )
                     if let resetChoice = await waitForAttachedSheet(on: window) {
-                        await respond(to: resetChoice, on: window, with: recoveryResponse(offset: 1))
+                        guard await respond(to: resetChoice, on: window, with: recoveryResponse(offset: 1)) else { return 0 }
                         if let confirmation = await waitForAttachedSheet(on: window, excluding: resetChoice) {
-                            await respond(to: confirmation, on: window, with: .alertSecondButtonReturn)
+                            guard await respond(to: confirmation, on: window, with: .alertSecondButtonReturn) else { return 0 }
                             if await waitForNoAttachedSheet(on: window) {
                                 proof |= 1 << 3
                             }
@@ -812,12 +814,12 @@
                         recoveryCopyOverride: retainedRecoveryCopy
                     )
                     if let resetChoice = await waitForAttachedSheet(on: window) {
-                        await respond(to: resetChoice, on: window, with: recoveryResponse(offset: 1))
+                        guard await respond(to: resetChoice, on: window, with: recoveryResponse(offset: 1)) else { return 0 }
                         if let confirmation = await waitForAttachedSheet(on: window, excluding: resetChoice) {
-                            await respond(to: confirmation, on: window, with: .alertFirstButtonReturn)
+                            guard await respond(to: confirmation, on: window, with: .alertFirstButtonReturn) else { return 0 }
                             if let failure = await waitForAttachedSheet(on: window, excluding: confirmation) {
                                 proof |= 1 << 4
-                                await dismiss(failure, from: window)
+                                guard await respond(to: failure, on: window) else { return 0 }
                             }
                         }
                     }
@@ -827,7 +829,7 @@
                         recoveryCopyOverride: retainedRecoveryCopy
                     )
                     if let notNow = await waitForAttachedSheet(on: window) {
-                        await respond(to: notNow, on: window, with: recoveryResponse(offset: 2))
+                        guard await respond(to: notNow, on: window, with: recoveryResponse(offset: 2)) else { return 0 }
                         if await waitForCondition({
                             if case .sessionDisabled = try? await failingLoader.overlayServices() {
                                 return true
@@ -843,10 +845,10 @@
                         recoveryCopyOverride: retainedRecoveryCopy
                     )
                     if let delete = await waitForAttachedSheet(on: window) {
-                        await respond(to: delete, on: window, with: recoveryResponse(offset: 4))
+                        guard await respond(to: delete, on: window, with: recoveryResponse(offset: 4)) else { return 0 }
                         if let failure = await waitForAttachedSheet(on: window, excluding: delete) {
                             proof |= 1 << 6
-                            await dismiss(failure, from: window)
+                            guard await respond(to: failure, on: window) else { return 0 }
                         }
                     }
 
@@ -1359,17 +1361,18 @@
         private static func respond(
             to sheet: NSWindow,
             on window: NSWindow,
-            with response: NSApplication.ModalResponse
-        ) async {
-            window.endSheet(sheet, returnCode: response)
+            with response: NSApplication.ModalResponse? = nil
+        ) async -> Bool {
+            if let response {
+                window.endSheet(sheet, returnCode: response)
+            } else {
+                window.endSheet(sheet)
+            }
             sheet.orderOut(nil)
-            await Task.yield()
-        }
-
-        private static func dismiss(_ sheet: NSWindow, from window: NSWindow) async {
-            window.endSheet(sheet)
-            sheet.orderOut(nil)
-            _ = await waitForNoAttachedSheet(on: window)
+            // A follow-up alert may already be attached when the old one leaves.
+            return await waitForCondition {
+                sheet.sheetParent == nil && !window.sheets.contains(sheet)
+            }
         }
 
         private static func waitForSidebarItem(

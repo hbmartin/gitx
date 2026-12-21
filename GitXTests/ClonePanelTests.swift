@@ -125,7 +125,7 @@ final class ClonePanelTests: XCTestCase {
 
     /// "Show hidden files" under the repository browser shows them there and
     /// hides them again when cleared.
-    func testShowHiddenFilesShowsThemInTheRepositoryBrowser() throws {
+    func testShowHiddenFilesShowsThemInTheRepositoryBrowser() async throws {
         let panel = try makePanel()
         defer { panel.close() }
         panel.showWindow(nil)
@@ -134,12 +134,13 @@ final class ClonePanelTests: XCTestCase {
         panel.browseRepository(nil)
         let sheet = try XCTUnwrap(window.attachedSheet as? NSOpenPanel)
         defer { end(sheet, on: window) }
+        try await waitUntil("the repository browser is visible") { sheet.isVisible && sheet.sheetParent === window }
         XCTAssertFalse(sheet.showsHiddenFiles)
 
         checkbox.performClick(nil)
-        XCTAssertTrue(sheet.showsHiddenFiles, "Ticking it shows hidden files")
+        try await waitUntil("the browser shows hidden files") { sheet.showsHiddenFiles }
         checkbox.performClick(nil)
-        XCTAssertFalse(sheet.showsHiddenFiles, "Clearing it hides them again")
+        try await waitUntil("the browser hides hidden files again") { !sheet.showsHiddenFiles }
     }
 
     /// Browse… beside the destination opens a sheet for choosing, or making,
