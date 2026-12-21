@@ -1809,6 +1809,54 @@ final class AutoFetchWindowFixtureFactory: NSObject {
 }
 
 final class AutoFetchGitSelectionTests: XCTestCase {
+    // swift6-safety-justification: Immutable gates coordinate worker access, and the manager locks its lifecycle.
+    private final nonisolated class LifetimeProbe: GitX.PBAutoFetchManager, @unchecked Sendable {
+        let entered = DispatchSemaphore(value: 0)
+        let finish = DispatchSemaphore(value: 0)
+        let released: XCTestExpectation
+
+        init(discovery: GitBinaryDiscovery, released: XCTestExpectation) {
+            self.released = released
+            super.init(gitDiscovery: discovery)
+        }
+
+        @MainActor override func candidateRepositoryURLs() -> [String: URL] {
+            ["fixture": URL(fileURLWithPath: "/fixture")]
+        }
+
+        override func fetchRepository(at url: URL, key: String, generation: UInt) {
+            XCTAssertFalse(Thread.isMainThread)
+            entered.signal()
+            XCTAssertEqual(finish.wait(timeout: .now() + 10), .success)
+        }
+
+        deinit {
+            XCTAssertTrue(Thread.isMainThread, "The worker must release the final manager reference on main")
+            released.fulfill()
+        }
+    }
+
+    @MainActor func testScheduledFetchRetainsManagerUntilWorkerReturns() {
+        let defaults = UserDefaults.standard
+        let previous = defaults.object(forKey: "PBAutoFetchScope")
+        defer { defaults.set(previous, forKey: "PBAutoFetchScope") }
+        defaults.set(2, forKey: "PBAutoFetchScope")
+        let discovery = GitBinaryDiscovery(preference: { nil }, environment: [:], output: { _, _ in "git version 2.50.1" })
+        XCTAssertTrue(discovery.accept("/ready"))
+        let released = expectation(description: "Admitted fetch releases its owner")
+        var manager: LifetimeProbe? = LifetimeProbe(discovery: discovery, released: released)
+        weak let owner = manager
+        let finish = manager?.finish
+        manager?.evaluateRepositoriesForImmediateFetch(true)
+        XCTAssertEqual(manager?.entered.wait(timeout: .now() + 5), .success)
+        manager?.stop()
+        manager = nil
+        XCTAssertNotNil(owner)
+        finish?.signal()
+        wait(for: [released], timeout: 5)
+        XCTAssertNil(owner)
+    }
+
     // swift6-safety-justification: Evaluation state stays on MainActor; inherited lifecycle fields use the manager's lock.
     private final nonisolated class EvaluationProbe: GitX.PBAutoFetchManager, @unchecked Sendable {
         @MainActor var evaluations = 0

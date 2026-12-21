@@ -12,6 +12,19 @@ private nonisolated enum AutoFetchExecutionContext {
     @TaskLocal static var selection: GitBinarySelection?
 }
 
+/// A fetch can outlive stop() and all its main-queue callbacks. The last
+/// worker capture must release the manager and its scheduling state on main.
+@MainActor
+private final class AutoFetchLifetime {
+    nonisolated let manager: PBAutoFetchManager
+
+    init(_ manager: PBAutoFetchManager) {
+        self.manager = manager
+    }
+
+    isolated deinit {}
+}
+
 /// One discovery waiter belongs to one manager lifecycle; immediate requests dominate timer requests.
 nonisolated struct AutoFetchDiscoveryWaitState {
     private var pending: (generation: UInt, immediate: Bool)?
@@ -256,9 +269,13 @@ nonisolated class PBAutoFetchManager: NSObject, UNUserNotificationCenterDelegate
             }
             let scheduledGeneration = currentGeneration()
             inFlightRepositories[key] = NSNumber(value: scheduledGeneration)
-            fetchQueue.async { [self] in
-                AutoFetchExecutionContext.$selection.withValue(selection) {
-                    fetchRepository(at: url, key: key, generation: scheduledGeneration)
+            let lifetime = AutoFetchLifetime(self)
+            logger.debug("Scheduling auto-fetch for generation \(scheduledGeneration)")
+            fetchQueue.async {
+                withExtendedLifetime(lifetime) {
+                    AutoFetchExecutionContext.$selection.withValue(selection) {
+                        lifetime.manager.fetchRepository(at: url, key: key, generation: scheduledGeneration)
+                    }
                 }
             }
         }
