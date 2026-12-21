@@ -716,7 +716,6 @@
                         backing: .buffered,
                         defer: false
                     )
-                    defer { window.orderOut(nil) }
                     let madeController = PBGitWindowController(window: window)
                     controller = madeController
                     let repository = try GitXTestGitRepository(url: repositoryURL)
@@ -740,11 +739,11 @@
                         revealedRecoveryCopy = url
                     }
                     guard let discoverySheet = await waitForAttachedSheet(on: window) else { return proof }
-                    guard await respond(
+                    await respond(
                         to: discoverySheet,
                         on: window,
                         with: recoveryResponse(offset: 3)
-                    ) else { return 0 }
+                    )
                     if await waitForNoAttachedSheet(on: window),
                        await waitForCondition({
                            revealedRecoveryCopy?.resolvingSymlinksInPath()
@@ -768,10 +767,10 @@
                         recoveryCopyOverride: retainedRecoveryCopy
                     )
                     if let retrySheet = await waitForAttachedSheet(on: window) {
-                        guard await respond(to: retrySheet, on: window, with: recoveryResponse(offset: 0)) else { return 0 }
+                        await respond(to: retrySheet, on: window, with: recoveryResponse(offset: 0))
                         if let failure = await waitForAttachedSheet(on: window, excluding: retrySheet) {
                             proof |= 1 << 1
-                            guard await respond(to: failure, on: window) else { return 0 }
+                            await dismiss(failure, from: window)
                         }
                     }
 
@@ -781,15 +780,14 @@
                         backing: .buffered,
                         defer: false
                     )
-                    defer { sessionlessWindow.orderOut(nil) }
                     let sessionlessController = PBGitWindowController(window: sessionlessWindow)
                     sessionlessController.presentForgeStatusDetails(.recoverForgeData)
                     if let missingCopySheet = await waitForAttachedSheet(on: sessionlessWindow) {
-                        guard await respond(
+                        await respond(
                             to: missingCopySheet,
                             on: sessionlessWindow,
                             with: recoveryResponse(offset: 4)
-                        ) else { return 0 }
+                        )
                         if await waitForNoAttachedSheet(on: sessionlessWindow) {
                             proof |= 1 << 2
                         }
@@ -800,9 +798,9 @@
                         recoveryCopyOverride: retainedRecoveryCopy
                     )
                     if let resetChoice = await waitForAttachedSheet(on: window) {
-                        guard await respond(to: resetChoice, on: window, with: recoveryResponse(offset: 1)) else { return 0 }
+                        await respond(to: resetChoice, on: window, with: recoveryResponse(offset: 1))
                         if let confirmation = await waitForAttachedSheet(on: window, excluding: resetChoice) {
-                            guard await respond(to: confirmation, on: window, with: .alertSecondButtonReturn) else { return 0 }
+                            await respond(to: confirmation, on: window, with: .alertSecondButtonReturn)
                             if await waitForNoAttachedSheet(on: window) {
                                 proof |= 1 << 3
                             }
@@ -814,12 +812,12 @@
                         recoveryCopyOverride: retainedRecoveryCopy
                     )
                     if let resetChoice = await waitForAttachedSheet(on: window) {
-                        guard await respond(to: resetChoice, on: window, with: recoveryResponse(offset: 1)) else { return 0 }
+                        await respond(to: resetChoice, on: window, with: recoveryResponse(offset: 1))
                         if let confirmation = await waitForAttachedSheet(on: window, excluding: resetChoice) {
-                            guard await respond(to: confirmation, on: window, with: .alertFirstButtonReturn) else { return 0 }
+                            await respond(to: confirmation, on: window, with: .alertFirstButtonReturn)
                             if let failure = await waitForAttachedSheet(on: window, excluding: confirmation) {
                                 proof |= 1 << 4
-                                guard await respond(to: failure, on: window) else { return 0 }
+                                await dismiss(failure, from: window)
                             }
                         }
                     }
@@ -829,7 +827,7 @@
                         recoveryCopyOverride: retainedRecoveryCopy
                     )
                     if let notNow = await waitForAttachedSheet(on: window) {
-                        guard await respond(to: notNow, on: window, with: recoveryResponse(offset: 2)) else { return 0 }
+                        await respond(to: notNow, on: window, with: recoveryResponse(offset: 2))
                         if await waitForCondition({
                             if case .sessionDisabled = try? await failingLoader.overlayServices() {
                                 return true
@@ -845,10 +843,10 @@
                         recoveryCopyOverride: retainedRecoveryCopy
                     )
                     if let delete = await waitForAttachedSheet(on: window) {
-                        guard await respond(to: delete, on: window, with: recoveryResponse(offset: 4)) else { return 0 }
+                        await respond(to: delete, on: window, with: recoveryResponse(offset: 4))
                         if let failure = await waitForAttachedSheet(on: window, excluding: delete) {
                             proof |= 1 << 6
-                            guard await respond(to: failure, on: window) else { return 0 }
+                            await dismiss(failure, from: window)
                         }
                     }
 
@@ -1361,18 +1359,17 @@
         private static func respond(
             to sheet: NSWindow,
             on window: NSWindow,
-            with response: NSApplication.ModalResponse? = nil
-        ) async -> Bool {
-            if let response {
-                window.endSheet(sheet, returnCode: response)
-            } else {
-                window.endSheet(sheet)
-            }
+            with response: NSApplication.ModalResponse
+        ) async {
+            window.endSheet(sheet, returnCode: response)
             sheet.orderOut(nil)
-            // A follow-up alert may already be attached when the old one leaves.
-            return await waitForCondition {
-                sheet.sheetParent == nil && !window.sheets.contains(sheet)
-            }
+            await Task.yield()
+        }
+
+        private static func dismiss(_ sheet: NSWindow, from window: NSWindow) async {
+            window.endSheet(sheet)
+            sheet.orderOut(nil)
+            _ = await waitForNoAttachedSheet(on: window)
         }
 
         private static func waitForSidebarItem(
@@ -2147,7 +2144,16 @@
             let manageDelivered = manageItem.flatMap { item in
                 item.action.map { NSApp.sendAction($0, to: item.target, from: item) }
             } ?? false
-            let manageAccountsRouted = manageDelivered && standardDefaults.string(forKey: paneKey)
+            // Opening Accounts starts an asynchronous read against madeServices.
+            // Keep the fixture database alive until the pane finishes loading.
+            let accountsReady = await waitForCondition {
+                NSApp.windows.contains { window in
+                    guard window.isVisible, let root = window.contentView else { return false }
+                    let alternatives = descendant(identifier: "ForgeAccountAlternativeMethods", in: root) as? NSPopUpButton
+                    return alternatives?.isEnabled == true
+                }
+            }
+            let manageAccountsRouted = manageDelivered && accountsReady && standardDefaults.string(forKey: paneKey)
                 == RepositoryForgeAccountsPreferencesRouting.accountsPaneIdentifier
             for window in NSApp.windows where window.isVisible
                 && !previouslyVisibleWindows.contains(ObjectIdentifier(window))

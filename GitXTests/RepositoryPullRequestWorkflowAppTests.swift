@@ -5669,10 +5669,13 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         )
         _ = try XCTUnwrap(focusMoved ? other : nil, "The other window must be frontmost before reopening the picker")
         controller.present(using: service) { XCTFail("Unexpected clone catalog error: \($0)") }
-        let focused = expectation(for: NSPredicate { _, _ in
-            NSApp.isActive && picker.isKeyWindow && parentIsFrontmost()
-        }, evaluatedWith: nil)
-        try await waitForBoundedExpectations([focused])
+        let focused = await waitForWorktreeTestCondition(
+            { NSApp.isActive && picker.isKeyWindow && parentIsFrontmost() }, timeout: .seconds(10)
+        )
+        guard focused else {
+            XCTFail("Reopening did not focus the picker. Active=\(NSApp.isActive), hidden=\(NSApp.isHidden), pickerKey=\(picker.isKeyWindow), parentFront=\(parentIsFrontmost()), otherKey=\(other.isKeyWindow)")
+            return
+        }
         try attachScreenshot(of: picker, named: "GitHub Clone - Picker Focus Restored")
         XCTAssertEqual(pickers().map(ObjectIdentifier.init), [ObjectIdentifier(picker)])
         // The open picker stays owned, so its buttons still work.
