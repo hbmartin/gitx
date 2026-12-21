@@ -3039,6 +3039,13 @@
         },
         {
           "source": "GitXTests/GitBinaryReliabilityTests.swift",
+          "identifier": "GitXTests/AutoFetchGitSelectionTests/testScheduledFetchRetainsManagerUntilWorkerReturns",
+          "role": "boundary",
+          "check": "thread-sanitizer",
+          "oracle": "An admitted worker survives stop and loss of the caller's reference, runs off main and releases the last manager reference on main."
+        },
+        {
+          "source": "GitXTests/GitBinaryReliabilityTests.swift",
           "identifier": "GitXTests/AutoFetchGitSelectionTests/testActualFetchCommandsKeepTheirInjectedSelectionAfterItChanges",
           "role": "valid",
           "check": "correctness",

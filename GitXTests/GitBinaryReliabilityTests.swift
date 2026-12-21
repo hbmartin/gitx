@@ -1831,6 +1831,7 @@ final class AutoFetchGitSelectionTests: XCTestCase {
         }
 
         deinit {
+            XCTAssertTrue(Thread.isMainThread, "The worker must release the final manager reference on main")
             released.fulfill()
         }
     }
