@@ -1,7 +1,7 @@
 import AppKit
 import Foundation
 import ObjectiveGit
-import OSLog // swiftlint:disable:this unused_import -- Logger requires OSLog despite the analyzer's false positive.
+import OSLog
 import UserNotifications
 
 private let autoFetchTimerResolution: TimeInterval = 30
@@ -81,7 +81,7 @@ nonisolated class PBAutoFetchManager: NSObject, UNUserNotificationCenterDelegate
     private let lifecycleLock = NSLock()
     private var generation: UInt = 0
     private var activeTasks: [String: PBTask] = [:]
-    private let logger = Logger(subsystem: "com.gitx.gitx", category: "AutoFetch")
+    private let log = OSLog(subsystem: "com.gitx.gitx", category: "AutoFetch")
 
     @objc(sharedManager)
     class func shared() -> PBAutoFetchManager {
@@ -141,7 +141,7 @@ nonisolated class PBAutoFetchManager: NSObject, UNUserNotificationCenterDelegate
         let tasks = invalidateCurrentGeneration()
         inFlightRepositories.removeAllObjects()
         if immediately {
-            logger.info("Stopping \(tasks.count) active auto-fetch task(s) for application termination")
+            os_log(.info, log: log, "Stopping %ld active auto-fetch task(s) for application termination", tasks.count)
             tasks.forEach { $0.terminate() }
         } else {
             for task in tasks {
@@ -270,7 +270,7 @@ nonisolated class PBAutoFetchManager: NSObject, UNUserNotificationCenterDelegate
             let scheduledGeneration = currentGeneration()
             inFlightRepositories[key] = NSNumber(value: scheduledGeneration)
             let lifetime = AutoFetchLifetime(self)
-            logger.debug("Scheduling auto-fetch for generation \(scheduledGeneration)")
+            os_log(.debug, log: log, "Scheduling auto-fetch for generation %lu", scheduledGeneration)
             fetchQueue.async {
                 withExtendedLifetime(lifetime) {
                     AutoFetchExecutionContext.$selection.withValue(selection) {
