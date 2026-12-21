@@ -1,4 +1,5 @@
 import ForgeKit
+@testable import GitX
 import XCTest
 
 final class ApplicationCompositionTests: XCTestCase {
@@ -46,6 +47,20 @@ final class ApplicationCompositionTests: XCTestCase {
                 environment: [:]
             )
         )
+    }
+
+    @MainActor
+    func testWelcomeConsultsPendingOpensWhenTheDocumentControllerTracksThem() {
+        typealias Policy = GitX.WelcomePresentationPolicy
+        XCTAssertTrue(Policy.shouldPresent(openDocumentCount: 0, repositoryController: nil, environment: [:]))
+        XCTAssertFalse(Policy.shouldPresent(openDocumentCount: 1, repositoryController: nil, environment: [:]))
+
+        let repository = GitX.PBRepositoryDocumentController()
+        repository.beginExplicitLaunchOpen()
+        XCTAssertFalse(Policy.shouldPresent(openDocumentCount: 0, repositoryController: repository, environment: [:]))
+        repository.finishExplicitLaunchOpen()
+        XCTAssertTrue(Policy.shouldPresent(openDocumentCount: 0, repositoryController: repository, environment: [:]))
+        XCTAssertFalse(Policy.shouldPresent(openDocumentCount: 0, repositoryController: repository, environment: ["GITX_UITEST_REPO": "/tmp/repo"]))
     }
 
     func testWelcomePolicySuppressesWhileARepositoryIsOpenOrOpening() {
