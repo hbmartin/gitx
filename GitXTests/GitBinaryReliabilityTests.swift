@@ -1358,6 +1358,35 @@ final class GitBinaryReliabilityTests: XCTestCase {
         #endif
     }
 
+    func testSupersededQueuedValidationCannotCheckRepositoriesOrPublish() throws {
+        let clock = Clock()
+        defer { clock.advance(30) }
+        let queued = expectation(description: "The probe finished but validation has not started")
+        let pending = Mutex<(@Sendable () -> Void)?>(nil)
+        let checked = Mutex<[String]>([])
+        let discovery = GitBinaryDiscovery(
+            preference: { "/pending" }, environment: [:], output: { _, _ in "git version 2.50.1" }, timing: clock.timing,
+            enqueueValidation: { work in
+                pending.withLock { $0 = work }
+                queued.fulfill()
+            },
+            compatibility: GitSwitchCompatibility(check: { selection, _ in
+                checked.withLock { $0.append(selection.path) }
+                return (nil, 1)
+            }, commit: { _, publish in publish(); return true })
+        )
+        discovery.start()
+        wait(for: [queued], timeout: 3)
+        let validate = try XCTUnwrap(pending.withLock { work in
+            defer { work = nil }
+            return work
+        })
+        XCTAssertTrue(discovery.accept("/replacement"))
+        validate()
+        XCTAssertTrue(checked.withLock { $0.isEmpty })
+        XCTAssertEqual(discovery.currentSelection, GitBinarySelection(path: "/replacement", version: "2.50.1"))
+    }
+
     func testASupersededSwitchCheckIsNotRepeated() {
         let checked = Mutex<[String]>([])
         let messages = Mutex<[String]>([])
