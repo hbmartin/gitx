@@ -3011,6 +3011,13 @@
       "tests": [
         {
           "source": "GitXTests/GitBinaryReliabilityTests.swift",
+          "identifier": "GitXTests/GitBinaryReliabilityTests/testSupersededQueuedValidationCannotCheckRepositoriesOrPublish",
+          "role": "boundary",
+          "check": "correctness",
+          "oracle": "Hold a completed probe before validation, accept another Git and then run the stale validation. It must leave the new selection and open repositories alone."
+        },
+        {
+          "source": "GitXTests/GitBinaryReliabilityTests.swift",
           "identifier": "GitXTests/GitBinaryReliabilityTests/testAvailabilityErrorSnapshotDoesNotStartDiscoveryAndPreservesASettledFailure",
           "role": "boundary",
           "check": "correctness",
@@ -3036,6 +3043,13 @@
           "role": "boundary",
           "check": "correctness",
           "oracle": "Advance the independent clock to the original second-30 deadline despite a preference change at second 29."
+        },
+        {
+          "source": "GitXTests/GitBinaryReliabilityTests.swift",
+          "identifier": "GitXTests/AutoFetchGitSelectionTests/testTaskWithoutASelectionFailsInsteadOfLaunchingAnotherGit",
+          "role": "boundary",
+          "check": "correctness",
+          "oracle": "Without a validated executable, a real auto-fetch task fails to launch instead of falling back to Git on PATH."
         },
         {
           "source": "GitXTests/GitBinaryReliabilityTests.swift",

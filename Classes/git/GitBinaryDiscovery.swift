@@ -125,6 +125,7 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
     typealias Completion = @MainActor @Sendable (String?, NSError?) -> Void
     typealias SelectionCompletion = @MainActor @Sendable (GitBinarySelection?, NSError?) -> Void
     typealias Output = @Sendable (String, [String]) -> String?
+    typealias EnqueueValidation = @Sendable (@escaping @Sendable () -> Void) -> Void
     private typealias Machine = GitDiscoveryMachine<GitDiscoveryProbeRunner.Request, SelectionCompletion>
 
     @objc static let shared: GitBinaryDiscovery = {
@@ -146,6 +147,7 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
     private let preference: @Sendable () -> String?
     private let timing: GitDiscoveryTiming
     private let runner: GitDiscoveryProbeRunner
+    private let enqueueValidation: EnqueueValidation
     /// Publishes the selection, the rejected preference if any, and why it was rejected when known.
     private let notify: @MainActor @Sendable (GitBinarySelection?, String?, String?) -> Void
     private let compatibility: GitSwitchCompatibility
@@ -159,6 +161,7 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
          output: Output? = nil, locations: [String] = GitBinaryDiscoveryPolicy.searchLocations,
          timing: GitDiscoveryTiming = .live, totalBudget: TimeInterval = 30, probeBudget: TimeInterval = 5,
          runner: GitDiscoveryProbeRunner? = nil,
+         enqueueValidation: @escaping EnqueueValidation = { DispatchQueue.global(qos: .userInitiated).async(execute: $0) },
          log: @escaping @Sendable (String) -> Void = { NSLog("%@", $0) },
          validationStarted: @escaping @MainActor @Sendable () -> Void = {},
          selectionDidChange: @escaping @MainActor @Sendable (GitBinarySelection?) -> Void = { _ in },
@@ -170,6 +173,7 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
         self.timing = timing
         self.totalBudget = totalBudget
         self.probeBudget = probeBudget
+        self.enqueueValidation = enqueueValidation
         self.log = log
         self.notify = notify
         self.compatibility = compatibility
@@ -323,7 +327,7 @@ final nonisolated class GitBinaryDiscovery: NSObject, Sendable {
             // stops before its next repository once superseded, waits for a
             // git directory's stat only within the probe's budget, and ends
             // without checking if superseded before it gets a thread.
-            DispatchQueue.global(qos: .userInitiated).async { [self] in
+            enqueueValidation { [self] in
                 guard state.withLock({ $0.isValidating(generation) }) else {
                     log("[GitDiscovery] Validation generation \(generation) ended or was superseded before \(path) could be validated")
                     return

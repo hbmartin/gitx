@@ -2144,7 +2144,16 @@
             let manageDelivered = manageItem.flatMap { item in
                 item.action.map { NSApp.sendAction($0, to: item.target, from: item) }
             } ?? false
-            let manageAccountsRouted = manageDelivered && standardDefaults.string(forKey: paneKey)
+            // Opening Accounts starts an asynchronous read against madeServices.
+            // Keep the fixture database alive until the pane finishes loading.
+            let accountsReady = await waitForCondition {
+                NSApp.windows.contains { window in
+                    guard window.isVisible, let root = window.contentView else { return false }
+                    let alternatives = descendant(identifier: "ForgeAccountAlternativeMethods", in: root) as? NSPopUpButton
+                    return alternatives?.isEnabled == true
+                }
+            }
+            let manageAccountsRouted = manageDelivered && accountsReady && standardDefaults.string(forKey: paneKey)
                 == RepositoryForgeAccountsPreferencesRouting.accountsPaneIdentifier
             for window in NSApp.windows where window.isVisible
                 && !previouslyVisibleWindows.contains(ObjectIdentifier(window))
