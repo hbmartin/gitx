@@ -1916,6 +1916,16 @@ final class AutoFetchGitSelectionTests: XCTestCase {
         }
     }
 
+    @MainActor func testTaskWithoutASelectionFailsInsteadOfLaunchingAnotherGit() {
+        let discovery = GitBinaryDiscovery(preference: { nil }, environment: [:], output: { _, _ in nil }, locations: [])
+        let manager = GitX.PBAutoFetchManager(gitDiscovery: discovery)
+        let task = manager.task(forRepositoryURL: GitXTestGitEnvironment.temporaryDirectory, arguments: ["--version"])
+        GitXTestGitFixture.prepare(task)
+        XCTAssertNil(discovery.currentSelection)
+        XCTAssertEqual(task.value(forKey: "launchPath") as? String, "")
+        XCTAssertThrowsError(try task.launch())
+    }
+
     @MainActor func testRepeatedTimerRequestsInstallOneWaiterAndOneEvaluation() {
         let previous = UserDefaults.standard.object(forKey: "PBAutoFetchScope")
         UserDefaults.standard.set(2, forKey: "PBAutoFetchScope")

@@ -3046,6 +3046,13 @@
         },
         {
           "source": "GitXTests/GitBinaryReliabilityTests.swift",
+          "identifier": "GitXTests/AutoFetchGitSelectionTests/testTaskWithoutASelectionFailsInsteadOfLaunchingAnotherGit",
+          "role": "boundary",
+          "check": "correctness",
+          "oracle": "Without a validated executable, a real auto-fetch task fails to launch instead of falling back to Git on PATH."
+        },
+        {
+          "source": "GitXTests/GitBinaryReliabilityTests.swift",
           "identifier": "GitXTests/AutoFetchGitSelectionTests/testScheduledFetchRetainsManagerUntilWorkerReturns",
           "role": "boundary",
           "check": "thread-sanitizer",
