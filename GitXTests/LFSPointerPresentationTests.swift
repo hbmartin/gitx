@@ -1,5 +1,4 @@
 import AppKit
-import CryptoKit
 @testable import GitX
 import GitXCore
 import Synchronization
@@ -11,8 +10,7 @@ import XCTest
 @MainActor
 // swift6-safety-justification: XCTest's nonisolated setup and teardown enter MainActor synchronously; every fixture access stays on main.
 final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
-    private static let oid = "28720365c5e7476a011e4f43ac003ee5f16247a263b9d623aa85ed311d73bf39"
-    private static let pointerText = "version https://git-lfs.github.com/spec/v1\noid sha256:\(oid)\nsize 12400000\n"
+    private static let pointerText = FilePreparationFixture.missingPointer
     private static let placeholder = "Git LFS object not downloaded — 12.4 MB (sha256 28720365…)"
     private static let storedText = "Stored Git LFS content\nsecond line\n"
     private static let storedImage = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01, 0x02])
@@ -61,16 +59,8 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
         try GitXTestGitFixture.run(arguments, in: directory).standardOutput
     }
 
-    /// Writes `content` into the repository's local LFS store and returns the pointer that names it.
     private func store(_ content: Data) throws -> String {
-        let oid = SHA256.hash(data: content).map { String(format: "%02x", $0) }.joined()
-        let object = directory
-            .appendingPathComponent(".git/lfs/objects", isDirectory: true)
-            .appendingPathComponent(String(oid.prefix(2)), isDirectory: true)
-            .appendingPathComponent(String(oid.dropFirst(2).prefix(2)), isDirectory: true)
-        try FileManager.default.createDirectory(at: object, withIntermediateDirectories: true)
-        try content.write(to: object.appendingPathComponent(oid))
-        return "version https://git-lfs.github.com/spec/v1\noid sha256:\(oid)\nsize \(content.count)\n"
+        try FilePreparationFixture.storeLFS(content, in: directory)
     }
 
     private func headCommit() throws -> PBGitCommit {

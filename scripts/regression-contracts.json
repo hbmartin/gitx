@@ -198,7 +198,7 @@
           "source": "GitXTests/HistoryFileIdentityTests.swift",
           "identifier": "GitXTests/HistoryFileIdentityTests/testChangedFileDisplayAndPreparedBytesMatchCommittedFiles",
           "role": "boundary",
-          "oracle": "The selected file New..swift retains its bytes even when New is a directory and swift is a branch."
+          "oracle": "Changed and full trees separate display text from prepared bytes for every path, including New..swift beside a New directory and a swift branch."
         },
         {
           "source": "GitXTests/HistoryFileIdentityTests.swift",
@@ -210,13 +210,31 @@
           "source": "GitXTests/HistoryFileIdentityTests.swift",
           "identifier": "GitXTests/HistoryFileIdentityTests/testMissingWorkingFilePreviewUsesTheExactStagedBlob",
           "role": "boundary",
-          "oracle": "When the checkout file is missing, the temporary preview contains the exact staged bytes for the selected path even when its committed content differs."
+          "oracle": "When the checkout is missing, History, Quick Look and export use the exact staged bytes without restoring the file."
+        },
+        {
+          "source": "GitXTests/HistoryFlowRevisionProviderTests.swift",
+          "identifier": "GitXTests/HistoryFlowRevisionProviderTests/testFilePreparationKeepsStagedAndWorkingSourcesDistinctAcrossDeletion",
+          "role": "boundary",
+          "oracle": "Flow compares each pair of HEAD, index and working file with exact bytes. Removing the working file reports deletion while the staged change survives."
+        },
+        {
+          "source": "GitXTests/HistoryFileIdentityTests.swift",
+          "identifier": "GitXTests/HistoryFileIdentityTests/testWorkingPreviewAndPromisePreferCheckoutOverStageZero",
+          "role": "valid",
+          "oracle": "History, Quick Look and the promised file use the current checkout when the index and commit hold different bytes."
+        },
+        {
+          "source": "GitXTests/HistoryFileIdentityTests.swift",
+          "identifier": "GitXTests/HistoryFileIdentityTests/testWorkingPreparationCannotSubstituteHEADAfterLosingBothSources",
+          "role": "failure",
+          "oracle": "Lose the last staged copy after selecting a missing file. No reader can substitute HEAD, leave an export or restore the checkout."
         },
         {
           "source": "GitXTests/HistoryFileIdentityTests.swift",
           "identifier": "GitXTests/HistoryFileIdentityTests/testExternalPreviewAndFilePromiseReadEachExactCommittedPath",
           "role": "boundary",
-          "oracle": "Compare Quick Look and promised files with the original blob bytes independently of display text."
+          "oracle": "Both committed trees supply Quick Look and file promises with the original blob bytes even when the index and checkout differ."
         },
         {
           "source": "GitXTests/IndexSnapshotTests.swift",
