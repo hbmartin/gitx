@@ -16,7 +16,7 @@ import time
 import uuid
 
 # A preview must not populate Python bytecode caches in the checkout either.
-if sys.argv[1:3] == ["cleanup", "preview"] or "--dry-run" in sys.argv:
+if sys.argv[1:3] == ["cleanup", "preview"] or sys.argv[1:2] == ["timing"] or "--dry-run" in sys.argv:
     sys.dont_write_bytecode = True
 
 import workflow_records as records
@@ -24,6 +24,7 @@ import workflow_session as session
 import workflow_cleanup as cleanup
 import workflow_feedback as feedback
 import workflow_evidence_reuse as evidence_reuse
+import workflow_timing as timing
 
 
 def full_profile(root):
@@ -701,6 +702,7 @@ def verify(args):
                 if payload.get("evidenceReuse"):
                     raise ValueError("Retry a cross-commit attempt with a fresh run ID")
                 previous_payload = dict(payload)
+                payload["attemptHistory"] = [*payload.get("attemptHistory", []), timing.snapshot(payload)]
                 payload["resumeHistory"] = payload.get("resumeHistory", []) + [{"resumedAt": records.now(), "previousInputs": payload.get("inputsBefore")}]
             elif path.exists():
                 raise ValueError("Run already exists; use --resume or a fresh run ID")
@@ -709,7 +711,9 @@ def verify(args):
             for key in ("category", "problem", "owner", "resource", "exitCode", "finishedAt", "evidenceProblems",
                         "firstFailureAt", "interruption", "outputFailure", "childExitCode"):
                 payload.pop(key, None)
-            payload.update(status="running", deliveryEligible=False, profile=args.profile, producer=owner["producer"],
+            payload.pop("attemptDurationSeconds", None)
+            payload.update(attemptId=uuid.uuid4().hex, attemptStartedAt=started_at, timingContext=timing.context(root),
+                           status="running", deliveryEligible=False, profile=args.profile, producer=owner["producer"],
                            artifactProofVersion=session.ARTIFACT_PROOF_VERSION, resources=sorted(leases.held),
                            scope="full" if selection["deliveryEligible"] else "partial", selection=selection,
                            selectedChecks=selection["selectedChecks"],
@@ -905,6 +909,13 @@ def clean(args):
 def parser():
     result = argparse.ArgumentParser(description=__doc__)
     groups = result.add_subparsers(dest="group", required=True)
+    report = groups.add_parser("timing", help="Read-only verification timings and rerun reasons")
+    report.add_argument("runs", nargs="+", metavar="RUN-ID")
+    report.add_argument("--tests", action="store_true", help="Read individual XCTest executions from owned bundles")
+    report.add_argument("--scenario", choices=["cold", "warm", "test-edit", "source-edit", "header",
+                        "dependency", "plan", "coverage-only", "late-failure", "interrupted-analysis"],
+                        help="Compare alternating reference/candidate pairs in AB BA order")
+    report.set_defaults(handler=timing.command)
     verification = groups.add_parser("verify")
     verification.add_argument("--jobs", type=int, choices=(1, 2), default=1)
     verification.add_argument("--profile", choices=["full", "feedback"], default="full")
