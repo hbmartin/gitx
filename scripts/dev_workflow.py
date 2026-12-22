@@ -16,7 +16,8 @@ import time
 import uuid
 
 # A preview must not populate Python bytecode caches in the checkout either.
-if sys.argv[1:3] == ["cleanup", "preview"] or sys.argv[1:2] == ["timing"] or "--dry-run" in sys.argv:
+if (sys.argv[1:3] == ["cleanup", "preview"] or sys.argv[1:2] == ["timing"]
+        or "--dry-run" in sys.argv or "--explain-reuse" in sys.argv):
     sys.dont_write_bytecode = True
 
 import workflow_records as records
@@ -652,6 +653,25 @@ def finish_stopped(path, payload, status, step, attempt_started):
     return status
 
 
+def explain_reuse(root, commands, origin):
+    report = evidence_reuse.forecast(root)
+    if origin and report["eligible"]:
+        report["stage"] = "descendant"
+        try:
+            path = session.verification_artifact_root(root) / origin / "workflow.json"
+            current = session.inputs(root)
+            source, _ = evidence_reuse.read_source(root, path, current)
+            caches = previous_cache_snapshots(source, root)
+            steps, relation = evidence_reuse.prepare(root, path, current, None, dict(commands),
+                                                     session.toolchain_identity(), caches)
+            report.update(carried=[step["name"] for step in steps], paths=relation["paths"],
+                          next="Run --reuse-evidence with a new ID to recheck coverage and publish under leases")
+        except (OSError, ValueError, KeyError, RuntimeError, TypeError, subprocess.SubprocessError) as error:
+            report.update(eligible=False, blockers=[str(error)], next="Run fresh verification")
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return 0 if report["eligible"] else 76
+
+
 def verify(args):
     root = session.ROOT
     commands, selection = selected_commands(args, root)
@@ -660,6 +680,10 @@ def verify(args):
         raise ValueError("--reuse-evidence requires a separate full workflow and a valid source run ID")
     if origin:
         selection["reuseEvidence"] = origin
+    if getattr(args, "explain_reuse", False):
+        if args.resume or not selection["deliveryEligible"] or args.run_id or args.dry_run:
+            raise ValueError("--explain-reuse needs a separate full-profile preview")
+        return explain_reuse(root, commands, origin)
     if getattr(args, "dry_run", False):
         with session.local_verification_storage(root, scratch=False):
             print(json.dumps(selection, indent=2, sort_keys=True))
@@ -916,7 +940,12 @@ def parser():
                         "dependency", "plan", "coverage-only", "late-failure", "interrupted-analysis"],
                         help="Compare alternating reference/candidate pairs in AB BA order")
     report.set_defaults(handler=timing.command)
+    isolate = groups.add_parser("prepare-checkout", help="Clone committed HEAD and recursive local dependencies")
+    isolate.add_argument("destination", type=pathlib.Path)
+    isolate.set_defaults(handler=lambda args: print(json.dumps(
+        evidence_reuse.clean_checkout(session.ROOT, args.destination), indent=2)))
     verification = groups.add_parser("verify")
+    verification.add_argument("--explain-reuse", action="store_true", help="Inspect forecast or descendant without starting verification")
     verification.add_argument("--jobs", type=int, choices=(1, 2), default=1)
     verification.add_argument("--profile", choices=["full", "feedback"], default="full")
     verification.add_argument("--base-ref")
@@ -983,7 +1012,7 @@ def main(argv=None):
     except session.ResourceBusy as error:
         print(error, file=sys.stderr)
         return 75
-    except (OSError, ValueError, KeyError) as error:
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         print(error, file=sys.stderr)
         return 2
 

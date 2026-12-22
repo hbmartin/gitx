@@ -58,17 +58,86 @@ def validate_floors(old, new):
         monotone(previous["minimumLineCoverage"], current["minimumLineCoverage"])
 
 
+def checkout_blockers(root, current):
+    """Fail closed even when the input collector could not enumerate a path."""
+    blockers = []
+    if git(root, "diff", "HEAD", "--binary", "--ignore-submodules=none"):
+        blockers.append("Reuse requires a clean tracked checkout")
+    tracked = set(os.fsdecode(path) for path in git(root, "ls-files", "-z").split(b"\0") if path)
+    unknown = {os.fsdecode(path) for path in git(root, "ls-files", "--others", "--exclude-standard", "-z").split(b"\0")
+               if path and session.build_input_path(os.fsdecode(path))}
+    unknown.update(set(current["files"]) - tracked)
+    blockers.extend("Reuse cannot include untracked build inputs: " + name for name in sorted(unknown))
+    if not tracked or tracked - set(current["files"]) != {p for p in tracked if session.generated_input_path(p)}:
+        blockers.append("Tracked input inventory is incomplete")
+    if current["head"] != git(root, "rev-parse", "HEAD").decode().strip():
+        blockers.append("Checkout changed during inspection")
+    for row in git(root, "submodule", "status", "--recursive").splitlines():
+        if not row.startswith(b" "):
+            blockers.append("Dependency is missing or at the wrong commit: " + os.fsdecode(row))
+    return blockers
+
+
+def forecast(root):
+    try:
+        current = session.inputs(root)
+        blockers = checkout_blockers(root, current)
+        head = current["head"]
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError):
+        blockers, head = ["Cannot inspect checkout or dependencies"], None
+    return {"eligible": not blockers, "stage": "forecast", "head": head, "blockers": blockers,
+            "deliveryEligible": False, "next": "Prepare a separate committed checkout or run fresh" if blockers else
+            "Run the full profile here, then check the actual descendant with --explain-reuse --reuse-evidence RUN-ID"}
+
+
+def clean_checkout(root, destination):
+    """Clone only committed trees. Source submodule objects are the only allowed transport."""
+    root = pathlib.Path(root).resolve()
+    destination = pathlib.Path(destination).absolute()
+    if destination.exists() or destination.is_symlink() or destination.resolve().is_relative_to(root):
+        raise ValueError("Specify a new directory outside the source checkout")
+    revision = git(root, "rev-parse", "HEAD").decode().strip()
+    if not re.fullmatch(r"[0-9a-f]{40,64}", revision):
+        raise ValueError("Cannot determine committed source")
+    env = session.git_environment() | {"GIT_ALLOW_PROTOCOL": "file", "GIT_TERMINAL_PROMPT": "0"}
+
+    def local(*args):
+        subprocess.run(["git", *args], env=env, check=True, stdout=subprocess.DEVNULL)
+
+    def populate(source, target):
+        if not (target / ".gitmodules").is_file():
+            return
+        entries = git(target, "config", "-z", "--file", ".gitmodules", "--get-regexp", r"^submodule\..*\.path$")
+        for entry in entries.rstrip(b"\0").split(b"\0"):
+            key, name = os.fsdecode(entry).split("\n", 1)
+            path = source / name
+            if (not name or path.resolve() != path or not path.is_relative_to(source)
+                    or not (path / ".git").exists() or not (target / name).resolve().is_relative_to(target)):
+                raise ValueError("Missing or redirected local dependency: " + name)
+            local("-C", target, "submodule", "init", "--", name)
+            local("-C", target, "-c", key[:-4] + "url=" + str(path), "submodule", "update",
+                  "--checkout", "--no-fetch", "--", name)
+            populate(path, target / name)
+
+    destination.mkdir()
+    local("clone", "--quiet", "--no-local", "--no-checkout", "--", root, destination)
+    local("-C", destination, "checkout", "--quiet", "--detach", revision)
+    populate(root, destination)
+    result = forecast(destination.resolve())
+    if not result["eligible"] or result["head"] != revision:
+        raise ValueError("Isolated checkout failed validation: " + str(result["blockers"]))
+    return result | {"checkout": str(destination.resolve()),
+                     "next": "Prepare locked dependencies here and rerun --explain-reuse before the source run"}
+
 def lineage(root, original, current):
     old, new = original["head"], current["head"]
     if original["root"] != str(root) or current["root"] != str(root) or not all(
         re.fullmatch(r"[0-9a-f]{40,64}", sha) for sha in (old, new)
     ) or old == new:
         raise ValueError("Reuse requires a descendant in the original checkout")
-    if git(root, "diff", "HEAD", "--binary", "--ignore-submodules=none"):
-        raise ValueError("Reuse requires a clean tracked checkout")
-    tracked = set(os.fsdecode(path) for path in git(root, "ls-files", "-z").split(b"\0"))
-    if set(current["files"]) - tracked:
-        raise ValueError("Reuse cannot include untracked build inputs")
+    blockers = checkout_blockers(root, current)
+    if blockers:
+        raise ValueError(" | ".join(blockers))
     if any(original[key] != current[key] for key in ("dependencies", "plans")):
         raise ValueError("Dependencies or test plans changed")
     commits = git(root, "rev-list", "--reverse", "--ancestry-path", old + ".." + new).decode().splitlines()
@@ -159,6 +228,8 @@ def prepare(root, original_path, current, output, commands, toolchain, caches):
         carried.append({**step, "reusedFrom": str(original_path), "receiptIdentity": session.file_identity(child_path),
                         "lastAttempt": {"action": "reused", "reason": "evidence-only-descendant"}})
     result = correctness_result(root, steps["correctness"])
+    if output is None:
+        return carried, {"paths": paths, "coverageResult": str(result)}
     output_receipt = session.workflow_receipt_path(root, output / "workflow.json", workflow=True)
     log = session.managed_path(root, output_receipt.parent / "coverage-recheck.log", within=output_receipt.parent)
     log.parent.mkdir(parents=True, exist_ok=True)
