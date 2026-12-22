@@ -65,11 +65,7 @@ def reuse_problem(step, current, command, mutable_caches=None, toolchain=None):
     if step.get("toolchain") != (toolchain if toolchain is not None else session.cache_paths()["toolchain"]):
         return "toolchain-changed"
     receipt_path = step.get("receipt")
-    if step.get("checkpoint") and not receipt_path:
-        try:
-            session.validate_checkpoint(session.ROOT, step, {})
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            return "invalid-checkpoint"
+    receipt = {}
     if not receipt_path and pathlib.Path(command[0]).name == "xcodebuild.sh":
         return "receipt-missing"
     if receipt_path:
@@ -79,8 +75,6 @@ def reuse_problem(step, current, command, mutable_caches=None, toolchain=None):
                 return "receipt-missing"
             receipt = read_child_receipt(path)
             session.validate_evidence_paths(session.ROOT, path, receipt, step.get("toolchain"))
-            if step.get("checkpoint"):
-                session.validate_checkpoint(session.ROOT, step, receipt)
         except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError):
             return "receipt-unreadable"
         evidence = receipt.get("evidence", {})
@@ -107,6 +101,12 @@ def reuse_problem(step, current, command, mutable_caches=None, toolchain=None):
             return "workflow-output-changed"
     except (OSError, ValueError, TypeError) as error:
         return "workflow-output-unreadable:" + str(error)
+    # Preserve the specific artifact or output failure when both proofs fail.
+    if step.get("checkpoint"):
+        try:
+            session.validate_checkpoint(session.ROOT, step, receipt)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+            return "invalid-checkpoint"
     return None
 
 
@@ -831,7 +831,13 @@ def verify(args):
                 if payload.get("evidenceReuse"):
                     raise ValueError("Retry a cross-commit attempt with a fresh run ID")
                 previous_payload = dict(payload)
-                payload["attemptHistory"] = [*payload.get("attemptHistory", []), timing.snapshot(payload)]
+                try:
+                    history = payload.get("attemptHistory", [])
+                    if not isinstance(history, list) or any(not isinstance(entry, dict) for entry in history):
+                        raise ValueError("Malformed workflow attempt history")
+                    payload["attemptHistory"] = [*history, timing.snapshot(payload)]
+                except ValueError as error:
+                    return finish_invalid(path, payload, [str(error)], attempt_started)
                 payload["resumeHistory"] = payload.get("resumeHistory", []) + [{"resumedAt": records.now(), "previousInputs": payload.get("inputsBefore")}]
             elif path.exists():
                 raise ValueError("Run already exists; use --resume or a fresh run ID")

@@ -266,6 +266,26 @@ class WorkflowCompletionTests(unittest.TestCase):
         problems = workflow.partition_problems(snapshots, owners, lambda kind, path: snapshots[kind][path])
         self.assertEqual(set(problems), {"independent", "nested"})
 
+    def test_partial_exit_without_child_inputs_never_authorizes_reuse_or_delivery(self):
+        child = {"status": "passed", "steps": [], "evidence": {"status": "valid"}}
+        path = self.root / "artifacts/verification/short/receipt.json"
+        session.atomic_json(path, child)
+        command = ["fixture-test"]
+        step = dict(name="correctness", status="passed", exitCode=0, evidenceStatus="valid",
+                    receipt=str(path), command=command, commandIdentity=session.command_identity(command),
+                    inputsBefore=self.current, inputsAfter=self.current, toolchain="fixture", outputs={},
+                    finishedAt="2026-01-01T00:00:00Z")
+        step["checkpoint"] = session.check_checkpoint(self.root, step, "attempt", child)
+        session.validate_checkpoint(self.root, step, child, partial=True)
+        with self.assertRaisesRegex(ValueError, "inputs disagree"):
+            session.validate_checkpoint(self.root, step, child)
+        self.assertEqual(workflow.reuse_problem(step, self.current, command, toolchain="fixture"), "invalid-checkpoint")
+        child["evidence"]["inputsBefore"] = self.current
+        session.atomic_json(path, child)
+        step["checkpoint"] = session.check_checkpoint(self.root, step, "attempt", child)
+        with self.assertRaisesRegex(ValueError, "inputs disagree"):
+            session.validate_checkpoint(self.root, step, child, partial=True)
+
     def test_partial_success_is_not_delivery_eligible(self):
         code, receipt, execute = self.run_verification((0,), "correctness")
         self.assertEqual(code, 0)
