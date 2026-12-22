@@ -167,6 +167,7 @@ class WorkflowTimingTests(unittest.TestCase):
         self.assertFalse(row.get("latest"))
         self.assertIn(path, str(row["writers"]))
         self.assertIn("killed", str(row["writers"]))
+        self.assertFalse(any(row.get("kind") == "packages" for row in rows))
         self.assertEqual(len(report["attempts"][0]["checks"][0]["repetitions"]), 1)
 
     def test_bad_native_receipt_keeps_coordination_paths_and_other_writers(self):

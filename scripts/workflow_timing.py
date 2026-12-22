@@ -164,9 +164,14 @@ def unpublished_writes(root, step, child):
         except READ_ERRORS:
             return
     if isinstance(paths, dict):
-        for kind, field in (("products", "derivedData"), ("packages", "swiftPM")):
-            if isinstance(paths.get(field), str):
-                yield kind, paths[field]
+        invocation = child.get("invocation")
+        preset = invocation.get("preset") if isinstance(invocation, dict) else None
+        # Shared path configuration also lists caches this preset never writes.
+        if preset != "analyze" and step.get("name") != "analyze" and isinstance(paths.get("derivedData"), str):
+            yield "products", paths["derivedData"]
+        package = preset in ("test:core", "test:forgekit") or step.get("name") in ("core", "forgekit")
+        if package and isinstance(paths.get("swiftPM"), str):
+            yield "packages", paths["swiftPM"]
 
 
 def ownership_rows(root, attempts):
