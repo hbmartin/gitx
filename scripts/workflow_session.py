@@ -3920,7 +3920,7 @@ class NativeTestDiagnostics:
 
 
 def supervise(command, timeout=7200, startup_timeout=None, desktop=False, directory=None, env=None, pass_fds=(), merge_stderr=True, cwd=None, output_log=None, native_test_root=None, native_artifact_directory=None,
-              native_test_bundles=None, capture_native_stderr=False, native_test_fallback=None, *, stdout_delivery=None):
+              native_test_bundles=None, capture_native_stderr=False, native_test_fallback=None, *, stdout_delivery=None, shared_build_wait=None):
     """Bound a process group, retaining diagnostics and settling its children."""
     interruption = [None]
 
@@ -3931,7 +3931,7 @@ def supervise(command, timeout=7200, startup_timeout=None, desktop=False, direct
     try:
         return supervise_command(command, timeout, startup_timeout, desktop, directory, env, pass_fds, merge_stderr, cwd,
                                  output_log, native_test_root, native_artifact_directory, native_test_bundles,
-                                 capture_native_stderr, interruption, native_test_fallback, stdout_delivery)
+                                 capture_native_stderr, interruption, native_test_fallback, stdout_delivery, shared_build_wait)
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
@@ -3939,7 +3939,7 @@ def supervise(command, timeout=7200, startup_timeout=None, desktop=False, direct
 
 def supervise_command(command, timeout, startup_timeout, desktop, directory, env, pass_fds, merge_stderr, cwd,
                       output_log, native_test_root, native_artifact_directory, native_test_bundles,
-                      capture_native_stderr, interruption, native_test_fallback=None, stdout_delivery=None):
+                      capture_native_stderr, interruption, native_test_fallback=None, stdout_delivery=None, shared_build_wait=None):
     directory = pathlib.Path(directory) if directory is not None else verification_artifact_root(ROOT) / "diagnostics" / ("owned-" + uuid.uuid4().hex)
     keeper = None
     child_env = dict(env or os.environ)
@@ -3966,6 +3966,8 @@ def supervise_command(command, timeout, startup_timeout, desktop, directory, env
     ownership = {"schemaVersion": 1, "kind": "gitx-diagnostics", "checkout": str(ROOT.resolve()),
                  "runId": tag, "producer": producer_identity(), "resources": [str(directory)],
                  "status": "running", "startedAt": dt.datetime.now(dt.timezone.utc).isoformat()}
+    if shared_build_wait is not None:
+        ownership["sharedBuildWait"] = shared_build_wait
     atomic_json(manifest, ownership)
     capture, native_diagnostics = None, None
     try:
@@ -4473,13 +4475,17 @@ def run_supervisor_cli(args):
              "producer": producer_identity()}
     delivery = RequiredStdout()
     if args.xcode_build:
+        shared = Leases([shared_xcode_build_resource(ROOT)], owner, wait_seconds=args.timeout)
+        began = dt.datetime.now(dt.timezone.utc).isoformat()
         try:
-            with Leases([shared_xcode_build_resource(ROOT)], owner, wait_seconds=args.timeout) as leases:
+            with shared as leases:
                 status = supervise(command, args.timeout, args.startup_timeout, args.desktop, args.diagnostics,
                                    env=leases.environment(), pass_fds=leases.descriptors(), output_log=args.output_log,
-                                   stdout_delivery=delivery)
+                                   stdout_delivery=delivery,
+                                   shared_build_wait={"startedAt": began, "durationSeconds": leases.wait_seconds})
         except ResourceBusy as error:
             fields = resource_failure_fields(error)
+            fields.update(runId=owner["runId"], sharedBuildWait={"startedAt": began, "durationSeconds": shared.wait_seconds})
             print(f"Verification blocker: {fields['category']}. {error}", file=sys.stderr)
             if args.diagnostics is not None:
                 try:

@@ -560,6 +560,23 @@ def command_receipt_step(arguments: argparse.Namespace) -> int:
         "testCounts": test_counts,
         "coverage": coverage,
     }
+    supervisor = step["supervisorCommand"]
+    if "--xcode-build" in supervisor[:supervisor.index("--") if "--" in supervisor else len(supervisor)]:
+        # Preserve the supervisor's actual wait interval before diagnostics expire.
+        # Missing timing is unknown and never changes the command's verdict.
+        step["sharedBuildWait"] = None
+        directory = arguments.path.parent.resolve()
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]*", arguments.name):
+            for leaf in ("diagnostic-owner.json", "blocker.json"):
+                try:
+                    path = directory / "Diagnostics" / arguments.name / leaf
+                    record = json.loads(session.managed_path(directory, path, within=directory).read_text())
+                    if record["runId"] == payload["runId"] and isinstance(record.get("sharedBuildWait"), dict):
+                        wait = record["sharedBuildWait"]
+                        step["sharedBuildWait"] = {"startedAt": wait["startedAt"], "durationSeconds": wait["durationSeconds"]}
+                        break
+                except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+                    continue
     payload["steps"].append(step)
     for value in (arguments.log, arguments.xcresult):
         artifact = relative_artifact(value)
