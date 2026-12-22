@@ -348,10 +348,14 @@ def admitted_failure_receipt(path, payload_getter, producer, attempt_started):
     try:
         yield
     except KeyboardInterrupt:
-        finish_stopped(path, payload_getter(), 130, None, attempt_started)
+        payload = payload_getter()
+        if payload is not None:
+            finish_stopped(path, payload, 130, None, attempt_started)
         raise
     except (session.ResourceBusy, session.ResourceDefinitionError) as error:
         payload = payload_getter()
+        if payload is None:
+            raise
         payload.update(session.resource_failure_fields(error), producer=producer,
                        attemptDurationSeconds=round(time.monotonic() - attempt_started, 3))
         session.atomic_json(path, payload)
@@ -451,10 +455,20 @@ def retain_unfinished(payload):
     for name, item in pending.items():
         if not isinstance(name, str) or not isinstance(item, dict) or item.get("name") != name:
             raise ValueError("Malformed unfinished check")
-        failed = item.get("status") == "failed" or item.get("exitCode") not in (None, 0, 130, 143)
-        step = item | {"status": "failed" if failed else "interrupted", "evidenceStatus": "invalid"}
-        if session.valid_run_id(item.get("runId")):
-            step["receipt"] = str(session.verification_artifact_root(session.ROOT) / item["runId"] / "receipt.json")
+        code = item.get("exitCode")
+        status = status_for_exit(code) if code is not None else item.get("status")
+        # A zero exit without a coherent input snapshot is still unfinished.
+        if status not in ("failed", "blocked", "interrupted"):
+            status = "interrupted"
+        step = item | {"status": status, "evidenceStatus": "invalid"}
+        step.pop("receipt", None)
+        run_id = item.get("runId")
+        if session.valid_run_id(run_id):
+            base = session.verification_artifact_root(session.ROOT)
+            for child in (base / run_id / "receipt.json", base / "Coordination" / (run_id + ".json")):
+                if session.workflow_receipt_path(session.ROOT, child).is_file():
+                    step["receipt"] = str(child)
+                    break
         payload["steps"].append(step)
     payload["pendingChecks"] = {}
 
@@ -873,8 +887,8 @@ def verify(args):
     if args.resume:
         if not path.is_file():
             raise ValueError("Resume requires a workflow receipt; historical receipts cannot be reused")
-        # Inspect the receipt only while holding the owning directory lease.
-        payload = {"runId": run_id, "steps": []}
+        # There is no publishable attempt until we load and validate the owner.
+        payload = None
     else:
         if path.exists():
             raise ValueError("Run already exists; use --resume or a fresh run ID")
@@ -896,8 +910,8 @@ def verify(args):
                 # waited. Read and mutate its receipt only after ownership.
                 raw = path.read_bytes()
                 try:
-                    payload = json.loads(raw)
-                    if not isinstance(payload, dict):
+                    loaded = json.loads(raw)
+                    if not isinstance(loaded, dict):
                         raise ValueError("Malformed workflow object")
                 except ValueError:
                     backup = path.with_name("malformed-" + uuid.uuid4().hex + ".json")
@@ -905,9 +919,10 @@ def verify(args):
                         stream.write(raw)
                     return finish_invalid(path, {"runId": run_id, "steps": [], "originalReceipt": str(backup)},
                                           ["Malformed workflow receipt"], attempt_started)
-                session.require_current_workflow(root, path, payload)
-                if payload.get("evidenceReuse"):
+                session.require_current_workflow(root, path, loaded)
+                if loaded.get("evidenceReuse"):
                     raise ValueError("Retry a cross-commit attempt with a fresh run ID")
+                payload = loaded
                 previous_payload = dict(payload)
                 try:
                     history = payload.get("attemptHistory", [])

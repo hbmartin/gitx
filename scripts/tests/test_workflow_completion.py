@@ -344,6 +344,51 @@ class WorkflowCompletionTests(unittest.TestCase):
             self.assertIn("changed-products", plan.rejection("first"))
         self.assertEqual(set(plan.rejected), {"first", "middle", "last"})
 
+    def test_interrupt_while_loading_a_resume_never_overwrites_the_prior_receipt(self):
+        self.run_verification((0,), "correctness")
+        path = self.root / "artifacts/verification/fixture/workflow.json"
+        original = path.read_bytes()
+        read = pathlib.Path.read_bytes
+
+        def interrupt(target):
+            if target == path:
+                raise KeyboardInterrupt
+            return read(target)
+
+        args = workflow.parser().parse_args(["verify", "--resume", "fixture", "--check", "correctness"])
+        with mock.patch.object(pathlib.Path, "read_bytes", interrupt):
+            self.assertEqual(workflow.verify(args), 130)
+        self.assertEqual(path.read_bytes(), original)
+        with mock.patch.object(session, "supervise") as run:
+            self.assertEqual(workflow.verify(args), 0)
+            run.assert_not_called()
+
+    def test_unfinished_checks_resolve_only_available_receipts_and_preserve_exit_kind(self):
+        base = self.root / "artifacts/verification"
+        for code, expected in ((75, "blocked"), (129, "interrupted"), (0, "interrupted"), (65, "failed")):
+            for source in ("missing", "coordination", "native"):
+                with self.subTest(code=code, source=source):
+                    run_id = f"child-{code}-{source}"
+                    entry = {"name": "correctness", "runId": run_id, "exitCode": code}
+                    run = {"pendingChecks": {"correctness": entry}}
+                    path = base / "Coordination" / (run_id + ".json")
+                    if source != "missing":
+                        session.atomic_json(path, {"runId": run_id})
+                    if source == "native":
+                        path = base / run_id / "receipt.json"
+                        session.atomic_json(path, {"runId": run_id})
+                    workflow.retain_unfinished(run)
+                    step, = run["steps"]
+                    self.assertEqual(step["status"], expected)
+                    self.assertEqual(step["evidenceStatus"], "invalid")
+                    self.assertEqual(step.get("receipt"), str(path) if source != "missing" else None)
+                    run["artifactProofVersion"] = session.ARTIFACT_PROOF_VERSION
+                    receipts = list(session.workflow_child_receipts(run, self.root))
+                    self.assertEqual([child for _, child, _ in receipts], [path] if source != "missing" else [])
+                    reason = workflow.check_reuse_reason("fixture-stability", None, {}, [], None, None,
+                                                        {"correctness": step})
+                    self.assertEqual(reason == "check-fixtures-after-native-failure", expected == "failed")
+
     def test_interrupted_exit_survives_another_resume_before_that_check(self):
         self.commands[:] = [("static", ["static"]), ("interop", ["interop"])]
         _, prior, _ = self.run_verification()
