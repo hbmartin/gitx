@@ -2472,6 +2472,13 @@ else:
                   "evidenceReuse": {"sourceReceipt": str(source)}}
         self.assertTrue({child, source} <= cleanup.reference_paths(report, self.root))
 
+    def test_interrupted_and_failed_attempts_keep_their_diagnostic_receipts(self):
+        report = {"attemptHistory": [{"interruption": {"unrecordedChecks": [{"runId": "exited"}]},
+                                      "steps": [{"name": "fixture-stability", "runId": "fixtures", "status": "failed"}]}],
+                  "pendingChecks": {"analyze": {"runId": "started"}}}
+        self.assertTrue({self.artifact / "Coordination/started.json", self.artifact / "exited/receipt.json",
+                         self.artifact / "fixtures-correctness-2/receipt.json"} <= cleanup.reference_paths(report, self.root))
+
     def test_commit_verify_cleanup_flow_and_report_retention(self):
         self.commands[:] = [('check', ['fixture-check.sh']), ('stage-debug', ['fixture-stage.sh'])]
         old = self.run_directory('old')

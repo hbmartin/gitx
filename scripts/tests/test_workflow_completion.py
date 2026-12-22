@@ -276,7 +276,8 @@ class WorkflowCompletionTests(unittest.TestCase):
                     inputsBefore=self.current, inputsAfter=self.current, toolchain="fixture", outputs={},
                     finishedAt="2026-01-01T00:00:00Z")
         step["checkpoint"] = session.check_checkpoint(self.root, step, "attempt", child)
-        session.validate_checkpoint(self.root, step, child, partial=True)
+        with self.assertRaisesRegex(ValueError, "inputs disagree"):
+            session.validate_checkpoint(self.root, step, child, partial=True)
         with self.assertRaisesRegex(ValueError, "inputs disagree"):
             session.validate_checkpoint(self.root, step, child)
         self.assertEqual(workflow.reuse_problem(step, self.current, command, toolchain="fixture"), "invalid-checkpoint")
@@ -285,6 +286,98 @@ class WorkflowCompletionTests(unittest.TestCase):
         step["checkpoint"] = session.check_checkpoint(self.root, step, "attempt", child)
         with self.assertRaisesRegex(ValueError, "inputs disagree"):
             session.validate_checkpoint(self.root, step, child, partial=True)
+
+    def test_checkpoint_readers_do_not_inherit_the_auditors_signing_environment(self):
+        _, report, _ = self.run_verification((0,), "correctness")
+        with mock.patch.object(session, "signing_context", return_value="different"):
+            self.assertEqual(list(session.workflow_child_receipts(report, self.root)), [])
+            self.assertIsNotNone(workflow.reuse_problem(report["steps"][0], self.current, ["fixture-test"],
+                                                        toolchain="not-required"))
+
+    def test_malformed_staging_output_cannot_be_read_as_a_bundle(self):
+        for broken in (None, [], "app"):
+            self.assertFalse(workflow.staged_debug_matches({"outputs": broken}, {}, self.root / "receipt.json"))
+
+    def test_malformed_history_publishes_an_invalid_verdict(self):
+        _, report, _ = self.run_verification((0,), "correctness")
+        path = self.root / "artifacts/verification/fixture/workflow.json"
+        for field, value in (("resumeHistory", None), ("attemptHistory", [None]), ("steps", [None])):
+            session.atomic_json(path, report | {"deliveryEligible": True, field: value})
+            args = workflow.parser().parse_args(["verify", "--resume", "fixture", "--check", "correctness"])
+            with mock.patch.object(session, "supervise") as run:
+                self.assertEqual(workflow.verify(args), 76)
+            run.assert_not_called()
+            self.assertFalse(json.loads(path.read_text())["deliveryEligible"])
+
+    def test_partial_xcode_command_rejects_a_truncated_success_receipt(self):
+        self.commands[:] = [("analyze", [str(self.root / "scripts/xcodebuild.sh"), "analyze"])]
+        def incomplete(command, **kwargs):
+            child_id = command[command.index("--run-id") + 1]
+            session.atomic_json(self.root / "artifacts/verification" / child_id / "receipt.json",
+                                {"status": "passed", "steps": [], "evidence": {"status": "valid"}})
+            return 0
+        with mock.patch.object(session, "entry_resources", return_value=([], {"toolchain": "fixture"})):
+            code, report, _ = self.run_verification(incomplete, "analyze")
+        self.assertEqual(code, 76)
+        self.assertEqual(report["status"], "invalid")
+        self.assertFalse(report["deliveryEligible"])
+
+    def test_truncated_prior_json_is_retained_before_publishing_invalid(self):
+        path = self.root / "artifacts/verification/fixture/workflow.json"
+        path.parent.mkdir(parents=True)
+        raw = b'{"status":"passed","deliveryEligible":true,'
+        path.write_bytes(raw)
+        with mock.patch.object(session, "supervise") as execute:
+            self.assertEqual(workflow.main(["verify", "--resume", "fixture"]), 76)
+        execute.assert_not_called()
+        report = json.loads(path.read_text())
+        self.assertFalse(report["deliveryEligible"])
+        self.assertEqual(pathlib.Path(report["originalReceipt"]).read_bytes(), raw)
+
+    def test_cache_replacement_after_planning_invalidates_transitive_writers(self):
+        owners = {("products", "/two"): {"middle", "last"}, ("products", "/one"): {"first", "middle"}}
+        snapshots = {"products": {"/one": {"app": 1}, "/two": {"app": 2}}}
+        plan = workflow.Recovery(snapshots, {}, owners)
+        with mock.patch.object(session, "product_identity", side_effect=lambda path: snapshots["products"][path]):
+            self.assertIsNone(plan.rejection("first"))
+        with mock.patch.object(session, "product_identity", return_value={"app": "new fixture build"}):
+            self.assertIn("changed-products", plan.rejection("first"))
+        self.assertEqual(set(plan.rejected), {"first", "middle", "last"})
+
+    def test_interrupted_exit_survives_another_resume_before_that_check(self):
+        self.commands[:] = [("static", ["static"]), ("interop", ["interop"])]
+        _, prior, _ = self.run_verification()
+        prior["status"] = "interrupted"
+        prior["interruption"] = {"unrecordedChecks": [{"name": "interop", "runId": "previous-interop",
+                                                      "status": "failed", "exitCode": 9}]}
+        prior["steps"][0]["status"] = "failed"
+        path = self.root / "artifacts/verification/fixture/workflow.json"
+        session.atomic_json(path, prior)
+        args = workflow.parser().parse_args(["verify", "--resume", "fixture", "--cleanup-mode", "preview"])
+        with mock.patch.object(session, "supervise", return_value=8):
+            self.assertEqual(workflow.verify(args), 8)
+        with mock.patch.object(session, "supervise", return_value=0) as execute:
+            self.assertEqual(workflow.verify(args), 0)
+        self.assertEqual([call.args[0] for call in execute.call_args_list], [["static"], ["interop"]])
+
+    def test_failed_parallel_exit_without_snapshot_invalidates_older_pass(self):
+        self.commands[:] = [("static", ["static"])]
+        _, prior, _ = self.run_verification((0,))
+        path = self.root / "artifacts/verification/fixture/workflow.json"
+        process = mock.Mock()
+        process.poll.return_value = 9
+        args = workflow.parser().parse_args(["verify", "--resume", "fixture", "--jobs", "2"])
+        with mock.patch.object(workflow, "launch_check", return_value=(process, ())), \
+                mock.patch.object(workflow, "check_reuse_reason", return_value="forced-rerun"), \
+                mock.patch.object(workflow, "parallel_inputs", side_effect=[
+                    self.current, self.current, session.ResourceBusy("cache", {"runId": "other"})]):
+            self.assertEqual(workflow.verify(args), 9)
+        failed = json.loads(path.read_text())
+        self.assertEqual(failed["pendingChecks"]["static"]["exitCode"], 9)
+        self.assertFalse(any(step["status"] == "passed" for step in failed["steps"]))
+        with mock.patch.object(session, "supervise", return_value=0) as execute:
+            self.assertEqual(workflow.main(["verify", "--resume", "fixture", "--cleanup-mode", "preview"]), 0)
+        execute.assert_called_once()
 
     def test_partial_success_is_not_delivery_eligible(self):
         code, receipt, execute = self.run_verification((0,), "correctness")

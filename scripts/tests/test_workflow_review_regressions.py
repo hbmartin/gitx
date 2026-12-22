@@ -136,7 +136,8 @@ class WorkflowAttemptRegressionTests(unittest.TestCase):
                 def execute_fresh(actual, **_kwargs):
                     run_id = actual[actual.index("--run-id") + 1]
                     child = self.root / "artifacts/verification" / run_id / "receipt.json"
-                    session.atomic_json(child, {"status": "passed", "steps": [], "evidence": {"status": "valid"}})
+                    session.atomic_json(child, {"status": "passed", "steps": [], "evidence": {
+                        "status": "valid", "inputsBefore": self.current, "inputsAfter": self.current}})
                     return 0
                 with mock.patch.object(workflow, "full_profile", return_value=[("analyze", command)]), \
                         mock.patch.object(session, "entry_resources", return_value=([], {"toolchain": "fixture"})), \

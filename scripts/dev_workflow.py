@@ -104,7 +104,7 @@ def reuse_problem(step, current, command, mutable_caches=None, toolchain=None):
     # Preserve the specific artifact or output failure when both proofs fail.
     if step.get("checkpoint"):
         try:
-            session.validate_checkpoint(session.ROOT, step, receipt)
+            session.validate_checkpoint(session.ROOT, step, receipt, for_reuse=True)
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
             return "invalid-checkpoint"
     return None
@@ -214,10 +214,31 @@ def selected_leases(args, root, directory, owner):
 
 
 class Recovery:
-    """A read-only decision per prior check. Ordinary command and result validation still follows."""
-    def __init__(self, snapshots, rejected):
+    """A plan never authorizes reuse after a writer changes its products."""
+    def __init__(self, snapshots, rejected, owners=None):
         self.snapshots = snapshots
         self.rejected = rejected
+        self.owners = owners or {}
+        self.propagate()
+
+    def propagate(self):
+        changed = True
+        while changed:
+            before = len(self.rejected)
+            for (kind, path), names in self.owners.items():
+                if kind != "dependencies" and names.intersection(self.rejected):
+                    for name in names:
+                        self.rejected.setdefault(name, "invalid-shared-writer:" + path)
+            changed = len(self.rejected) != before
+
+    def rejection(self, name):
+        if name not in self.rejected:
+            # A fresh fixture or another writer can have replaced this
+            # partition after admission. Recheck it at the point of reuse.
+            affected = {key: names for key, names in self.owners.items() if name in names}
+            self.rejected.update(partition_problems(self.snapshots, affected))
+            self.propagate()
+        return self.rejected.get(name)
 
 
 def partition_problems(snapshots, owners, identity=session.cache_identity):
@@ -281,11 +302,7 @@ def recovery_plan(payload, root, commands, current, toolchain):
             reason = reuse_problem(step, current, commands[name], snapshots, toolchain)
             if reason:
                 rejected[name] = reason
-        for (kind, path), names in owners.items():
-            if kind != "dependencies" and names.intersection(rejected):
-                for name in names:
-                    rejected.setdefault(name, "invalid-shared-writer:" + path)
-        return Recovery(snapshots, rejected)
+        return Recovery(snapshots, rejected, owners)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
         return fresh("unverified-prior-ownership")
 
@@ -349,12 +366,17 @@ def check_reuse_reason(name, prior, current, command, caches, toolchain, history
         return "check-fixtures-after-native-failure"
     if prior is None:
         return "no-prior-evidence"
-    if isinstance(caches, Recovery):
-        if name in caches.rejected:
-            return caches.rejected[name]
-        caches = caches.snapshots
     if name == "fixture-stability" and not (prior.get("receipt") and prior.get("fixtureReceiptIdentity")):
         return "fixture-manifest-missing"
+    if isinstance(caches, Recovery):
+        reason = caches.rejection(name)
+        if reason:
+            return reason
+        reason = reuse_problem(prior, current, command, caches.snapshots, toolchain)
+        if reason:
+            caches.rejected[name] = reason
+            caches.propagate()
+        return reason
     return reuse_problem(prior, current, command, caches, toolchain)
 
 
@@ -381,6 +403,9 @@ def prepare_check(root, path, run_id, name, command, current, reason, prior, res
 
 
 def staged_debug_matches(step, child, receipt_path):
+    if not (isinstance(step.get("outputs"), dict) and isinstance(child.get("invocation"), dict)
+            and isinstance(child.get("evidence"), dict)):
+        return False
     invocation = child.get("invocation", {})
     identities = list(step.get("outputs", {}).values())
     return (pathlib.Path(receipt_path).name == "receipt.json"
@@ -397,8 +422,47 @@ def output_failure_fields(child_status, output_failure):
     return {"category": "output-capture-failed", "childExitCode": child_status, "outputFailure": output_failure}
 
 
+def admit_check(path, payload, name, child_id):
+    """Retire an older pass durably before this attempt can change products."""
+    payload["steps"] = [step for step in payload.get("steps", []) if step["name"] != name]
+    pending = payload.setdefault("pendingChecks", {})
+    pending[name] = {"name": name, "runId": child_id, "status": "running", "startedAt": records.now()}
+    if payload.get("attemptId"):
+        session.atomic_json(path, payload)
+    return time.monotonic()
+
+
+def observed_exit(payload, name, started, status):
+    pending = payload.get("pendingChecks", {}).get(name)
+    if pending is not None:
+        pending.update(finishedAt=records.now(), durationSeconds=round(time.monotonic() - started, 3),
+                       exitCode=status, status=status_for_exit(status))
+
+
+def retain_unfinished(payload):
+    """Never resurrect a pass after a blocked snapshot or another interrupted resume."""
+    pending = dict(payload.get("pendingChecks", {}))
+    for item in payload.get("interruption", {}).get("unrecordedChecks", []):
+        pending[item["name"]] = pending.get(item["name"], {}) | item
+    if not pending:
+        return
+    payload["steps"] = [step for step in session.active_workflow_steps(payload | {"selectedChecks": None})
+                        if step.get("name") not in pending]
+    for name, item in pending.items():
+        if not isinstance(name, str) or not isinstance(item, dict) or item.get("name") != name:
+            raise ValueError("Malformed unfinished check")
+        failed = item.get("status") == "failed" or item.get("exitCode") not in (None, 0, 130, 143)
+        step = item | {"status": "failed" if failed else "interrupted", "evidenceStatus": "invalid"}
+        if session.valid_run_id(item.get("runId")):
+            step["receipt"] = str(session.verification_artifact_root(session.ROOT) / item["runId"] / "receipt.json")
+        payload["steps"].append(step)
+    payload["pendingChecks"] = {}
+
 def record_check(root, path, payload, name, command, current, toolchain, reason, child_id, step_started, status, *,
                  after=None, output_failure=None):
+    observed = payload.get("pendingChecks", {}).get(name, {})
+    finished = observed.get("finishedAt") or records.now()
+    duration = observed.get("durationSeconds", round(time.monotonic() - step_started, 3))
     if after is None:
         after = session.inputs(root)
     child_status = status
@@ -406,9 +470,10 @@ def record_check(root, path, payload, name, command, current, toolchain, reason,
         status = status or 74
     outcome = status_for_exit(status)
     step = {"name": name, "command": command, "commandIdentity": session.command_identity(command), "status": outcome, "exitCode": status,
-            "inputsBefore": current, "inputsAfter": after, "toolchain": toolchain, "finishedAt": records.now(),
+            "inputsBefore": current, "inputsAfter": after, "toolchain": toolchain, "finishedAt": finished,
+            "startedAt": observed.get("startedAt"), "runId": child_id,
             "evidenceStatus": "invalid" if session.changed_inputs(current, after) else "valid", "outputs": {},
-            "durationSeconds": round(time.monotonic() - step_started, 3),
+            "durationSeconds": duration,
             "executionReason": reason or "requested-fresh-check",
             "lastAttempt": {"action": "executed", "reason": reason or "requested-fresh-check"}}
     payload["executedChecks"].append(name)
@@ -421,7 +486,7 @@ def record_check(root, path, payload, name, command, current, toolchain, reason,
         try:
             coordination_receipt = json.loads(coordination.read_text())
             step["resourceWaitSeconds"] = coordination_receipt.get("resourceWaitSeconds", 0)
-            step["startedAt"] = coordination_receipt.get("startedAt")
+            step["startedAt"] = coordination_receipt.get("startedAt") or step["startedAt"]
             if (coordination_receipt.get("runId") == child_id and coordination_receipt.get("status") == "blocked" and
                     coordination_receipt.get("exitCode") == status and
                     coordination_receipt.get("category") in session.BLOCKED_RECEIPT_CATEGORIES.get(status, ())):
@@ -466,6 +531,7 @@ def record_check(root, path, payload, name, command, current, toolchain, reason,
             step.update(evidenceStatus="invalid", evidenceProblems=["Checkpoint unavailable: " + str(error)])
     if status == 75:
         step["category"] = "resource-busy"
+    payload.get("pendingChecks", {}).pop(name, None)
     payload["steps"] = [s for s in payload["steps"] if s["name"] != name] + [step]
     if step["evidenceStatus"] == "invalid" and status == 0:
         status = 76
@@ -572,6 +638,7 @@ def execute_parallel(root, path, payload, args, commands, selection, env, prior_
                 if status is None:
                     continue
                 del running[name]
+                observed_exit(payload, name, prepared[5], 128 - status if status < 0 else status)
                 output_failure = finish_forwarding(forwarders.pop(name, ()))
                 child_status = 128 - status if status < 0 else status
                 completed[name] = (prepared, child_status, output_failure)
@@ -602,6 +669,7 @@ def execute_parallel(root, path, payload, args, commands, selection, env, prior_
                 terminate_interrupted_children()
                 for name, (process, prepared) in running.items():
                     status = process.wait()
+                    observed_exit(payload, name, prepared[5], 128 - status if status < 0 else status)
                     output_failure = finish_forwarding(forwarders.pop(name, ()))
                     completed[name] = (prepared, 128 - status if status < 0 else status, output_failure)
                 running.clear()
@@ -656,7 +724,7 @@ def execute_parallel(root, path, payload, args, commands, selection, env, prior_
                                   "--diagnostics", str(directory / "Diagnostics" / name), "--", *actual]
                     if cancelled:
                         break
-                    started = time.monotonic()
+                    started = admit_check(path, payload, name, child_id)
                     process, forwarders[name] = launch_check(supervisor, os.environ | child_env, root)
                     launched.add(name)
                     running[name] = (process, (command, current, selection["toolchain"], reason, child_id, started))
@@ -805,8 +873,8 @@ def verify(args):
     if args.resume:
         if not path.is_file():
             raise ValueError("Resume requires a workflow receipt; historical receipts cannot be reused")
-        payload = json.loads(path.read_text())
-        session.require_current_workflow(root, path, payload)
+        # Inspect the receipt only while holding the owning directory lease.
+        payload = {"runId": run_id, "steps": []}
     else:
         if path.exists():
             raise ValueError("Run already exists; use --resume or a fresh run ID")
@@ -826,17 +894,32 @@ def verify(args):
             if args.resume:
                 # A previous producer may have finished while this attempt
                 # waited. Read and mutate its receipt only after ownership.
-                payload = json.loads(path.read_text())
+                raw = path.read_bytes()
+                try:
+                    payload = json.loads(raw)
+                    if not isinstance(payload, dict):
+                        raise ValueError("Malformed workflow object")
+                except ValueError:
+                    backup = path.with_name("malformed-" + uuid.uuid4().hex + ".json")
+                    with backup.open("xb") as stream:
+                        stream.write(raw)
+                    return finish_invalid(path, {"runId": run_id, "steps": [], "originalReceipt": str(backup)},
+                                          ["Malformed workflow receipt"], attempt_started)
                 session.require_current_workflow(root, path, payload)
                 if payload.get("evidenceReuse"):
                     raise ValueError("Retry a cross-commit attempt with a fresh run ID")
                 previous_payload = dict(payload)
                 try:
                     history = payload.get("attemptHistory", [])
+                    resumes = payload.get("resumeHistory", [])
+                    if not isinstance(resumes, list) or any(not isinstance(entry, dict) for entry in resumes):
+                        raise ValueError("Malformed workflow resume history")
                     if not isinstance(history, list) or any(not isinstance(entry, dict) for entry in history):
                         raise ValueError("Malformed workflow attempt history")
                     payload["attemptHistory"] = [*history, timing.snapshot(payload)]
-                except ValueError as error:
+                    retain_unfinished(payload)
+                    previous_payload["steps"] = payload["steps"]
+                except (ValueError, TypeError, AttributeError, KeyError) as error:
                     return finish_invalid(path, payload, [str(error)], attempt_started)
                 payload["resumeHistory"] = payload.get("resumeHistory", []) + [{"resumedAt": records.now(), "previousInputs": payload.get("inputsBefore")}]
             elif path.exists():
@@ -933,10 +1016,11 @@ def verify(args):
                     if not isinstance(previous_caches, Recovery):
                         previous_caches = None
                     actual, child_id, reason = prepare_check(root, path, run_id, name, command, current, reason, prior, args.resume)
-                    step_started = time.monotonic()
+                    step_started = admit_check(path, payload, name, child_id)
                     status = session.supervise(actual, timeout=args.timeout, directory=directory / "Diagnostics" / name,
                                                env=stage_env | env | {"GITX_RESOURCE_LEASES": stage_env.get("GITX_RESOURCE_LEASES", "{}"),
                                                                       "GITX_SESSION_ID": child_id}, pass_fds=proof.descriptors())
+                    observed_exit(payload, name, step_started, status)
                     status, step = record_check(root, path, payload, name, command, current, selection["toolchain"],
                                                 reason, child_id, step_started, status)
                     if status:

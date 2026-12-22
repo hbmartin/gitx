@@ -430,22 +430,30 @@ def inspect_workflow(path, payload, context):
     commands = dict(dev_workflow.full_profile(context.root))
     active_steps = session.active_workflow_steps(payload)
     workflow_problems = payload.get("evidenceProblems", [])
-    stage_only = bool(workflow_problems) and any(
-        step.get("name") == "stage-debug" and step.get("evidenceStatus") == "invalid"
-        and step.get("evidenceProblems") == workflow_problems for step in active_steps)
+    invalid_steps = [s for s in active_steps if s.get("evidenceStatus") == "invalid"
+                     and (s.get("status") == "passed" or s.get("name") == "stage-debug")]
+    local_only = bool(workflow_problems) and any(
+        step.get("evidenceProblems") == workflow_problems for step in invalid_steps)
     global_problems = input_problems({
-        "status": "invalid" if payload.get("evidenceStatus") == "invalid" and not stage_only else "valid",
+        "status": "invalid" if payload.get("evidenceStatus") == "invalid" and not local_only else "valid",
         "inputsBefore": payload.get("inputsBefore"), "inputsAfter": payload.get("inputsAfter")}, context)
     if payload.get("schemaVersion") != 2:
         global_problems.append("Historical workflow schema")
     mutable_caches = None
+    # Invalid evidence cannot establish a cache owner. Independently prove
+    # the remaining writers against disk and still report every invalid step.
+    proof = payload
+    if invalid_steps:
+        proof = dict(payload, steps=[s for s in active_steps if s not in invalid_steps])
+        if local_only and payload.get("status") != "passed":
+            proof.pop("finalCacheProducts", None)
     try:
-        cache_problems = session.final_cache_problems(payload, context.root)
+        cache_problems = session.final_cache_problems(proof, context.root)
         global_problems.extend(cache_problems)
         if not cache_problems:
-            mutable_caches = payload.get("finalCacheProducts")
+            mutable_caches = proof.get("finalCacheProducts")
             if mutable_caches is None:
-                mutable_caches = session.workflow_cache_snapshots(payload, context.root)
+                mutable_caches = session.workflow_cache_snapshots(proof, context.root)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError) as error:
         global_problems.append("Final cache evidence unavailable: " + str(error))
     carried = {}
@@ -458,7 +466,7 @@ def inspect_workflow(path, payload, context):
     stage_problems = []
     current_status = observed_status(dict(payload, steps=active_steps))
     try:
-        for step, child_path, child in session.workflow_child_receipts(payload, context.root):
+        for step, child_path, child in session.workflow_child_receipts(proof, context.root):
             if step.get("name") == "fixture-stability" and child_path != session.workflow_receipt_path(context.root, step["receipt"]):
                 global_problems.extend(session.receipt_artifact_problems(child, context.root, mutable_caches, context.identity))
             if (step.get("name") == "stage-debug" and step.get("status") == "passed"
@@ -490,7 +498,8 @@ def inspect_workflow(path, payload, context):
             problems.append(str(error))
         if name == "stage-debug":
             problems.extend(stage_problems)
-            if step.get("status") == "passed" and str(context.root / "build/GitX.app") not in step.get("outputs", {}):
+            if step.get("status") == "passed" and (not isinstance(step.get("outputs"), dict)
+                    or str(context.root / "build/GitX.app") not in step["outputs"]):
                 problems.append("Staged Debug app identity is missing")
         child["reasons"].extend(problems)
         child["validity"] = "valid" if not child["reasons"] else "invalid"

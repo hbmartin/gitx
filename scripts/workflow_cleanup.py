@@ -238,8 +238,25 @@ def reference_paths(value, root):
     for step in value.get("steps", []):
         found.update(reference_paths(step, root))
     for attempt in value.get("attemptHistory", []):
-        for step in attempt.get("steps", []):
-            found.update(reference_paths(step, root))
+        found.update(reference_paths(attempt, root))
+    # A killed wrapper or failed fixture may not publish its final manifest.
+    # Retain the bounded diagnostic paths derived from the managed child ID.
+    unfinished = [*value.get("pendingChecks", {}).values(),
+                  *(value.get("interruption") or {}).get("unrecordedChecks", [])]
+    if value.get("name") == "fixture-stability" and value.get("status") != "passed":
+        unfinished.append(value)
+    for item in unfinished:
+        child = item.get("runId")
+        if not session.valid_run_id(child):
+            continue
+        ids = [child]
+        if item.get("name") == "fixture-stability":
+            ids.extend(f"{child}-{preset}-{number}" for preset in session.FIXTURE_PRESETS
+                       for number in session.FIXTURE_REPETITIONS)
+        base = session.verification_artifact_root(root)
+        for run_id in ids:
+            visit(str(base / run_id / "receipt.json"))
+            visit(str(base / "Coordination" / (run_id + ".json")))
     visit(value.get("evidenceReuse", {}))
     visit(value.get("evidence", {}).get("results", {}))
     visit(value.get("evidence", {}).get("analyzerScratch", {}))

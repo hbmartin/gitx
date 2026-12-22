@@ -98,6 +98,14 @@ def clean_checkout(root, destination):
     destination = pathlib.Path(destination).absolute()
     if destination.exists() or destination.is_symlink() or destination.resolve().is_relative_to(root):
         raise ValueError("Specify a new directory outside the source checkout")
+    destination = destination.resolve()
+    origin = b"origin" in git(root, "remote").splitlines()
+    if origin:
+        base = git(root, "for-each-ref", "--format=%(objectname)", "refs/remotes/origin/master").strip()
+        if not re.fullmatch(rb"[0-9a-f]{40,64}", base):
+            raise ValueError("Fetch origin/master in the source checkout before preparing verification")
+        fetch_url = os.fsdecode(git(root, "remote", "get-url", "origin").rstrip(b"\n"))
+        push_urls = git(root, "remote", "get-url", "--push", "--all", "origin").splitlines()
     revision = git(root, "rev-parse", "HEAD").decode().strip()
     if not re.fullmatch(r"[0-9a-f]{40,64}", revision):
         raise ValueError("Cannot determine committed source")
@@ -128,6 +136,18 @@ def clean_checkout(root, destination):
     destination.mkdir()
     local("clone", "--quiet", "--no-local", "--no-checkout", "--", root, destination)
     local("-C", destination, "checkout", "--quiet", "--detach", revision)
+    # A local clone manufactures origin/* from local heads. Replace those
+    # with the fork's actual tracking refs without contacting the network.
+    local("-C", destination, "remote", "remove", "origin")
+    if origin:
+        local("-C", destination, "remote", "add", "origin", fetch_url)
+        for url in push_urls:
+            if len(push_urls) != 1 or os.fsdecode(url) != fetch_url:
+                local("-C", destination, "remote", "set-url", "--add", "--push", "origin", os.fsdecode(url))
+        local("-C", destination, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules",
+              str(root), "+refs/remotes/origin/*:refs/remotes/origin/*")
+        if git(destination, "rev-parse", "refs/remotes/origin/master").strip() != base:
+            raise ValueError("Prepared origin/master does not match the source checkout")
     populate(root, destination)
     result = forecast(destination.resolve())
     if not result["eligible"] or result["head"] != revision:
@@ -258,6 +278,8 @@ def prepare(root, original_path, current, output, commands, toolchain, caches):
         child = json.loads(child_path.read_text())
         session.validate_evidence_paths(root, child_path, child, toolchain)
         evidence = child["evidence"]
+        if original.get("checkpointVersion") == 1 or step.get("checkpoint"):
+            session.validate_checkpoint(root, step, child, for_reuse=True)
         if name in {"correctness", "ui", "performance", "address-undefined", "thread-sanitizer"}:
             expected = "local-identity" if os.getenv("GITX_LOCAL_SIGNING_IDENTITY") else "ad-hoc"
             if child.get("invocation", {}).get("signingMode") != expected:
