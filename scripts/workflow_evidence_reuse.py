@@ -43,6 +43,8 @@ def validate_floors(old, new):
     if old["version"] != 1 or new["version"] != 1 or old["target"] != new["target"]:
         raise ValueError("Coverage target or policy version changed")
     monotone(old["minimumLineCoverage"], new["minimumLineCoverage"])
+    if new.get("files", {}).keys() - old.get("files", {}).keys():
+        raise ValueError("Coverage file membership changed")
     for name, value in old.get("files", {}).items():
         if name not in new.get("files", {}):
             raise ValueError("An existing coverage floor was removed")
@@ -163,7 +165,11 @@ def lineage(root, original, current):
         parent = commit
     if parent != new or not changed:
         raise ValueError("No admissible evidence-only ancestry")
+    if COVERAGE_POLICY in changed and changed != {COVERAGE_POLICY}:
+        raise ValueError("Coverage changes must be isolated from other evidence commits")
     before, after = original["files"], current["files"]
+    if set(before) - set(after):
+        raise ValueError("Original run contained missing or untracked build inputs")
     if any(before.get(name) != after.get(name) for name in (before.keys() | after.keys()) - changed):
         raise ValueError("Files outside the approved evidence diff changed")
     for name in changed:
@@ -197,19 +203,49 @@ def correctness_result(root, step):
     runs = [item for item in child["steps"] if item["name"] == "test:correctness"]
     invocation = child["invocation"]
     if (child["status"] != "passed" or invocation.get("configuration") != "Debug"
+            or invocation.get("preset") != "test:correctness" or invocation.get("analysisProfiling")
             or invocation.get("coverageGate") != "enforced" or len(runs) != 1
             or any(arg.startswith(("-only-testing", "-skip-testing")) for arg in invocation.get("arguments", ()))
-            or not runs[0].get("testCounts", {}).get("total") or runs[0].get("status") != "passed"):
+            or not runs[0].get("testCounts", {}).get("total") or runs[0].get("status") != "passed"
+            or runs[0]["testCounts"].get("failed") != 0):
         raise ValueError("Complete Debug correctness evidence is required")
     return session.owned_result_path(root, path, runs[0]["xcresult"])
 
 
 
+def recheck(root, result, log):
+    # The advisory preview uses the same checker, without publishing a log or receipt.
+    with (log.open("x") if log else open(os.devnull, "w")) as stream:
+        subprocess.run([sys.executable, str(root / "scripts/check_coverage.py"), str(result)],
+                       cwd=root, stdout=stream, stderr=subprocess.STDOUT, check=True)
+
+
+def require_carried(steps):
+    names = [step["name"] for step in steps if step.get("reusedFrom")]
+    if len(names) != len(CARRIED_CHECKS) or set(names) != CARRIED_CHECKS:
+        raise ValueError("Incomplete, duplicate or unexpected carried checks")
+
+
+def source_steps(original, commands, toolchain):
+    active = session.active_workflow_steps(original, require_selected_checks=True)
+    steps = {step["name"]: step for step in active}
+    if (not original.get("finalCacheProducts") or set(steps) != set(commands) or len(active) != len(commands)
+            or len(original["selectedChecks"]) != len(commands)
+            or any(step.get("status") != "passed" or step.get("evidenceStatus") != "valid"
+                   or step.get("toolchain") != toolchain or not session.command_matches(step, commands[name])
+                   or step.get("reusedFrom") or any(session.changed_inputs(step[key], original["inputsAfter"])
+                                                    for key in ("inputsBefore", "inputsAfter"))
+                   for name, step in steps.items())):
+        raise ValueError("Original workflow checks are incomplete or inconsistent")
+    return steps
+
+
 def prepare(root, original_path, current, output, commands, toolchain, caches):
+    identity = session.file_identity(session.workflow_receipt_path(root, original_path, workflow=True))
     original, paths = read_source(root, original_path, current)
     source_inputs = original["inputsAfter"]
-    steps = {step["name"]: step for step in session.active_workflow_steps(original, require_selected_checks=True)}
-    if set(steps) != set(commands) or caches is None:
+    steps = source_steps(original, commands, toolchain)
+    if caches is None or not identity:
         raise ValueError("Original workflow is incomplete or its cache products changed")
     carried = []
     for name in sorted(CARRIED_CHECKS):
@@ -218,6 +254,10 @@ def prepare(root, original_path, current, output, commands, toolchain, caches):
         child = json.loads(child_path.read_text())
         session.validate_evidence_paths(root, child_path, child, toolchain)
         evidence = child["evidence"]
+        if name in {"correctness", "ui", "performance", "address-undefined", "thread-sanitizer"}:
+            expected = "local-identity" if os.getenv("GITX_LOCAL_SIGNING_IDENTITY") else "ad-hoc"
+            if child.get("invocation", {}).get("signingMode") != expected:
+                raise ValueError("Signing mode changed for " + name)
         if (not session.command_matches(step, commands[name]) or step["toolchain"] != toolchain
                 or step["status"] != "passed" or step["evidenceStatus"] != "valid"
                 or child["status"] != "passed" or evidence["status"] != "valid"
@@ -228,15 +268,17 @@ def prepare(root, original_path, current, output, commands, toolchain, caches):
         carried.append({**step, "reusedFrom": str(original_path), "receiptIdentity": session.file_identity(child_path),
                         "lastAttempt": {"action": "reused", "reason": "evidence-only-descendant"}})
     result = correctness_result(root, steps["correctness"])
+    require_carried(carried)
     if output is None:
+        recheck(root, result, None)
         return carried, {"paths": paths, "coverageResult": str(result)}
     output_receipt = session.workflow_receipt_path(root, output / "workflow.json", workflow=True)
     log = session.managed_path(root, output_receipt.parent / "coverage-recheck.log", within=output_receipt.parent)
     log.parent.mkdir(parents=True, exist_ok=True)
-    with log.open("x") as stream:
-        subprocess.run([sys.executable, str(root / "scripts/check_coverage.py"), str(result)],
-                       cwd=root, stdout=stream, stderr=subprocess.STDOUT, check=True)
-    return carried, {"sourceReceipt": str(original_path), "sourceReceiptIdentity": session.file_identity(original_path),
+    recheck(root, result, log)
+    if session.file_identity(original_path) != identity or session.changed_inputs(current, session.inputs(root)):
+        raise ValueError("Source receipt or verification inputs changed during coverage recheck")
+    return carried, {"sourceReceipt": str(original_path), "sourceReceiptIdentity": identity,
                      "sourceHead": source_inputs["head"], "head": current["head"], "paths": paths,
                      "baseline": session.file_identity(root / COVERAGE_POLICY), "coverageResult": str(result),
                      "coverageLog": str(log), "coverageLogIdentity": session.file_identity(log)}
@@ -260,7 +302,8 @@ def validation_inputs(root, workflow, current):
             or relation["baseline"] != session.file_identity(root / COVERAGE_POLICY)
             or relation["coverageLogIdentity"] is None or relation["coverageLogIdentity"] != session.file_identity(coverage_log)):
         raise ValueError("Cross-commit verification evidence changed")
-    source_steps = {step["name"]: step for step in session.active_workflow_steps(original, require_selected_checks=True)}
+    original_steps = {step["name"]: step for step in session.active_workflow_steps(original, require_selected_checks=True)}
+    require_carried(session.active_workflow_steps(workflow))
     inputs = original["inputsAfter"]
     eligible = {}
     for step in session.active_workflow_steps(workflow):
@@ -268,11 +311,11 @@ def validation_inputs(root, workflow, current):
         if not step.get("reusedFrom"):
             continue
         child_path = session.workflow_receipt_path(root, step["receipt"])
-        if name not in CARRIED_CHECKS or step["reusedFrom"] != str(path) or step["receipt"] != source_steps[name]["receipt"] or (
+        if name not in CARRIED_CHECKS or step["reusedFrom"] != str(path) or step["receipt"] != original_steps[name]["receipt"] or (
                 step["receiptIdentity"] is None or step["receiptIdentity"] != session.file_identity(child_path)):
             raise ValueError("Workflow step does not bind to the original receipt: " + name)
         eligible[name] = inputs
-    if "correctness" not in eligible or relation["coverageResult"] != str(correctness_result(root, source_steps["correctness"])):
+    if "correctness" not in eligible or relation["coverageResult"] != str(correctness_result(root, original_steps["correctness"])):
         raise ValueError("Coverage recheck does not bind the carried correctness result")
     return eligible
 
