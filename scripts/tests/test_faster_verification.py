@@ -83,11 +83,43 @@ class EvidenceLineageTests(unittest.TestCase):
                      "commit", "-qm", "input")
             self.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(dependency), "External/Pin")
             self.commit()
-            target = dependency.parent / "clean"
+            alias = dependency.parent / "alias"
+            alias.symlink_to(dependency.parent, target_is_directory=True)
+            target = alias / "clean"
             reuse.clean_checkout(self.root, target)
             self.assertEqual((target / "External/Pin/input").read_text(), "pinned")
             (target / "External/Pin/input").write_text("different")
             self.assertFalse(reuse.forecast(target)["eligible"])
+
+    def test_isolation_keeps_fork_remote_and_remote_tracking_base_without_local_master(self):
+        self.git("branch", "-M", "topic")
+        self.git("remote", "add", "origin", "https://example.invalid/owner/project.git")
+        self.git("remote", "set-url", "--push", "origin", "git@example.invalid:owner/project.git")
+        self.git("update-ref", "refs/remotes/origin/master", "HEAD")
+        self.write("Classes/Change.swift", "enum New {}")
+        self.commit()
+        with tempfile.TemporaryDirectory() as directory:
+            target = pathlib.Path(directory).resolve() / "isolated"
+            reuse.clean_checkout(self.root, target)
+            for args in (("remote", "get-url", "origin"), ("remote", "get-url", "--push", "origin"),
+                         ("rev-parse", "origin/master"), ("rev-parse", "HEAD")):
+                self.assertEqual(self.git(*args), self.git("-C", str(target), *args))
+            self.assertNotEqual(self.git("rev-parse", "HEAD"), self.git("rev-parse", "origin/master"))
+            self.assertNotIn(b"origin/topic", self.git("-C", str(target), "branch", "-r"))
+
+    def test_isolation_rejects_missing_remote_base_before_creating_a_directory(self):
+        self.git("remote", "add", "origin", "https://example.invalid/owner/project.git")
+        with tempfile.TemporaryDirectory() as directory:
+            target = pathlib.Path(directory).resolve() / "new"
+            with self.assertRaisesRegex(ValueError, "origin/master"):
+                reuse.clean_checkout(self.root, target)
+            self.assertFalse(target.exists())
+
+    def test_unlisted_measured_source_cannot_supply_a_passing_ratchet(self):
+        import check_coverage as checker
+        policy = checker.CoveragePolicy("App", .95, {}, {})
+        failures = checker.evaluate_coverage(policy, target_coverage=1, file_coverage={"Classes/New.swift": 1})
+        self.assertIn("Coverage policy is missing Classes/New.swift", failures)
 
     def test_dirty_or_uninspected_checkout_cannot_be_forecast_as_clean(self):
         self.assertTrue(reuse.forecast(self.root)["eligible"])
