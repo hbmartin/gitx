@@ -154,6 +154,34 @@ class WorkflowCompletionTests(unittest.TestCase):
             self.assertEqual(workflow.verify(args), 0)
         self.assertFalse(owned)
 
+    def test_failed_attempt_keeps_completed_checkpoint_but_never_certifies_failed_step(self):
+        code, receipt, _ = self.run_verification((0, 1))
+        self.assertEqual(code, 1)
+        success, failure = receipt["steps"]
+        self.assertEqual(success["checkpoint"]["attempt"], receipt["attemptId"])
+        self.assertEqual(success["checkpoint"]["version"], 1)
+        self.assertNotIn("checkpoint", failure)
+        self.assertFalse(receipt["deliveryEligible"])
+
+    def test_inventory_distinguishes_later_writer_from_current_disk_drift(self):
+        cache = str(self.root / "DerivedData")
+        def writer(name, at, value):
+            child = {"finishedAt": at, "buildPaths": {"derivedData": cache},
+                     "evidence": {"products": {"Example.app": value}}}
+            return {"name": name}, self.root / name, child
+        writes = [writer("suite", "2026-01-01T02:00:00Z", "new"),
+                  writer("build", "2026-01-01T02:00:00+01:00", "old")]
+        with mock.patch.object(session, "workflow_child_receipts", return_value=writes):
+            trace = session.cache_trace({}, self.root, identity=lambda kind, path: {"Example.app": "new"})
+            self.assertEqual(trace[0]["latest"], ["suite"])
+            self.assertEqual(trace[0]["superseded"], ["build"])
+            self.assertEqual(trace[0]["state"], "matched")
+            changed = session.cache_trace({}, self.root, identity=lambda kind, path: {})
+            self.assertEqual(changed[0]["state"], "changed")
+            self.assertEqual(changed[0]["path"], cache)
+            writes[1][2]["finishedAt"] = writes[0][2]["finishedAt"]
+            self.assertEqual(session.cache_trace({}, self.root)[0]["state"], "ambiguous")
+
     def test_partial_success_is_not_delivery_eligible(self):
         code, receipt, execute = self.run_verification((0,), "correctness")
         self.assertEqual(code, 0)
