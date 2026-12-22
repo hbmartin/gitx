@@ -363,6 +363,11 @@ def record_check(root, path, payload, name, command, current, toolchain, reason,
             step["evidenceStatus"] = "invalid"
             step.setdefault("evidenceProblems", []).append("Staged app does not match the Debug build receipt")
     step.update(output_failure_fields(child_status, output_failure))
+    if status == 0 and step["evidenceStatus"] == "valid" and payload.get("attemptId"):
+        try:
+            step["checkpoint"] = session.check_checkpoint(root, step, payload["attemptId"], child_receipt)
+        except (OSError, ValueError, TypeError, AttributeError, RuntimeError) as error:
+            step.update(evidenceStatus="invalid", evidenceProblems=["Checkpoint unavailable: " + str(error)])
     if status == 75:
         step["category"] = "resource-busy"
     payload["steps"] = [s for s in payload["steps"] if s["name"] != name] + [step]
@@ -936,6 +941,7 @@ def parser():
     report = groups.add_parser("timing", help="Read-only verification timings and rerun reasons")
     report.add_argument("runs", nargs="+", metavar="RUN-ID")
     report.add_argument("--tests", action="store_true", help="Read individual XCTest executions from owned bundles")
+    report.add_argument("--ownership", action="store_true", help="Compare final writers with current disk contents")
     report.add_argument("--scenario", choices=["cold", "warm", "test-edit", "source-edit", "header",
                         "dependency", "plan", "coverage-only", "late-failure", "interrupted-analysis"],
                         help="Compare alternating reference/candidate pairs in AB BA order")

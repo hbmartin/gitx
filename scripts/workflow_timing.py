@@ -35,7 +35,8 @@ def snapshot(run):
         "status", "firstFailureAt", "exitCode", "interruption", "category", "timingContext")}
     result["steps"] = [{key: step[key] for key in (
         "name", "startedAt", "finishedAt", "durationSeconds", "status", "resourceWaitSeconds",
-        "exitCode", "receipt", "lastAttempt", "executionReason", "evidenceStatus") if key in step}
+        "exitCode", "receipt", "lastAttempt", "executionReason", "evidenceStatus", "checkpoint",
+        "commandIdentity", "evidenceProblems", "outputs", "fixtureReceiptIdentity") if key in step}
         for step in session.active_workflow_steps(run)]
     return result
 
@@ -114,7 +115,7 @@ def attempt(root, run, tests):
             "checks": checks, "context": run.get("timingContext"), "category": run.get("category")}
 
 
-def report(root, path, tests=False):
+def report(root, path, tests=False, ownership=False):
     path = session.workflow_receipt_path(root, path, workflow=True)
     run = json.loads(path.read_text())
     if not isinstance(run, dict) or run.get("runId") != path.parent.name:
@@ -124,6 +125,12 @@ def report(root, path, tests=False):
     selection = run.get("selection", {})
     inputs = run.get("inputsBefore", {})
     attempts = [attempt(root, item, tests) for item in [*history, run]]
+    trace = None
+    if ownership:
+        try:
+            trace = session.cache_trace(run, root)
+        except (OSError, ValueError, AttributeError, TypeError, KeyError, RuntimeError):
+            trace = [{"state": "unknown"}]
     identifiers = {t["identifier"] for a in attempts for c in a["checks"]
                    if c["action"] == "executed" for t in c.get("executions") or []}
     return {"schemaVersion": 1, "deliveryEligible": False, "run": run["runId"], "status": run.get("status"),
@@ -132,7 +139,7 @@ def report(root, path, tests=False):
             "profile": run.get("profile"), "jobs": selection.get("jobs"), "checks": run.get("selectedChecks"),
             "selectors": selection.get("testSelectors"), "source": inputs.get("source"), "head": inputs.get("head"),
             "toolchain": selection.get("toolchain"), "distinctObservedTests": len(identifiers) or None,
-            "attempts": attempts, "problems": run.get("evidenceProblems", [])}
+            "attempts": attempts, "currentOwnership": trace, "problems": run.get("evidenceProblems", [])}
 
 
 def samples(values):
@@ -148,7 +155,7 @@ def command(args):
             raise ValueError("Invalid workflow ID")
         path = session.verification_artifact_root() / name / "workflow.json"
         try:
-            reports.append(report(session.ROOT, path, args.tests))
+            reports.append(report(session.ROOT, path, args.tests, args.ownership))
         except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
             reports.append({"run": name, "status": "unknown"})
     output = {"deliveryEligible": False, "reports": reports}

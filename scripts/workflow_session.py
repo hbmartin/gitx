@@ -493,49 +493,100 @@ def workflow_child_receipts(payload, root, receipt_reader=None):
             yield step, path, leaf
 
 
-def workflow_cache_snapshots(payload, root=ROOT, receipt_reader=None):
-    """Use completion provenance, never array position, to select each cache owner."""
-    candidates = {"products": {}, "packages": {}, "dependencies": {}}
+def cache_writes(child, root):
+    paths, evidence = child.get("buildPaths", {}), child.get("evidence", {})
+    if not isinstance(paths, dict) or not isinstance(evidence, dict) or not isinstance(child.get("invocation", {}), dict):
+        raise ValueError("Child cache and invocation metadata must be objects")
+    for kind, field, cache in (("products", "products", paths.get("derivedData")),
+                               ("packages", "packageProducts", paths.get("swiftPM")),
+                               ("dependencies", "dependencyProducts", str(pathlib.Path(root)))):
+        if kind == "products" and child.get("invocation", {}).get("preset") == "analyze":
+            continue
+        if cache and field in evidence:
+            yield kind, cache, evidence[field]
+
+
+def cache_writers(payload, root, receipt_reader=None):
+    groups = {}
     for step, path, child in workflow_child_receipts(payload, root, receipt_reader):
         if not isinstance(child, dict):
             raise ValueError("Child receipt must be an object: " + str(path))
-        paths, evidence = child.get("buildPaths", {}), child.get("evidence", {})
-        if not isinstance(paths, dict) or not isinstance(evidence, dict):
-            raise ValueError("Child receipt paths and evidence must be objects: " + str(path))
-        if not isinstance(child.get("invocation", {}), dict):
-            raise ValueError("Child receipt invocation must be an object: " + str(path))
         stamp = child.get("finishedAt") or step.get("finishedAt") or ""
-        for kind, field, cache in (("products", "products", paths.get("derivedData")),
-                                   ("packages", "packageProducts", paths.get("swiftPM")),
-                                   ("dependencies", "dependencyProducts", str(pathlib.Path(root)))):
-            if cache and field in evidence and not (kind == "products" and child.get("invocation", {}).get("preset") == "analyze"):
-                candidates[kind].setdefault(cache, []).append((stamp, evidence[field]))
+        try:
+            instant = dt.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+            if instant.tzinfo is None:
+                raise ValueError("Completion time lacks a timezone")
+            when = instant.timestamp()
+        except (ValueError, TypeError, AttributeError, OSError, OverflowError):
+            when = float("-inf")
+        for kind, cache, value in cache_writes(child, root):
+            groups.setdefault((kind, cache), []).append((when, value, step.get("name"), str(path)))
+    return groups
+
+
+def cache_winner(cache, owners):
+    """An unknown completion time cannot order two different snapshots."""
+    latest = max(owner[0] for owner in owners)
+    values = {json.dumps(value, sort_keys=True) for _, value, _, _ in owners}
+    winners = [owner for owner in owners if owner[0] == latest]
+    if len(values) > 1 and (any(item[0] == float("-inf") for item in owners)
+                           or len({json.dumps(item[1], sort_keys=True) for item in winners}) != 1):
+        raise ValueError("Final cache ownership is ambiguous: " + cache)
+    return winners[0][1], winners
+
+
+def workflow_cache_snapshots(payload, root=ROOT, receipt_reader=None):
+    """Use completion provenance, never array position, to select each cache owner."""
     snapshots = {"products": {}, "packages": {}}
-    for kind, caches in candidates.items():
-        if not caches:
-            continue
-        snapshots.setdefault(kind, {})
-        for cache, owners in caches.items():
-            normalized = []
-            for stamp, value in owners:
-                try:
-                    instant = dt.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-                    if instant.tzinfo is None:
-                        raise ValueError("Completion time lacks a timezone")
-                    normalized.append((instant.timestamp(), value))
-                except (ValueError, TypeError, AttributeError):
-                    normalized.append((float("-inf"), value))
-            owners = normalized
-            distinct = {json.dumps(value, sort_keys=True) for _, value in owners}
-            if len(distinct) > 1:
-                if any(stamp == float("-inf") for stamp, _ in owners):
-                    raise ValueError("Final cache ownership is ambiguous: " + cache)
-                latest = max(stamp for stamp, _ in owners)
-                winners = {json.dumps(value, sort_keys=True) for stamp, value in owners if stamp == latest}
-                if len(winners) != 1:
-                    raise ValueError("Final cache ownership is ambiguous: " + cache)
-            snapshots[kind][cache] = max(owners, key=lambda item: item[0])[1]
+    for (kind, cache), owners in cache_writers(payload, root, receipt_reader).items():
+        snapshots.setdefault(kind, {})[cache] = cache_winner(cache, owners)[0]
     return snapshots
+
+
+def cache_identity(kind, path):
+    return {"products": product_identity, "packages": package_products, "dependencies": dependency_products}[kind](path)
+
+
+def cache_trace(payload, root, identity=cache_identity):
+    """Advisory only. Never infer a historical disk state from the current one."""
+    rows = []
+    for (kind, cache), owners in cache_writers(payload, root).items():
+        row = {"kind": kind, "path": cache, "writers": [
+            {"check": name, "receipt": path, "completed": None if stamp == float("-inf") else stamp}
+            for stamp, _, name, path in owners]}
+        rows.append(row)
+        try:
+            expected, winners = cache_winner(cache, owners)
+        except ValueError:
+            row["state"] = "ambiguous"
+            continue
+        row["latest"] = sorted({item[2] for item in winners})
+        row["superseded"] = sorted({name for _, value, name, _ in owners if value != expected})
+        try:
+            actual = identity(kind, cache)
+            row["state"] = "matched" if expected is not None and actual == expected else "changed"
+            if isinstance(expected, dict) and isinstance(actual, dict):
+                row["differences"] = sorted(key for key in actual.keys() | expected.keys()
+                                            if actual.get(key) != expected.get(key) or key not in actual or key not in expected)
+        except (OSError, ValueError, RuntimeError):
+            row["state"] = "unavailable"
+    return rows
+
+
+def check_checkpoint(root, step, attempt, child):
+    """Content-bound after process exit, log drain and coherent input capture."""
+    inputs = {key: step["inputsAfter"].get(key) for key in ("root", "head", "source", "plans", "dependencies")}
+    receipt = step.get("receipt")
+    identity = file_identity(workflow_receipt_path(root, receipt)) if receipt else None
+    if receipt and not identity:
+        raise ValueError("Missing verification checkpoint receipt")
+    writes = [{"kind": kind, "path": path, "digest": digest(json.dumps(value, sort_keys=True).encode())}
+              for kind, path, value in cache_writes(child, root)]
+    return {"version": 1, "attempt": attempt, "receiptIdentity": identity, "inputs": inputs,
+            "commandIdentity": step["commandIdentity"], "toolchain": step["toolchain"],
+            "finishedAt": step["finishedAt"], "writes": writes, "buildPaths": child.get("buildPaths", {}),
+            "outputs": step["outputs"], "results": sorted(child.get("evidence", {}).get("results", {})),
+            "signingMode": child.get("invocation", {}).get("signingMode")}
 
 
 def final_cache_problems(payload, root=ROOT, *, derived=None, identity=None):

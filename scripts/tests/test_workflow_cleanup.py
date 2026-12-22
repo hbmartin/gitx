@@ -2465,6 +2465,13 @@ else:
         self.assertEqual(report['status'], 'partial')
         self.assertTrue(old.exists())
 
+    def test_attempt_history_and_floor_recheck_protect_old_references(self):
+        child = self.artifact / "earlier/receipt.json"
+        source = self.artifact / "source/workflow.json"
+        report = {"attemptHistory": [{"steps": [{"receipt": str(child)}]}],
+                  "evidenceReuse": {"sourceReceipt": str(source)}}
+        self.assertTrue({child, source} <= cleanup.reference_paths(report, self.root))
+
     def test_commit_verify_cleanup_flow_and_report_retention(self):
         self.commands[:] = [('check', ['fixture-check.sh']), ('stage-debug', ['fixture-stage.sh'])]
         old = self.run_directory('old')

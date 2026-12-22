@@ -237,6 +237,10 @@ def reference_paths(value, root):
         visit(value.get(key, []))
     for step in value.get("steps", []):
         found.update(reference_paths(step, root))
+    for attempt in value.get("attemptHistory", []):
+        for step in attempt.get("steps", []):
+            found.update(reference_paths(step, root))
+    visit(value.get("evidenceReuse", {}))
     visit(value.get("evidence", {}).get("results", {}))
     visit(value.get("evidence", {}).get("analyzerScratch", {}))
     return found
