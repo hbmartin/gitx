@@ -552,10 +552,11 @@ def cache_identity(kind, path):
     return {"products": product_identity, "packages": package_products, "dependencies": dependency_products}[kind](path)
 
 
-def cache_trace(payload, root, identity=cache_identity):
+def cache_trace(payload, root, identity=cache_identity, *, observations=None):
     """Advisory only. Never infer a historical disk state from the current one."""
     rows = []
-    for (kind, cache), owners in cache_writers(payload, root).items():
+    groups = observations if observations is not None else cache_writers(payload, root)
+    for (kind, cache), owners in groups.items():
         row = {"kind": kind, "path": cache, "writers": [
             {"check": name, "receipt": path, "completed": None if stamp == float("-inf") else stamp}
             for stamp, _, name, path in owners]}

@@ -430,21 +430,23 @@ def inspect_workflow(path, payload, context):
     commands = dict(dev_workflow.full_profile(context.root))
     active_steps = session.active_workflow_steps(payload)
     workflow_problems = payload.get("evidenceProblems", [])
-    stage_only = bool(workflow_problems) and any(
-        step.get("name") == "stage-debug" and step.get("evidenceStatus") == "invalid"
-        and step.get("evidenceProblems") == workflow_problems for step in active_steps)
+    invalid_steps = [s for s in active_steps if s.get("evidenceStatus") == "invalid"
+                     and (s.get("status") == "passed" or s.get("name") == "stage-debug")]
+    local_only = bool(workflow_problems) and any(
+        step.get("evidenceProblems") == workflow_problems for step in invalid_steps)
     global_problems = input_problems({
-        "status": "invalid" if payload.get("evidenceStatus") == "invalid" and not stage_only else "valid",
+        "status": "invalid" if payload.get("evidenceStatus") == "invalid" and not local_only else "valid",
         "inputsBefore": payload.get("inputsBefore"), "inputsAfter": payload.get("inputsAfter")}, context)
     if payload.get("schemaVersion") != 2:
         global_problems.append("Historical workflow schema")
     mutable_caches = None
-    # A failed publication cannot supply a cache owner. Reprove the other
-    # checks on their own, retaining the staging error on the staging record.
+    # Invalid evidence cannot establish a cache owner. Independently prove
+    # the remaining writers against disk and still report every invalid step.
     proof = payload
-    if stage_only:
-        proof = dict(payload, steps=[s for s in active_steps if s["name"] != "stage-debug"])
-        proof.pop("finalCacheProducts", None)
+    if invalid_steps:
+        proof = dict(payload, steps=[s for s in active_steps if s not in invalid_steps])
+        if local_only and payload.get("status") != "passed":
+            proof.pop("finalCacheProducts", None)
     try:
         cache_problems = session.final_cache_problems(proof, context.root)
         global_problems.extend(cache_problems)
