@@ -141,6 +141,63 @@ class EvidenceLineageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "version"):
             reuse.verify_staged_version(self.root, head)
 
+    def test_floor_transaction_rejects_mixed_commits_and_new_membership(self):
+        policy = dict(version=1, target="App", minimumLineCoverage=.96, files={"A": .98}, groups={})
+        with self.assertRaisesRegex(ValueError, "membership"):
+            reuse.validate_floors(policy, policy | {"files": {"A": .98, "B": .97}})
+        self.write(reuse.COVERAGE_POLICY, json.dumps(policy))
+        self.commit()
+        source = session.inputs(self.root)
+        self.write(reuse.COVERAGE_POLICY, json.dumps(policy | {"minimumLineCoverage": .97}))
+        self.commit()
+        self.assertEqual(reuse.lineage(self.root, source, session.inputs(self.root)), [reuse.COVERAGE_POLICY])
+        self.write("CONTEXT.md", "mixed")
+        self.commit()
+        with self.assertRaisesRegex(ValueError, "isolated"):
+            reuse.lineage(self.root, source, session.inputs(self.root))
+
+    def test_strict_recheck_runs_the_checker_on_the_original_bundle_and_keeps_failures(self):
+        result = self.root / "Results/Original.xcresult"
+        log = self.root / "coverage.log"
+        with mock.patch.object(reuse.subprocess, "run", side_effect=subprocess.CalledProcessError(1, "checker")) as call:
+            with self.assertRaises(subprocess.CalledProcessError):
+                reuse.recheck(self.root, result, log)
+        self.assertEqual(call.call_args.args[0], [sys.executable, str(self.root / "scripts/check_coverage.py"), str(result)])
+        self.assertTrue(call.call_args.kwargs["check"])
+        self.assertTrue(log.is_file())
+        with self.assertRaises(FileExistsError):
+            reuse.recheck(self.root, result, log)
+
+    def test_all_and_only_the_eight_checks_must_be_bound_once(self):
+        names = {"correctness", "core", "forgekit", "address-undefined", "thread-sanitizer", "ui", "performance", "analyze"}
+        steps = [{"name": n, "reusedFrom": "original"} for n in names]
+        reuse.require_carried(steps)
+        for bad in [steps[1:], steps + steps[:1], steps + [{"name": "static", "reusedFrom": "original"}]]:
+            with self.assertRaises(ValueError):
+                reuse.require_carried(bad)
+
+    def test_original_null_directory_cannot_disappear_from_the_reuse_comparison(self):
+        self.before["files"]["External/Untracked/"] = None
+        self.write("CONTEXT.md", "updated")
+        self.commit()
+        with self.assertRaisesRegex(ValueError, "untracked"):
+            reuse.lineage(self.root, self.before, session.inputs(self.root))
+
+    def test_full_profile_proof_includes_the_eight_fresh_checks(self):
+        commands = dict(workflow.full_profile(self.root))
+        steps = [dict(name=name, status="passed", evidenceStatus="valid", toolchain="Xcode",
+                      command=command, commandIdentity=session.command_identity(command),
+                      inputsBefore=self.before, inputsAfter=self.before) for name, command in commands.items()]
+        original = dict(selectedChecks=list(commands), steps=steps, inputsAfter=self.before,
+                        finalCacheProducts={"products": {}, "packages": {}})
+        checks = reuse.source_steps(original, commands, "Xcode")
+        self.assertEqual(set(checks) - reuse.CARRIED_CHECKS, {
+            "static", "interop", "debug-test-build", "release-test-build", "fixture-stability",
+            "release-contracts", "version-contract", "stage-debug"})
+        for bad in (steps + steps[:1], steps[:-1], [steps[0] | {"status": "failed"}, *steps[1:]]):
+            with self.assertRaises(ValueError):
+                reuse.source_steps(original | {"steps": bad}, commands, "Xcode")
+
     def test_coverage_ratchet_keeps_file_and_group_floors(self):
         original = {"version": 1, "target": "GitX", "minimumLineCoverage": .94, "files": {"file": .9},
                     "groups": {"group": {"minimumLineCoverage": .8, "files": ["file"]}}}
