@@ -76,7 +76,9 @@ class EvidenceLineageTests(unittest.TestCase):
             dependency = pathlib.Path(directory).resolve() / "dependency"
             self.git("init", "-q", str(dependency))
             (dependency / "input").write_text("pinned")
-            self.git("-C", str(dependency), "add", "input")
+            # Sparkle tracks an empty .gitmodules file without nested gitlinks.
+            (dependency / ".gitmodules").touch()
+            self.git("-C", str(dependency), "add", "input", ".gitmodules")
             self.git("-C", str(dependency), "-c", "user.name=Fixture", "-c", "user.email=test@example.com",
                      "commit", "-qm", "input")
             self.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(dependency), "External/Pin")
