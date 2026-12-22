@@ -173,6 +173,9 @@ class WorkflowCompletionTests(unittest.TestCase):
         execute.assert_not_called()
         receipt = json.loads((self.root / "artifacts/verification/fixture/workflow.json").read_text())
         self.assertEqual(receipt["reusedChecks"], ["correctness", "stage-debug"])
+        self.assertEqual(receipt["attemptHistory"][0]["executedChecks"], ["correctness", "stage-debug"])
+        self.assertNotEqual(receipt["attemptId"], receipt["attemptHistory"][0]["attemptId"])
+        self.assertEqual(receipt["attemptHistory"][0]["steps"][0]["lastAttempt"]["action"], "executed")
         for step in receipt["steps"]:
             self.assertEqual(step["lastAttempt"], {"action": "reused", "reason": "matching-passed-evidence"})
 
