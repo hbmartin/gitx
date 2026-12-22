@@ -467,7 +467,7 @@ def workflow_child_receipts(payload, root, receipt_reader=None):
         child = read(path)
         validate_evidence_paths(root, path, child, step.get("toolchain"))
         if require_checkpoint or step.get("checkpoint"):
-            validate_checkpoint(root, step, child)
+            validate_checkpoint(root, step, child, partial=payload.get("scope") == "partial")
         if step.get("status") == "passed" and (child.get("status") != "passed" or child.get("evidence", {}).get("status") != "valid"):
             raise ValueError("Child receipt does not prove a passed check")
         yield step, path, child
@@ -583,7 +583,7 @@ def signing_context():
         "GITX_LOCAL_SIGNING_IDENTITY", "GITX_LOCAL_SIGNING_TEAM")]).encode())
 
 
-def validate_checkpoint(root, step, child):
+def validate_checkpoint(root, step, child, *, partial=False):
     """Require the original completed step, its receipt and its before/after context."""
     checkpoint = step.get("checkpoint")
     if (not isinstance(checkpoint, dict) or checkpoint.get("version") != 1 or not checkpoint.get("attempt")
@@ -593,8 +593,13 @@ def validate_checkpoint(root, step, child):
         raise ValueError("Incomplete or changed checkpoint: " + str(step.get("name")))
     if child:
         evidence = child.get("evidence", {})
+        # A partial command can report its fresh exit with only coordination
+        # metadata. Full publication and every reuse decision require both
+        # input snapshots. Never accept a mismatched or one-sided snapshot.
+        check_inputs = not partial or "invocation" in child or "inputsBefore" in evidence or "inputsAfter" in evidence
         if (child.get("status") != "passed" or child.get("exitCode", 0) != 0 or evidence.get("status") != "valid"
-                or any(changed_inputs(evidence.get(key, {}), step["inputsAfter"]) for key in ("inputsBefore", "inputsAfter"))):
+                or (check_inputs and any(changed_inputs(evidence.get(key, {}), step["inputsAfter"])
+                                         for key in ("inputsBefore", "inputsAfter")))):
             raise ValueError("Child and checkpoint inputs disagree: " + str(step.get("name")))
 
 
