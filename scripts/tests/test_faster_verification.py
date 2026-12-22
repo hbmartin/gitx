@@ -49,6 +49,51 @@ class EvidenceLineageTests(unittest.TestCase):
         self.git("add", ".")
         self.git("commit", "-qm", "Fixture")
 
+    def test_forecast_calls_out_nested_checkout_without_discarding_it(self):
+        nested = self.root / "External/Nested"
+        nested.mkdir(parents=True)
+        self.git("init", "-q", str(nested))
+        self.write("External/Nested/dirty.swift", "private edit")
+        report = reuse.forecast(self.root)
+        self.assertFalse(report["eligible"])
+        self.assertIn("External/Nested/", str(report["blockers"]))
+        self.assertEqual((nested / "dirty.swift").read_text(), "private edit")
+
+    def test_isolation_clones_only_the_committed_source_and_refuses_existing_destinations(self):
+        self.write("Classes/Untracked.swift", "local edit")
+        with tempfile.TemporaryDirectory() as directory:
+            target = pathlib.Path(directory).resolve() / "clean"
+            reuse.clean_checkout(self.root, target)
+            self.assertEqual(session.inputs(target)["head"], self.before["head"])
+            self.assertTrue(reuse.forecast(target)["eligible"])
+            self.assertFalse((target / "Classes/Untracked.swift").exists())
+            with self.assertRaises(ValueError):
+                reuse.clean_checkout(self.root, target)
+        self.assertTrue((self.root / "Classes/Untracked.swift").exists())
+
+    def test_clean_checkout_initializes_the_recorded_gitlink_without_network(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dependency = pathlib.Path(directory).resolve() / "dependency"
+            self.git("init", "-q", str(dependency))
+            (dependency / "input").write_text("pinned")
+            self.git("-C", str(dependency), "add", "input")
+            self.git("-C", str(dependency), "-c", "user.name=Fixture", "-c", "user.email=test@example.com",
+                     "commit", "-qm", "input")
+            self.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(dependency), "External/Pin")
+            self.commit()
+            target = dependency.parent / "clean"
+            reuse.clean_checkout(self.root, target)
+            self.assertEqual((target / "External/Pin/input").read_text(), "pinned")
+            (target / "External/Pin/input").write_text("different")
+            self.assertFalse(reuse.forecast(target)["eligible"])
+
+    def test_dirty_or_uninspected_checkout_cannot_be_forecast_as_clean(self):
+        self.assertTrue(reuse.forecast(self.root)["eligible"])
+        self.write("Classes/Example.swift", "changed")
+        self.assertFalse(reuse.forecast(self.root)["eligible"])
+        with mock.patch.object(reuse, "git", side_effect=OSError("unavailable")):
+            self.assertFalse(reuse.forecast(self.root)["eligible"])
+
     def test_clean_evidence_child_accepts_only_its_committed_paths(self):
         self.write("CONTEXT.md", "New definition\n")
         self.write("docs/diagnostics/measurement.json", '{"time": 42}')

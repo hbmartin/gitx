@@ -17,3 +17,10 @@ Use isolated checkouts of the reference and candidate commits, on the same machi
 | late-failure, interrupted-analysis | Use the scheduler failure fixtures first. In a controlled run, interrupt only the owned command after the target phase starts. Resume explicitly. Compare the total and resumed work against a clean restart. |
 
 Supply actual run IDs in execution order. For example, `python3 scripts/dev_workflow.py timing --scenario warm ref1 candidate1 candidate2 ref2` compares alternating pairs in one checkout. For independent roots, run reports in each root and compare corresponding JSON records. Confirm equivalent workloads and results manually before interpreting a difference. The tool excludes failed pairs and mismatched selections, retains their reports and never enables a faster mode.
+
+## Before a coverage ratchet
+
+1. Run `python3 scripts/dev_workflow.py verify --explain-reuse` on the committed source. An ineligible preview exits 76 and lists blockers. A clean preview cannot predict later product changes, resource contention or higher coverage floors.
+2. When an unrelated nested checkout blocks reuse, `python3 scripts/dev_workflow.py prepare-checkout /absolute/new/directory` creates a detached clone of committed HEAD using recursive local Git dependencies. Supply a new path outside the source checkout. The command never copies untracked files, caches, edits or receipts. It leaves a partial destination for inspection if preparation fails.
+3. Prepare ObjectiveGit using the usual bootstrap and update_libgit2 scripts in the clone. Keep locked package versions. Confirm the clone has the correct signing setup and enough space. Recheck eligibility. Use the same checkout for the source full run, reviewed floor commit, descendant verification and delivery. Use ordinary full verification when the original directory is required.
+4. After committing the floor changes, run `python3 scripts/dev_workflow.py verify --explain-reuse --reuse-evidence SOURCE-ID`. This previews the actual lineage, check identities, product ownership and retained results. A successful preview is advisory. Execution repeats validation under leases.
