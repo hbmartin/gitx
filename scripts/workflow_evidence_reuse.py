@@ -107,8 +107,12 @@ def clean_checkout(root, destination):
         subprocess.run(["git", *args], env=env, check=True, stdout=subprocess.DEVNULL)
 
     def populate(source, target):
-        if not (target / ".gitmodules").is_file():
+        # The tree determines whether recursion is required. Some leaves
+        # keep a zero-byte .gitmodules file after dropping their last pin.
+        if not any(row.startswith(b"160000 ") for row in git(target, "ls-files", "--stage", "-z").split(b"\0")):
             return
+        if not (target / ".gitmodules").is_file():
+            raise ValueError("Missing configuration for a committed gitlink")
         entries = git(target, "config", "-z", "--file", ".gitmodules", "--get-regexp", r"^submodule\..*\.path$")
         for entry in entries.rstrip(b"\0").split(b"\0"):
             key, name = os.fsdecode(entry).split("\n", 1)
