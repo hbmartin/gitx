@@ -492,6 +492,15 @@ final class RepositoryOpenCoordinator: NSObject {
 /// `show()` directly and is deliberately not routed through this policy.
 @objc(PBWelcomePresentationPolicy)
 final class WelcomePresentationPolicy: NSObject {
+    @MainActor
+    static func shouldPresent(openDocumentCount: Int, repositoryController: PBRepositoryDocumentController?, environment: [String: String]) -> Bool {
+        shouldPresent(
+            openDocumentCount: openDocumentCount,
+            hasPendingOpens: repositoryController?.hasPendingOpens ?? false,
+            environment: environment
+        )
+    }
+
     @objc(shouldPresentWithOpenDocumentCount:hasPendingOpens:environment:)
     static func shouldPresent(
         openDocumentCount: Int,
@@ -566,9 +575,10 @@ final class WelcomeWindowController: NSWindowController, NSWindowDelegate, NSTab
     }
 
     @objc func showIfNeeded() {
+        let controller = NSDocumentController.shared
         guard WelcomePresentationPolicy.shouldPresent(
-            openDocumentCount: NSDocumentController.shared.documents.count,
-            hasPendingOpens: (PBRepositoryDocumentController.shared as? PBRepositoryDocumentController)?.hasPendingOpens ?? false,
+            openDocumentCount: controller.documents.count,
+            repositoryController: controller as? PBRepositoryDocumentController,
             environment: ProcessInfo.processInfo.environment
         ) else { return }
         show()

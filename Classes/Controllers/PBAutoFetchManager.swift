@@ -1,7 +1,7 @@
 import AppKit
 import Foundation
 import ObjectiveGit
-import OSLog
+import os
 import UserNotifications
 
 private let autoFetchTimerResolution: TimeInterval = 30

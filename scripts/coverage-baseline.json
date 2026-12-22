@@ -38,7 +38,7 @@
     "Classes/Controllers/Milestone2UITestHarness.swift": 0.9357,
     "Classes/Controllers/Milestone3UITestHarness.swift": 0.7014,
     "Classes/Controllers/OpenRecentController.m": 0.0,
-    "Classes/Controllers/PBAutoFetchManager.swift": 0.9984,
+    "Classes/Controllers/PBAutoFetchManager.swift": 1.0,
     "Classes/Controllers/PBDiffWindowController.m": 0.5555,
     "Classes/Controllers/PBGitHistoryController+UI.m": 0.9527,
     "Classes/Controllers/PBGitHistoryController.m": 1.0,
@@ -71,7 +71,7 @@
     "Classes/Controllers/RepositoryForgeOverlaySession.swift": 0.9357,
     "Classes/Controllers/RepositoryForgeRemoteDescriptorLoader.swift": 1.0,
     "Classes/Controllers/RepositoryLFSSheets.swift": 0.9891,
-    "Classes/Controllers/RepositoryOpeningCoordinator.swift": 0.7856,
+    "Classes/Controllers/RepositoryOpeningCoordinator.swift": 0.7871,
     "Classes/Controllers/RepositoryPullRequestGitOperations.swift": 0.9886,
     "Classes/Controllers/RepositoryPullRequestMutationPreferenceStore.swift": 0.9516,
     "Classes/Controllers/RepositoryPullRequestRecoverySession.swift": 0.992,
@@ -212,7 +212,7 @@
     "Classes/git/PBGitRevList.m": 0.9814,
     "Classes/git/PBGitRevSpecifier.m": 0.9072,
     "Classes/git/PBGitStash.m": 0.8695,
-    "Classes/git/PBGitTree.m": 0.8763,
+    "Classes/git/PBGitTree.m": 0.8904,
     "Classes/git/PBGitXProtocol.m": 0.0,
     "Classes/git/PBHistoryArrayController.swift": 1.0,
     "Classes/git/PBRepositoryFinder.m": 1.0,
@@ -262,7 +262,7 @@
       "minimumLineCoverage": 0.957
     }
   },
-  "minimumLineCoverage": 0.9525,
+  "minimumLineCoverage": 0.9526,
   "target": "Half Dark.app",
   "version": 1
 }

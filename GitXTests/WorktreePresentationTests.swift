@@ -1438,6 +1438,12 @@ func establishHandledWorktreeRepairOffer(_ owner: NSWindowController) -> Bool {
                 } else {
                     XCTAssertNil(window.attachedSheet)
                 }
+                // A manual action captures a visible owner at invocation. Restoring
+                // focus while waiting for the resulting sheet would be too late.
+                let ready = await waitForWorktreeTestCondition({
+                    NSApp.isActive && window.isVisible && window.isKeyWindow && window.sheets.isEmpty
+                }, restoreForegroundFor: window)
+                _ = try XCTUnwrap(ready ? window : nil, "A new repair needs an active, unoccupied owner")
                 controller.repairWorktreeLinks(nil)
                 let freshStyle = try await waitForSheet(in: window, containing: "Absolute Paths")
                 window.endSheet(freshStyle, returnCode: .alertFirstButtonReturn)
