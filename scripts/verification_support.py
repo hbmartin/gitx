@@ -782,8 +782,10 @@ def resume_analyzer(prior_path, current_path, current) -> int:
         shutil.copytree(reports, current_path.parent / "Results/Analyzer", dirs_exist_ok=True)
     if session.receipt_artifact_problems(prior, ROOT) or session.tree_identity(scratch["path"]) != scratch["identity"]:
         raise ValueError("Prior analyzer diagnostics changed during reuse")
-    current["steps"].append(step | {"durationSeconds": 0, "log": relative_artifact(str(target_log)),
-                                   "reusedFrom": str(prior_path), "executionReason": "matching-compiler-evidence"})
+    # The original supervisor and its lease belong to the source attempt.
+    reused = {key: value for key, value in step.items() if key not in ("sharedBuildWait", "supervisorCommand")}
+    current["steps"].append(reused | {"durationSeconds": 0, "log": relative_artifact(str(target_log)),
+                                     "reusedFrom": str(prior_path), "executionReason": "matching-compiler-evidence"})
     current["reusedAnalyzerScratch"] = scratch
     current["artifacts"].append(relative_artifact(str(target_log)))
     atomic_json(current_path, current)

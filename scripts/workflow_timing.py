@@ -98,24 +98,41 @@ def read_diagnostic(root, step):
     raise ValueError("Missing receipt: " + str(step.get("receipt") or last))
 
 
+XCODE_CHECKS = {"debug-test-build", "release-test-build", "release-contracts", "correctness", "core",
+                "forgekit", "address-undefined", "thread-sanitizer", "ui", "performance", "analyze",
+                "version-contract", "stage-debug"}
+
+
 def child_data(root, step, tests):
     child = {}
     data = {"childStatus": "unknown", "receipt": step.get("receipt")}
+    native = step.get("name") in XCODE_CHECKS or step.get("repetition") is not None
+    if not data["receipt"] and step.get("name") == "whitespace":
+        return data
+    if not native and not step.get("runId") and not data["receipt"] and step.get("name") != "fixture-stability":
+        # Older inline checks have only a workflow interval.
+        return data
     try:
         path, child = read_diagnostic(root, step)
+        if native and path.name != "receipt.json":
+            data["problem"] = "Coordination metadata lacks native build wait records"
         invocation = child.get("invocation", {})
         products = child.get("evidence", {}).get("products")
         phases, outcomes = [], []
-        data.update(childStatus=child.get("status", "unknown"), phases=phases, receipt=str(path),
+        data.update(childStatus=child.get("status", "unknown"), childExitCode=child.get("exitCode"),
+                    phases=phases, receipt=str(path),
                     toolchain=child.get("toolchain"), host=child.get("host"),
                     productFiles=sum(v.get("files", 1) for v in products.values()) if isinstance(products, dict) else None,
                     invocation={k: invocation.get(k) for k in (
                         "preset", "configuration", "compilationCache", "signingMode", "coverageGate", "destination")})
         for phase in child.get("steps", []):
             entry = {"name": phase.get("name"), "seconds": seconds(phase.get("durationSeconds")),
-                     "status": phase.get("status"), "counts": phase.get("testCounts")}
+                     "status": phase.get("status"), "exitCode": phase.get("exitCode"), "counts": phase.get("testCounts")}
             supervisor = phase.get("supervisorCommand") or []
-            if "sharedBuildWait" in phase or "--xcode-build" in supervisor:
+            if phase.get("reusedFrom"):
+                # Older analyzer receipts copied the original command and lease.
+                entry["reused"] = True
+            elif "sharedBuildWait" in phase or "--xcode-build" in supervisor:
                 wait = phase.get("sharedBuildWait")
                 entry["sharedBuildWait"] = ({"startedAt": wait.get("startedAt"), "durationSeconds": seconds(wait.get("durationSeconds"))}
                                             if isinstance(wait, dict) else None)
@@ -161,6 +178,17 @@ def unfinished(run):
     return list(pending.values())
 
 
+def builds_xcode_products(step, child):
+    """A SwiftPM test snapshots DerivedData but cannot have rebuilt it."""
+    invocation = child.get("invocation")
+    preset = invocation.get("preset") if isinstance(invocation, dict) else None
+    if preset is None:
+        return step.get("name") not in {"core", "forgekit", "analyze", "interop", "static", "whitespace", "fixture-stability"}
+    return preset in ("build", "build-tests", "archive", "smoke", "test:host-preflight", "test:correctness",
+                      "test:ui", "test:performance", "test:address-undefined", "test:thread-sanitizer",
+                      "test:version-contract")
+
+
 def unpublished_writes(root, step, child):
     """Use path hints only for uncertainty. Never inspect an unvalidated cache."""
     if step.get("name") in {"interop", "static", "whitespace", "fixture-stability"}:
@@ -169,7 +197,8 @@ def unpublished_writes(root, step, child):
     writes = checkpoint.get("writes") if isinstance(checkpoint, dict) else None
     for item in writes if isinstance(writes, list) else ():
         if isinstance(item, dict) and isinstance(item.get("kind"), str) and isinstance(item.get("path"), str):
-            yield item["kind"], item["path"]
+            if item["kind"] != "products" or builds_xcode_products(step, child):
+                yield item["kind"], item["path"]
     paths = child.get("buildPaths") or child.get("paths")
     run_id = step.get("runId") or child.get("runId")
     if not paths and session.valid_run_id(run_id):
@@ -184,7 +213,7 @@ def unpublished_writes(root, step, child):
         invocation = child.get("invocation")
         preset = invocation.get("preset") if isinstance(invocation, dict) else None
         # Shared path configuration also lists caches this preset never writes.
-        if preset != "analyze" and step.get("name") != "analyze" and isinstance(paths.get("derivedData"), str):
+        if builds_xcode_products(step, child) and isinstance(paths.get("derivedData"), str):
             yield "products", paths["derivedData"]
         package = preset in ("test:core", "test:forgekit") or step.get("name") in ("core", "forgekit")
         if package and isinstance(paths.get("swiftPM"), str):
@@ -206,7 +235,8 @@ def ownership_rows(root, attempts):
             seen.add(path)
             session.validate_evidence_paths(root, path, child, step.get("toolchain") or toolchain)
             stamp = instant(child.get("finishedAt") or step.get("finishedAt"))
-            writes = list(session.cache_writes(child, root))
+            writes = [(kind, cache, value) for kind, cache, value in session.cache_writes(child, root)
+                      if kind != "products" or builds_xcode_products(step, child)]
             for kind, cache, value in writes:
                 when = stamp if stamp is not None else float("-inf")
                 groups.setdefault((kind, cache), []).append((when, value, name, str(path)))
@@ -258,12 +288,30 @@ def ownership_rows(root, attempts):
     return rows + errors
 
 
+def incomplete_timing(item):
+    """A supervisor timeout can preempt publication of its lease wait."""
+    def unfinished_command(status, exit_code):
+        return exit_code == 124 or status in ("running", "interrupted", "cancelled", "timed-out", "timeout")
+
+    if item.get("problem") or item.get("fixtureOutcome") == "unavailable":
+        return True
+    if item.get("receipt") and item.get("childStatus") not in ("passed", "failed", "invalid", "blocked"):
+        return True
+    if unfinished_command(item.get("status"), item.get("exitCode")) or unfinished_command(
+            item.get("childStatus"), item.get("childExitCode")):
+        return True
+    return any(unfinished_command(phase.get("status"), phase.get("exitCode"))
+               for phase in item.get("phases", []) if not phase.get("reused"))
+
+
 def execution_intervals(start, end, initial_wait, check):
     """Subtract waits on their actual timeline, including nested Xcode builds."""
     if None in (start, end, initial_wait) or end < start + initial_wait:
         return None
     waits = []
     for item in [check, *check.get("repetitions", [])]:
+        if incomplete_timing(item):
+            return None
         recorded = [p["sharedBuildWait"] for p in item.get("phases", []) if "sharedBuildWait" in p]
         if "leaseWait" in item:
             recorded.append(item["leaseWait"])
@@ -298,7 +346,8 @@ def attempt(root, run, tests):
         reused = name in (run.get("reusedChecks") or [])
         if not reused and known and name not in executed:
             continue
-        checks.append({"name": name, "status": step.get("status"), "action": "reused" if reused else "executed",
+        checks.append({"name": name, "status": step.get("status"), "exitCode": step.get("exitCode"),
+                       "action": "reused" if reused else "executed",
                        "reason": (step.get("lastAttempt") or {}).get("reason", step.get("executionReason")),
                        "waitSeconds": seconds(step.get("resourceWaitSeconds")),
                        "durationSeconds": None if reused else seconds(step.get("durationSeconds")),
