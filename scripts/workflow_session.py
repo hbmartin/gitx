@@ -583,27 +583,26 @@ def signing_context():
         "GITX_LOCAL_SIGNING_IDENTITY", "GITX_LOCAL_SIGNING_TEAM")]).encode())
 
 
-def validate_checkpoint(root, step, child, *, partial=False):
+def validate_checkpoint(root, step, child, *, partial=False, for_reuse=False):
     """Require the original completed step, its receipt and its before/after context."""
     checkpoint = step.get("checkpoint")
     if (not isinstance(checkpoint, dict) or checkpoint.get("version") != 1 or not checkpoint.get("attempt")
             or step.get("status") != "passed" or step.get("exitCode") != 0 or step.get("evidenceStatus") != "valid"
             or changed_inputs(step["inputsBefore"], step["inputsAfter"])
-            or checkpoint != check_checkpoint(root, step, checkpoint["attempt"], child)):
+            or not re.fullmatch(r"[a-f0-9]{64}", str(checkpoint.get("signingContext", "")))
+            or (for_reuse and checkpoint["signingContext"] != signing_context())
+            or checkpoint != check_checkpoint(root, step, checkpoint["attempt"], child,
+                                              recorded_signing=checkpoint["signingContext"])):
         raise ValueError("Incomplete or changed checkpoint: " + str(step.get("name")))
-    if child:
+    if child or step.get("receipt"):
         evidence = child.get("evidence", {})
-        # A partial command can report its fresh exit with only coordination
-        # metadata. Full publication and every reuse decision require both
-        # input snapshots. Never accept a mismatched or one-sided snapshot.
-        check_inputs = not partial or "invocation" in child or "inputsBefore" in evidence or "inputsAfter" in evidence
         if (child.get("status") != "passed" or child.get("exitCode", 0) != 0 or evidence.get("status") != "valid"
-                or (check_inputs and any(changed_inputs(evidence.get(key, {}), step["inputsAfter"])
-                                         for key in ("inputsBefore", "inputsAfter")))):
+                or any(not isinstance(evidence.get(key), dict) or changed_inputs(evidence[key], step["inputsAfter"])
+                       for key in ("inputsBefore", "inputsAfter"))):
             raise ValueError("Child and checkpoint inputs disagree: " + str(step.get("name")))
 
 
-def check_checkpoint(root, step, attempt, child):
+def check_checkpoint(root, step, attempt, child, *, recorded_signing=None):
     """Content-bound after process exit, log drain and coherent input capture."""
     inputs = {key: step["inputsAfter"].get(key) for key in ("root", "head", "source", "plans", "dependencies")}
     receipt = step.get("receipt")
@@ -613,7 +612,7 @@ def check_checkpoint(root, step, attempt, child):
     writes = [{"kind": kind, "path": path, "digest": digest(json.dumps(value, sort_keys=True).encode())}
               for kind, path, value in cache_writes(child, root)]
     return {"version": 1, "attempt": attempt, "receiptIdentity": identity, "inputs": inputs,
-            "signingContext": signing_context(), "name": step["name"], "receipt": receipt,
+            "signingContext": recorded_signing or signing_context(), "name": step["name"], "receipt": receipt,
             "commandIdentity": step["commandIdentity"], "toolchain": step["toolchain"],
             "finishedAt": step["finishedAt"], "writes": writes, "buildPaths": child.get("buildPaths", {}),
             "outputs": step["outputs"], "results": sorted(child.get("evidence", {}).get("results", {})),

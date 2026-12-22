@@ -440,6 +440,26 @@ class RegressionGuardrailTests(unittest.TestCase):
         self.assertEqual(records["correctness"]["validity"], "valid", records["correctness"]["reasons"])
         self.assertEqual(records["stage-debug"]["status"], "failed")
 
+    def test_invalid_staging_checkpoint_does_not_invalidate_independent_correctness(self):
+        _, native = self.receipt()
+        tested = self.managed_child("tested", native)
+        commands = dict(guard.dev_workflow.full_profile(self.root))
+        inputs = self.context.inputs
+        good = dict(name="correctness", status="passed", command=commands["correctness"],
+                    receipt=str(tested), exitCode=0, toolchain=self.context.toolchain, evidenceStatus="valid",
+                    inputsBefore=inputs, inputsAfter=inputs, outputs={}, finishedAt=native["finishedAt"],
+                    commandIdentity=session.command_identity(commands["correctness"]))
+        good["checkpoint"] = session.check_checkpoint(self.root, good, "attempt", native)
+        problems = ["Staged app does not match"]
+        bad = dict(name="stage-debug", status="passed", command=commands["stage-debug"], exitCode=0,
+                   evidenceStatus="invalid", evidenceProblems=problems, inputsBefore=inputs, inputsAfter=inputs,
+                   outputs=None)
+        records = {r["check"]: r for r in self.inspect_current(dict(
+            schemaVersion=2, status="invalid", checkpointVersion=1, evidenceStatus="invalid", evidenceProblems=problems,
+            inputsBefore=inputs, inputsAfter=inputs, steps=[good, bad]))}
+        self.assertEqual(records["correctness"]["validity"], "valid", records["correctness"]["reasons"])
+        self.assertEqual(records["stage-debug"]["validity"], "invalid")
+
     def test_workflow_proof_requires_integer_versions(self):
         path, workflow, _, _ = self.workflow_admission_blocker()
         for field in ("schemaVersion", "artifactProofVersion"):

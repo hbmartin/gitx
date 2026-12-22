@@ -104,7 +104,7 @@ def reuse_problem(step, current, command, mutable_caches=None, toolchain=None):
     # Preserve the specific artifact or output failure when both proofs fail.
     if step.get("checkpoint"):
         try:
-            session.validate_checkpoint(session.ROOT, step, receipt)
+            session.validate_checkpoint(session.ROOT, step, receipt, for_reuse=True)
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
             return "invalid-checkpoint"
     return None
@@ -381,6 +381,9 @@ def prepare_check(root, path, run_id, name, command, current, reason, prior, res
 
 
 def staged_debug_matches(step, child, receipt_path):
+    if not (isinstance(step.get("outputs"), dict) and isinstance(child.get("invocation"), dict)
+            and isinstance(child.get("evidence"), dict)):
+        return False
     invocation = child.get("invocation", {})
     identities = list(step.get("outputs", {}).values())
     return (pathlib.Path(receipt_path).name == "receipt.json"
@@ -805,8 +808,8 @@ def verify(args):
     if args.resume:
         if not path.is_file():
             raise ValueError("Resume requires a workflow receipt; historical receipts cannot be reused")
-        payload = json.loads(path.read_text())
-        session.require_current_workflow(root, path, payload)
+        # Inspect the receipt only while holding the owning directory lease.
+        payload = {"runId": run_id, "steps": []}
     else:
         if path.exists():
             raise ValueError("Run already exists; use --resume or a fresh run ID")
@@ -826,13 +829,26 @@ def verify(args):
             if args.resume:
                 # A previous producer may have finished while this attempt
                 # waited. Read and mutate its receipt only after ownership.
-                payload = json.loads(path.read_text())
+                raw = path.read_bytes()
+                try:
+                    payload = json.loads(raw)
+                    if not isinstance(payload, dict):
+                        raise ValueError("Malformed workflow object")
+                except ValueError:
+                    backup = path.with_name("malformed-" + uuid.uuid4().hex + ".json")
+                    with backup.open("xb") as stream:
+                        stream.write(raw)
+                    return finish_invalid(path, {"runId": run_id, "steps": [], "originalReceipt": str(backup)},
+                                          ["Malformed workflow receipt"], attempt_started)
                 session.require_current_workflow(root, path, payload)
                 if payload.get("evidenceReuse"):
                     raise ValueError("Retry a cross-commit attempt with a fresh run ID")
                 previous_payload = dict(payload)
                 try:
                     history = payload.get("attemptHistory", [])
+                    resumes = payload.get("resumeHistory", [])
+                    if not isinstance(resumes, list) or any(not isinstance(entry, dict) for entry in resumes):
+                        raise ValueError("Malformed workflow resume history")
                     if not isinstance(history, list) or any(not isinstance(entry, dict) for entry in history):
                         raise ValueError("Malformed workflow attempt history")
                     payload["attemptHistory"] = [*history, timing.snapshot(payload)]

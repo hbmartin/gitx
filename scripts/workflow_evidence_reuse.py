@@ -258,6 +258,8 @@ def prepare(root, original_path, current, output, commands, toolchain, caches):
         child = json.loads(child_path.read_text())
         session.validate_evidence_paths(root, child_path, child, toolchain)
         evidence = child["evidence"]
+        if original.get("checkpointVersion") == 1 or step.get("checkpoint"):
+            session.validate_checkpoint(root, step, child, for_reuse=True)
         if name in {"correctness", "ui", "performance", "address-undefined", "thread-sanitizer"}:
             expected = "local-identity" if os.getenv("GITX_LOCAL_SIGNING_IDENTITY") else "ad-hoc"
             if child.get("invocation", {}).get("signingMode") != expected:

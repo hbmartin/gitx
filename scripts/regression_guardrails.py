@@ -439,13 +439,19 @@ def inspect_workflow(path, payload, context):
     if payload.get("schemaVersion") != 2:
         global_problems.append("Historical workflow schema")
     mutable_caches = None
+    # A failed publication cannot supply a cache owner. Reprove the other
+    # checks on their own, retaining the staging error on the staging record.
+    proof = payload
+    if stage_only:
+        proof = dict(payload, steps=[s for s in active_steps if s["name"] != "stage-debug"])
+        proof.pop("finalCacheProducts", None)
     try:
-        cache_problems = session.final_cache_problems(payload, context.root)
+        cache_problems = session.final_cache_problems(proof, context.root)
         global_problems.extend(cache_problems)
         if not cache_problems:
-            mutable_caches = payload.get("finalCacheProducts")
+            mutable_caches = proof.get("finalCacheProducts")
             if mutable_caches is None:
-                mutable_caches = session.workflow_cache_snapshots(payload, context.root)
+                mutable_caches = session.workflow_cache_snapshots(proof, context.root)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError) as error:
         global_problems.append("Final cache evidence unavailable: " + str(error))
     carried = {}
@@ -458,7 +464,7 @@ def inspect_workflow(path, payload, context):
     stage_problems = []
     current_status = observed_status(dict(payload, steps=active_steps))
     try:
-        for step, child_path, child in session.workflow_child_receipts(payload, context.root):
+        for step, child_path, child in session.workflow_child_receipts(proof, context.root):
             if step.get("name") == "fixture-stability" and child_path != session.workflow_receipt_path(context.root, step["receipt"]):
                 global_problems.extend(session.receipt_artifact_problems(child, context.root, mutable_caches, context.identity))
             if (step.get("name") == "stage-debug" and step.get("status") == "passed"
@@ -490,7 +496,8 @@ def inspect_workflow(path, payload, context):
             problems.append(str(error))
         if name == "stage-debug":
             problems.extend(stage_problems)
-            if step.get("status") == "passed" and str(context.root / "build/GitX.app") not in step.get("outputs", {}):
+            if step.get("status") == "passed" and (not isinstance(step.get("outputs"), dict)
+                    or str(context.root / "build/GitX.app") not in step["outputs"]):
                 problems.append("Staged Debug app identity is missing")
         child["reasons"].extend(problems)
         child["validity"] = "valid" if not child["reasons"] else "invalid"

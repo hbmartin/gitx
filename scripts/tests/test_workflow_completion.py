@@ -276,7 +276,8 @@ class WorkflowCompletionTests(unittest.TestCase):
                     inputsBefore=self.current, inputsAfter=self.current, toolchain="fixture", outputs={},
                     finishedAt="2026-01-01T00:00:00Z")
         step["checkpoint"] = session.check_checkpoint(self.root, step, "attempt", child)
-        session.validate_checkpoint(self.root, step, child, partial=True)
+        with self.assertRaisesRegex(ValueError, "inputs disagree"):
+            session.validate_checkpoint(self.root, step, child, partial=True)
         with self.assertRaisesRegex(ValueError, "inputs disagree"):
             session.validate_checkpoint(self.root, step, child)
         self.assertEqual(workflow.reuse_problem(step, self.current, command, toolchain="fixture"), "invalid-checkpoint")
@@ -285,6 +286,53 @@ class WorkflowCompletionTests(unittest.TestCase):
         step["checkpoint"] = session.check_checkpoint(self.root, step, "attempt", child)
         with self.assertRaisesRegex(ValueError, "inputs disagree"):
             session.validate_checkpoint(self.root, step, child, partial=True)
+
+    def test_checkpoint_readers_do_not_inherit_the_auditors_signing_environment(self):
+        _, report, _ = self.run_verification((0,), "correctness")
+        with mock.patch.object(session, "signing_context", return_value="different"):
+            self.assertEqual(list(session.workflow_child_receipts(report, self.root)), [])
+            self.assertIsNotNone(workflow.reuse_problem(report["steps"][0], self.current, ["fixture-test"],
+                                                        toolchain="not-required"))
+
+    def test_malformed_staging_output_cannot_be_read_as_a_bundle(self):
+        for broken in (None, [], "app"):
+            self.assertFalse(workflow.staged_debug_matches({"outputs": broken}, {}, self.root / "receipt.json"))
+
+    def test_malformed_history_publishes_an_invalid_verdict(self):
+        _, report, _ = self.run_verification((0,), "correctness")
+        path = self.root / "artifacts/verification/fixture/workflow.json"
+        for field, value in (("resumeHistory", None), ("attemptHistory", [None]), ("steps", [None])):
+            session.atomic_json(path, report | {"deliveryEligible": True, field: value})
+            args = workflow.parser().parse_args(["verify", "--resume", "fixture", "--check", "correctness"])
+            with mock.patch.object(session, "supervise") as run:
+                self.assertEqual(workflow.verify(args), 76)
+            run.assert_not_called()
+            self.assertFalse(json.loads(path.read_text())["deliveryEligible"])
+
+    def test_partial_xcode_command_rejects_a_truncated_success_receipt(self):
+        self.commands[:] = [("analyze", [str(self.root / "scripts/xcodebuild.sh"), "analyze"])]
+        def incomplete(command, **kwargs):
+            child_id = command[command.index("--run-id") + 1]
+            session.atomic_json(self.root / "artifacts/verification" / child_id / "receipt.json",
+                                {"status": "passed", "steps": [], "evidence": {"status": "valid"}})
+            return 0
+        with mock.patch.object(session, "entry_resources", return_value=([], {"toolchain": "fixture"})):
+            code, report, _ = self.run_verification(incomplete, "analyze")
+        self.assertEqual(code, 76)
+        self.assertEqual(report["status"], "invalid")
+        self.assertFalse(report["deliveryEligible"])
+
+    def test_truncated_prior_json_is_retained_before_publishing_invalid(self):
+        path = self.root / "artifacts/verification/fixture/workflow.json"
+        path.parent.mkdir(parents=True)
+        raw = b'{"status":"passed","deliveryEligible":true,'
+        path.write_bytes(raw)
+        with mock.patch.object(session, "supervise") as execute:
+            self.assertEqual(workflow.main(["verify", "--resume", "fixture"]), 76)
+        execute.assert_not_called()
+        report = json.loads(path.read_text())
+        self.assertFalse(report["deliveryEligible"])
+        self.assertEqual(pathlib.Path(report["originalReceipt"]).read_bytes(), raw)
 
     def test_partial_success_is_not_delivery_eligible(self):
         code, receipt, execute = self.run_verification((0,), "correctness")
