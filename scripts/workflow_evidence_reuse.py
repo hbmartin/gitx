@@ -134,7 +134,7 @@ def clean_checkout(root, destination):
             populate(path, target / name)
 
     destination.mkdir()
-    local("clone", "--quiet", "--no-local", "--no-checkout", "--", root, destination)
+    local("clone", "--quiet", "--no-local", "--no-checkout", "--origin", "origin", "--", root, destination)
     local("-C", destination, "checkout", "--quiet", "--detach", revision)
     # A local clone manufactures origin/* from local heads. Replace those
     # with the fork's actual tracking refs without contacting the network.

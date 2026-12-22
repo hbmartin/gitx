@@ -107,6 +107,17 @@ class EvidenceLineageTests(unittest.TestCase):
             self.assertNotEqual(self.git("rev-parse", "HEAD"), self.git("rev-parse", "origin/master"))
             self.assertNotIn(b"origin/topic", self.git("-C", str(target), "branch", "-r"))
 
+    def test_checkout_explicitly_uses_origin_with_custom_clone_default(self):
+        self.git("remote", "add", "origin", "https://example.invalid/owner/project.git")
+        self.git("update-ref", "refs/remotes/origin/master", "HEAD")
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {
+                "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "clone.defaultRemoteName", "GIT_CONFIG_VALUE_0": "local"}):
+            target = pathlib.Path(directory) / "isolated"
+            reuse.clean_checkout(self.root, target)
+            self.assertEqual(self.git("-C", str(target), "remote"), b"origin\n")
+            self.assertEqual(self.git("-C", str(target), "remote", "get-url", "origin"),
+                             self.git("remote", "get-url", "origin"))
+
     def test_isolation_rejects_missing_remote_base_before_creating_a_directory(self):
         self.git("remote", "add", "origin", "https://example.invalid/owner/project.git")
         with tempfile.TemporaryDirectory() as directory:
@@ -319,6 +330,28 @@ class VerificationSchedulingTests(unittest.TestCase):
             self.assertIsNotNone(children[0].returncode)
             self.assertEqual(signal.getsignal(signal.SIGTERM), original)
 
+    def test_successful_shared_lease_records_timing_in_the_phase_receipt(self):
+        import verification_support as verification
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory).resolve()
+            phase = root / "Diagnostics" / "build"
+            argv = ["workflow_session", "run", "--diagnostics", str(phase), "--xcode-build", "--", "/usr/bin/true"]
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(session, "Leases") as leases, \
+                    mock.patch.dict(os.environ, {"GITX_SESSION_ID": "test-build"}):
+                lease = leases.return_value.__enter__.return_value
+                lease.wait_seconds = 2.5
+                lease.descriptors.return_value = ()
+                lease.environment.return_value = dict(os.environ)
+                self.assertEqual(session.main(), 0)
+            path = root / "receipt.json"
+            session.atomic_json(path, {"steps": [], "artifacts": [], "runId": "test-build"})
+            args = SimpleNamespace(path=path, name="build", status="passed", exit_code=0, duration=10,
+                                   command=["build"], supervisor_argument=argv, log=None, xcresult=None)
+            self.assertEqual(verification.command_receipt_step(args), 0)
+            timing = json.loads(path.read_text())["steps"][0]["sharedBuildWait"]
+            self.assertEqual(timing["durationSeconds"], 2.5)
+            self.assertTrue(timing["startedAt"])
+
     def test_contended_shared_build_lease_preserves_blocked_status(self):
         with tempfile.TemporaryDirectory() as directory:
             argv = ["workflow_session", "run", "--diagnostics", directory, "--timeout", "0", "--xcode-build",
@@ -331,6 +364,8 @@ class VerificationSchedulingTests(unittest.TestCase):
             blocker = json.loads((pathlib.Path(directory) / "blocker.json").read_text())
             self.assertEqual(blocker["category"], "resource-busy")
             self.assertEqual(blocker["owner"]["runId"], "holding")
+            self.assertIn("startedAt", blocker["sharedBuildWait"])
+            self.assertGreaterEqual(blocker["sharedBuildWait"]["durationSeconds"], 0)
 
     def test_interruption_during_last_admission_stops_parallel_scheduler(self):
         current = {"head": "test"}

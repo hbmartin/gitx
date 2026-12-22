@@ -182,3 +182,69 @@ class WorkflowTimingTests(unittest.TestCase):
         rows = timing.report(self.root, self.path, ownership=True)["currentOwnership"]
         self.assertTrue(any(row.get("receipt") == str(native) and row["state"] == "unknown" for row in rows))
         self.assertTrue(any(row.get("path") == "/cache" and row["state"] == "uncertain" for row in rows))
+
+    def test_fixture_writers_use_parent_check_and_failed_interop_never_claims_products(self):
+        from unittest import mock
+        import workflow_timing as timing
+        cache = str(self.root / "DerivedData")
+        paths = {"derivedData": cache, "swiftPM": str(self.root / "SwiftPM"),
+                 "sourcePackages": str(self.root / "Packages")}
+        parent = self.child("fixture", fixtureRuns=[{"runId": "fixture-correctness-1"}])
+        leaf = self.child("fixture-correctness-1", invocation={"preset": "test:correctness"},
+                          buildPaths=paths, finishedAt=self.clock + "01Z", evidence={"products": {}})
+        interop = self.path.parent.parent / "Coordination/interop.json"
+        session.atomic_json(interop, {"status": "failed", "paths": paths})
+        steps = [{"name": "fixture-stability", "receipt": parent},
+                 {"name": "interop", "receipt": str(interop), "status": "failed"}]
+        with mock.patch.object(session, "cache_paths", return_value=paths), \
+                mock.patch.object(session, "product_identity", return_value={}):
+            rows = timing.ownership_rows(self.root, [{"steps": steps}])
+        row, = rows
+        self.assertEqual(row["latest"], ["fixture-stability"])
+        self.assertEqual([writer["receipt"] for writer in row["writers"]], [leaf])
+
+    def test_killed_writer_is_superseded_only_by_a_later_fresh_build(self):
+        from unittest import mock
+        import workflow_timing as timing
+        paths = {k: str(self.root / k) for k in ("derivedData", "swiftPM", "sourcePackages")}
+        dead = self.child("dead", invocation={"preset": "build"}, buildPaths=paths)
+        session.atomic_json(Path(dead), json.loads(Path(dead).read_text()) | {"status": "running"})
+        prior = {"pendingChecks": {"build": {"name": "build", "runId": "dead", "status": "running"}}}
+        fresh = self.child("rebuild", invocation={"preset": "build"}, buildPaths=paths,
+                           finishedAt=self.clock + "11Z", evidence={"products": {}})
+        later = {"steps": [{"name": "debug-test-build", "receipt": fresh}]}
+        with mock.patch.object(session, "cache_paths", return_value=paths), \
+                mock.patch.object(session, "product_identity", return_value={}):
+            row, = timing.ownership_rows(self.root, [prior, later])
+            self.assertEqual(row["state"], "matched")
+            self.assertEqual(row["latest"], ["debug-test-build"])
+            self.assertEqual(len(row["writers"]), 2)
+            for attempts in ([later, prior], [prior, later | {"reusedChecks": ["debug-test-build"]}]):
+                row, = timing.ownership_rows(self.root, attempts)
+                self.assertEqual(row["state"], "uncertain")
+                self.assertFalse(row["latest"])
+
+    def test_build_wait_inside_the_check_splits_busy_and_overlapping_work(self):
+        import workflow_timing as timing
+        phase = dict(name="build", sharedBuildWait={"startedAt": self.clock + "02Z", "durationSeconds": 6})
+        self.steps[0].update(name="debug-test-build", receipt=self.child("build", steps=[phase]))
+        self.run["executedChecks"][0] = "debug-test-build"
+        result = timing.attempt(self.root, self.run, False)
+        self.assertEqual((result["busySeconds"], result["overlapSeconds"]), (12, 2))
+        self.assertEqual(result["checks"][0]["waitSeconds"], 6)
+
+    def test_fixture_waits_are_excluded_where_they_occur_and_unavailable_timing_is_unknown(self):
+        import workflow_timing as timing
+        run_id = "fixture-correctness-1"
+        phase = dict(name="build", sharedBuildWait={"startedAt": self.clock + "08Z", "durationSeconds": 4})
+        self.child(run_id, steps=[phase])
+        parent = self.child("fixture", fixtureRuns=[{"runId": run_id}])
+        self.steps[1].update(name="fixture-stability", receipt=parent)
+        self.run["executedChecks"][1] = "fixture-stability"
+        self.assertIsNone(timing.attempt(self.root, self.run, False)["busySeconds"])
+        wrapper = self.path.parent.parent / "Coordination" / (run_id + ".json")
+        session.atomic_json(wrapper, {"runId": run_id, "startedAt": self.clock + "05Z", "resourceWaitSeconds": 2})
+        result = timing.attempt(self.root, self.run, False)
+        self.assertEqual((result["busySeconds"], result["overlapSeconds"]), (12, 2))
+        self.assertEqual(result["checks"][1]["waitSeconds"], 6)
+        self.assertEqual(result["checks"][1]["repetitions"][0]["waitSeconds"], 6)
