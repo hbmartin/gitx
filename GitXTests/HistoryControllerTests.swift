@@ -1310,6 +1310,10 @@ final class HistoryControllerTests: XCTestCase, @unchecked Sendable {
             testArtifactDirectory = GitXTestGitEnvironment.temporaryDirectory
                 .appendingPathComponent("GitXHistoryControllerArtifacts-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: testArtifactDirectory, withIntermediateDirectories: true)
+            // Focused runs can be the first to allocate the Objective-C test
+            // subclass. Resolve its Swift superclass before using the mirror.
+            let nativeClass: AnyClass = ForgeWindowFixtureTools.windowControllerClass()
+            XCTAssertEqual(ObjectIdentifier(nativeClass), ObjectIdentifier(PBGitWindowController.self))
             for window in NSApp.windows where window.windowController is PBGitWindowController {
                 window.orderOut(nil)
                 window.close()
@@ -6719,6 +6723,27 @@ final class HistoryControllerTests: XCTestCase, @unchecked Sendable {
                 "Recent Searches", "older text — Commit (pickaxe regex)", "---", "Clear Recent Searches",
             ])
             XCTAssertEqual(UserDefaults.standard.stringArray(forKey: "Recent History Searches"), ["older text", "  "])
+        }
+    }
+
+    func testFailedRawHistorySearchReportsTheQueryAndClearsProgressBeforeRecovery() throws {
+        try preservingHistorySearchRecents {
+            let owner = try XCTUnwrap(windowController as? HistoryWindowController)
+            let progress = try XCTUnwrap(historyController.searchController.progressIndicator)
+            let previousErrors = owner.shownErrors.count
+            // Valid raw syntax reaches Git. An unknown option fails independently
+            // of the saved mode and whether a pasted query finishes before teardown.
+            let query = "--gitx-unknown-history-option"
+            XCTAssertTrue(try searchResultRows(for: query, mode: .raw).isEmpty)
+            XCTAssertTrue(progress.isHidden)
+            XCTAssertEqual(owner.shownErrors.count, previousErrors + 1)
+            let failure = try XCTUnwrap(owner.shownErrors.last)
+            XCTAssertTrue(try XCTUnwrap(failure.localizedFailureReason).contains(query))
+            XCTAssertEqual((failure.userInfo[NSUnderlyingErrorKey] as? NSError)?.domain, PBTaskErrorDomain)
+
+            XCTAssertFalse(try searchResultRows(for: "--author=GitX", mode: .raw).isEmpty)
+            XCTAssertEqual(owner.shownErrors.count, previousErrors + 1)
+            XCTAssertTrue(progress.isHidden)
         }
     }
 
