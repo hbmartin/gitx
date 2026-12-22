@@ -453,7 +453,10 @@ def workflow_child_receipts(payload, root, receipt_reader=None):
 
     for step in active_workflow_steps(payload):
         fixture_pass = step.get("name") == "fixture-stability" and step.get("status") == "passed"
+        require_checkpoint = payload.get("checkpointVersion") == 1 and step.get("status") == "passed"
         if not step.get("receipt"):
+            if require_checkpoint or step.get("checkpoint"):
+                validate_checkpoint(root, step, {})
             if fixture_pass:
                 raise ValueError("Fixture manifest is missing")
             command = step.get("command", [])
@@ -463,6 +466,8 @@ def workflow_child_receipts(payload, root, receipt_reader=None):
         path = workflow_receipt_path(root, step["receipt"])
         child = read(path)
         validate_evidence_paths(root, path, child, step.get("toolchain"))
+        if require_checkpoint or step.get("checkpoint"):
+            validate_checkpoint(root, step, child)
         if step.get("status") == "passed" and (child.get("status") != "passed" or child.get("evidence", {}).get("status") != "valid"):
             raise ValueError("Child receipt does not prove a passed check")
         yield step, path, child
@@ -573,6 +578,26 @@ def cache_trace(payload, root, identity=cache_identity):
     return rows
 
 
+def signing_context():
+    return digest(json.dumps([os.getenv(key, "") for key in (
+        "GITX_LOCAL_SIGNING_IDENTITY", "GITX_LOCAL_SIGNING_TEAM")]).encode())
+
+
+def validate_checkpoint(root, step, child):
+    """Require the original completed step, its receipt and its before/after context."""
+    checkpoint = step.get("checkpoint")
+    if (not isinstance(checkpoint, dict) or checkpoint.get("version") != 1 or not checkpoint.get("attempt")
+            or step.get("status") != "passed" or step.get("exitCode") != 0 or step.get("evidenceStatus") != "valid"
+            or changed_inputs(step["inputsBefore"], step["inputsAfter"])
+            or checkpoint != check_checkpoint(root, step, checkpoint["attempt"], child)):
+        raise ValueError("Incomplete or changed checkpoint: " + str(step.get("name")))
+    if child:
+        evidence = child.get("evidence", {})
+        if (child.get("status") != "passed" or child.get("exitCode", 0) != 0 or evidence.get("status") != "valid"
+                or any(changed_inputs(evidence.get(key, {}), step["inputsAfter"]) for key in ("inputsBefore", "inputsAfter"))):
+            raise ValueError("Child and checkpoint inputs disagree: " + str(step.get("name")))
+
+
 def check_checkpoint(root, step, attempt, child):
     """Content-bound after process exit, log drain and coherent input capture."""
     inputs = {key: step["inputsAfter"].get(key) for key in ("root", "head", "source", "plans", "dependencies")}
@@ -583,6 +608,7 @@ def check_checkpoint(root, step, attempt, child):
     writes = [{"kind": kind, "path": path, "digest": digest(json.dumps(value, sort_keys=True).encode())}
               for kind, path, value in cache_writes(child, root)]
     return {"version": 1, "attempt": attempt, "receiptIdentity": identity, "inputs": inputs,
+            "signingContext": signing_context(), "name": step["name"], "receipt": receipt,
             "commandIdentity": step["commandIdentity"], "toolchain": step["toolchain"],
             "finishedAt": step["finishedAt"], "writes": writes, "buildPaths": child.get("buildPaths", {}),
             "outputs": step["outputs"], "results": sorted(child.get("evidence", {}).get("results", {})),

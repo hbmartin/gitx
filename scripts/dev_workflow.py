@@ -65,6 +65,11 @@ def reuse_problem(step, current, command, mutable_caches=None, toolchain=None):
     if step.get("toolchain") != (toolchain if toolchain is not None else session.cache_paths()["toolchain"]):
         return "toolchain-changed"
     receipt_path = step.get("receipt")
+    if step.get("checkpoint") and not receipt_path:
+        try:
+            session.validate_checkpoint(session.ROOT, step, {})
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return "invalid-checkpoint"
     if not receipt_path and pathlib.Path(command[0]).name == "xcodebuild.sh":
         return "receipt-missing"
     if receipt_path:
@@ -74,7 +79,9 @@ def reuse_problem(step, current, command, mutable_caches=None, toolchain=None):
                 return "receipt-missing"
             receipt = read_child_receipt(path)
             session.validate_evidence_paths(session.ROOT, path, receipt, step.get("toolchain"))
-        except (OSError, ValueError, TypeError, RuntimeError):
+            if step.get("checkpoint"):
+                session.validate_checkpoint(session.ROOT, step, receipt)
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError):
             return "receipt-unreadable"
         evidence = receipt.get("evidence", {})
         if receipt.get("status") != "passed" or evidence.get("status") != "valid":
@@ -206,6 +213,91 @@ def selected_leases(args, root, directory, owner):
         time.sleep(min(.2, max(0, deadline - time.monotonic())))
 
 
+class Recovery:
+    """A read-only decision per prior check. Ordinary command and result validation still follows."""
+    def __init__(self, snapshots, rejected):
+        self.snapshots = snapshots
+        self.rejected = rejected
+
+
+def partition_problems(snapshots, owners, identity=session.cache_identity):
+    """Reject the whole set of writers to a changed or overlapping product root."""
+    problems = {}
+    partitions = [(kind, path) for kind, path in owners if kind != "dependencies"]
+    for (kind, path), names in owners.items():
+        if kind != "dependencies":
+            here = pathlib.Path(path)
+            for other, there in partitions:
+                if (kind, path) != (other, there) and (here.is_relative_to(there) or pathlib.Path(there).is_relative_to(here)):
+                    problems.update(dict.fromkeys(names, "overlapping-product-roots:" + path))
+        expected = snapshots[kind][path]
+        try:
+            changed = expected is None or identity(kind, path) != expected
+        except (OSError, RuntimeError, ValueError):
+            changed = True
+        if changed:
+            problems.update(dict.fromkeys(names, "changed-" + kind + ":" + path))
+    return problems
+
+
+def recovery_plan(payload, root, commands, current, toolchain):
+    def fresh(reason):
+        return Recovery({}, dict.fromkeys(commands, reason))
+
+    if (payload.get("checkpointVersion") != 1 or payload.get("scope") != "full"
+            or payload.get("profile") != "full" or payload.get("evidenceReuse")
+            or payload.get("selectedChecks") != list(commands)
+            or payload.get("status") not in {"passed", "failed", "interrupted", "blocked", "cancelled"}
+            or session.changed_inputs(payload.get("inputsBefore", {}), current)
+            or current.get("root") != str(root)
+            or any(path.endswith("/") and value is None for path, value in current.get("files", {}).items())):
+        return fresh("incompatible-recovery-scope")
+    try:
+        active = session.active_workflow_steps(payload, require_selected_checks=True)
+        if len({step["name"] for step in active}) != len(active):
+            return fresh("duplicate-prior-checks")
+        passed = [step for step in active if step.get("status") == "passed" and step.get("evidenceStatus") == "valid"]
+        prior = payload | {"steps": passed}
+        rejected = {item["name"]: "unrecorded-exit" for item in payload.get("interruption", {}).get("unrecordedChecks", [])}
+        for step in passed:
+            name = step["name"]
+            if (not session.command_matches(step, commands[name]) or step.get("toolchain") != toolchain
+                    or session.changed_inputs(step["inputsAfter"], current) or step.get("reusedFrom")):
+                return fresh("incompatible-prior-command-or-inputs")
+        writers = session.cache_writers(prior, root, read_child_receipt)
+        owners, snapshots = {}, {"products": {}, "packages": {}}
+        for (kind, path), entries in writers.items():
+            expected, _ = session.cache_winner(path, entries)
+            snapshots.setdefault(kind, {})[path] = expected
+            owners[kind, path] = {item[2] for item in entries}
+            if kind == "dependencies" and any(item[1] != expected for item in entries):
+                return fresh("dependency-products-changed-during-run")
+        if payload.get("status") == "passed" and payload.get("finalCacheProducts") != snapshots:
+            return fresh("inconsistent-final-product-ownership")
+        rejected.update(partition_problems(snapshots, owners))
+        # An invalid child cannot lend its mutable snapshot to an earlier writer.
+        for step in passed:
+            name = step["name"]
+            reason = reuse_problem(step, current, commands[name], snapshots, toolchain)
+            if reason:
+                rejected[name] = reason
+        for (kind, path), names in owners.items():
+            if kind != "dependencies" and names.intersection(rejected):
+                for name in names:
+                    rejected.setdefault(name, "invalid-shared-writer:" + path)
+        return Recovery(snapshots, rejected)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+        return fresh("unverified-prior-ownership")
+
+
+def recovery_resources(root, commands, path, selection):
+    resources = resources_for(commands, path.parent, root)
+    resources.append(session.shared_xcode_build_resource(root))
+    if selection["jobs"] == 2:
+        for name in OFFSCREEN_BUILDS & dict(commands).keys():
+            resources.extend(offscreen_environment(root, name, selection["toolchain"]).values())
+    return resources
+
 def previous_cache_snapshots(payload, root):
     children = {}
 
@@ -257,6 +349,10 @@ def check_reuse_reason(name, prior, current, command, caches, toolchain, history
         return "check-fixtures-after-native-failure"
     if prior is None:
         return "no-prior-evidence"
+    if isinstance(caches, Recovery):
+        if name in caches.rejected:
+            return caches.rejected[name]
+        caches = caches.snapshots
     if name == "fixture-stability" and not (prior.get("receipt") and prior.get("fixtureReceiptIdentity")):
         return "fixture-manifest-missing"
     return reuse_problem(prior, current, command, caches, toolchain)
@@ -550,7 +646,8 @@ def execute_parallel(root, path, payload, args, commands, selection, env, prior_
                         payload["reusedChecks"].append(name)
                         prior["lastAttempt"] = {"action": "reused", "reason": "matching-passed-evidence"}
                         continue
-                    previous_caches = None
+                    if not isinstance(previous_caches, Recovery):
+                        previous_caches = None
                     actual, child_id, reason = prepare_check(root, path, payload["runId"], name, command, current, reason, prior, args.resume)
                     child_env = env | {"GITX_SESSION_ID": child_id}
                     if name in OFFSCREEN_BUILDS:
@@ -681,6 +778,9 @@ def verify(args):
     root = session.ROOT
     commands, selection = selected_commands(args, root)
     origin = getattr(args, "reuse_evidence", None)
+    selective = getattr(args, "selective_resume", False)
+    if selective and (not args.resume or not selection["deliveryEligible"] or origin):
+        raise ValueError("--selective-resume requires --resume of a full same-commit workflow")
     if origin and (args.resume or not selection["deliveryEligible"] or not session.valid_run_id(origin)):
         raise ValueError("--reuse-evidence requires a separate full workflow and a valid source run ID")
     if origin:
@@ -741,7 +841,10 @@ def verify(args):
                         "firstFailureAt", "interruption", "outputFailure", "childExitCode"):
                 payload.pop(key, None)
             payload.pop("attemptDurationSeconds", None)
-            payload.update(attemptId=uuid.uuid4().hex, attemptStartedAt=started_at, timingContext=timing.context(root),
+            payload.pop("finalCacheProducts", None)
+            payload.pop("recovery", None)
+            payload.update(attemptId=uuid.uuid4().hex, checkpointVersion=1,
+                           attemptStartedAt=started_at, timingContext=timing.context(root),
                            status="running", deliveryEligible=False, profile=args.profile, producer=owner["producer"],
                            artifactProofVersion=session.ARTIFACT_PROOF_VERSION, resources=sorted(leases.held),
                            scope="full" if selection["deliveryEligible"] else "partial", selection=selection,
@@ -763,7 +866,17 @@ def verify(args):
                     session.atomic_json(path, payload)
                 except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
                     return finish_invalid(path, payload, [str(error)], attempt_started)
-            if args.resume and previous_payload.get("status") == "passed":
+            if selective:
+                resources = recovery_resources(root, commands, path, selection)
+                with session.Leases(resources, owner, inherited=leases.held,
+                                    wait_seconds=getattr(args, "wait_for_resources", 0)):
+                    current = session.inputs(root)
+                    if session.changed_inputs(payload["inputsBefore"], current):
+                        return finish_invalid(path, payload, ["Inputs changed while waiting for recovery"], attempt_started)
+                    previous_caches = recovery_plan(previous_payload, root, dict(commands), current, selection["toolchain"])
+                    payload["recovery"] = {"version": 1, "rejected": previous_caches.rejected}
+                    session.atomic_json(path, payload)
+            elif args.resume and previous_payload.get("status") == "passed":
                 try:
                     previous_caches = previous_cache_snapshots(previous_payload, root)
                 except (OSError, ValueError, TypeError, KeyError) as error:
@@ -774,6 +887,11 @@ def verify(args):
             except ValueError as error:
                 return finish_invalid(path, payload, [str(error)], attempt_started)
             previous = {step["name"]: step for step in payload["steps"]}
+            # Older records remain readable, but cannot authorize a new managed pass.
+            if args.resume:
+                for name, step in previous.items():
+                    if step.get("status") == "passed" and not step.get("checkpoint"):
+                        previous[name] = step | {"evidenceStatus": "invalid"}
             parallel = getattr(args, "jobs", 1) == 2
             to_execute = [(name, command) for name, command in commands if name not in payload["reusedChecks"]]
             stage = [(name, command) for name, command in to_execute if name == "stage-debug"]
@@ -782,7 +900,7 @@ def verify(args):
                 status, step = execute_parallel(root, path, payload, args, work, selection, env, previous, previous_caches)
                 if status:
                     return finish_stopped(path, payload, status, step, attempt_started)
-                if payload["executedChecks"]:
+                if payload["executedChecks"] and not isinstance(previous_caches, Recovery):
                     previous_caches = None
             else:
                 stage = to_execute
@@ -806,7 +924,8 @@ def verify(args):
                         payload["reusedChecks"].append(name)
                         prior["lastAttempt"] = {"action": "reused", "reason": "matching-passed-evidence"}
                         continue
-                    previous_caches = None
+                    if not isinstance(previous_caches, Recovery):
+                        previous_caches = None
                     actual, child_id, reason = prepare_check(root, path, run_id, name, command, current, reason, prior, args.resume)
                     step_started = time.monotonic()
                     status = session.supervise(actual, timeout=args.timeout, directory=directory / "Diagnostics" / name,
@@ -959,6 +1078,8 @@ def parser():
     verification.add_argument("--dry-run", action="store_true")
     verification.add_argument("--wait-for-resources", type=float, default=0)
     verification.add_argument("--resume")
+    verification.add_argument("--selective-resume", action="store_true",
+                              help="Opt into validated independent product recovery with --resume")
     verification.add_argument("--reuse-evidence", metavar="RUN-ID")
     verification.add_argument("--run-id")
     verification.add_argument("--timeout", type=float, default=7200)

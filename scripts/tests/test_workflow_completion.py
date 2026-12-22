@@ -182,6 +182,90 @@ class WorkflowCompletionTests(unittest.TestCase):
             writes[1][2]["finishedAt"] = writes[0][2]["finishedAt"]
             self.assertEqual(session.cache_trace({}, self.root)[0]["state"], "ambiguous")
 
+    def test_selective_resume_reruns_failed_check_and_keeps_independent_success(self):
+        self.commands[:] = [("static", ["fixture-static"]), ("interop", ["fixture-interop"])]
+        self.assertEqual(self.run_verification((0, 1))[0], 1)
+        args = workflow.parser().parse_args(["verify", "--resume", "fixture", "--selective-resume",
+                                             "--cleanup-mode", "preview"])
+        with mock.patch.object(session, "supervise", return_value=0) as execute:
+            self.assertEqual(workflow.verify(args), 0)
+        self.assertEqual([call.args[0] for call in execute.call_args_list], [["fixture-interop"]])
+        result = json.loads((self.root / "artifacts/verification/fixture/workflow.json").read_text())
+        self.assertEqual(result["reusedChecks"], ["static"])
+        self.assertEqual(result["attemptHistory"][0]["status"], "failed")
+
+    def test_parallel_resume_retains_independent_results_after_an_earlier_rerun(self):
+        self.commands[:] = [("static", ["fixture-static"]), ("interop", ["fixture-interop"])]
+        _, receipt, _ = self.run_verification((0, 0))
+        receipt["steps"][0].update(status="failed", exitCode=1)
+        receipt["steps"][0].pop("checkpoint")
+        receipt.update(status="failed", deliveryEligible=False)
+        session.atomic_json(self.root / "artifacts/verification/fixture/workflow.json", receipt)
+        args = workflow.parser().parse_args(["verify", "--resume", "fixture", "--selective-resume",
+                                             "--jobs", "2", "--cleanup-mode", "preview"])
+        process = mock.Mock()
+        process.poll.return_value = 0
+        with mock.patch.object(workflow, "launch_check", return_value=(process, ())) as launch:
+            self.assertEqual(workflow.verify(args), 0)
+        self.assertEqual(launch.call_count, 1)
+        self.assertEqual(launch.call_args.args[0][-1], "fixture-static")
+        result = json.loads((self.root / "artifacts/verification/fixture/workflow.json").read_text())
+        self.assertEqual(result["reusedChecks"], ["interop"])
+
+    def test_recovery_honors_the_final_writer_after_a_failed_peer(self):
+        self.commands[:] = [("build", ["fixture-build"]), ("test", ["fixture-test"]), ("late", ["fixture-late"])]
+        _, prior, _ = self.run_verification((0, 0, 1))
+        cache = str(self.root / "product")
+        writes = {("products", cache): [(1, {"app": "before"}, "build", "build.json"),
+                                       (2, {"app": "after"}, "test", "test.json")]}
+        with mock.patch.object(session, "cache_writers", return_value=writes), \
+                mock.patch.object(session, "product_identity", return_value={"app": "after"}):
+            plan = workflow.recovery_plan(prior, self.root, dict(self.commands), self.current, "not-required")
+            self.assertEqual(plan.snapshots["products"][cache], {"app": "after"})
+            self.assertEqual(plan.rejected, {})
+            writes["products", cache].append((2, {"app": "conflict"}, "late", "late.json"))
+            plan = workflow.recovery_plan(prior, self.root, dict(self.commands), self.current, "not-required")
+            self.assertEqual(set(plan.rejected), {"build", "test", "late"})
+
+    def test_missing_receipt_or_changed_signing_invalidates_checkpoint(self):
+        self.commands[:] = [("static", ["fixture-static"]), ("interop", ["fixture-interop"])]
+        _, prior, _ = self.run_verification((0, 1))
+        with mock.patch.object(session, "signing_context", return_value="new"):
+            plan = workflow.recovery_plan(prior, self.root, dict(self.commands), self.current, "not-required")
+            self.assertIn("static", plan.rejected)
+        prior["steps"][0]["receipt"] = str(self.root / "artifacts/verification/missing/receipt.json")
+        plan = workflow.recovery_plan(prior, self.root, dict(self.commands), self.current, "not-required")
+        self.assertIn("static", plan.rejected)
+
+    def test_invalidated_checkpoint_cannot_authorize_a_resume(self):
+        self.commands[:] = [("static", ["fixture-static"]), ("interop", ["fixture-interop"])]
+        _, prior, _ = self.run_verification((0, 1))
+        prior["steps"][0]["checkpoint"]["inputs"]["head"] = "other"
+        session.atomic_json(self.root / "artifacts/verification/fixture/workflow.json", prior)
+        args = workflow.parser().parse_args(["verify", "--resume", "fixture", "--selective-resume",
+                                             "--cleanup-mode", "preview"])
+        with mock.patch.object(session, "supervise", return_value=0) as execute:
+            self.assertEqual(workflow.verify(args), 0)
+        self.assertEqual(execute.call_count, 2)
+
+    def test_selective_resume_is_unavailable_to_partial_or_different_profiles(self):
+        with self.assertRaises(ValueError):
+            workflow.verify(workflow.parser().parse_args(["verify", "--selective-resume"]))
+        with self.assertRaises(ValueError):
+            workflow.verify(workflow.parser().parse_args(["verify", "--check", "correctness", "--resume", "fixture",
+                                                         "--selective-resume"]))
+
+    def test_only_the_damaged_partition_and_its_shared_writers_are_invalidated(self):
+        snapshots = {"products": {"/one": {"binary": 1}, "/two": {"binary": 2}}, "packages": {}}
+        owners = {("products", "/one"): {"build", "test"}, ("products", "/two"): {"independent"}}
+        problems = workflow.partition_problems(snapshots, owners, lambda _, path: {"binary": 2})
+        self.assertEqual(set(problems), {"build", "test"})
+        self.assertIn("/one", problems["test"])
+        snapshots["packages"]["/two/nested"] = {}
+        owners["packages", "/two/nested"] = {"nested"}
+        problems = workflow.partition_problems(snapshots, owners, lambda kind, path: snapshots[kind][path])
+        self.assertEqual(set(problems), {"independent", "nested"})
+
     def test_partial_success_is_not_delivery_eligible(self):
         code, receipt, execute = self.run_verification((0,), "correctness")
         self.assertEqual(code, 0)
