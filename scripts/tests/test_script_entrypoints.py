@@ -731,6 +731,9 @@ fi
         self.assertEqual([step["name"] for step in receipt["steps"]],
                          ["doctor", "analyze", "analyzer-policy", "swiftlint-analyze"])
         self.assertEqual(receipt["steps"][1]["executionReason"], "matching-compiler-evidence")
+        self.assertIsNotNone(prior["steps"][1].get("sharedBuildWait"))
+        self.assertNotIn("sharedBuildWait", receipt["steps"][1])
+        self.assertNotIn("supervisorCommand", receipt["steps"][1])
         native = [call for call in captured.read_text().split("__INVOCATION__") if "\nanalyze\n" in call]
         self.assertEqual(len(native), 1)
         shutil.rmtree(scratch)
@@ -1573,6 +1576,28 @@ fi
         configured = arguments.index("MACOSX_DEPLOYMENT_TARGET=15.0")
         caller_override = arguments.index("MACOSX_DEPLOYMENT_TARGET=14.0")
         self.assertLess(configured, caller_override)
+
+    def test_fixture_repetition_collects_its_own_supervised_build_waits(self):
+        import workflow_timing as timing
+        script = self.install_script("xcodebuild.sh")
+        self.install_mock_xcodebuild(self.root / "Products")
+        child = "fixture-correctness-1"
+        before = time.time()
+        subprocess.run([script, "--run-id", child, "test", "correctness", "-only-testing:GitXTests/ExampleTests"],
+                       check=True, capture_output=True, text=True, env=self.environment | {"GITX_SESSION_ID": "fixture"})
+        after = time.time()
+        phases = [step for step in self.receipt(child)["steps"] if "--xcode-build" in step["supervisorCommand"]]
+        self.assertTrue(phases)
+        for phase in phases:
+            self.assertIsNotNone(phase.get("sharedBuildWait"), phase["name"])
+            owner = self.root / "artifacts/verification" / child / "Diagnostics" / phase["name"] / "diagnostic-owner.json"
+            diagnostic = json.loads(owner.read_text())
+            self.assertEqual(diagnostic["runId"], child)
+            self.assertEqual(phase["sharedBuildWait"], diagnostic["sharedBuildWait"])
+        repetition = timing.child_data(self.root, {"name": "correctness", "runId": child, "repetition": 1}, False)
+        work = timing.execution_intervals(before, after, 0, {"repetitions": [repetition]})
+        self.assertIsNotNone(work)
+        self.assertAlmostEqual(sum(end - start for start, end in work) + repetition["waitSeconds"], after - before, places=2)
 
     def test_focused_correctness_run_skips_the_whole_app_coverage_gate(self) -> None:
         script = self.install_script("xcodebuild.sh")

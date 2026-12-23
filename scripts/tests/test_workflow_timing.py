@@ -34,14 +34,16 @@ class WorkflowTimingTests(unittest.TestCase):
 
     def test_overlap_and_unknown_child_are_read_only(self):
         import workflow_timing as timing
+        measured = timing.attempt(self.root, self.run, False)
+        self.assertEqual((measured["busySeconds"], measured["overlapSeconds"]), (14, 6))
         self.steps[0]["receipt"] = str(self.root / "other/receipt.json")
         self.path.write_text(json.dumps(self.run))
         before = self.path.read_bytes()
         report = timing.report(self.root, self.path)
         self.assertEqual(report["wallSeconds"], 18)
         attempt = report["attempts"][0]
-        self.assertEqual(attempt["busySeconds"], 14)
-        self.assertEqual(attempt["overlapSeconds"], 6)
+        self.assertIsNone(attempt["busySeconds"])
+        self.assertIsNone(attempt["overlapSeconds"])
         self.assertEqual(attempt["checks"][0]["childStatus"], "unknown")
         self.assertEqual(self.path.read_bytes(), before)
         self.assertFalse(report["deliveryEligible"])
@@ -248,3 +250,66 @@ class WorkflowTimingTests(unittest.TestCase):
         self.assertEqual((result["busySeconds"], result["overlapSeconds"]), (12, 2))
         self.assertEqual(result["checks"][1]["waitSeconds"], 6)
         self.assertEqual(result["checks"][1]["repetitions"][0]["waitSeconds"], 6)
+
+    def test_reused_analysis_does_not_subtract_another_attempts_build_wait(self):
+        import workflow_timing as timing
+        phase = dict(name="analyze", reusedFrom="prior/receipt.json", durationSeconds=0,
+                     supervisorCommand=["run", "--xcode-build"],
+                     sharedBuildWait={"startedAt": "2025-12-31T23:00:00Z", "durationSeconds": 6})
+        fresh = dict(name="swiftlint-analyze", durationSeconds=7)
+        self.steps[0].update(name="analyze", receipt=self.child("analyze", steps=[phase, fresh]))
+        self.run["executedChecks"][0] = "analyze"
+        result = timing.attempt(self.root, self.run, False)
+        self.assertEqual((result["busySeconds"], result["overlapSeconds"]), (14, 6))
+        self.assertEqual(result["checks"][0]["waitSeconds"], 0)
+
+    def test_swift_package_checks_do_not_rebuild_or_claim_interrupted_xcode_products(self):
+        from unittest import mock
+        import workflow_timing as timing
+        paths = {k: str(self.root / k) for k in ("derivedData", "swiftPM", "sourcePackages")}
+        dead = self.child("dead-ui", invocation={"preset": "test:ui"}, buildPaths=paths)
+        session.atomic_json(Path(dead), json.loads(Path(dead).read_text()) | {"status": "running"})
+        prior = {"pendingChecks": {"ui": {"name": "ui", "runId": "dead-ui", "status": "running"}}}
+        for name in ("core", "forgekit"):
+            with self.subTest(name=name), mock.patch.object(session, "cache_paths", return_value=paths), \
+                    mock.patch.object(session, "package_products", return_value={}), \
+                    mock.patch.object(session, "product_identity") as product:
+                child = self.child(name, invocation={"preset": "test:" + name}, buildPaths=paths,
+                                   finishedAt=self.clock + "11Z", evidence={"products": {}, "packageProducts": {}})
+                later = {"steps": [{"name": name, "receipt": child}]}
+                rows = {row["kind"]: row for row in timing.ownership_rows(self.root, [prior, later])}
+                self.assertEqual(rows["products"]["state"], "uncertain")
+                self.assertEqual([item["check"] for item in rows["products"]["writers"]], ["ui"])
+                self.assertEqual(rows["packages"]["latest"], [name])
+                product.assert_not_called()
+
+    def test_unknown_waits_for_expired_malformed_or_unfinished_child_never_look_busy(self):
+        import workflow_timing as timing
+        step = self.steps[0]
+        child = Path(self.child("build", steps=[{"name": "compile", "sharedBuildWait": {
+            "startedAt": self.clock + "02Z", "durationSeconds": 6}}]))
+        step.update(name="debug-test-build", receipt=str(child))
+        run = self.run | {"steps": [step], "executedChecks": ["debug-test-build"]}
+        measured = timing.attempt(self.root, run, False)
+        self.assertEqual((measured["busySeconds"], measured["checks"][0]["waitSeconds"]), (4, 6))
+        child.unlink()
+        for value in (None, "{", "{}", '{"status":[]}', '{"status":"running"}', '{"status":"interrupted"}',
+                      '{"status":"failed","exitCode":124}', '{"status":"failed","steps":[{"exitCode":124}]}'):
+            with self.subTest(receipt=value):
+                if value is not None:
+                    child.write_text(value)
+                result = timing.attempt(self.root, run, False)
+                self.assertIsNone(result["busySeconds"])
+                self.assertIsNone(result["overlapSeconds"])
+                self.assertIsNone(result["checks"][0]["waitSeconds"])
+
+    def test_queue_timeout_without_a_published_phase_does_not_count_as_execution(self):
+        import workflow_timing as timing
+        self.steps[0].update(receipt=self.child("queued"), status="failed", exitCode=124,
+                             finishedAt=self.clock + "40Z", durationSeconds=40)
+        run = self.run | {"finishedAt": self.clock + "40Z", "executedChecks": ["static"], "steps": self.steps[:1]}
+        result = timing.attempt(self.root, run, False)
+        self.assertEqual(result["checks"][0]["durationSeconds"], 40)
+        self.assertIsNone(result["busySeconds"])
+        self.assertIsNone(result["overlapSeconds"])
+        self.assertIsNone(result["checks"][0]["waitSeconds"])

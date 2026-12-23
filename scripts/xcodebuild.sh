@@ -262,6 +262,8 @@ xcodebuild="$developer_dir/usr/bin/xcodebuild"
 xcrun=$(command -v xcrun)
 
 run_id=$(python3 "$support" run-id "$requested_run_id") || exit $?
+# Fixture repetitions inherit the parent's session but own their build diagnostics.
+export GITX_SESSION_ID="$run_id"
 artifact_root=$(config artifactRoot) || exit 2
 source_package_cache=$(config sourcePackageCache) || exit 2
 derived_data_cache=$(config derivedDataCache) || exit 2
