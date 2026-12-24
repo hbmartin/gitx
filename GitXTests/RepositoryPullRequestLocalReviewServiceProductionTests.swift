@@ -4,6 +4,24 @@ import XCTest
 
 @MainActor
 final class RepositoryPullRequestLocalReviewServiceProductionTests: XCTestCase {
+    func testReviewReanchorsUsingExactBlobForRangeLikePath() async throws {
+        let fixture = try LocalReviewGitFixture()
+        let context = try ForgeReviewContext(
+            repository: fixture.primary,
+            pullRequest: ForgeItemNumber(42),
+            displayedHead: fixture.baseCommit,
+            path: ForgeFilePath("New..swift"),
+            lines: ["let value = 1"],
+            isTruncated: false
+        )
+        let runner = ScriptedLocalReviewGitRunner(responses: [
+            ["-c", "core.precomposeUnicode=false", "cat-file", "blob", "\(fixture.advancedCommit.value):New..swift"]: .output("// Header\nlet value = 1\n"),
+        ])
+        let service = RepositoryPullRequestLocalReviewService(runner: runner, workingDirectory: nil)
+        let candidates = try await service.reanchorCandidates(for: context, currentHead: fixture.advancedCommit)
+        XCTAssertEqual(candidates.map(\.anchor.line), [2])
+    }
+
     func testCheckedOutBranchSafetyUsesSymbolicBranchIdentityInsteadOfSharedOID() async throws {
         let branch = try ForgeRefName("feature/github-mutations")
         let head = try ForgeCommitID("abcdef12")

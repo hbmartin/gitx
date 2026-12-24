@@ -5870,24 +5870,6 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         XCTAssertEqual(browserOnly.buttons[0].accessibilityIdentifier(), "GitX.DeepLink.OpenInBrowser")
     }
 
-    func testReviewReanchorsUsingExactBlobForRangeLikePath() async throws {
-        let fixture = try PullRequestAppFixture()
-        let context = try ForgeReviewContext(
-            repository: fixture.repository,
-            pullRequest: ForgeItemNumber(42),
-            displayedHead: fixture.baseCommit,
-            path: ForgeFilePath("New..swift"),
-            lines: ["let value = 1"],
-            isTruncated: false
-        )
-        let runner = ScriptedPullRequestGitRunner(responses: [
-            ["-c", "core.precomposeUnicode=false", "cat-file", "blob", "\(fixture.headCommit.value):New..swift"]: "// Header\nlet value = 1\n",
-        ])
-        let service = RepositoryPullRequestLocalReviewService(runner: runner, workingDirectory: nil)
-        let candidates = try await service.reanchorCandidates(for: context, currentHead: fixture.headCommit)
-        XCTAssertEqual(candidates.map(\.anchor.line), [2])
-    }
-
     func testLocalPreparationUsesExactTrackingRemoteBaseObjectsTemplatesAndCommitOrder() async throws {
         let fixture = try PullRequestAppFixture()
         let binding = try ForgeRepositoryBinding(
