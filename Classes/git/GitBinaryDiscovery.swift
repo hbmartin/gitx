@@ -13,10 +13,17 @@ final nonisolated class GitBinaryDiscoveryPolicy: NSObject {
         return text.substring(with: NSRange(location: range.location + 12, length: range.length - 12))
     }
 
+    private static let systemGitPath = "/usr/bin/git"
+
+    /// Flow uses the system Git when launch-time discovery has no selection.
+    static func flowExecutableURL(configuredPath: String? = PBGitBinary.path()) -> URL {
+        URL(fileURLWithPath: configuredPath ?? systemGitPath)
+    }
+
     @objc static let searchLocations = [
         "/opt/homebrew/bin/git", "/opt/local/bin/git", "/sw/bin/git", "/opt/git/bin/git",
         "/usr/local/bin/git", "/usr/local/git/bin/git", ("~/bin/git" as NSString).expandingTildeInPath,
-        "/usr/bin/git",
+        systemGitPath,
     ]
 
     @objc static var failureDescription: String {

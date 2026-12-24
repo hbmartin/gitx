@@ -356,9 +356,7 @@ final class FlowDeltaAdapterView: NSView, FlowDeltaReviewViewDelegate {
 
     private func load(_ request: HistoryFlowRevisionRequest, keepingDisplayedReport: Bool = false) {
         cancelAnalysis()
-        // Flow runs the git GitX was configured with; without one the app has
-        // already reported the problem at launch, so FlowDelta's default stands in.
-        let gitExecutableURL = URL(fileURLWithPath: PBGitBinary.path() ?? "/usr/bin/git")
+        let gitExecutableURL = GitBinaryDiscoveryPolicy.flowExecutableURL()
         if !keepingDisplayedReport {
             showOverlay("Analyzing \(request.target.displayName)…", loading: true)
         }

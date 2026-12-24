@@ -159,7 +159,7 @@ extension FlowDeltaAdapterView: NSMenuItemValidation {
     /// Coverage cancels it, and its result, even one that ignores the cancellation, is then dropped.
     private func loadCoverage(from url: URL) {
         let workingDirectory = repositoryWorkingDirectory
-        let gitExecutableURL = URL(fileURLWithPath: PBGitBinary.path() ?? "/usr/bin/git")
+        let gitExecutableURL = GitBinaryDiscoveryPolicy.flowExecutableURL()
         let read = Self.readCoverageFile
         coverageTask?.cancel()
         coverageGeneration += 1

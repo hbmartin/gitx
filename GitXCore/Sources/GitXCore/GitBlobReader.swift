@@ -5,6 +5,8 @@ import Foundation
 public struct GitBlobReader: Sendable {
     public enum Source: Sendable {
         case commit(String)
+        /// Compatibility for callers that have HEAD or a possibly abbreviated commit hash.
+        case revision(String)
         case index
     }
 
@@ -32,6 +34,9 @@ public struct GitBlobReader: Sendable {
         case let .commit(id):
             guard ReflogParser.isObjectID(id) else { return nil }
             object = "\(id):\(name)"
+        case let .revision(revision):
+            guard revision == "HEAD" || ((4 ... 64).contains(revision.utf8.count) && revision.allSatisfy(\.isHexDigit)) else { return nil }
+            object = "\(revision):\(name)"
         case .index:
             // Use explicit stage zero even for a filename such as 3:file.
             object = ":0:\(name)"

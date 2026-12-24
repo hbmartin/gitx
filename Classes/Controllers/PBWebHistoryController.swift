@@ -1,9 +1,40 @@
 import AppKit
 import Foundation
+import GitXCore
 
 // SwiftLint analyze misclassifies this import; Logger requires it at compile time.
 // swiftlint:disable:next unused_import
 import OSLog
+
+@objc(PBHistoryImageBlob)
+final nonisolated class HistoryImageBlob: NSObject {
+    private static let logger = Logger(subsystem: "com.gitx.gitx", category: "HistoryDiff")
+
+    @objc(dataForRevision:path:imageSource:)
+    static func data(revision: String, path: String, imageSource: [String: Any]) -> Data? {
+        guard let launchPath = imageSource[PBNativeImageSourceGitLaunchPathKey] as? String,
+              !launchPath.isEmpty,
+              let gitDirectory = imageSource[PBNativeImageSourceGitDirectoryKey] as? String,
+              !gitDirectory.isEmpty
+        else { return nil }
+        let source: GitBlobReader.Source = revision == ":" ? .index : .revision(revision)
+        guard let reader = GitBlobReader(source: source, path: GitPath(path)) else { return nil }
+        let arguments = ["--git-dir=\(gitDirectory)"] + reader.arguments(for: .contents)
+        let task = PBTask(
+            launchPath: launchPath,
+            arguments: arguments,
+            inDirectory: imageSource[PBNativeImageSourceTaskDirectoryKey] as? String
+        )
+        task.separatesStandardError = true
+        do {
+            try task.launch()
+        } catch {
+            Self.logger.error("Git object data load failed")
+            return nil
+        }
+        return task.standardOutputData
+    }
+}
 
 private enum MultiCommitDiffPresentation: Int {
     case sequential
@@ -525,24 +556,10 @@ open class PBWebHistoryController: PBWebController, PBNativeContentViewDelegate 
 
     @objc(dataForGitObject:imageSource:)
     dynamic nonisolated func data(forGitObject object: String, imageSource: [String: Any]) -> Data? {
-        guard let launchPath = imageSource[PBNativeImageSourceGitLaunchPathKey] as? String,
-              !launchPath.isEmpty,
-              let gitDirectory = imageSource[PBNativeImageSourceGitDirectoryKey] as? String,
-              !gitDirectory.isEmpty
-        else { return nil }
-        let arguments = ["--git-dir=\(gitDirectory)", "show", object]
-        let task = PBTask(
-            launchPath: launchPath,
-            arguments: arguments,
-            inDirectory: imageSource[PBNativeImageSourceTaskDirectoryKey] as? String
-        )
-        do {
-            try task.launch()
-        } catch {
-            Self.logger.error("Git object data load failed")
-            return nil
-        }
-        return task.standardOutputData
+        guard let separator = object.utf8.firstIndex(of: 0x3A) else { return nil }
+        let revision = String(decoding: object.utf8[..<separator], as: UTF8.self)
+        let path = String(decoding: object.utf8[separator...].dropFirst(), as: UTF8.self)
+        return HistoryImageBlob.data(revision: revision.isEmpty ? ":" : revision, path: path, imageSource: imageSource)
     }
 
     public func nativeContentView(
@@ -559,8 +576,7 @@ open class PBWebHistoryController: PBWebController, PBNativeContentViewDelegate 
             return lfsDisplayData(data, path: path, imageSource: imageSource, workingTree: workingTreeURL.path)
         }
         for revision in imageSource[PBNativeImageSourceRevisionsKey] as? [String] ?? [] {
-            let object = revision == ":" ? ":\(path)" : "\(revision):\(path)"
-            if let data = data(forGitObject: object, imageSource: imageSource), !data.isEmpty {
+            if let data = HistoryImageBlob.data(revision: revision, path: path, imageSource: imageSource), !data.isEmpty {
                 return lfsDisplayData(data, path: path, imageSource: imageSource, workingTree: nil)
             }
         }

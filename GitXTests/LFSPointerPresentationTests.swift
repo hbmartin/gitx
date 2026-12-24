@@ -1367,6 +1367,37 @@ final class LFSPointerPresentationTests: XCTestCase, @unchecked Sendable {
         )
     }
 
+    func testHistoryImageReadsExactBlobWhenBothRangeEndpointsResolve() throws {
+        let path = "New..swift"
+        try "New".write(to: directory, contents: "range endpoint")
+        try Self.storedImage.write(to: directory.appendingPathComponent(path))
+        try git(["add", "--", "New", path])
+        try git(["commit", "-q", "-m", "Add ambiguous image path"])
+        try git(["branch", "swift"])
+
+        let controller = GitX.PBWebHistoryController()
+        let view = PBNativeContentView(frame: .zero)
+        var source = imageSource
+        source[PBNativeImageSourceRevisionsKey] = try [exporter().1]
+        XCTAssertEqual(controller.nativeContentView(view, imageDataForPath: path, section: 0, imageSource: source), Self.storedImage)
+
+        let stagedPath = "1:foo"
+        try Self.storedImage.write(to: directory.appendingPathComponent(stagedPath))
+        try git(["add", "--", stagedPath])
+        source[PBNativeImageSourceRevisionsKey] = [":"]
+        XCTAssertEqual(controller.nativeContentView(view, imageDataForPath: stagedPath, section: 0, imageSource: source), Self.storedImage)
+    }
+
+    func testRawHistoryImageRequiresAPathAndPreservesColonsInIndexNames() throws {
+        let controller = GitX.PBWebHistoryController()
+        XCTAssertNil(controller.data(forGitObject: "HEAD", imageSource: imageSource))
+        XCTAssertNil(controller.data(forGitObject: "HEAD:../outside", imageSource: imageSource))
+        XCTAssertNil(controller.data(forGitObject: "HEAD^:notes.txt", imageSource: imageSource))
+        try Self.storedImage.write(to: directory.appendingPathComponent("3:raw"))
+        try git(["add", "--", "3:raw"])
+        XCTAssertEqual(controller.data(forGitObject: ":3:raw", imageSource: imageSource), Self.storedImage)
+    }
+
     func testHistoryImageCallbackShowsNoImageUntilTheObjectIsDownloaded() {
         let controller = GitX.PBWebHistoryController()
         let view = PBNativeContentView(frame: .zero)

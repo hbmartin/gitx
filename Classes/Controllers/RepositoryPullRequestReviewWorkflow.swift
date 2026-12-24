@@ -1,5 +1,6 @@
 import ForgeKit
 import Foundation
+import GitXCore
 import OSLog // swiftlint:disable:this unused_import
 
 // MARK: - Exact mutation identity and provider-neutral workspace
@@ -616,7 +617,10 @@ actor RepositoryPullRequestLocalReviewService: RepositoryPullRequestLocalReviewS
         for context: ForgeReviewContext,
         currentHead: ForgeCommitID
     ) async throws -> [ForgeReviewReanchorCandidate] {
-        let contents = try runner.run(["show", "\(currentHead.value):\(context.path.value)"])
+        guard let reader = GitBlobReader(source: .revision(currentHead.value), path: GitPath(context.path.value)) else {
+            throw ForgeReviewMutationError.invalidContext
+        }
+        let contents = try runner.run(reader.arguments(for: .contents))
         let fileLines = contents.components(separatedBy: .newlines)
         guard !context.lines.isEmpty, context.lines.count <= fileLines.count else { return [] }
         return try fileLines.indices.compactMap { index in

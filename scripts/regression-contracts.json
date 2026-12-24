@@ -142,6 +142,10 @@
         "Classes/PBChangedFile*",
         "Classes/git/PBWorkingTree*",
         "Classes/Controllers/HistoryTreePresentation.swift",
+        "Classes/Controllers/PBWebHistoryController.swift",
+        "Classes/Views/GLFileView.m",
+        "Classes/Controllers/RepositoryPullRequestGitOperations.swift",
+        "Classes/Controllers/RepositoryPullRequestReviewWorkflow.swift",
         "Classes/Controllers/HistoryFlowRevisionProvider.swift",
         "Classes/git/PBGitTree.m",
         "Classes/Views/QuickLookFilePromiseExporter.swift",
@@ -160,6 +164,12 @@
         "core"
       ],
       "tests": [
+        {
+          "source": "GitXTests/LFSPointerPresentationTests.swift",
+          "identifier": "GitXTests/LFSPointerPresentationTests/testHistoryImageReadsExactBlobWhenBothRangeEndpointsResolve",
+          "role": "boundary",
+          "oracle": "Read the exact image bytes when both revision range endpoints resolve and when a stage-zero name starts with a stage prefix."
+        },
         {
           "source": "GitXCore/Tests/GitXCoreTests/GitPathTests.swift",
           "identifier": "GitXCoreTests/GitPathTests/testByteKeysSurviveStringEquivalenceAndNonzeroSliceOffsets",
