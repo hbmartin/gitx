@@ -5095,6 +5095,10 @@ static PBRepositoryDocumentController *PBWindowInstalledDocumentController;
 	GLFileView *fileView = [GLFileView new];
 	PBNativeContentView *contentView = [[PBNativeContentView alloc] initWithFrame:NSZeroRect];
 	XCTAssertEqualObjects([fileView nativeContentView:contentView imageDataForPath:path section:0 imageSource:source], expected);
+
+	[self git:@[ @"update-index", @"--force-remove", @"--", path ] directory:self.repositoryURL];
+	XCTAssertNil([fileView nativeContentView:contentView imageDataForPath:path section:0 imageSource:source],
+				 @"A vanished stage-zero entry must not return Git diagnostics as image data");
 }
 
 - (void)testDialogsErrorsSettingsHookAndSuppressionBehavior
