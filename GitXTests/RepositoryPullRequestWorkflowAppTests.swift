@@ -5870,6 +5870,24 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
         XCTAssertEqual(browserOnly.buttons[0].accessibilityIdentifier(), "GitX.DeepLink.OpenInBrowser")
     }
 
+    func testReviewReanchorsUsingExactBlobForRangeLikePath() async throws {
+        let fixture = try PullRequestAppFixture()
+        let context = try ForgeReviewContext(
+            repository: fixture.repository,
+            pullRequest: ForgeItemNumber(42),
+            displayedHead: fixture.baseCommit,
+            path: ForgeFilePath("New..swift"),
+            lines: ["let value = 1"],
+            isTruncated: false
+        )
+        let runner = ScriptedPullRequestGitRunner(responses: [
+            ["-c", "core.precomposeUnicode=false", "cat-file", "blob", "\(fixture.headCommit.value):New..swift"]: "// Header\nlet value = 1\n",
+        ])
+        let service = RepositoryPullRequestLocalReviewService(runner: runner, workingDirectory: nil)
+        let candidates = try await service.reanchorCandidates(for: context, currentHead: fixture.headCommit)
+        XCTAssertEqual(candidates.map(\.anchor.line), [2])
+    }
+
     func testLocalPreparationUsesExactTrackingRemoteBaseObjectsTemplatesAndCommitOrder() async throws {
         let fixture = try PullRequestAppFixture()
         let binding = try ForgeRepositoryBinding(
@@ -5877,14 +5895,14 @@ final class RepositoryPullRequestSheetAppTests: XCTestCase {
             primaryRepository: fixture.repository,
             preferredAccount: fixture.accountID
         )
-        let templatePath = ".github/PULL_REQUEST_TEMPLATE.md"
+        let templatePath = ".github/PULL_REQUEST_TEMPLATE/New..md"
         let runner = ScriptedPullRequestGitRunner(responses: [
             ["for-each-ref", "--format=%(upstream:short)", "refs/heads/feature/native"]: "fork/feature/native\n",
             ["remote", "get-url", "--push", "--all", "fork"]: "git@github.com:contributor/repo.git\n",
             ["rev-parse", "--verify", "refs/remotes/fork/feature/native"]: fixture.headCommit.value,
             ["rev-parse", "--verify", "refs/remotes/upstream/main"]: fixture.baseCommit.value,
             ["ls-tree", "-r", "--name-only", fixture.baseCommit.value, "--"]: "\(templatePath)\nREADME.md\n",
-            ["show", "\(fixture.baseCommit.value):\(templatePath)"]: "## Summary\n",
+            ["-c", "core.precomposeUnicode=false", "cat-file", "blob", "\(fixture.baseCommit.value):\(templatePath)"]: "## Summary\n",
             [
                 "log", "--reverse", "--format=%H%x00%s%x00%b%x00",
                 "\(fixture.baseCommit.value)..\(fixture.headCommit.value)",

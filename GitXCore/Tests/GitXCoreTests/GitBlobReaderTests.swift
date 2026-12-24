@@ -19,6 +19,17 @@ final class GitBlobReaderTests: XCTestCase {
         XCTAssertEqual(index.arguments(for: .contents).last, ":0::3:file")
     }
 
+    func testRevisionReadsAllowHeadAndAbbreviatedIDsWithoutAcceptingExpressions() throws {
+        let path = GitPath("New..swift")
+        for revision in ["HEAD", "abcdef12", commit] {
+            let reader = try XCTUnwrap(GitBlobReader(source: .revision(revision), path: path))
+            XCTAssertEqual(reader.arguments(for: .contents), ["-c", "core.precomposeUnicode=false", "cat-file", "blob", "\(revision):New..swift"])
+        }
+        for revision in ["", "abc", "HEAD^", "main", "--batch", "HEAD:path", "abcd..def0"] {
+            XCTAssertNil(GitBlobReader(source: .revision(revision), path: path))
+        }
+    }
+
     func testReadPassesExactNamesAndBoundsToTheRunner() async throws {
         for name in ["New..swift", "a[1]", "\u{FEFF}file", "caf\u{E9}", "cafe\u{301}"] {
             let reader = try XCTUnwrap(GitBlobReader(source: .commit(commit), path: GitPath(name)))

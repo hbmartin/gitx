@@ -10,7 +10,6 @@
 #import "PBGitRepository_PBGitBinarySupport.h"
 #import "PBGitIndex.h"
 #import "PBChangedFile.h"
-#import "PBTask.h"
 #import "PBGitBinary.h"
 #import "GitX-Swift.h"
 
@@ -271,12 +270,9 @@ typedef NS_ENUM(NSInteger, PBFileMode) {
 	NSString *gitDirectory = imageSource[PBNativeImageSourceGitDirectoryKey];
 	if (!launchPath.length || !gitDirectory.length) return nil;
 	for (NSString *revision in imageSource[PBNativeImageSourceRevisionsKey] ?: @[]) {
-		NSString *object = [revision isEqualToString:@":"] ? [@":0:" stringByAppendingString:path] : [NSString stringWithFormat:@"%@:%@", revision, path];
-		NSArray<NSString *> *arguments = @[ [@"--git-dir=" stringByAppendingString:gitDirectory], @"show", object ];
-		PBTask *task = [PBTask taskWithLaunchPath:launchPath arguments:arguments inDirectory:imageSource[PBNativeImageSourceTaskDirectoryKey]];
-		task.separatesStandardError = YES;
-		if ([task launchTask:nil] && task.standardOutputData.length)
-			return [PBLFSContentResolver displayDataForData:task.standardOutputData
+		NSData *data = [PBHistoryImageBlob dataForRevision:revision path:path imageSource:imageSource];
+		if (data.length)
+			return [PBLFSContentResolver displayDataForData:data
 													   path:path
 											  gitLaunchPath:launchPath
 											   gitDirectory:gitDirectory

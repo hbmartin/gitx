@@ -5,6 +5,12 @@ import Synchronization
 import XCTest
 
 final class GitBinaryReliabilityTests: XCTestCase {
+    func testFlowPrefersConfiguredGitAndFallsBackToSystemGit() {
+        let configured = "/Applications/Custom Git/bin/git"
+        XCTAssertEqual(GitBinaryDiscoveryPolicy.flowExecutableURL(configuredPath: configured).path, configured)
+        XCTAssertEqual(GitBinaryDiscoveryPolicy.flowExecutableURL(configuredPath: nil).path, "/usr/bin/git")
+    }
+
     /// Counts selection deliveries. Swift 6.2 rejects a local `Mutex` captured
     /// by the `@MainActor` `selectionDidChange` closure as sending it into
     /// another region; a shared reference is not sent.

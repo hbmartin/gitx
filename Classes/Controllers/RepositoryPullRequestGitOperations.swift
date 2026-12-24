@@ -1,6 +1,7 @@
 import Darwin
 import ForgeKit
 import Foundation
+import GitXCore
 import OSLog // swiftlint:disable:this unused_import
 import Synchronization
 
@@ -1483,7 +1484,8 @@ nonisolated struct RepositoryPullRequestLocalPreparationSource:
                       lowercased == $0.lowercased() || lowercased.hasPrefix($0.lowercased() + "/")
                   }),
                   let filePath = try? ForgeFilePath(path),
-                  let markdown = try optionalRun(["show", "\(commit.value):\(path)"]),
+                  let reader = GitBlobReader(source: .revision(commit.value), path: GitPath(path)),
+                  let markdown = try optionalRun(reader.arguments(for: .contents)),
                   let template = try? ForgePullRequestTemplate(path: filePath, bodyMarkdown: markdown)
             else { continue }
             templates.append(template)
