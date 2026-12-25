@@ -663,6 +663,9 @@
 
 - (void)closeView
 {
+	// Detach while the window still owns the repository. A render worker
+	// can otherwise release it during MAKVONotificationCenter's dealloc cleanup.
+	[self stopObservingAllTargets];
 	[[NSNotificationCenter defaultCenter] removeObserver:self];
 
 	[self closeExternalPreviews];

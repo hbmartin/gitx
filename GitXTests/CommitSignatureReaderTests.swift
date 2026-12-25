@@ -231,6 +231,16 @@ final class CommitSignatureReaderTests: XCTestCase {
         XCTAssertNil(session.result(for: id))
     }
 
+    func testClosingHistoryStopsObservingRepositoryFilterChanges() throws {
+        let history = try makeSignatureHistory(commitCount: 1)
+        history.repository.currentBranchFilter = 1
+        XCTAssertEqual(PBGitDefaults.branchFilter(), 1)
+
+        history.close()
+        history.repository.currentBranchFilter = 0
+        XCTAssertEqual(PBGitDefaults.branchFilter(), 1, "A closed History controller must stop updating preferences")
+    }
+
     func testClosingHistoryBeforeDetailsLoadsAdmitsNoReads() throws {
         let history = try makeSignatureHistory(commitCount: 1)
         let session = try XCTUnwrap(history.presentation).session
