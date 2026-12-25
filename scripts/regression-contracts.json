@@ -272,6 +272,12 @@
         },
         {
           "source": "GitXTests/HistoryControllerTests.swift",
+          "identifier": "GitXTests/HistoryControllerTests/testStagedImageAndMissingWorkingFileReadLiteralRangeName",
+          "role": "valid",
+          "oracle": "With both range endpoints present, missing working text and staged image bytes match the exact index entry and staging actions remain available."
+        },
+        {
+          "source": "GitXTests/HistoryControllerTests.swift",
           "identifier": "GitXTests/HistoryControllerTests/testWorkingTreeAndStagingImageFallbackUseExplicitStageZeroForColonFilename",
           "role": "compatibility",
           "oracle": "Working-tree and staging image lookups preserve the explicit stage-zero identity of a colon filename after actual staged selection."
