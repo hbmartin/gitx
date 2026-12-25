@@ -1008,6 +1008,26 @@ final class StagingDiffPaneControllerTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(metadata.st_mode & S_IFMT, S_IFIFO, "Preview refusal must leave the unsupported object intact")
     }
 
+    func testStagedImageNeedsByteOutputUnlessDeleted() {
+        for deleted in [false, true] {
+            let runner = BlockingIndexCommandRunner(
+                producerStarted: expectation(description: "Diff requested"),
+                producerFinished: expectation(description: "Diff returned"),
+                parentResolved: expectation(description: "Parent resolved")
+            )
+            runner.releaseProduction()
+            let pane = makePane(repository: LifetimeRepository(onDeinit: {}), diffRunner: runner)
+            defer { pane.renderRequests([]) }
+            let file = PBChangedFile(path: "queued.png")
+            file.status = deleted ? .DELETED : .MODIFIED
+            file.hasStagedChanges = true
+            pane.renderRequests([PBStagingDiffRequest(file: file, staged: true)])
+            waitForExpectations(timeout: 5)
+            let title = deleted ? "Staged — queued.png" : "Actions unavailable — queued.png"
+            XCTAssertTrue(waitForRenderedText(title, in: pane))
+        }
+    }
+
     func testInvalidIndexedImageSizeKeepsTheDiffAndDisablesItsActions() throws {
         let path = "indexed-preview.png"
         let diff = """
