@@ -73,6 +73,12 @@ final class StagingDiffPaneControllerTests: XCTestCase, @unchecked Sendable {
             if environment?["GIT_OPTIONAL_LOCKS"] as? String != "0" {
                 violations.append("Read commands must disable optional Git locks")
             }
+            if indexedImageSize != nil, arguments.contains("ls-files") {
+                XCTAssertFalse(arguments.contains("--literal-pathspecs"), "Ordinary image names must work with legacy Git")
+                for key in ["GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"] {
+                    XCTAssertEqual(environment?[key] as? String, "0")
+                }
+            }
             statusCommands += 1; capturedArguments.append(arguments); let object = indexObject; let hasStaged = staged
             let firstCapture = statusCommands == 1; lock.unlock()
             if firstCapture, let captureRelease {

@@ -509,13 +509,14 @@ private final nonisolated class IndexMutationStagingDiffProducer: @unchecked Sen
     }
 
     /// rev-parse treats even :0:New..png as a range when both endpoints resolve.
-    private func indexedImageObject(path: String, rawPath: Data) throws -> String {
+    private func indexedImageObject(rawPath: Data) throws -> String {
         guard let rawRunner = runner as? IndexRawOutputCommandRunning else {
             throw StagingImageReader.failure("Cannot read the index as bytes.")
         }
+        let prepared = try StagingDiscardCapture.PreparedPathArguments(paths: [rawPath], service: mutationService)
         let output = try rawRunner.rawOutput(
-            arguments: GitBlobReader.exactPathOptions + ["--literal-pathspecs", "ls-files", "--stage", "-z", "--", path],
-            environment: ["GIT_OPTIONAL_LOCKS": "0"]
+            arguments: GitBlobReader.exactPathOptions + prepared.command(["ls-files", "--stage", "-z"]),
+            environment: ["GIT_OPTIONAL_LOCKS": "0", "GIT_GLOB_PATHSPECS": "0", "GIT_NOGLOB_PATHSPECS": "0", "GIT_ICASE_PATHSPECS": "0"]
         )
         let records = IndexFilePresentation.rawPaths(data: output)
         guard records.count == 1, let record = records.first, let tab = record.firstIndex(of: 9),
@@ -536,7 +537,7 @@ private final nonisolated class IndexMutationStagingDiffProducer: @unchecked Sen
             if request.status == PBChangedFileStatus.DELETED.rawValue {
                 return "absent:index"
             }
-            let object = try indexedImageObject(path: path, rawPath: request.rawPath)
+            let object = try indexedImageObject(rawPath: request.rawPath)
             let size = try runner.output(arguments: ["cat-file", "-s", object], input: nil, environment: nil).trimmingCharacters(in: .newlines)
             guard !shouldCancel(), let count = Int(size), count >= 0, count <= StagingImageReader.maximumBytes else {
                 throw StagingImageReader.failure("Indexed image is unavailable or exceeds the preview limit.")
