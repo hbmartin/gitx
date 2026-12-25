@@ -3506,7 +3506,17 @@ final class HistoryControllerTests: XCTestCase, @unchecked Sendable {
     }
 
     func testWorkingTreeAndStagingImageFallbackUseExplicitStageZeroForColonFilename() throws {
-        let path = "1:foo"
+        try assertIndexFallback(path: "1:foo")
+    }
+
+    func testStagedImageAndMissingWorkingFileReadLiteralRangeName() throws {
+        try fixture.write("range endpoint", to: "New")
+        try fixture.git(["add", "--", "New"])
+        try fixture.git(["branch", "png"])
+        try assertIndexFallback(path: "New..png")
+    }
+
+    private func assertIndexFallback(path: String) throws {
         let contents = "literal index filename\n"
         try fixture.write(contents, to: path)
         try fixture.git(["add", "--", path])
@@ -3519,6 +3529,7 @@ final class HistoryControllerTests: XCTestCase, @unchecked Sendable {
         try selectDiffFile(file, staged: true, in: pane)
         let view = pane.diffPaneController.contentView
         XCTAssertTrue(waitForCondition { view.textView.string.contains("+literal index filename") })
+        XCTAssertTrue(view.textView.string.contains("Staged — " + path))
         let delegate = try XCTUnwrap(view.delegate)
         let image = delegate.nativeContentView?(view, imageDataForPath: path, section: 0, imageSource: [:])
         XCTAssertEqual(image, Data(contents.utf8))

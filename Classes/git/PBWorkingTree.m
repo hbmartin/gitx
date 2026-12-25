@@ -111,8 +111,10 @@
 	if (!self.leaf || ![PBIndexFilePresentation pathMatchesRawPath:self.rawPath fullPath:self.fullPath]) return @"";
 	NSData *data = [NSData dataWithContentsOfURL:self.workingFileURL];
 	if (!data) {
+		NSArray<NSString *> *arguments = [PBHistoryFilePreview blobArgumentsForTree:self sizeOnly:NO];
+		if (!arguments) return @"";
 		NSError *error = nil;
-		NSString *indexed = [self.repository outputOfTaskWithArguments:@[ @"show", [@":0:" stringByAppendingString:self.fullPath] ] error:&error];
+		NSString *indexed = [self.repository outputOfTaskWithArguments:arguments error:&error];
 		return indexed ?: error.localizedDescription ?:
 													   @"";
 	}

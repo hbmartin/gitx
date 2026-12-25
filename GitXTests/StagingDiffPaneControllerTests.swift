@@ -120,8 +120,8 @@ final class StagingDiffPaneControllerTests: XCTestCase, @unchecked Sendable {
                 return treeObject + "\n"
             }
             if arguments.first == "cat-file", let indexedImageSize {
-                if arguments != ["cat-file", "-s", treeObject] {
-                    violations.append("Indexed image size must query the captured tree object")
+                if arguments != ["cat-file", "-s", indexObject] {
+                    violations.append("Indexed image size must query the captured index object")
                 }
                 return indexedImageSize
             }
@@ -1013,9 +1013,14 @@ final class StagingDiffPaneControllerTests: XCTestCase, @unchecked Sendable {
         +selected image
 
         """
-        for size in [String(64 * 1024 * 1024 + 1), "invalid size"] {
+        let conflicted = Data("100644 \(String(repeating: "a", count: 40)) 2\t\(path)\0".utf8)
+        let cases: [(Data?, String)] = [
+            (nil, String(64 * 1024 * 1024 + 1)), (nil, "invalid size"),
+            (Data(), "1"), (conflicted, "1"),
+        ]
+        for (indexOutput, size) in cases {
             let repository = LifetimeRepository(onDeinit: {})
-            let runner = makeRunner(paths: [path], indexedImageSize: size, diffOutput: diff)
+            let runner = makeRunner(paths: [path], indexOutput: indexOutput, indexedImageSize: size, diffOutput: diff)
             let pane = makePane(repository: repository, diffRunner: runner)
             defer { pane.renderRequests([]) }
             let file = PBChangedFile(path: path)
@@ -1029,6 +1034,7 @@ final class StagingDiffPaneControllerTests: XCTestCase, @unchecked Sendable {
             XCTAssertTrue((section[PBNativeSectionActionContextKey] as? [String: Any])?.isEmpty == true)
             XCTAssertFalse(pane.contentView.textView.string.contains("Unstage hunk"))
             XCTAssertFalse(pane.contentView.textView.string.contains("Discard hunk"))
+            XCTAssertEqual(runner.diagnostics.violations, [])
         }
     }
 

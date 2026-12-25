@@ -1,6 +1,7 @@
 import AppKit
 import CryptoKit
 import Darwin
+import GitXCore
 
 // Objective-C callers are not visible to SwiftLint's analyzer.
 // swiftlint:disable unused_declaration
@@ -507,6 +508,27 @@ private final nonisolated class IndexMutationStagingDiffProducer: @unchecked Sen
         }
     }
 
+    /// rev-parse treats even :0:New..png as a range when both endpoints resolve.
+    private func indexedImageObject(path: String, rawPath: Data) throws -> String {
+        guard let rawRunner = runner as? IndexRawOutputCommandRunning else {
+            throw StagingImageReader.failure("Cannot read the index as bytes.")
+        }
+        let output = try rawRunner.rawOutput(
+            arguments: GitBlobReader.exactPathOptions + ["--literal-pathspecs", "ls-files", "--stage", "-z", "--", path],
+            environment: ["GIT_OPTIONAL_LOCKS": "0"]
+        )
+        let records = IndexFilePresentation.rawPaths(data: output)
+        guard records.count == 1, let record = records.first, let tab = record.firstIndex(of: 9),
+              record.dropFirst(tab + 1) == rawPath,
+              let header = String(data: record.prefix(tab), encoding: .ascii)
+        else { throw StagingImageReader.failure("Indexed image is unavailable.") }
+        let fields = header.split(separator: " ")
+        guard fields.count == 3, fields[2] == "0", ReflogParser.isObjectID(String(fields[1])) else {
+            throw StagingImageReader.failure("Indexed image has no stage-zero object.")
+        }
+        return String(fields[1])
+    }
+
     private func imageIdentity(_ request: StagingDiffLoadRequest, shouldCancel: () -> Bool) throws -> String {
         guard ["png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "icns", "heic", "webp"].contains((request.path as NSString).pathExtension.lowercased()) else { return "" }
         guard let path = IndexFilePresentation.safePath(rawPath: request.rawPath) else { throw StagingImageReader.failure("The image path cannot be represented safely.") }
@@ -514,7 +536,7 @@ private final nonisolated class IndexMutationStagingDiffProducer: @unchecked Sen
             if request.status == PBChangedFileStatus.DELETED.rawValue {
                 return "absent:index"
             }
-            let object = try runner.output(arguments: ["rev-parse", "--verify", ":0:" + path], input: nil, environment: nil).trimmingCharacters(in: .newlines)
+            let object = try indexedImageObject(path: path, rawPath: request.rawPath)
             let size = try runner.output(arguments: ["cat-file", "-s", object], input: nil, environment: nil).trimmingCharacters(in: .newlines)
             guard !shouldCancel(), let count = Int(size), count >= 0, count <= StagingImageReader.maximumBytes else {
                 throw StagingImageReader.failure("Indexed image is unavailable or exceeds the preview limit.")
@@ -902,8 +924,9 @@ final class StagingDiffPaneController: NSObject {
     fileprivate func imageLookup(forPath path: String, sectionIndex: Int) -> StagingImageLookup? {
         guard displayedRequests.indices.contains(sectionIndex),
               let safePath = IndexFilePresentation.safePath(rawPath: displayedRequests[sectionIndex].rawPath),
-              Data(path.utf8) == displayedRequests[sectionIndex].rawPath, path == safePath else { return nil }
-        let task = repository.task(withArguments: ["show", ":0:" + path])
+              Data(path.utf8) == displayedRequests[sectionIndex].rawPath, path == safePath,
+              let reader = GitBlobReader(source: .index, path: GitPath(path)) else { return nil }
+        let task = repository.task(withArguments: reader.arguments(for: .contents))
         task.separatesStandardError = true
         return StagingImageLookup(
             workingFileURL: displayedRequests[sectionIndex].staged ? nil : repository.workingDirectoryURL()?.appendingPathComponent(path),
